@@ -1,8 +1,12 @@
 // 浏览器授权登录：把已启动的隔离客户端从登录卡推进到主页（POO-401）。
-// 命令行参数与结果 JSON 形状不变；登录动作改为：等卡片 → 等开始按钮可点
-// （禁用即返回不可用）→ 点击 → 等待块出现 → 假服务实例由 browser-login-driver
-// 调决策端点批准，真实地址实例只等真人在浏览器里确认（缺省超时 5 分钟）→
-// 复用既有的登录结果等待。选择器集中在顶部常量；错误信息与截图文字先过 redactSecrets。
+// 命令行参数与结果 JSON 形状不变。登录走哪条路由 resolveLoginMode 定：
+// - 假服务实例（launch --fake-admin）：browser-login-driver 调决策端点批准；
+// - 真实地址实例（launch --admin-url，如 staging）：缺省全自动——复用
+//   browser-login-real.ts 的 journey（密码预登录 + consent 批准），不需要人在浏览器里确认；
+// - 真实地址实例 + --manual：才等真人在浏览器里确认（缺省超时 5 分钟）。
+// 真实地址「全自动」是缺省值：验收账号登录属绿单（Agent 自主执行），等人确认会让
+// 验收停在登录这一步；journey 的重登（apps-refactor）也靠这个缺省值免人工。
+// 选择器集中在顶部常量；错误信息与截图文字先过 redactSecrets。
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -14,12 +18,22 @@ import {
   evaluate,
   fetchBrowserWsUrl,
   redactSecrets,
+  registerSecret,
   screenshot,
   sleep,
   waitFor,
   type CdpSession,
 } from './cdp.ts'
-import { assertOutsideRepo, commandLineOf, resolveInstanceDir, LiveAdminError, stderrTail, type SessionInfo } from './launch.ts'
+import {
+  assertOutsideRepo,
+  commandLineOf,
+  loadAccountProfile,
+  resolveInstanceDir,
+  LiveAdminError,
+  stderrTail,
+  validateAdminUrl,
+  type SessionInfo,
+} from './launch.ts'
 import { decide, fakeAdminOrigin, pendingFlowIds, waitForPendingFlow } from './browser-login-driver.ts'
 
 export const LOGIN_SELECTORS = {
@@ -33,15 +47,29 @@ export const LOGIN_SELECTORS = {
   errorAlert: '[data-testid="admin-login-step"] [role="alert"]',
 } as const
 
+/** 登录走的路：假服务自动批准 / 真实地址全自动 / 等真人确认。 */
+export type LoginMode = 'fake-auto' | 'real-auto' | 'manual'
+
+/**
+ * 登录走哪条路（纯函数，单测钉形状）：
+ * - 假服务实例一律由决策端点批准（--manual 对它没有意义，假服务里没有真人可等）；
+ * - 真实地址实例缺省全自动（密码预登录 + consent 批准）；
+ * - 真实地址实例显式 --manual 才等真人在浏览器里确认。
+ */
+export function resolveLoginMode(fakeAdmin: boolean, manual: boolean): LoginMode {
+  if (fakeAdmin) return 'fake-auto'
+  return manual ? 'manual' : 'real-auto'
+}
+
 export interface LoginOptions {
-  /** 登录等待预算；缺省 5 分钟（真实地址实例等真人在浏览器确认）。 */
+  /** 登录等待预算；缺省 5 分钟（--manual 的真实地址实例等真人在浏览器确认）。 */
   timeoutMs?: number
   evidenceDir?: string
   /** 账号档案名：结果 JSON 的 account_profile 写它，不写账号标识（标识不进证据目录与标准输出）。 */
   accountProfile?: string
   /** 实例的客户端标准错误路径：失败输出带它的脱敏末尾（读不到置空串）。 */
   clientStderrPath?: string
-  /** 假服务实例的 origin：给了就由决策端点自动批准；不给（真实地址）只等真人。 */
+  /** 假服务实例的 origin：给了就由决策端点自动批准；不给即等真人（只有 --manual 路径会这样）。 */
   fakeAdminOrigin?: string
 }
 
@@ -215,7 +243,8 @@ export async function loginWithBrowser(
   }
   await shoot(session, options.evidenceDir, 'login-browser-waiting', shots)
 
-  // 批准：假服务实例由决策端点扮演「用户确认」；真实地址实例等真人（timeoutMs 兜底）。
+  // 批准：假服务实例由决策端点扮演「用户确认」；--manual 的真实地址实例等真人（timeoutMs 兜底）。
+  // （真实地址的缺省全自动路径不进本函数：见 main() 的 real-auto 分支。）
   if (options.fakeAdminOrigin) {
     try {
       const flow = await waitForPendingFlow(options.fakeAdminOrigin, { exclude: baselineFlowIds })
@@ -226,12 +255,12 @@ export async function loginWithBrowser(
     }
   }
 
-  // 等结果（与密码登录同一等待）。
+  // 等结果。
   const outcome = await waitLoginOutcome(session, timeoutMs)
   if (outcome.state !== 'success') {
     await shoot(session, options.evidenceDir, 'login-failed', shots)
     if (outcome.text === '__timeout__') {
-      return { ok: false, code: 'LOGIN_TIMEOUT', message: `${timeoutMs}ms 内登录没有完成${options.fakeAdminOrigin ? '' : '（真实地址：请在打开的浏览器页面里确认登录）'}`, screenshots: shots, stderrTail: stderrTailNow() }
+      return { ok: false, code: 'LOGIN_TIMEOUT', message: `${timeoutMs}ms 内登录没有完成${options.fakeAdminOrigin ? '' : '（--manual：请在打开的浏览器页面里确认登录）'}`, screenshots: shots, stderrTail: stderrTailNow() }
     }
     return { ok: false, code: 'LOGIN_REJECTED', message: `登录被拒绝：${redactSecrets(outcome.text)}`, screenshots: shots, stderrTail: stderrTailNow() }
   }
@@ -288,6 +317,8 @@ async function main(): Promise<void> {
     const profileName = getArg('--account') ?? ''
     // 与 launch/stop 同一个 --instance-root：推回同一实例目录才能找到会话文件。
     const instanceRoot = getArg('--instance-root')
+    // 真实地址实例显式 --manual 才等真人；缺省全自动（见文件头）。
+    const manual = argv.includes('--manual')
 
     // 1) 读会话文件；进程还在且调试端口能连。
     const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
@@ -304,7 +335,7 @@ async function main(): Promise<void> {
     }
     const pidAlive = (() => { try { process.kill(session.pid, 0); return true } catch { return false } })()
     if (!pidAlive) throw new LiveAdminError('SESSION_NOT_RUNNING', `客户端进程不在了（pid ${session.pid}）`, 1)
-    // 输密码之前核对：这个 pid 的命令行确实带着本实例的标记路径（不只看进程号和端口）。
+    // 动实例之前核对：这个 pid 的命令行确实带着本实例的标记路径（不只看进程号和端口）。
     if (!commandLineOf(session.pid).includes(session.marker)) {
       throw new LiveAdminError('SESSION_NOT_RUNNING', `进程 ${session.pid} 的命令行不带本实例标记（${session.marker}），不是本实例的客户端`, 1)
     }
@@ -312,12 +343,37 @@ async function main(): Promise<void> {
     if (!wsProbe) throw new LiveAdminError('SESSION_NOT_RUNNING', `调试端口 ${session.debug_port} 连不上`, 1)
 
     // 2) 档案名：--account 优先，其次会话里记的；都没有时只有假服务模式缺省
-    //    fake。名字仍进结果 JSON（account_profile）；密码登录取消后不再读账号
-    //    档案文件——假服务模式无需凭据，真实地址的确认在浏览器里完成。
+    //    fake。名字进结果 JSON（account_profile）；密码只在真实地址全自动路径上读
+    //    （本进程内使用，不进命令行/日志/证据），假服务与 --manual 都不读账号档案。
     const profile = resolveLoginProfile(profileName, session)
+    const mode = resolveLoginMode(session.fake_admin_pid != null, manual)
 
-    // 3) 连上，附着主窗口。假服务实例由决策端点自动批准；真实地址实例等真人。
-    const fakeOrigin = session.fake_admin_pid != null
+    // 3a) 真实地址缺省：全自动（密码预登录 + consent 批准），与 browser-login-real.ts
+    //     approve 同一条链——动态导入：它静态依赖本文件的选择器与等待函数，本文件只在
+    //     走到这里时才需要它。admin_url 再过一次生产检查（launch 已查过，这里不凭会话文件放行）。
+    if (mode === 'real-auto') {
+      const account = await loadAccountProfile(profile, getArg('--accounts-file'))
+      registerSecret(account.password)
+      registerSecret(account.identifier)
+      const { runBrowserLoginRealJourney } = await import('./browser-login-real.ts')
+      const result = await runBrowserLoginRealJourney(session, {
+        instanceDir,
+        scenario: 'approve',
+        adminOrigin: validateAdminUrl(session.admin_url, repoRoot).origin,
+        evidenceDir: dir,
+        accountProfile: profile,
+        identifier: account.identifier,
+        password: account.password,
+        clientStderrPath: clientStderrPath ?? undefined,
+      })
+      writeFileSync(join(dir, 'login-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+      console.log(JSON.stringify(result, null, 2))
+      process.exitCode = result.ok ? 0 : 1
+      return
+    }
+
+    // 3b) 假服务实例由决策端点自动批准；--manual 的真实地址实例等真人。
+    const fakeOrigin = mode === 'fake-auto' && session.fake_admin_pid != null
       ? fakeAdminOrigin(instanceDir, session.fake_admin_pid)
       : undefined
     const cdp = await CdpClient.connect(session.cdp_ws_url)

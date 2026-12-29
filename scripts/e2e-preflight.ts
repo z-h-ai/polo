@@ -160,6 +160,11 @@ export interface StagingQueryResult {
   missing: string[]
   /** 只读查询失败/缺前置时的一句话说明；成功时缺省 */
   note?: string
+  /**
+   * 验收账号探针结果（第 4 项恒跑）：checked 是登录成功的档案名；ok=false 时 note 说明
+   * 哪个档案为何登不上。单测注入的旧 stub 不带本字段，按「未回报」处理、不拦。
+   */
+  accounts?: { ok: boolean; checked: string[] }
 }
 export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryResult>
 
@@ -247,6 +252,8 @@ export interface PreflightOptions {
   buildCmd?: string
   logDir?: string
   stagingBaseUrl?: string
+  /** 假服务验收（launch.ts --fake-admin）：第 4 项不连 staging、不读账号档案，直接跳过。 */
+  fakeAdmin?: boolean
   /** 可注入：命令跑器（单测用 stub，不真跑构建） */
   runner?: SyncRunner
   /** 可注入：staging 只读查询（单测用 stub，不真连 staging） */
@@ -863,7 +870,18 @@ export function inspectConnectorIdentity(input: ConnectorIdentityInspectionInput
  */
 export const STAGING_FETCH_TIMEOUT_MS = 30_000
 
-function readAcceptanceAccount(): { identifier: string; password: string } | { error: string } {
+/** 第 4 项恒跑的账号探针只认旅程会用的两档（launch / browser-login-real 的 --account enterprise|personal）。 */
+export const ACCEPTANCE_ACCOUNT_PROFILES = ['enterprise', 'personal'] as const
+type AcceptanceAccountProfile = (typeof ACCEPTANCE_ACCOUNT_PROFILES)[number]
+type AcceptanceAccount = { identifier: string; password: string }
+
+/**
+ * 读账号档案里探针会用的档。缺文件 / 权限不是 0600 / 不是合法 JSON → error（整项失败）；
+ * 某一档缺失或字段不全只是不探它（档案文件里可以有别的档，如运营账号，预检不为它们登录）。
+ */
+function readAcceptanceAccounts():
+  | { profiles: Partial<Record<AcceptanceAccountProfile, AcceptanceAccount>> }
+  | { error: string } {
   const file =
     process.env.POLO_ACCEPTANCE_ACCOUNTS_FILE ?? join(homedir(), '.polo-acceptance', 'accounts.json')
   if (!existsSync(file)) return { error: `缺存档账号档案：${file}（SKILL.md §3）` }
@@ -872,20 +890,49 @@ function readAcceptanceAccount(): { identifier: string; password: string } | { e
   if (mode !== 0o600) {
     return { error: `账号文件权限不是 0600：${file}（当前 ${(mode & 0o777).toString(8)}）——chmod 600 后重试` }
   }
+  let parsed: { accounts?: Record<string, { identifier?: unknown; password?: unknown }> }
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
-      accounts?: Record<string, { identifier?: string; password?: string }>
-    }
-    const account = parsed.accounts?.enterprise
-    if (!account?.identifier || !account?.password) {
-      return { error: `账号档案缺 enterprise 档 identifier/password：${file}` }
-    }
-    return { identifier: account.identifier, password: account.password }
+    parsed = JSON.parse(readFileSync(file, 'utf8'))
   } catch {
     // 解析器的原始错误会回显出错处的标识符原文，可能带着密码段——只报文件路径
     // 与「格式错误」，错误对象原文不落任何输出（与 launch.ts 同规）。
     return { error: `账号档案不是合法 JSON：${file}（格式错误，详情不回显）` }
   }
+  const profiles: Partial<Record<AcceptanceAccountProfile, AcceptanceAccount>> = {}
+  for (const name of ACCEPTANCE_ACCOUNT_PROFILES) {
+    const entry = parsed.accounts?.[name]
+    if (typeof entry?.identifier === 'string' && entry.identifier && typeof entry.password === 'string' && entry.password) {
+      profiles[name] = { identifier: entry.identifier, password: entry.password }
+    }
+  }
+  return { profiles }
+}
+
+/** 登录状态码的一句话归因（凭据永不进这里）。 */
+export function describeLoginStatus(status: number): string {
+  if (status === 401 || status === 403) return '账号、密码或账号状态不对（被停用 / 未开通）'
+  if (status === 429) return '限流：等一分钟再跑'
+  if (status >= 500) return 'staging 服务端错误：稍后重跑，持续则查 staging 部署'
+  return '非预期状态'
+}
+
+/** 业务登录（x-client: polo-webui）：只发一次，不跟随重定向；响应体只取 accessToken。 */
+async function stagingLogin(
+  base: string,
+  account: AcceptanceAccount,
+  deadline: AbortSignal,
+): Promise<{ status: number; accessToken: string | null }> {
+  const loginRes = await fetch(base + 'api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-client': 'polo-webui' },
+    body: JSON.stringify({ identifier: account.identifier, password: account.password }),
+    signal: deadline,
+    // 307/308 会把含密码的请求体原样重发到重定向目标——拒绝跟随，fail-closed。
+    redirect: 'error',
+  })
+  if (!loginRes.ok) return { status: loginRes.status, accessToken: null }
+  const login = (await loginRes.json()) as { accessToken?: string }
+  return { status: loginRes.status, accessToken: login.accessToken ?? null }
 }
 
 /**
@@ -920,41 +967,72 @@ export function validateStagingBaseUrl(baseUrl: string, worktree: string): strin
 }
 
 /**
- * 只读验证 staging 模型点亮（staging-admin-verification.md §2 第 7 步口径）：
- * 业务登录（x-client: polo-webui）→ GET /api/llm-connections?productSpaceId=… →
- * connections 里的模型 id 覆盖 --require-model 列表。绝不写任何配置。
+ * 只读验证 staging 的两件事（staging-admin-verification.md §2 第 7 步口径）：
+ * ① 验收账号探针（恒跑，不传 --require-model 也跑）：档案里的 enterprise / personal 档
+ *    各登录一次（x-client: polo-webui）——「验收账号登不上」在起跑前就红，并给归因；
+ * ② 模型点亮（传了 --require-model 才跑）：以企业档的登录态 GET
+ *    /api/llm-connections?productSpaceId=…，connections 里的模型 id 覆盖 --require-model 列表。
+ * 绝不写任何配置。
  */
 export const defaultStagingQuery: StagingQuery = async (input) => {
   const models = input.models
-  if (models.length === 0) return { lit: [], missing: [] }
-  if (!input.spaceId) {
-    return { lit: [], missing: models, note: '缺 --space-id：空间成员验证需要 productSpaceId' }
-  }
-  const account = readAcceptanceAccount()
-  if ('error' in account) return { lit: [], missing: models, note: account.error }
   const base = input.baseUrl.endsWith('/') ? input.baseUrl : input.baseUrl + '/'
   // 登录与连接查询共享一个死线：任一步超时即整段 fail-closed。
   const deadline = AbortSignal.timeout(input.fetchTimeoutMs ?? STAGING_FETCH_TIMEOUT_MS)
   try {
-    const loginRes = await fetch(base + 'api/auth/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-client': 'polo-webui' },
-      body: JSON.stringify({ identifier: account.identifier, password: account.password }),
-      signal: deadline,
-      // 307/308 会把含密码的请求体原样重发到重定向目标——拒绝跟随，fail-closed。
-      redirect: 'error',
-    })
-    if (!loginRes.ok) {
-      return { lit: [], missing: models, note: `staging 业务登录失败：HTTP ${loginRes.status}` }
+    // ① 账号探针：第一个登不上的档案即停，note 指名档案与归因。
+    const accounts = readAcceptanceAccounts()
+    if ('error' in accounts) {
+      return { lit: [], missing: models, accounts: { ok: false, checked: [] }, note: accounts.error }
     }
-    const login = (await loginRes.json()) as { accessToken?: string }
-    if (!login.accessToken) {
-      return { lit: [], missing: models, note: 'staging 登录响应没有 accessToken' }
+    const probed = ACCEPTANCE_ACCOUNT_PROFILES.filter((name) => accounts.profiles[name])
+    const checked: string[] = []
+    let enterpriseAccessToken: string | null = null
+    for (const name of probed) {
+      const account = accounts.profiles[name]
+      if (!account) continue
+      const login = await stagingLogin(base, account, deadline)
+      if (login.status !== 200) {
+        return {
+          lit: [],
+          missing: models,
+          accounts: { ok: false, checked },
+          note: `验收账号 ${name} 登录失败：HTTP ${login.status}（${describeLoginStatus(login.status)}）`,
+        }
+      }
+      checked.push(name)
+      if (name === 'enterprise') enterpriseAccessToken = login.accessToken
     }
+    if (probed.length === 0) {
+      return {
+        lit: [],
+        missing: models,
+        accounts: { ok: false, checked },
+        note: '账号档案里没有 enterprise / personal 档（SKILL.md §3）',
+      }
+    }
+    const accountsResult = { ok: true, checked }
+    if (models.length === 0) return { lit: [], missing: [], accounts: accountsResult }
+    if (!input.spaceId) {
+      return { lit: [], missing: models, accounts: accountsResult, note: '缺 --space-id：空间成员验证需要 productSpaceId' }
+    }
+    // 模型点亮验证以企业档登录：200 但没有 accessToken，或档案里根本没有企业档。
+    if (!enterpriseAccessToken) {
+      return {
+        lit: [],
+        missing: models,
+        accounts: accountsResult,
+        note: accounts.profiles.enterprise
+          ? 'staging 登录响应没有 accessToken'
+          : '账号档案缺 enterprise 档 identifier/password（模型点亮验证以企业档登录）',
+      }
+    }
+
+    // ② 模型点亮。
     const connRes = await fetch(
       `${base}api/llm-connections?productSpaceId=${encodeURIComponent(input.spaceId)}`,
       {
-        headers: { authorization: `Bearer ${login.accessToken}`, 'x-client': 'polo-webui' },
+        headers: { authorization: `Bearer ${enterpriseAccessToken}`, 'x-client': 'polo-webui' },
         signal: deadline,
         redirect: 'error',
       },
@@ -1234,11 +1312,13 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   items.push(buildItem, workerLinkItem)
 
   // ── 第 4 项：staging 配置点亮（只读；缺 → blocked 并列出缺项） ────────
-  if (options.requireModels.length === 0) {
+  // 账号探针恒跑（2026-12-28）：验收账号登不上是验收事故里最常见的一类，而它过去只在
+  // 传了 --require-model 时才被间接查到——不传就整项空过，登不上要到实例起来点登录才发现。
+  if (options.fakeAdmin) {
     items.push({
       id: 'staging-config',
       status: 'pass',
-      detail: '未指定 --require-model，跳过 staging 配置点亮检测',
+      detail: '假服务验收（--fake-admin）：不连 staging、不读账号档案，跳过本项',
     })
   } else {
     const stagingBaseUrl = options.stagingBaseUrl ?? DEFAULT_STAGING_BASE_URL
@@ -1261,7 +1341,22 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         log,
         `# staging query: lit=[${staging.lit.join(',')}] missing=[${staging.missing.join(',')}] note=${staging.note ?? '-'}`,
       )
-      if (staging.missing.length === 0) {
+      const accounts = staging.accounts
+      if (accounts && !accounts.ok) {
+        items.push({
+          id: 'staging-config',
+          status: 'blocked',
+          detail: `验收账号登不上：${staging.note ?? '未知原因'}——核对账号档案（权限 0600、档案的账号与密码）与 staging 账号状态后重跑；登录由工具自动完成，不要改用手填网页表单或另建账号绕过`,
+        })
+      } else if (options.requireModels.length === 0) {
+        items.push({
+          id: 'staging-config',
+          status: 'pass',
+          detail: accounts
+            ? `验收账号可登录（${accounts.checked.join('、')}）；未指定 --require-model，跳过模型点亮检测`
+            : 'staging 只读查询通过；未指定 --require-model，跳过模型点亮检测',
+        })
+      } else if (staging.missing.length === 0) {
         items.push({
           id: 'staging-config',
           status: 'pass',
@@ -1554,12 +1649,13 @@ async function main(): Promise<void> {
       'build-cmd': { type: 'string' },
       'log-dir': { type: 'string' },
       'staging-base-url': { type: 'string' },
+      'fake-admin': { type: 'boolean' },
     },
     strict: true,
   })
   if (!values['instance-root'] || !values.worktree) {
     console.error(
-      '用法：bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> [--require-model <id>]… [--port <n>]… [--space-id <uuid>]',
+      '用法：bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> [--require-model <id>]… [--port <n>]… [--space-id <uuid>] [--fake-admin]',
     )
     process.exit(2)
   }
@@ -1580,6 +1676,7 @@ async function main(): Promise<void> {
       buildCmd: values['build-cmd'],
       logDir: values['log-dir'],
       stagingBaseUrl: values['staging-base-url'],
+      fakeAdmin: values['fake-admin'] ?? false,
     })
     for (const item of report.items) {
       console.log(JSON.stringify(item))

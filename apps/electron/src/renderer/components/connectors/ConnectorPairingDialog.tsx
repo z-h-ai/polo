@@ -74,7 +74,7 @@ export function ConnectorPairingDialog({ open, onOpenChange, connectorName, code
       <DialogContent
         data-testid="connector-pairing-dialog"
         overlayClassName={clientWorkbenchOverlayClassName}
-        className={`${clientWorkbenchDialogClassName} w-[calc(100%-40px)] max-w-[360px] sm:max-w-[360px]`}
+        className={`${clientWorkbenchDialogClassName} w-[calc(100%-40px)] max-w-[440px] sm:max-w-[440px]`}
       >
         <DialogHeader>
           <DialogTitle>{t('connector.pair.title')}</DialogTitle>
@@ -84,29 +84,29 @@ export function ConnectorPairingDialog({ open, onOpenChange, connectorName, code
           <>
             <div
               data-testid="connector-pairing-code"
-              className="flex items-center justify-center rounded-lg border border-border bg-surface px-[12px] py-[12px]"
+              className="px-[20px] pb-[2px] pt-[6px]"
             >
-              <span className="font-mono text-[28px] font-semibold leading-[1.2] tracking-[0.08em] text-foreground [font-variant-numeric:tabular-nums]">
+              <span className="font-mono text-[34px] font-semibold leading-[1.2] tracking-[0.08em] text-foreground [font-variant-numeric:tabular-nums]">
                 {groupDigits(code)}
               </span>
             </div>
-            <div className="flex flex-col items-stretch gap-[8px]">
+            <div className="flex items-center justify-end gap-[8px] px-[20px] pb-[20px] pt-[12px]">
+              <button
+                type="button"
+                data-testid="connector-pairing-later"
+                className="inline-flex h-[36px] items-center justify-center rounded-md border border-border bg-transparent px-[14px] text-[14px] font-medium leading-[1.2] text-foreground outline-none transition-colors duration-150 hover:border-foreground-30 focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--foreground)_24%,transparent)] focus-visible:outline-offset-[2px]"
+                onClick={() => onOpenChange(false)}
+              >
+                {t('connector.pair.later')}
+              </button>
               <button
                 type="button"
                 data-testid="connector-pairing-copy"
-                className="inline-flex items-center justify-center gap-[6px] rounded-full bg-accent px-[20px] py-[8px] text-[13px] font-medium leading-[1.4] text-accent-foreground outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+                className="inline-flex h-[36px] items-center justify-center gap-[8px] rounded-md bg-foreground px-[16px] text-[14px] font-medium leading-[1.2] text-white outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--foreground)_24%,transparent)] focus-visible:outline-offset-[2px]"
                 onClick={() => void handleCopy()}
               >
                 <ClipboardCopy className="size-[14px]" strokeWidth={1.5} />
                 {copied ? t('connector.pair.copied') : t('connector.pair.copy')}
-              </button>
-              <button
-                type="button"
-                data-testid="connector-pairing-later"
-                className="inline-flex items-center justify-center rounded-full border border-border bg-transparent px-[20px] py-[7px] text-[13px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
-                onClick={() => onOpenChange(false)}
-              >
-                {t('connector.pair.later')}
               </button>
             </div>
           </>
@@ -114,15 +114,15 @@ export function ConnectorPairingDialog({ open, onOpenChange, connectorName, code
           <>
             <p
               data-testid="connector-pairing-unavailable"
-              className="m-0 py-[8px] text-center text-[13px] leading-[1.5] text-muted-foreground"
+              className="m-0 px-[20px] py-[8px] text-[13px] leading-[1.5] text-muted-foreground"
             >
               {t('connector.pair.unavailable')}
             </p>
-            <div className="flex flex-col items-stretch">
+            <div className="flex items-center justify-end px-[20px] pb-[20px]">
               <button
                 type="button"
                 data-testid="connector-pairing-later"
-                className="inline-flex items-center justify-center rounded-full border border-border bg-transparent px-[20px] py-[7px] text-[13px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+                className="inline-flex h-[36px] items-center justify-center rounded-md border border-border bg-transparent px-[14px] text-[14px] font-medium leading-[1.2] text-foreground outline-none transition-colors duration-150 hover:border-foreground-30 focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--foreground)_24%,transparent)] focus-visible:outline-offset-[2px]"
                 onClick={() => onOpenChange(false)}
               >
                 {t('connector.pair.later')}

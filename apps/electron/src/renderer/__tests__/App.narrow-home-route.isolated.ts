@@ -211,7 +211,6 @@ const electronApiExplicit: Record<string, unknown> = {
   getTheme: async () => 'light',
   // Workspaces
   getWorkspaces: async () => [],
-  takeWorkspacesRecoveryNotice: async () => null,
   // Home surface: real useAppCatalog mounts; the fail-closed catalog response
   // keeps the launcher section (error tile beside the app grid) without
   // fixture coupling — the narrow-Home route/layout is the target.

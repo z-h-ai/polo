@@ -7,7 +7,7 @@
 1. **实例目录真实路径**：`realpath <项目实例目录>`；macOS `/var` 是 `/private/var` 的软链，落在里面的路径会被客户端文件校验（POO-330 约束）拒绝。起实例时显式传真实目录（如 `~/polo-acceptance-<N>`）。
 2. **构建产物一致**：记录构建命令退出码再看产物（后台构建 `BUILD_EXIT=1` 被吞，E2E 会跑旧产物假绿）；比 `apps/electron/dist/main.cjs` 的 mtime 与源树最新提交时间，落后就重建。
 3. **依赖与包链接**：release/E2E 工作树先装依赖——native worker 包没链接时构建"成功"但跑的是别的旧产物（12-23 两次踩同一坑）。`bun install` 后再构建。
-4. **staging 配置点亮**：开放模型、空间 AI 服务、额度三项齐备才算点亮；配方见 `staging-admin-verification.md` 第 2 节。点亮失败→停+一句话报告缺什么。
+4. **staging 账号与配置**：脚本第 4 项恒验验收账号——档案里的 enterprise、personal 档各登录一次 staging，登不上 → blocked 并指名档案与归因（401/403 账号或密码、429 限流、5xx 服务端）；传了 `--require-model` 才追加模型点亮检测（开放模型、空间 AI 服务、额度三项齐备才算点亮，配方见 `staging-admin-verification.md` 第 2 节）。点亮失败→停+一句话报告缺什么。假服务验收（`launch --fake-admin`）预检加 `--fake-admin` 跳过本项。
 5. **端口与隔离**：实例号（`POLO_AI_INSTANCE`）与 CDP 端口要空闲；`lsof -iTCP:<port> -sTCP:LISTEN` 查占用。被占时报告占用者（进程名+启动时间），等人裁决，不 kill 他方进程（本机多次发现并行会话的验收实例挂着）。
 6. **open-external 拦截接线（POO-544）**：`scripts/e2e-preflight.ts` 第 6 项静态断言候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 含 `shell.openExternal` 拦截与 wrapper config 的 `open_external_log` 接线；任一缺失 → blocked（旧候选树不起跑）。手工复核：`grep -n "shell.openExternal" apps/electron/e2e/live-admin/launch.ts`。
 7. **连接器身份夹具保活（POO-546）**：`scripts/e2e-preflight.ts` 第 7 项自动保活连接器身份夹具（无夹具/无 `lark-cli`/已失效都只提示不阻塞）；用法与采集见 SKILL.md 第 3 节「连接器身份夹具」。
@@ -21,9 +21,10 @@
 - 要贴近生产形态：`bun run electron:build` 后跑产物（`electron:dev` 预加载是 E2E 模式，见 SKILL.md 第 4 节）。
 - 原样发布包副本可直接跑：`"<副本>/Contents/MacOS/Polo AI" --remote-debugging-port=<端口>`；**不要改包内文件**（签名封印破坏后在 exec 阶段被系统挂起，零日志无弹窗）。打包版 userData 在 `~/Library/Application Support/@polo-ai/electron/instance-<N>`；测完只删自己的 instance-<N> 与同级 `sentry/`。
 
-## 3. 驱动脚本用法坑（client-rehearsal.mjs 系）
+## 3. 手写 CDP 驱动的用法坑
 
-- `POLO_CLIENT_ROOT=<工作树>` 起 dev 构建隔离实例；`--instance <N>` 的 profile 保留登录态，`stop` 后可复用。
+下面的经验来自各线的手写驱动（最早的 client-rehearsal 系脚本已不在本仓）。**登录与起实例不要手写**——第 4 节有现成工具；实在要手写驱动别的页面时：
+
 - `fill` 会重复插入文字（点击+insertText 失败再 Cmd+A 重试，而 Cmd+A 没全选）——精确输入：focus → 光标到末尾 → 按现有字数逐个 Backspace → `Input.insertText`。
 - `click` 的 js-finder 是**不带括号的箭头函数** `() => {…return {x,y}}`；IIFE 写法报 not a function。finder 长就写文件再 `"$(cat 文件)"` 传。
 - `eval --file` 默认只回前 6000 字符；管道 `tail -n +3` 会把结果第 1 行（PASS 行）一起吃掉——先看全量再裁。必须绝对路径。
@@ -35,13 +36,38 @@
 - 左栏 rail 由会话列表表头 `navigator-sidebar-toggle`（aria「切换侧栏」）控制；项目齿轮 `project-tab-settings` 在 rail 表头里；**右侧栏打开时 rail 打不开**（自动隐藏，无恢复按钮），先进设置先收右栏。
 - toast 约 4 秒消失，视觉截图容易错过，证据用 DOM 实录补。
 - 探针自己会出错（选择器过期、正则漏 oklch、testid 改名）——先截图核对再判产品问题。
+- React 受控输入直接 `input.value = v` 再派 `input` 事件，表单读不到新值（提交的还是旧值）——要用原生 setter：`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v)` 再派发 `input` 事件（2026-12-28 飞书线实证；正因为这条，登录才不要走填表单）。
+- 首页应用卡、页签这类按钮 `el.click()` 不触发，要完整的 `mousedown → mouseup → click` 鼠标事件序列（2026-12-28 飞书线实证）。
+- 连接器授权窗是同一 Electron 进程里的独立页面目标：`Target.getTargets` 里按标题（如「连接飞书 · Polo」）找到它再附着，官方页面上的按钮由 CDP 代点（见 SKILL.md 第 3 节「连接流程本身怎么验」）。
 
-## 4. staging 登录（免短信）
+## 4. 登录（全自动）与卡住时的自救
 
-- 密码登录链：`admin-login-method-password` → `#admin-identifier`/`#admin-password`（凭据 `~/.polo-acceptance/accounts.json` enterprise 档，不回显）→ 勾 `login-trust-consent`（不勾提交禁用）→ submit。
-- 启动前手写 `<profile>/config/config.json`：`{"workspaces":[],"adminUrl":"https://staging.admin.z-h-ai.com/","activeSessionId":"x"}`（缺 activeSessionId 会刷 ConfigWatcher 告警）。
-- 登录态过期的恢复先例：从仍在期限内的实例 profile 复制，或按上述链重登。
-- 手机号链路选择器：`phone-auth-entry`/`#phone-auth-phone`/`phone-auth-send-code`/`#phone-auth-code`/`phone-auth-verify`——staging 无短信通道，注册链路标 SKIP（见 facts known_gaps）。生产种码=红单（碰生产库+HMAC secret），配方不在本仓。
+客户端自 v0.73.0（POO-401，2026-12-16 上线）只有「浏览器授权登录」：登录卡上只有「开始」按钮、等待块和「复制登录链接」，没有密码/短信表单。登录由工具做，不手写驱动。
+
+- **一条命令**：`launch.ts … --admin-url <预发地址> --account <档案> --instance <N> --instance-root <根>` 起实例后跑 `login.ts --account <档案> --instance <N> --instance-root <根> --evidence-dir <目录>`。真实地址实例缺省全自动（内部就是 `browser-login-real.ts` 的 approve 场景）：验收浏览器入口起的 Chrome for Testing 打开客户端「复制登录链接」给的 authorizeUrl → 同源 `fetch POST /api/auth/login`（头 `x-client: organization-console`，只落 `organization_session` cookie，**不填网页表单**）→ 重开 authorizeUrl 出 consent 卡 → 点批准 → 客户端轮询落登录态。实例已登录时直接返回成功。结果 JSON：`ok`、`screen`（home / space-select）、`account_profile`、`open_external_recorded`；证据目录另有 `browser.json`（浏览器与版本）。
+- **什么时候直接用 `browser-login-real.ts`**：要 deny 场景（`--scenario deny`）、要单独的登录证据文件（`browser-login-real-<scenario>-result.json`）、或用 `--account-role personal` 登个人档。`--admin-origin` 必须与 launch 的 `--admin-url` 同源。
+- **`login.ts --manual`**：只等真人在浏览器里确认（缺省 5 分钟，`LOGIN_TIMEOUT` 即没等到）。验收不要加。
+- 登录态掉了：同实例重跑 `login.ts`，重新全自动登一次。
+- 手机号验证码登录在客户端已随 POO-401 下线（短信登录只在网页端）；staging 无短信通道，新用户手机注册链路标 SKIP（见 facts `known_gaps`）。生产种码=红单（碰生产库+HMAC secret），配方不在本仓。
+
+**登录卡住：先按结果里的 `code` 自救，最后才怀疑账号**
+
+| 结果里的 `code` | 含义 | 自己做什么 |
+|---|---|---|
+| `SESSION_NOT_RUNNING` / `SESSION_CORRUPT` | 实例没起、进程不在、或不是 `launch.ts` 起的（没有会话文件） | 用 `launch.ts` 重起；手写 wrapper 起的实例没有护栏，不要接着用 |
+| `ACCOUNT_FILE_MISSING` / `ACCOUNT_FILE_NOT_PRIVATE` / `ACCOUNT_PROFILE_MISSING` | 档案文件缺、权限不是 0600、没有这个档名 | `chmod 600`；`--account` 换成档案里有的档名 |
+| `BROWSER_LOGIN_UNAVAILABLE` | 部署把浏览器登录关了 | 核对 staging 的 `browserLoginEnabled`（绿单可点亮） |
+| `WAITING_BLOCK_MISSING`，stderr 有 `desktopLoginInit failed: Failed to reach admin server` | 客户端连不上 staging（网络瞬时） | 等 10 秒重跑一次（2026-12-27 车 2 实证重跑即过）；持续则查 staging 可达性 |
+| `AUTHORIZE_URL_MISSING` | 剪贴板没拿到授权链接 | 核对客户端窗口没被最小化（`navigator.clipboard` 需要焦点）；清掉剪贴板里的旧链接后重跑 |
+| `OPEN_EXTERNAL_NOT_RECORDED` | 实例不是本仓 `launch.ts` 起的，openExternal 护栏没接上 | 不要继续；用 `launch.ts` 重起 |
+| `PRE_LOGIN_FAILED` + HTTP 401/403 | **账号或密码真的不对**——只有到这里才轮到账号问题 | 与预检第 4 项同一判据：取证后修档案或重建验收账号并写回档案；不换手填表单、不拿别的账号顶 |
+| `PRE_LOGIN_FAILED` + HTTP 429 | 限流 | 等一分钟重跑 |
+| `CONSENT_CARD_MISSING` | 密码 cookie 没落进浏览器，或授权页改版 | 看 `browser-login-real-chrome-authorize-initial.png`；页面改版就更新本 journey 的 consent 选择器（出自 polo-admin 仓 `desktop-login-views.tsx`） |
+| `LOGIN_REJECTED` / `LOGIN_TIMEOUT` | 批准已提交但客户端没收敛 | 看 `run/client-stderr.log`，重跑 |
+
+起实例时的三个用法错（2026-12-28 飞书线逐个撞过）：连真实地址漏了 `--account` → `ACCOUNT_PROFILE_MISSING`；`--debug-port` 被占 → `DEBUG_PORT_IN_USE`（换端口，不 kill 别人的进程）；同实例号已在跑 → `INSTANCE_ALREADY_RUNNING`（先 `stop`）。产物目录没有 package.json，直接 `Electron dist/` 会零日志无声挂起——起实例只走 `launch.ts`。
+
+**两条硬规矩**（2026-12-28 飞书线：误判「凭据过期」把登录推给用户三次、耗了约 2 小时 48 分，账号其实完好）：①不下没验证的结论——「登录未完成」两次就断定账号过期，而同一组凭据换个方式一测就是 200；②网页登录页短信、密码两个表单并存，默认露出短信表单，而且是 React 受控输入——所以不走表单，走上面的接口预登录。
 
 ## 5. 复用实例目录惯例
 
