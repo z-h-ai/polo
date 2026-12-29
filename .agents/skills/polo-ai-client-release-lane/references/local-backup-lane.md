@@ -50,7 +50,9 @@ signing 模式构建必需这三项；缺项自检红、`--execute` 拒绝。
 - **公证停滞处置**：公证子进程（`notarytool submit --wait`）可长时间零进展；看 `lsof -p <pid> | grep TCP` 判断，停滞超阈值按**精确 PID** kill——链路自身有三次重试（afterSign.cjs），新连接常常一传就过。禁用 pkill 模式。
 - **CSC_NAME 带前缀被 electron-builder 拒**（"Please remove prefix"）：`Developer ID Application: xxx` 要剥成 `xxx`。已根治：lane 自动剥前缀。
 - **p12 是 RC2 老加密**：OpenSSL 4 解析须加 `-legacy`（`openssl pkcs12 -legacy -in …`）；p12 内只有叶子证书，无中间链。
-- **x64 交叉构建／交叉签名**：arm 宿主出 Intel 包可行（主链绕 Intel 同款路数）；其升级链夹具在 arm 上不安全，验证走 signing 层级（与 CI 同语义）。win/linux 交叉产物**未真机验证**（本机无该两类宿主），按定案带标注发布。
+- **x64 交叉构建／交叉签名**：arm 宿主出 Intel 包可行（主链绕 Intel 同款路数）；其升级链夹具在 arm 上不安全，验证走 signing 层级（与 CI 同语义）。win/linux 交叉产物**未真机验证**（本机无该两类宿主），按定案带标注发布。win/linux 本机交叉出包有工具墙（windows 需 powershell、AppImage 工具链是 Linux ELF）——**win/linux 的主路径是 import-assets 导入**（来源可以是 CI 部分成功轮的 workflow artifacts：`gh api repos/<r>/actions/runs/<id>/artifacts` 下载解包；v0.119.0 实证 mac 失败轮的 win/linux 腿照样是绿的）。
+- **公证上传的真端点与吞吐（12-29 十轮实证）**：公证 bulk 上传不在 apple.com——真端点是 `notary-submissions-prod.s3-accelerate.amazonaws.com`（AWS S3 加速桶），走系统代理时经由兜底节点（~280KB/s 实证）。**xcrun/URLSession 读 macOS 系统级代理**（scutil --proxy），env 剥变量与 NO_PROXY 例外名单都拦不住它——「真直连」桌面机做不到，正解＝给足预算（afterSign 已 45 分钟/次×3 次）＋外部驱动重试。看上传进度用 Clash 控制接口：`curl --unix-socket /tmp/verge/verge-mihomo.sock http://localhost/connections` 里找 amazonaws 连接的上行字节。公证停滞（长时间零字节）处置：按精确 PID kill `notarytool submit` 进程，链路自身重试立即接上（新连接常一传就过）。
+- **x64 mac 签名要串行**：codesign 阶段（如 chrome_crashpad_handler）在多构建并行时出过签名失败（钥匙串/时间戳竞争嫌疑）——mac 构建碰签名钥匙时不要与其他构建并行。
 
 ## 边界
 
