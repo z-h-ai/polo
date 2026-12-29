@@ -182,6 +182,10 @@ import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
 // POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
 import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
+// POO-590: local-only tool usage counters (exposure/load/call) — one JSONL
+// line per event in the session's own store directory. Never an outbound
+// channel; the sink seam is injectable (TU-03 fault injection).
+import { createJsonlFileToolUsageSink, TOOL_USAGE_LOG_FILENAME, type ToolUsageEvent, type ToolUsageKind, type ToolUsageOutcome, type ToolUsageSink } from './tool-usage-log.ts';
 // POO-438: managed-desktop spawns may adopt the prewarmed subprocess; the
 // adoption outcome lands in the diagnostic log — a boolean plus, since the
 // final arbitration, a fixed `reason` token for every refusal/fallback.
@@ -3217,6 +3221,13 @@ export class PiAgent extends BaseAgent {
     if (registryDef && registryDef.inputSchema) {
       const check = registryDef.inputSchema.safeParse(dispatchedArgs);
       if (!check.success) {
+        // POO-590: the use_tool dispatch parameter-Zod-gate rejection is the
+        // ONE 'invalid_request' outcome source (plan §口径 — direct-call
+        // validation happens inside the Pi worker and is not host-observable,
+        // so it is out of this card's scope). Counted as a call attempt for
+        // the inner tool that never executed; the retry hint below is
+        // unchanged and no 'call'/'error' event is recorded for this attempt.
+        this.recordToolUsage({ kind: 'call', tool: innerBareName, outcome: 'invalid_request' });
         const zodMessage = check.error.issues.map(i => `${i.path.map(String).join('.') || 'args'}: ${i.message}`).join('; ');
         // Same live snapshot as the eligibility gate above — the tool passed
         // it, so the def (description + wire schema) is present here.
@@ -3382,6 +3393,36 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * POO-590 call counter — the ONE convergence point of registry handlers and
+   * backend-executed session tools: direct calls, use_tool INNER dispatches
+   * (counted by the INNER tool name) and delegate proxy tools all enter
+   * {@link runSessionToolExecution} through here. `outcome` mirrors exactly
+   * what the host returns to the subprocess: 'ok' on success, 'error' on a
+   * host-visible failure. Anything that never reaches this entry (permission
+   * interception, argument truncation, host-side pre-rejection, use_tool
+   * envelope unwrap failures) is not counted; the use_tool parameter-Zod-gate
+   * rejection records outcome 'invalid_request' at its own site.
+   */
+  private async executeSessionTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    onDemandCollector?: OnDemandActivationCollector,
+    options?: { suppressSelfHealPromotion?: boolean; toolCallId?: string; canonicalTurnId?: string },
+  ): Promise<{ content: string; isError: boolean }> {
+    try {
+      const result = await this.runSessionToolExecution(toolName, args, onDemandCollector, options);
+      this.recordToolUsage({ kind: 'call', tool: toolName, outcome: result.isError ? 'error' : 'ok' });
+      return result;
+    } catch (error) {
+      // The inner body converts its own errors into error RESULTS; a throw
+      // escaping it is a host-visible failure — counted, then rethrown
+      // unchanged.
+      this.recordToolUsage({ kind: 'call', tool: toolName, outcome: 'error' });
+      throw error;
+    }
+  }
+
+  /**
    * Execute a session-scoped tool by name.
    * Uses the canonical registry from @polo-ai/session-tools-core.
    *
@@ -3390,7 +3431,7 @@ export class PiAgent extends BaseAgent {
    * the loaded header set (the dispatcher keeps `body.tools` fixed; only the
    * model's DIRECT calls self-heal into the header).
    */
-  private async executeSessionTool(
+  private async runSessionToolExecution(
     toolName: string,
     args: Record<string, unknown>,
     onDemandCollector?: OnDemandActivationCollector,
@@ -4154,6 +4195,111 @@ export class PiAgent extends BaseAgent {
     return this.isOnDemandContextActive();
   }
 
+  // ============================================================
+  // POO-590 — tool usage counters (exposure / load / call)
+  // ============================================================
+
+  /**
+   * The local-only write seam for the usage counters. Production appends one
+   * JSONL line per event to `tool-usage.jsonl` in THIS session's store
+   * directory (resolveSessionDir() — the same directory delegate-log.jsonl
+   * lives in); tests replace the whole sink (TU-03 fault injection). Not a
+   * field-initializer arrow so the seam re-resolves the directory lazily per
+   * event (a mid-session store-dir change follows automatically).
+   *
+   * P2-5 (POO-590 review): append failures ride the sink's LOCAL onWarn
+   * channel → {@link warnToolUsageFailureOnce} (the onDebug → sessionLog
+   * family, exactly like the delegate-log append warning). Never diag-log.
+   */
+  private toolUsageSink: ToolUsageSink = createJsonlFileToolUsageSink(() => {
+    const sessionDir = this.resolveSessionDir();
+    return sessionDir ? join(sessionDir, TOOL_USAGE_LOG_FILENAME) : undefined;
+  }, (reason) => this.warnToolUsageFailureOnce('write failed', reason));
+
+  /**
+   * P2-5 (POO-590 review) — LOCAL warn-once for counter write failures. A
+   * counter that silently drops every line is indistinguishable from a
+   * healthy one; a counter that warns per event spams the session log. So:
+   * the FIRST failure per reason per session warns through {@link onDebug}
+   * (production: sessionLog — the same channel the delegate-log append
+   * failure uses), and every later failure with the same reason stays
+   * silent. In-memory only (per agent = per session); HARD BOUNDARY: never
+   * diag-log, never any outbound mirror (plan §硬边界).
+   */
+  private toolUsageWarnedReasons = new Set<string>();
+
+  private warnToolUsageFailureOnce(cause: string, reason: string): void {
+    if (this.toolUsageWarnedReasons.has(reason)) return;
+    this.toolUsageWarnedReasons.add(reason);
+    try {
+      this.onDebug?.(`[PiAgent] tool-usage log ${cause} (local counters stay best-effort; not warned again for this reason): ${reason}`);
+    } catch {
+      // Even the warn channel is best-effort — a throwing host onDebug must
+      // not escape the counter's swallow contract (plan §失败语义).
+    }
+  }
+
+  /**
+   * Record ONE usage event. Fail-closed by contract (plan §失败语义): ANY
+   * error inside the counter path — a throwing sink, a throwing model/mode
+   * resolution — is swallowed here and never reaches the session's main
+   * path. Context fields (ts / sessionId / model / onDemandMode / backend)
+   * are filled centrally so the wiring points stay one-liners.
+   *
+   * P1-1 (POO-590 review): {@link resolveCurrentOnDemandMode} re-reads the
+   * on-disk config on EVERY call, so the mode is resolved exactly ONCE per
+   * event here — never twice via the derived boolean gates — and the
+   * exposure loop passes its pre-resolved mode in (one resolution per turn,
+   * not one per catalog tool).
+   */
+  private recordToolUsage(event: { kind: ToolUsageKind; tool: string; outcome: ToolUsageOutcome; onDemandMode?: PiOnDemandMode }): void {
+    try {
+      this.toolUsageSink.record({
+        ts: Date.now(),
+        kind: event.kind,
+        tool: event.tool,
+        outcome: event.outcome,
+        sessionId: this._sessionId,
+        model: this.getModel(),
+        onDemandMode: event.onDemandMode ?? this.resolveCurrentOnDemandMode(),
+        backend: 'pi',
+      } satisfies ToolUsageEvent);
+    } catch (error) {
+      // Counters are best-effort — never break the turn. P2-5: the failure is
+      // still surfaced locally, ONCE per session and reason (same channel
+      // family as the delegate-log append warning — sessionLog, never
+      // diag-log or any outbound mirror).
+      this.warnToolUsageFailureOnce(
+        'record failed',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /**
+   * POO-590 exposure — one event per tool that ACTUALLY appears in this
+   * turn's `<tool_catalog>` block (extracted for unit tests, like the other
+   * chatImpl assemblers). An empty block (no on-demand tools this turn)
+   * contributes nothing — "actually appears" is the counting criterion, not
+   * "flow is active". outcome is always 'ok': exposure has no failure
+   * concept. Called from chatImpl on EVERY send (replays and re-entries each
+   * count; native already-loaded tools stay exposed every turn).
+   *
+   * P1-1 (POO-590 review): the mode is resolved ONCE for the whole catalog
+   * (a 60-tool turn would otherwise re-read the on-disk config 60 times
+   * through the per-event resolution) and passed down pre-resolved.
+   */
+  private recordCatalogExposure(
+    catalogBlock: string,
+    catalogTools: ReadonlyArray<{ name: string }>,
+  ): void {
+    if (!catalogBlock) return;
+    const onDemandMode = this.resolveCurrentOnDemandMode();
+    for (const catalogTool of catalogTools) {
+      this.recordToolUsage({ kind: 'exposure', tool: catalogTool.name, outcome: 'ok', onDemandMode });
+    }
+  }
+
   /**
    * The eligible session-tool defs of the CURRENT turn — the same source as
    * buildSessionToolDefs() (which also includes load_tools exactly when the
@@ -4173,7 +4319,19 @@ export class PiAgent extends BaseAgent {
    * `request_user_input` and burning query quota on it.
    */
   private getOnDemandCatalogTools(): Array<{ name: string; description: string }> {
-    return this.buildSessionToolDefs()
+    return PiAgent.catalogToolsFromEligibleDefs(this.buildSessionToolDefs());
+  }
+
+  /**
+   * POO-590 review P3-7 — the ONE resident-exclusion derivation every catalog
+   * consumer shares, so chatImpl derives the send-time catalog from the SAME
+   * eligibleDefs snapshot the header/mention scan use instead of rebuilding
+   * buildSessionToolDefs() a second time per turn.
+   */
+  private static catalogToolsFromEligibleDefs(
+    defs: ReadonlyArray<{ name: string; description: string }>,
+  ): Array<{ name: string; description: string }> {
+    return defs
       // POO-356 Step 3a: the FULL resident set (load_tools, request_user_input
       // AND the use_tool dispatcher entry) is never loadable — the dispatcher
       // itself must never appear in the catalog or be delivered by load_tools.
@@ -4454,6 +4612,11 @@ export class PiAgent extends BaseAgent {
           } else {
             newlyActivated.push(bareName);
             collector?.newlyActivated.push(canonical);
+            // POO-590: load — native (header) delivery. One event per tool
+            // the load_tools call ACTIVATED this time; alreadyActive names
+            // (repeat loads) are deliberately NOT counted — only first
+            // delivery is a load.
+            this.recordToolUsage({ kind: 'load', tool: bareName, outcome: 'ok' });
           }
         }
         return { newlyActivated, alreadyActive };
@@ -4517,6 +4680,17 @@ export class PiAgent extends BaseAgent {
       deliveryMode: this.isUseToolDispatcherActive() ? 'inline-schema' : 'header',
       markSchemaDelivered: (bareNames: readonly string[]): void => {
         for (const bareName of bareNames) {
+          // POO-590: load — dispatcher (inline-schema) delivery. The
+          // load_tools handler calls this with exactly the `loaded` list it
+          // delivered, once per delivered tool, and from no other path. The
+          // delivered list is NOT filtered against the already-delivered set
+          // (deliverable() only checks catalog eligibility), so a REPEATED
+          // load_tools delivery of the same name counts again — that is the
+          // plan's dispatcher counting rule ("以 loaded 列表为准"): each
+          // delivery is a fresh schema drop into the context, not an
+          // idempotent activation. The NATIVE path counts differently — one
+          // event per newlyActivated tool, alreadyActive repeats NOT counted.
+          this.recordToolUsage({ kind: 'load', tool: bareName, outcome: 'ok' });
           const canonical = `${SESSION_TOOL_NAME_PREFIX}${bareName}`;
           if (!this._inlineSchemaDeliveredTools.includes(canonical)) {
             this._inlineSchemaDeliveredTools.push(canonical);
@@ -4808,10 +4982,24 @@ export class PiAgent extends BaseAgent {
         //    the dispatcher wording plus the stable <dispatcher_instructions>
         //    beside it when the fixed-header dispatcher is active (both sit
         //    BEFORE the volatile contextParts below).
+        // POO-590: the catalog source and the exposure counter share ONE tool
+        // set — derived from the SAME eligibleDefs snapshot this turn already
+        // built (P3-7 review: no second buildSessionToolDefs() call), minus
+        // the resident core via the ONE shared derivation, the same filter
+        // buildToolCatalog applies internally, so what is counted is
+        // byte-identical to what actually appears in the system prompt's
+        // <tool_catalog> (the resident three — load_tools / use_tool /
+        // request_user_input — never appear here).
+        const catalogTools = PiAgent.catalogToolsFromEligibleDefs(eligibleDefs);
         onDemandCatalogBlock = buildToolCatalog(
-          eligibleDefs.map(def => ({ name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length), description: def.description })),
+          catalogTools,
           this.isUseToolDispatcherActive() ? { mode: 'dispatcher' } : undefined,
         );
+        // POO-590: exposure — once per send per tool that ACTUALLY appears in
+        // this turn's catalog. Every chatImpl send counts (replays and re-
+        // entries included; native already-loaded tools stay exposed every
+        // turn).
+        this.recordCatalogExposure(onDemandCatalogBlock, catalogTools);
         onDemandDispatcherInstructionsBlock = this.isUseToolDispatcherActive()
           ? this.buildDispatcherInstructionsBlock(eligibleNameSet)
           : '';
