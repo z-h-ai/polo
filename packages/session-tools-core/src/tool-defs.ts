@@ -1145,7 +1145,7 @@ The user will see a secure input UI with appropriate fields based on the auth mo
 
 Use this whenever the user must decide between options — product-level decisions that affect their results or permissions, or a choice only they can make. Never for internal implementation details or issues you can resolve yourself.
 
-**Boundaries:** progress and coordination questions ("is this done?", "are you still working on it?") go in plain text, not this tool. When inline cards are unavailable (\`render_ui\` is not in your tool list), list the options as plain text too — this tool never stands in for a \`render_ui\` card.
+**Boundaries:** progress and coordination questions ("is this done?", "are you still working on it?") go in plain text, not this tool. When inline cards are turned off for this session (\`render_ui\` is in neither your tool list nor \`<tool_catalog>\`), list the options as plain text — this tool never stands in for a \`render_ui\` card.
 
 **Rules:**
 - 1 to 3 questions per call; each question has 2 to 4 preset options.

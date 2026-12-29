@@ -58,6 +58,9 @@ describe('Interactive UI and Apps section of the system prompt', () => {
     expect(prompt).toContain(
       'Use it instead of plain text when the user should decide, choose, confirm or act on data — the tool description carries the authoritative component catalog and rules.',
     )
+    // The old trigger phrase is gone, not just augmented: a change that adds
+    // the new sentence while keeping the old one must fail here.
+    expect(prompt).not.toContain('when the answer is actionable or data-dense')
   })
 
   it('with both tracks on, merges cards and apps into one section, points at polo-create-app, and keeps no Canvas Apps wording', () => {

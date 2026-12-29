@@ -168,6 +168,9 @@ describe('compact variant: migrated sections', () => {
     expect(compact).toContain(
       'when the user should decide, choose, confirm or act on data, load `render_ui` with `load_tools({ tools: ["render_ui"] })`',
     )
+    // The old trigger phrase is gone, not just augmented: a change that adds
+    // the new pointer while keeping the old one must fail here.
+    expect(compact).not.toContain('when the answer is actionable or data-dense')
     // The section gains no docs path and no second pointer line.
     expect(sectionOf(compact, '## Interactive UI and Apps')).not.toContain('docs/')
   })
