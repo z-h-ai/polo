@@ -16,9 +16,10 @@
 //
 // 版本号仍由发号器（git-flow-release-finish）分配，本链不管发号；publish
 // --execute 前置校验 tag 绑定（tag↔commit、双 package.json 版本、发号器
-// check、干净工作树、HEAD 在 tag 上）。钥匙（Developer ID 证书）缺失时：
-// 自检红、发布拒绝、构建可跑（mac 构建退回 smoke 校验模式，见
-// resolveMacValidationMode）。
+// check、干净工作树、HEAD 在 tag 上）；乙模式 GitHub 不可达时发号核验降级
+// 为本地 refs/release/lane 的等价判定，并记「恢复后须补验」欠账。钥匙
+// （Developer ID 证书）缺失时：自检红、发布拒绝、构建可跑（mac 构建退回
+// smoke 校验模式，见 resolveMacValidationMode）。
 //
 // 安全边界（硬性）：缺省一切不执行 —— publish 缺省 dry-run 只打印确切命令
 // 序列；--execute 先强制内嵌自检＋现场 runValidationCore＋tag 绑定校验，任一
@@ -70,6 +71,7 @@ import {
 } from './electron-release-contract'
 import { RELEASE_ASSET_NAMES } from './electron-release-draft-identity'
 import { isStrictSemver, parseStrictSemverTag } from './strict-semver'
+import { evaluateReleaseLane, RELEASE_LANE_REF } from './release-lane-check'
 import { validateSource } from './publish-electron-release'
 
 // ---------------------------------------------------------------------------
@@ -85,6 +87,29 @@ export const GH_AUTH_TIMEOUT_MS = 10_000
 export const GITHUB_REACHABILITY_TIMEOUT_MS = 5_000
 export const GITHUB_REACHABILITY_URL = 'https://github.com'
 export const MIRROR_ENV_KEYS = ['ELECTRON_MIRROR', 'ELECTRON_BUILDER_BINARIES_MIRROR'] as const
+/**
+ * signing 模式 mac 构建必需的三项 env（apps/electron/scripts/
+ * validate-final-artifacts.sh:23-25 与 64-74 的 Darwin 分支；CI 从仓库 vars 注
+ * 入，本机从 process.env ⊕ lane env 文件合并值取得）。
+ */
+export const SIGNING_RELEASE_ENV_KEYS = [
+  'POLO_AI_RELEASE_MACOS_TEAM_ID',
+  'POLO_AI_RELEASE_MACOS_APP_REQUIREMENT',
+  'POLO_AI_RELEASE_MACOS_UV_REQUIREMENT',
+] as const
+/**
+ * Bun/uv 运行时下载走 github.com 直连（scripts/build/common.ts
+ * downloadBun/downloadUv 的 curl，不走镜像）：lane 调 dist 时显式透传这些
+ * 代理 env（复审 Bun/uv 穿透项），保证构建子进程能拿到。
+ */
+export const PROXY_ENV_KEYS = [
+  'https_proxy',
+  'HTTPS_PROXY',
+  'http_proxy',
+  'HTTP_PROXY',
+  'no_proxy',
+  'NO_PROXY',
+] as const
 export const UPDATES_VERIFY_URL = 'https://updates.polo.z-h-ai.com/electron/latest'
 export const SERVER_RELEASES_DIR = '/data/releases'
 export const DISK_HEADROOM_LIMIT_PCT = 70
@@ -92,11 +117,17 @@ export const PUBLIC_VERIFY_ATTEMPTS = 6
 export const PUBLIC_VERIFY_DELAY_MS = 10_000
 export const COMPENSATION_ATTEMPTS = 3
 export const COMPENSATION_DELAY_MS = 5_000
-/** 与 electron-release.yml 生产 job 的补偿动作（updates-rollback-failed）同序。 */
+/**
+ * 补偿动作：前三项与 electron-release.yml 生产 job 的补偿动作
+ * （updates-rollback-failed）同序；末尾 compensation-cleanup-staging 是 lane
+ * 侧追加——prepare-rollback 已成功后，失败与补偿路径也要清掉远端暂存目录，
+ * 不只成功路径。
+ */
 export const COMPENSATION_STEP_IDS = [
   'compensation-cancel',
   'compensation-rollback-failed',
   'compensation-assert-rollback-target',
+  'compensation-cleanup-staging',
 ] as const
 export const CLEANUP_STAGING_STEP_ID = 'cleanup-staging'
 export const EXPECTED_PUBLISHER_SCHEMA_LINE = 'POLO_RELEASE_PUBLISHER_SCHEMA=3'
@@ -166,6 +197,7 @@ export const SELF_CHECK_IDS = [
   'github-reachability',
   'updates-server',
   'mac-signing-identity',
+  'signing-release-env',
   'gh-auth',
   'notarization-credentials',
 ] as const
@@ -209,7 +241,10 @@ export function evaluateDiskSpace(freeBytes: number): CheckItem {
 /**
  * github.com 直连可达性＋构建镜像/缓存可达性（本机 2026-12-29 实证
  * SSL_ERROR_SYSCALL：直连不通时构建依赖下载会失败或要走镜像）。
- * 不通=黄：不拦构建，指引把镜像 env 写进 lane env 文件。
+ * 注意（复审非阻塞 6）：Bun/uv 运行时下载走 github.com 直连
+ * （scripts/build/common.ts downloadBun/downloadUv 的 curl，common.ts:377/485），
+ * 不走镜像；本项不通时这两类下载必须靠代理或预热缓存。
+ * 不通=黄：不拦构建，指引镜像 env／代理／预热缓存。
  */
 export function evaluateGithubReachability(reachable: boolean, mirrorEnvKeys: string[] = []): CheckItem {
   return {
@@ -218,10 +253,10 @@ export function evaluateGithubReachability(reachable: boolean, mirrorEnvKeys: st
     status: reachable ? 'green' : 'yellow',
     detail: reachable
       ? `github.com 直连可达（${GITHUB_REACHABILITY_TIMEOUT_MS / 1000}s 探针）`
-      : `github.com 直连不可达（${GITHUB_REACHABILITY_TIMEOUT_MS / 1000}s 超时保护，构建下载会失败或走镜像）；已加载镜像 env：${mirrorEnvKeys.length > 0 ? mirrorEnvKeys.join(', ') : '无'}`,
+      : `github.com 直连不可达（${GITHUB_REACHABILITY_TIMEOUT_MS / 1000}s 超时保护）：ELECTRON_MIRROR 等镜像 env 可救 electron 依赖，但 Bun/uv 运行时下载走 github.com 直连（scripts/build/common.ts，不走镜像）；已加载镜像 env：${mirrorEnvKeys.length > 0 ? mirrorEnvKeys.join(', ') : '无'}`,
     remediation: reachable
       ? undefined
-      : `把 ELECTRON_MIRROR、ELECTRON_BUILDER_BINARIES_MIRROR 等镜像 env 写进 ${LANE_ENV_FILE}（lane build 自动加载，shell 已设的同名变量优先）后重试`,
+      : `预热 Bun/uv 运行时缓存（用带代理的 shell 跑一次 build）或配代理：把 https_proxy/http_proxy 与 ELECTRON_MIRROR、ELECTRON_BUILDER_BINARIES_MIRROR 等镜像 env 写进 ${LANE_ENV_FILE}（lane build 自动加载，shell 已设的同名变量优先，代理会显式透传给 dist 子进程）后重试`,
   }
 }
 
@@ -325,6 +360,32 @@ export function evaluateNotarizationCredentials(env: Record<string, string | und
   }
 }
 
+/**
+ * signing 三项 env 自检（复审阻塞 2c）：signing 可行（身份＋公证齐）但三项
+ * 缺一 → 红（signing 构建会在 validate-final-artifacts.sh 的 Darwin 分支失
+ * 败）；signing 不可行（走 smoke）时本项不适用、不红。
+ */
+export function evaluateSigningReleaseEnv(input: {
+  signingFeasible: boolean
+  env: Record<string, string | undefined>
+}): CheckItem {
+  const missing = SIGNING_RELEASE_ENV_KEYS.filter(key => !input.env[key]?.trim())
+  const ok = !input.signingFeasible || missing.length === 0
+  return {
+    id: 'signing-release-env',
+    label: `signing 构建三项 env（${SIGNING_RELEASE_ENV_KEYS.join(' / ')}）`,
+    status: ok ? 'green' : 'red',
+    detail: !input.signingFeasible
+      ? '签名身份或公证凭据缺失：mac 构建走 smoke 模式，本项不适用'
+      : missing.length === 0
+        ? '三项齐全'
+        : `signing 可行但三项缺失：${missing.join(', ')}（validate-final-artifacts.sh 的 signing 模式会直接失败）`,
+    remediation: ok
+      ? undefined
+      : `从仓库 vars 取（gh api repos/z-h-ai/polo/actions/variables/<名>）或写进 ${LANE_ENV_FILE}（lane build 自动加载）后重试`,
+  }
+}
+
 export function evaluateGhAuth(authenticated: boolean, ghMissing: boolean): CheckItem {
   return {
     id: 'gh-auth',
@@ -379,6 +440,24 @@ export function parseEnvFile(text: string): Record<string, string> {
 async function loadLaneEnvFile(root: string): Promise<Record<string, string>> {
   const text = await readFile(join(root, LANE_ENV_FILE), 'utf8').catch(() => null)
   return text === null ? {} : parseEnvFile(text)
+}
+
+/**
+ * 「shell env ⊕ lane env 文件」合并视图：shell 已设的同名变量优先（与
+ * laneEnvFill/execCapture 的子进程合并方向一致）。macMode 判定、CSC_NAME、
+ * 公证凭据与 signing 三项自检都读这个合并值——写进 env 文件的
+ * APPLE_* / POLO_AI_RELEASE_* 必须被判定与自检看到（复审阻塞 2b）。
+ */
+export function mergeLaneEnv(
+  processEnv: Record<string, string | undefined>,
+  laneEnv: Record<string, string>,
+): Record<string, string> {
+  return {
+    ...laneEnv,
+    ...Object.fromEntries(
+      Object.entries(processEnv).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+    ),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +693,13 @@ export interface PublishStep {
   manual?: boolean
   /** 补偿步骤：仅在 publish 之后的步骤失败后按轮执行（P2-1）。 */
   compensation?: boolean
-  /** 该步失败时触发补偿序列（对齐 electron-release.yml:443,470,502）。 */
+  /**
+   * 该步失败时触发补偿序列（对齐 electron-release.yml:443,470,502）。
+   * 不变式（复审阻塞 3）：prepare-rollback 成功后的一切步骤失败都必须补偿，
+   * 否则生产机留下 live .rollback-<v>.json，毒化之后正常发版的
+   * assert-finalized 并把新版本回滚。cleanup-staging 例外由执行器显式处理：
+   * 它在 confirm 之后才跑，失败不转补偿（rollback-failed 会回滚好版本）。
+   */
   triggersCompensation?: boolean
   /** 步骤级重试（如 public-verify 6 次×10s，对齐 electron-release.yml:456-467）。 */
   retry?: { attempts: number, delayMs: number }
@@ -629,11 +714,6 @@ export interface PublishPlanInput {
   commit: string
   repository: string
   sourceDir: string
-}
-
-export interface GithubDraftPlanOptions {
-  /** GITHUB_REPOSITORY 缺失=false：draft 选择加 REST 单查回退（P2-6）。 */
-  githubRepositoryKnown?: boolean
 }
 
 function serverExecCommand(remoteArgs: string): string {
@@ -653,9 +733,11 @@ export function buildServerDirectPlan(input: PublishPlanInput): PublishStep[] {
     `UPDATES_SSH_MAX_ATTEMPTS=1 bash scripts/updates-server-exec.sh sh -c ${shellQuote(uploadRemote)}`,
   ].join(' | ')
   // 半截传输防线：远端逐文件 sha256 与本地 shasum 对账（列表一致＋哈希一致）。
-  const verifyRemote = `cd ${stagingDir} && find . -type f | sort | xargs sha256sum`
+  // 两侧 sort 都钉 LC_ALL=C：en_US.UTF-8 等 locale 下 find 输出顺序可能不同
+  // （大小写/非 ASCII 文件名），两边顺序不一致会让 diff 恒失败（复审阻塞 4）。
+  const verifyRemote = `cd ${stagingDir} && find . -type f | LC_ALL=C sort | xargs sha256sum`
   const stageVerify = [
-    `diff <(cd ${shellQuote(input.sourceDir)} && find . -type f | sort | xargs shasum -a 256)`,
+    `diff <(cd ${shellQuote(input.sourceDir)} && find . -type f | LC_ALL=C sort | xargs shasum -a 256)`,
     `<(bash scripts/updates-server-exec.sh sh -c ${shellQuote(verifyRemote)})`,
   ].join(' ')
   return [
@@ -680,12 +762,14 @@ export function buildServerDirectPlan(input: PublishPlanInput): PublishStep[] {
       id: 'stage-upload',
       title: `stdin 流式 tar 上传十资产到 ${stagingDir}（updates-server-exec.sh 同通道）`,
       command: stageUpload,
+      triggersCompensation: true,
       note: '同通道即 forced docker exec 的 SSH；中途 SSH 掉线重传会损坏流，故该步禁用通道重试（MAX_ATTEMPTS=1），完整性由 stage-verify 对账兜底',
     },
     {
       id: 'stage-verify',
       title: '上传完整性对账：远端逐文件 sha256 与本地一致（防半截传输）',
       command: stageVerify,
+      triggersCompensation: true,
     },
     {
       id: 'publish-source',
@@ -720,7 +804,8 @@ export function buildServerDirectPlan(input: PublishPlanInput): PublishStep[] {
       id: CLEANUP_STAGING_STEP_ID,
       title: `清理远端暂存目录 ${stagingDir}（confirm 后，P2-2）`,
       command: serverExecCommand(`sh -c ${shellQuote(`rm -rf ${stagingDir}`)}`),
-      note: '非致命：失败只告警并留痕，不影响已确认的发布',
+      triggersCompensation: true,
+      note: '非致命：失败只告警并留痕，不影响已确认的发布（执行器对 confirm 后的清理失败不转补偿——此刻 latest 已是新版本，rollback-failed 会把好版本回滚）',
     },
     {
       id: 'compensation-cancel',
@@ -740,29 +825,36 @@ export function buildServerDirectPlan(input: PublishPlanInput): PublishStep[] {
       command: serverExecCommand(`${publisher} assert-rollback-target --releases-dir ${SERVER_RELEASES_DIR} --version ${input.version}`),
       compensation: true,
     },
+    {
+      id: 'compensation-cleanup-staging',
+      title: `补偿：清理远端暂存目录 ${stagingDir}（失败与补偿路径也要清，不只成功路径）`,
+      command: serverExecCommand(`sh -c ${shellQuote(`rm -rf ${stagingDir}`)}`),
+      compensation: true,
+      note: 'lane 侧追加（对齐 COMPENSATION_STEP_IDS 注释）：prepare-rollback 已成功后，任何失败路径的补偿都要清掉半截暂存目录',
+    },
   ]
 }
 
 /** 模式甲：上传十资产到既有 Draft ＋ 身份快照 ＋ 人工恢复通道提示。 */
-export function buildGithubDraftPlan(input: PublishPlanInput, options: GithubDraftPlanOptions = {}): PublishStep[] {
+export function buildGithubDraftPlan(input: PublishPlanInput): PublishStep[] {
   const releasesJson = `${LANE_DIR}/${input.version}/gh/github-releases.json`
-  const releasesByTagJson = `${LANE_DIR}/${input.version}/gh/github-release-by-tag.json`
   const selectionJson = `${LANE_DIR}/${input.version}/gh/draft-release-selection.json`
+  const selectedViewJson = `${LANE_DIR}/${input.version}/gh/draft-release-by-tag.json`
   const releaseJson = `${LANE_DIR}/${input.version}/gh/draft-release.json`
   const identityJson = `${LANE_DIR}/${input.version}/gh/draft-identity.json`
   const selectCommand
     = `bun scripts/electron-release-draft-identity.ts select --github-releases ${releasesJson} --tag ${input.tag} --commit ${input.commit} --output ${selectionJson}`
-  const assets = RELEASE_ASSET_NAMES.map(name => `${input.sourceDir}/${name}`).join(' ')
-  const githubRepositoryKnown = options.githubRepositoryKnown ?? true
-  // P2-6：GITHUB_REPOSITORY 缺失 → select 的 GraphQL 回退不可用；found 0 时
-  // 改按 REST 单查该 tag 追加候选再重选一次。
-  const selectWithRestFallback = githubRepositoryKnown
-    ? selectCommand
-    : `${selectCommand} || { gh api "repos/${input.repository}/releases/tags/${input.tag}" > ${releasesByTagJson}`
-      + ` && bun scripts/electron-release-draft-identity.ts select --github-releases ${releasesByTagJson} --tag ${input.tag} --commit ${input.commit} --output ${selectionJson}; }`
-  const selectNote = githubRepositoryKnown
-    ? '找不到（found 0）时先执行 create-draft 再重新 select'
-    : '找不到（found 0）时先执行 create-draft 再重新 select；GraphQL 回退不可用（缺 GITHUB_REPOSITORY）：已加 REST 单查该 tag 的回退重选'
+  // 资产路径引号化：sourceDir 含空格时命令仍成立（复审非阻塞 4）。
+  const assets = RELEASE_ASSET_NAMES.map(name => shellQuote(`${input.sourceDir}/${name}`)).join(' ')
+  const selectNote = '找不到（found 0）时先执行 create-draft 再重新 select；需要 select 的内置 GraphQL 回退时，导出 GITHUB_REPOSITORY 与 GH_TOKEN 再跑（REST 单查返回单对象不是列表，不可作回退——electron-release-draft-identity asReleaseList 只收数组）'
+  // 上传前断言（复审非阻塞 3）：gh release view 与 selection 走同一 tag 解析
+  // 面，比对 release id 防止 selection 快照与 tag 实际指向错位后再上传。
+  const assertSelectedDraftCommand = [
+    `gh release view ${input.tag} --repo ${input.repository} --json id,isDraft,tagName > ${selectedViewJson}`,
+    `test "$(jq -r .id ${selectedViewJson})" = "$(jq -r .id ${selectionJson})"`,
+    `test "$(jq -r .isDraft ${selectedViewJson})" = "true"`,
+    `test "$(jq -r .tagName ${selectedViewJson})" = "${input.tag}"`,
+  ].join(' && ')
   return [
     {
       id: 'fetch-releases',
@@ -772,7 +864,7 @@ export function buildGithubDraftPlan(input: PublishPlanInput, options: GithubDra
     {
       id: 'select-draft',
       title: '严格选中该 tag＋commit 的唯一 Draft',
-      command: selectWithRestFallback,
+      command: selectCommand,
       note: selectNote,
     },
     {
@@ -783,17 +875,15 @@ export function buildGithubDraftPlan(input: PublishPlanInput, options: GithubDra
     },
     {
       id: 'assert-selected-draft',
-      title: '上传前断言选中 Draft（draft=true 且 tag_name/target_commitish 与计划一致）',
-      command: `test "$(jq -r .draft ${selectionJson})" = "true"`
-        + ` && test "$(jq -r .tag_name ${selectionJson})" = "${input.tag}"`
-        + ` && test "$(jq -r .target_commitish ${selectionJson})" = "${input.commit}"`,
-      note: 'P2-8：把上传目标与 select 选中的具体 release 绑死后再上传',
+      title: '上传前断言选中 Draft：按 tag 现查 release 与 selection 的 id 一致且 isDraft=true',
+      command: assertSelectedDraftCommand,
+      note: 'P2-8 ＋ 复审非阻塞 3：gh release view 与 selection 同一 tag 解析面、比对 id（不是等价绑定）；不一致即中止，不得上传',
     },
     {
       id: 'upload-assets',
       title: '上传十资产到选中的 Draft（同名覆盖，幂等可重跑）',
       command: `gh release upload ${input.tag} ${assets} --repo ${input.repository} --clobber`,
-      note: 'gh release upload 只认 tag 定位；目标 release 已由 assert-selected-draft 用选中 release 的 tag_name/target_commitish 锁定',
+      note: 'gh release upload 只认 tag 定位；目标 release 已由 assert-selected-draft 用「同 tag 现查 release id = 选中 id」锁定',
     },
     {
       id: 'fetch-selected-release',
@@ -803,7 +893,7 @@ export function buildGithubDraftPlan(input: PublishPlanInput, options: GithubDra
     {
       id: 'snapshot-identity',
       title: '快照经批准的 Draft 资产身份（对照 draft 身份）',
-      command: `bun scripts/electron-release-draft-identity.ts create --release-dir ${input.sourceDir} --github-release ${releaseJson} --output ${identityJson}`,
+      command: `bun scripts/electron-release-draft-identity.ts create --release-dir ${shellQuote(input.sourceDir)} --github-release ${releaseJson} --output ${identityJson}`,
     },
     {
       id: 'dispatch-recovery',
@@ -815,12 +905,8 @@ export function buildGithubDraftPlan(input: PublishPlanInput, options: GithubDra
   ]
 }
 
-export function buildPublishPlan(
-  mode: PublishMode,
-  input: PublishPlanInput,
-  options: GithubDraftPlanOptions = {},
-): PublishStep[] {
-  return mode === 'github-draft' ? buildGithubDraftPlan(input, options) : buildServerDirectPlan(input)
+export function buildPublishPlan(mode: PublishMode, input: PublishPlanInput): PublishStep[] {
+  return mode === 'github-draft' ? buildGithubDraftPlan(input) : buildServerDirectPlan(input)
 }
 
 // ---------------------------------------------------------------------------
@@ -862,8 +948,15 @@ export interface TagBindingEvidence {
   rootVersionAtTag: string | null
   /** git show <tag>:apps/electron/package.json 的 version；null = 读不到。 */
   electronVersionAtTag: string | null
-  /** bun scripts/release-lane-check.ts check 的退出码（0=发号器校验通过）。 */
+  /**
+   * 发号器校验退出码语义（0=通过）：
+   * 甲模式 = bun scripts/release-lane-check.ts check 的退出码（走远端
+   * git ls-remote）；乙模式 = 本地发号记录 refs/release/lane 的等价判定
+   * （复审阻塞 1 方案 A：乙模式 GitHub 不可达，ls-remote 必败）。
+   */
   laneCheckExitCode: number
+  /** 发号核验未过的精确原因（乙模式本地判定产出；缺省用通用文案）。 */
+  issuerDetail?: string
   worktreeClean: boolean
 }
 
@@ -880,6 +973,7 @@ export async function collectTagBindingEvidence(
   root: string,
   metadata: ReleaseMetadata,
   exec: LaneExec = execCapture,
+  mode: PublishMode = 'github-draft',
 ): Promise<TagBindingEvidence> {
   const git = async (...args: string[]): Promise<ExecResult> => exec('git', args, { cwd: root })
   const tagCommitResult = await git('rev-list', '-n', '1', `${metadata.tag}^{commit}`)
@@ -887,17 +981,34 @@ export async function collectTagBindingEvidence(
   const rootPkg = await git('show', `${metadata.tag}:package.json`)
   const electronPkg = await git('show', `${metadata.tag}:apps/electron/package.json`)
   const status = await git('status', '--porcelain')
-  const laneCheck = await exec(
-    'bun',
-    ['scripts/release-lane-check.ts', 'check', '--tag', metadata.tag, '--commit', metadata.commit],
-    { cwd: root, timeoutMs: 60_000 },
-  )
+  let laneCheckExitCode: number
+  let issuerDetail: string | undefined
+  if (mode === 'server-direct') {
+    // 复审阻塞 1（方案 A）：乙模式 GitHub 不可达，release-lane-check 的
+    // git ls-remote 问远端必败；改读本地发号记录 refs/release/lane（发号器
+    // git-flow-release-finish 留在本机的同一 ref），走同一个纯判定
+    // evaluateReleaseLane 等价核验「tag 是否当前发号记录的号」。ref 缺失或
+    // 不一致都 fail closed，欠账「恢复后须补验」由 buildBookkeepingDebt 记。
+    const laneRefResult = await git('rev-parse', RELEASE_LANE_REF)
+    const laneSha = laneRefResult.exitCode === 0 ? laneRefResult.stdout.trim().toLowerCase() : ''
+    const verdict = evaluateReleaseLane({ laneSha, commit: metadata.commit, tag: metadata.tag })
+    laneCheckExitCode = verdict.ok ? 0 : 1
+    if (!verdict.ok) issuerDetail = verdict.message
+  } else {
+    const laneCheck = await exec(
+      'bun',
+      ['scripts/release-lane-check.ts', 'check', '--tag', metadata.tag, '--commit', metadata.commit],
+      { cwd: root, timeoutMs: 60_000 },
+    )
+    laneCheckExitCode = laneCheck.exitCode
+  }
   return {
     tagCommit: tagCommitResult.exitCode === 0 ? tagCommitResult.stdout.trim().toLowerCase() : null,
     headCommit: headResult.exitCode === 0 ? headResult.stdout.trim().toLowerCase() : '',
     rootVersionAtTag: rootPkg.exitCode === 0 ? versionFromPackageJson(rootPkg.stdout) : null,
     electronVersionAtTag: electronPkg.exitCode === 0 ? versionFromPackageJson(electronPkg.stdout) : null,
-    laneCheckExitCode: laneCheck.exitCode,
+    laneCheckExitCode,
+    ...(issuerDetail !== undefined ? { issuerDetail } : {}),
     worktreeClean: status.exitCode === 0 && status.stdout.trim() === '',
   }
 }
@@ -927,7 +1038,8 @@ export function evaluateTagBinding(
     reasons.push('工作树不干净（git status --porcelain 非空）：拒绝发布，先提交或清理')
   }
   if (evidence.laneCheckExitCode !== 0) {
-    reasons.push(`发号器校验未通过（bun scripts/release-lane-check.ts check 退出 ${evidence.laneCheckExitCode}）：tag 不是发号器当前在发的号`)
+    reasons.push(evidence.issuerDetail
+      ?? `发号器校验未通过（bun scripts/release-lane-check.ts check 退出 ${evidence.laneCheckExitCode}）：tag 不是发号器当前在发的号`)
   }
   return { allowed: reasons.length === 0, reasons }
 }
@@ -990,6 +1102,12 @@ export interface ImportedAsset {
   name: string
   sha256: string
   sizeBytes: number
+  /** 导入来源的绝对路径（复审非阻塞 5：import-assets 记来源）。 */
+  sourcePath: string
+  /** 可得时记录的外部来源 URL（--source-url）。 */
+  sourceUrl?: string
+  /** 可得时的备注（--note）。 */
+  note?: string
 }
 
 export interface BuildManifest {
@@ -1042,6 +1160,7 @@ export function buildBookkeepingDebt(mode: PublishMode, extra: string[] = []): s
         'GitHub Release 尚未创建：事后在 GitHub 补建 Draft 并上传十资产（对照 electron-release-draft-identity.ts 白名单）',
         'GitHub Release 尚未公开发布：补齐资产身份后 PATCH draft=false',
         'publish-electron-release.ts finalize 未跑：须等 GitHub 公开发布完成后补（finalize＋assert-finalized）',
+        '远端发号道未能核验（GitHub 不可达），恢复后须补验',
       ]
     : [
         'workflow_dispatch 恢复通道（electron-release.yml）尚未触发：生产 job 完成前 Release 仍是 Draft、更新服务器未切换',
@@ -1151,8 +1270,8 @@ async function repoRootDir(): Promise<string> {
   return result.stdout.trim()
 }
 
-async function currentCommit(root: string): Promise<string> {
-  const result = await execCapture('git', ['rev-parse', 'HEAD'], { cwd: root })
+async function currentCommit(root: string, exec: LaneExec = execCapture): Promise<string> {
+  const result = await exec('git', ['rev-parse', 'HEAD'], { cwd: root })
   if (result.exitCode !== 0) throw new Error(`git rev-parse HEAD failed: ${result.stderr.trim()}`)
   return result.stdout.trim().toLowerCase()
 }
@@ -1166,8 +1285,8 @@ async function commitTime(root: string, commit: string): Promise<string> {
   return result.stdout.trim()
 }
 
-async function repositoryFromGit(root: string): Promise<string> {
-  const result = await execCapture('git', ['remote', 'get-url', 'origin'], { cwd: root })
+async function repositoryFromGit(root: string, exec: LaneExec = execCapture): Promise<string> {
+  const result = await exec('git', ['remote', 'get-url', 'origin'], { cwd: root })
   const parsed = result.exitCode === 0 ? parseRepositoryFromRemote(result.stdout) : undefined
   if (!parsed) throw new Error('Cannot derive repository from git remote origin; pass --repository')
   return parsed
@@ -1184,11 +1303,12 @@ async function readElectronVersion(root: string): Promise<string> {
 async function resolveMetadata(
   root: string,
   values: { version?: string, tag?: string, commit?: string, repository?: string },
+  exec: LaneExec = execCapture,
 ): Promise<ReleaseMetadata> {
   const version = values.version ?? await readElectronVersion(root)
   const tag = values.tag ?? `v${version}`
-  const commit = (values.commit ?? await currentCommit(root)).toLowerCase()
-  const repository = values.repository ?? process.env.GITHUB_REPOSITORY ?? await repositoryFromGit(root)
+  const commit = (values.commit ?? await currentCommit(root, exec)).toLowerCase()
+  const repository = values.repository ?? process.env.GITHUB_REPOSITORY ?? await repositoryFromGit(root, exec)
   const metadata = { version, tag, commit, repository }
   assertReleaseMetadata(metadata)
   return metadata
@@ -1260,7 +1380,17 @@ async function collectSelfCheckItems(root: string): Promise<CheckItem[]> {
   items.push(evaluatePublisherCapability(probe))
 
   const identitiesResult = await execCapture('security', ['find-identity', '-v', '-p', 'codesigning'])
-  items.push(evaluateSigningIdentity(identitiesResult.exitCode === 0 ? parseDeveloperIdentities(identitiesResult.stdout) : []))
+  const identities = identitiesResult.exitCode === 0 ? parseDeveloperIdentities(identitiesResult.stdout) : []
+  items.push(evaluateSigningIdentity(identities))
+
+  // 复审阻塞 2b：公证凭据与 signing 三项自检读「shell ⊕ lane env 文件」合并
+  // 值——写进 env 文件的 APPLE_* / POLO_AI_RELEASE_* 必须被判定与自检看到。
+  const mergedEnv = mergeLaneEnv(process.env, laneEnv)
+  const notarizationPresent = NOTARIZATION_ENV_KEYS.every(key => mergedEnv[key]?.trim())
+  items.push(evaluateSigningReleaseEnv({
+    signingFeasible: identities.length > 0 && notarizationPresent,
+    env: mergedEnv,
+  }))
 
   const ghMissing = (await execCapture('sh', ['-c', 'command -v gh'])).exitCode !== 0
   const ghAuth = ghMissing
@@ -1268,7 +1398,7 @@ async function collectSelfCheckItems(root: string): Promise<CheckItem[]> {
     : await execCapture('gh', ['auth', 'status'], { timeoutMs: GH_AUTH_TIMEOUT_MS })
   items.push(evaluateGhAuth(ghAuth.exitCode === 0, ghMissing))
 
-  items.push(evaluateNotarizationCredentials(process.env as Record<string, string | undefined>))
+  items.push(evaluateNotarizationCredentials(mergedEnv))
   return items
 }
 
@@ -1359,7 +1489,7 @@ function macAuditFileName(targetId: string): string {
   return `release-signing-audit-macos-${targetId === 'mac-arm64' ? 'arm64' : 'x64'}.jsonl`
 }
 
-async function runBuild(root: string, argv: string[]): Promise<number> {
+export async function runBuild(root: string, argv: string[], exec: LaneExec = execCapture): Promise<number> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -1374,7 +1504,7 @@ async function runBuild(root: string, argv: string[]): Promise<number> {
     if (!BUILD_TARGETS[id]) throw new Error(`Unknown build target: ${id}（可选 ${BUILD_TARGET_ORDER.join(', ')} 或 all）`)
   }
 
-  const metadata = await resolveMetadata(root, values)
+  const metadata = await resolveMetadata(root, values, exec)
   const releaseDir = join(root, 'apps', 'electron', 'release')
   const versionDir = await laneVersionDir(root, metadata.version)
   const collectedDir = join(versionDir, 'collected')
@@ -1386,8 +1516,17 @@ async function runBuild(root: string, argv: string[]): Promise<number> {
   // 镜像 env；shell 已有的同名变量优先（execCapture 里 process.env 先铺底，
   // 这里只填 shell 没设的键）。
   const laneEnv = await loadLaneEnvFile(root)
+  const mergedEnv = mergeLaneEnv(process.env, laneEnv)
   const laneEnvFill = Object.fromEntries(
     Object.entries(laneEnv).filter(([key]) => process.env[key] === undefined),
+  )
+  // Bun/uv 运行时下载走 github.com 直连（scripts/build/common.ts
+  // downloadBun/downloadUv 的 curl，不走镜像，复审非阻塞 6）。链上无中间环节
+  // 清洗 env（execCapture 与 electron-dist inheritedEnvironment 都全量透传），
+  // 实证丢代理发生在 lane 的启动上下文本身——故显式从合并值透传代理 env 给
+  // dist 子进程（复审 Bun/uv 穿透项），env 文件里的代理因此成为一等配置。
+  const proxyFill = Object.fromEntries(
+    PROXY_ENV_KEYS.filter(key => mergedEnv[key]?.trim()).map(key => [key, mergedEnv[key]!]),
   )
 
   const failures: string[] = []
@@ -1396,11 +1535,12 @@ async function runBuild(root: string, argv: string[]): Promise<number> {
   let logContent = `local-release-lane build ${metadata.version} (${new Date().toISOString()})\n`
   logContent += 'P2-11：不再显式跑 electron:build——每个 electron:dist:* 内部已跑全链，重复跑会把全链构建做三次\n'
 
-  const signingIdentity = await execCapture('security', ['find-identity', '-v', '-p', 'codesigning'])
+  const signingIdentity = await exec('security', ['find-identity', '-v', '-p', 'codesigning'])
   const identities = signingIdentity.exitCode === 0 ? parseDeveloperIdentities(signingIdentity.stdout) : []
+  // 复审阻塞 2b：macMode 判定读合并值——env 文件里的 APPLE_* 必须被看到。
   const macMode = resolveMacValidationMode({
     signingIdentityPresent: identities.length > 0,
-    notarizationCredentialsPresent: NOTARIZATION_ENV_KEYS.every(key => process.env[key]?.trim()),
+    notarizationCredentialsPresent: NOTARIZATION_ENV_KEYS.every(key => mergedEnv[key]?.trim()),
   })
   if (macMode === 'smoke') {
     const note = '无 Developer ID 签名身份或公证凭据：mac 构建退回 smoke 校验模式（构建可跑，产出未签名产物，validate/发布阶段判红拒绝）'
@@ -1413,7 +1553,7 @@ async function runBuild(root: string, argv: string[]): Promise<number> {
   for (const id of requested) {
     const target = BUILD_TARGETS[id]!
     const crossBuild = target.hostPlatform !== process.platform
-    const env: Record<string, string> = { ...laneEnvFill }
+    const env: Record<string, string> = { ...laneEnvFill, ...proxyFill }
     if (crossBuild) {
       // P1-6(a)：electron-dist 平台门已支持显式放行（5b68641ce，用户拍板）。
       env[CROSS_PLATFORM_ENV_FLAG] = '1'
@@ -1432,11 +1572,11 @@ async function runBuild(root: string, argv: string[]): Promise<number> {
       env.POLO_AI_RELEASE_SIGNING_AUDIT_FILE = join(releaseDir, auditName)
       env.POLO_AI_ARTIFACT_VALIDATION_MODE = macMode
       // 环境两坑之一：electron-builder 实测拒绝带「Developer ID Application: 」
-      // 前缀的 CSC_NAME，组装签名 env 时剥前缀。
-      if (process.env.CSC_NAME?.trim()) env.CSC_NAME = normalizeSigningIdentity(process.env.CSC_NAME)
+      // 前缀的 CSC_NAME，组装签名 env 时剥前缀（读合并值，复审阻塞 2b）。
+      if (mergedEnv.CSC_NAME?.trim()) env.CSC_NAME = normalizeSigningIdentity(mergedEnv.CSC_NAME)
     }
     const distArgs = target.scriptArgs.slice(1)
-    const result = await execCapture('bun', ['run', ...distArgs], { cwd: root, env })
+    const result = await exec('bun', ['run', ...distArgs], { cwd: root, env })
     logContent += `\n$ bun ${distArgs.join(' ')}\nexit=${result.exitCode}\n${result.stdout}\n${result.stderr}\n`
     if (result.exitCode !== 0) {
       failures.push(`dist ${id} (exit ${result.exitCode})`)
@@ -1738,6 +1878,8 @@ export async function runImportAssets(root: string, argv: string[]): Promise<num
       tag: { type: 'string' },
       commit: { type: 'string' },
       repository: { type: 'string' },
+      'source-url': { type: 'string' },
+      note: { type: 'string' },
     },
     strict: true,
   })
@@ -1764,11 +1906,21 @@ export async function runImportAssets(root: string, argv: string[]): Promise<num
   const manifestPath = join(versionDir, 'imported-assets.json')
   const existing = await readJsonFile<ImportedAssetsManifest>(manifestPath)
   const assetsByName = new Map<string, ImportedAsset>((existing?.assets ?? []).map(asset => [asset.name, asset]))
+  const sourceUrl = values['source-url']?.trim()
+  const note = values.note?.trim()
   for (const item of accepted) {
     const source = join(fromDir, item.name)
     const sha256 = await sha256File(source)
     await cp(source, join(collectedDir, item.name), { force: true })
-    assetsByName.set(item.name, { name: item.name, sha256, sizeBytes: item.sizeBytes })
+    // 复审非阻塞 5：来源进 manifest（sourcePath 必有；sourceUrl/note 可得时记）。
+    assetsByName.set(item.name, {
+      name: item.name,
+      sha256,
+      sizeBytes: item.sizeBytes,
+      sourcePath: source,
+      ...(sourceUrl ? { sourceUrl } : {}),
+      ...(note ? { note } : {}),
+    })
     console.log(`已导入 ${item.name}（${item.sizeBytes} bytes，sha256 ${sha256.slice(0, 12)}…）→ ${collectedDir}`)
   }
   const manifest: ImportedAssetsManifest = {
@@ -1813,15 +1965,19 @@ async function runPublish(root: string, argv: string[]): Promise<number> {
 
   if (executing) {
     // P1-5：发布绑定发号器 tag——tag↔commit、双 package.json 版本、发号器
-    // check、干净工作树、HEAD 在 tag 上；任一不过即拒绝 execute。
+    // check、干净工作树、HEAD 在 tag 上；任一不过即拒绝 execute。乙模式
+    // GitHub 不可达：发号核验降级为本地 refs/release/lane 等价判定（复审
+    // 阻塞 1 方案 A），补验欠账记进 record。
     console.log('发号器与 tag 绑定校验（P1-5）…')
-    const binding = evaluateTagBinding(await collectTagBindingEvidence(root, metadata), metadata)
+    const binding = evaluateTagBinding(await collectTagBindingEvidence(root, metadata, execCapture, mode), metadata)
     if (!binding.allowed) {
       for (const reason of binding.reasons) console.error(`  ✗ ${reason}`)
       console.error('拒绝 execute：发布必须绑定发号器发出的 tag/commit/version 三连')
       return 1
     }
-    console.log('  ✓ tag/commit/version 绑定与发号器校验通过，工作树干净')
+    console.log(mode === 'server-direct'
+      ? '  ✓ tag/commit/version 绑定通过；发号核验走本地发号记录 refs/release/lane（远端补验欠账记 record）'
+      : '  ✓ tag/commit/version 绑定与发号器校验通过，工作树干净')
   }
   if (mode === 'server-direct') {
     // P2-4：端口必须正整数，否则在触碰任何东西之前报错。
@@ -1837,9 +1993,7 @@ async function runPublish(root: string, argv: string[]): Promise<number> {
     commitSha: metadata.commit,
   })
 
-  const plan = buildPublishPlan(mode, { ...metadata, sourceDir }, {
-    githubRepositoryKnown: Boolean(process.env.GITHUB_REPOSITORY?.trim()),
-  })
+  const plan = buildPublishPlan(mode, { ...metadata, sourceDir })
 
   let checks: CheckItem[]
   let sourceReady = true
@@ -1982,7 +2136,11 @@ export async function executePublishPlan(
         if (!step) throw new Error(`Missing plan step: ${id}`)
         return step
       }
-      await runStep(byId('fetch-releases'))
+      // 复审非阻塞 2：fetch-releases 退出码不再被忽略——非零即中止。
+      const fetched = await runStep(byId('fetch-releases'))
+      if (fetched.exitCode !== 0) {
+        throw new Error(`publish 步骤失败: fetch-releases`)
+      }
       const select = await runStep(byId('select-draft'))
       if (select.exitCode !== 0 && !isDraftNotFound(select)) {
         throw new Error(`publish 步骤失败: select-draft`)
@@ -2009,6 +2167,10 @@ export async function executePublishPlan(
         }
         const result = await runStep(step)
         if (result.exitCode !== 0 && step.id === CLEANUP_STAGING_STEP_ID) {
+          // 清理失败不转补偿（显式优先于 triggersCompensation）：此刻 confirm
+          // 已过、latest 已是新版本，rollback-failed 会把好版本回滚；.confirmed
+          // 标记由 GitHub finalize 欠账清偿路径处理，暂存目录残留可在下一轮
+          // 补偿（compensation-cleanup-staging）或人工清理。
           console.error(`清理远端暂存目录失败（非致命，不影响已确认的发布）：exit ${result.exitCode}`)
           continue
         }

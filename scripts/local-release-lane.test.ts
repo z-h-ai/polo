@@ -28,12 +28,14 @@ import {
   evaluateSelfCheck,
   evaluateSigningAudits,
   evaluateSigningIdentity,
+  evaluateSigningReleaseEnv,
   evaluateTagBinding,
   evaluateValidation,
   executePublishPlan,
   githubDraftStepsAfterSelect,
   isDraftNotFound,
   LANE_DIR,
+  mergeLaneEnv,
   MIN_FREE_DISK_BYTES,
   missingBundleInputs,
   normalizeSigningIdentity,
@@ -43,6 +45,7 @@ import {
   parseSshPort,
   requiredCheckIdsForMode,
   resolveMacValidationMode,
+  runBuild,
   runImportAssets,
   runValidationCore,
   shellQuote,
@@ -87,6 +90,8 @@ const fail: ExecResult = { exitCode: 1, stdout: '', stderr: '', timedOut: false 
 interface RecordedCall {
   command: string
   args: string[]
+  /** 注入 exec 时记录 lane 传入的子进程 env（spawn 注入检查用）。 */
+  env?: Record<string, string>
 }
 
 function commandOf(call: RecordedCall): string {
@@ -96,8 +101,8 @@ function commandOf(call: RecordedCall): string {
 /** 记录调用的假 exec；handler 可按调用内容返回不同结果。 */
 function fakeExec(handler?: (call: RecordedCall) => ExecResult): { exec: LaneExec, calls: RecordedCall[] } {
   const calls: RecordedCall[] = []
-  const exec: LaneExec = async (command, args) => {
-    const call = { command, args }
+  const exec: LaneExec = async (command, args, options) => {
+    const call = { command, args, env: options?.env }
     calls.push(call)
     return handler ? handler(call) : ok
   }
@@ -196,7 +201,50 @@ describe('self-check verdicts', () => {
     const unreachable = evaluateGithubReachability(false, ['ELECTRON_MIRROR'])
     expect(unreachable.status).toBe('yellow')
     expect(unreachable.detail).toContain('ELECTRON_MIRROR')
+    // 复审非阻塞 6：Bun/uv 运行时下载走 github.com 直连，不走镜像。
+    expect(unreachable.detail).toContain('Bun/uv')
+    expect(unreachable.detail).toContain('不走镜像')
     expect(unreachable.remediation).toContain('.pipeline/local-release-lane.env')
+    // 黄项指引：预热缓存或配代理（代理 env 写 env 文件会被显式透传）。
+    expect(unreachable.remediation).toContain('预热')
+    expect(unreachable.remediation).toContain('https_proxy')
+  })
+
+  it('marks signing three-key env red only when signing is feasible but a key is missing (blocking 2c)', () => {
+    const full = evaluateSigningReleaseEnv({
+      signingFeasible: true,
+      env: {
+        POLO_AI_RELEASE_MACOS_TEAM_ID: 'TEAM1234',
+        POLO_AI_RELEASE_MACOS_APP_REQUIREMENT: 'designated => anchor apple generic',
+        POLO_AI_RELEASE_MACOS_UV_REQUIREMENT: 'designated => anchor uv',
+      },
+    })
+    expect(full.status).toBe('green')
+    const missing = evaluateSigningReleaseEnv({
+      signingFeasible: true,
+      env: { POLO_AI_RELEASE_MACOS_TEAM_ID: 'TEAM1234' },
+    })
+    expect(missing.status).toBe('red')
+    expect(missing.detail).toContain('POLO_AI_RELEASE_MACOS_APP_REQUIREMENT')
+    expect(missing.detail).toContain('POLO_AI_RELEASE_MACOS_UV_REQUIREMENT')
+    expect(missing.remediation).toContain('gh api repos/z-h-ai/polo/actions/variables/')
+    expect(missing.remediation).toContain('.pipeline/local-release-lane.env')
+    const smoke = evaluateSigningReleaseEnv({ signingFeasible: false, env: {} })
+    expect(smoke.status).toBe('green')
+    expect(smoke.detail).toContain('smoke')
+  })
+
+  it('merges the lane env file under shell-set values and feeds APPLE_* judgments (blocking 2b)', () => {
+    expect(mergeLaneEnv({ A: 'shell' }, { A: 'file', C: 'file' })).toEqual({ A: 'shell', C: 'file' })
+    expect(mergeLaneEnv({}, { C: 'file' })).toEqual({ C: 'file' })
+    expect(mergeLaneEnv({ A: undefined }, { A: 'file' })).toEqual({ A: 'file' })
+    // 写进 env 文件的 APPLE_* 必须被公证凭据判定看到。
+    const fromFileOnly = mergeLaneEnv({}, {
+      APPLE_ID: 'release@example.com',
+      APPLE_APP_SPECIFIC_PASSWORD: 'app-specific-password',
+      APPLE_TEAM_ID: 'TEAM1234',
+    })
+    expect(evaluateNotarizationCredentials(fromFileOnly).status).toBe('green')
   })
 
   it('requires the exact publisher capability probe lines and reports unreachable servers as red', () => {
@@ -351,6 +399,41 @@ describe('tag binding guard (P1-5)', () => {
     const verdict = evaluateTagBinding(evidence, metadata)
     expect(verdict.allowed).toBe(false)
     expect(verdict.reasons.join(';')).toContain('工作树不干净')
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('mode 乙 verifies the issuer record from the local refs/release/lane, not release-lane-check (blocking 1, plan A)', async () => {
+    const root = await tempRoot()
+    const baseGit = (laneSha: string) => (call: RecordedCall): ExecResult => {
+      if (call.command === 'git' && call.args[0] === 'rev-parse' && call.args[1] === 'refs/release/lane') {
+        return laneSha === '' ? fail : { ...ok, stdout: `${laneSha}\n` }
+      }
+      if (call.command === 'git' && call.args[0] === 'rev-parse' && call.args[1] === 'HEAD') return { ...ok, stdout: `${metadata.commit}\n` }
+      if (call.command === 'git' && call.args[0] === 'rev-list') return { ...ok, stdout: `${metadata.commit}\n` }
+      if (call.command === 'git' && call.args[0] === 'show') return { ...ok, stdout: JSON.stringify({ version: '0.119.0' }) }
+      return ok
+    }
+    // GitHub 不可达模拟：不再调用走 ls-remote 的 release-lane-check，只读本地 ref。
+    const onWindow = fakeExec(baseGit(metadata.commit))
+    const evidence = await collectTagBindingEvidence(root, metadata, onWindow.exec, 'server-direct')
+    expect(onWindow.calls.some(call => call.command === 'bun' && call.args.includes('scripts/release-lane-check.ts'))).toBe(false)
+    expect(onWindow.calls.some(call => call.command === 'git' && call.args.includes('refs/release/lane'))).toBe(true)
+    expect(evidence.laneCheckExitCode).toBe(0)
+    expect(evaluateTagBinding(evidence, metadata).allowed).toBe(true)
+
+    const mismatched = fakeExec(baseGit('c'.repeat(40)))
+    const mismatchEvidence = await collectTagBindingEvidence(root, metadata, mismatched.exec, 'server-direct')
+    expect(mismatchEvidence.laneCheckExitCode).toBe(1)
+    expect(mismatchEvidence.issuerDetail).toContain('refs/release/lane')
+    const mismatchVerdict = evaluateTagBinding(mismatchEvidence, metadata)
+    expect(mismatchVerdict.allowed).toBe(false)
+    expect(mismatchVerdict.reasons.join(';')).toContain('refs/release/lane')
+
+    // ref 缺失（发号窗口已收尾）= fail closed。
+    const missing = fakeExec(baseGit(''))
+    const missingEvidence = await collectTagBindingEvidence(root, metadata, missing.exec, 'server-direct')
+    expect(missingEvidence.laneCheckExitCode).toBe(1)
+    expect(missingEvidence.issuerDetail).toContain('不存在')
     await rm(root, { recursive: true, force: true })
   })
 })
@@ -565,6 +648,7 @@ describe('mode 乙 publish plan (exec-channel streaming upload)', () => {
       'probe-capability', 'probe-disk-headroom', 'prepare-rollback', 'stage-upload', 'stage-verify',
       'publish-source', 'public-verify', 'confirm', 'assert-confirmed', 'cleanup-staging',
       'compensation-cancel', 'compensation-rollback-failed', 'compensation-assert-rollback-target',
+      'compensation-cleanup-staging',
     ])
     const upload = plan.find(step => step.id === 'stage-upload')!
     // P0-1：不再有 scp 与 lane 侧密钥文件；同通道 forced docker exec 通道接收
@@ -586,6 +670,17 @@ describe('mode 乙 publish plan (exec-channel streaming upload)', () => {
     expect(cleanup.command).toContain(`rm -rf /data/releases/electron/releases/.incoming-local-${planInput.version}`)
   })
 
+  it('pins LC_ALL=C on both sides of the stage-verify sort (blocking 4)', () => {
+    const plan = buildServerDirectPlan(planInput)
+    const verify = plan.find(step => step.id === 'stage-verify')!.command!
+    // 本地侧与远端 sh -c 载荷里的 sort 都钉 LC_ALL=C：en_US.UTF-8 等/locale
+    // 顺序差异会让 diff 恒失败。
+    expect(verify).toContain('find . -type f | LC_ALL=C sort | xargs shasum -a 256')
+    expect(verify).toContain('find . -type f | LC_ALL=C sort | xargs sha256sum')
+    const remotePayload = 'cd /data/releases/electron/releases/.incoming-local-0.119.0 && find . -type f | LC_ALL=C sort | xargs sha256sum'
+    expect(verify).toContain(shellQuote(remotePayload))
+  })
+
   it('keeps publisher sequence, retry metadata, gate, and compensation wiring intact', () => {
     const plan = buildServerDirectPlan(planInput)
     const publish = plan.find(step => step.id === 'publish-source')!
@@ -601,16 +696,22 @@ describe('mode 乙 publish plan (exec-channel streaming upload)', () => {
     expect(publicVerify.triggersCompensation).toBe(true)
     // P2-3：磁盘余量闸挂在探针步上。
     expect(plan.find(step => step.id === 'probe-disk-headroom')!.gate).toBe('disk-headroom')
-    // P2-1：补偿只在 publish 之后的步骤失败时触发（对齐 electron-release.yml:443,470,502）。
+    // P2-1 + 复审阻塞 3：prepare-rollback 成功后的全部步骤失败都触发补偿；
+    // cleanup-staging 在 confirm 之后，执行器对它显式不转补偿（好版本不可回滚）。
     expect(plan.filter(step => step.triggersCompensation).map(step => step.id))
-      .toEqual(['publish-source', 'public-verify', 'confirm', 'assert-confirmed'])
+      .toEqual([
+        'stage-upload', 'stage-verify', 'publish-source', 'public-verify', 'confirm', 'assert-confirmed', 'cleanup-staging',
+      ])
     const compensation = plan.filter(step => step.compensation)
     expect(compensation.map(step => step.id)).toEqual([
-      'compensation-cancel', 'compensation-rollback-failed', 'compensation-assert-rollback-target',
+      'compensation-cancel', 'compensation-rollback-failed', 'compensation-assert-rollback-target', 'compensation-cleanup-staging',
     ])
     expect(compensation[0]!.command).toContain('/app/polo-release-job cancel --version 0.119.0')
     expect(compensation[1]!.command).toContain('rollback-failed --releases-dir /data/releases')
     expect(compensation[2]!.command).toContain('assert-rollback-target --releases-dir /data/releases')
+    // 复审阻塞 3：补偿序列末尾清掉 .incoming-local-<v> 远端暂存目录。
+    expect(compensation[3]!.command).toContain(`rm -rf /data/releases/electron/releases/.incoming-local-${planInput.version}`)
+    expect(compensation[3]!.command).toContain('bash scripts/updates-server-exec.sh')
     // SSH 写操作全部经 updates-server-exec.sh 同通道（public-verify 是本地 bun）。
     for (const step of plan.filter(candidate => !candidate.compensation && candidate.command)) {
       const isLocal = step.id === 'public-verify'
@@ -639,13 +740,17 @@ describe('mode 甲 publish plan (conditional create-draft)', () => {
     for (const asset of RELEASE_ASSET_NAMES) expect(upload.command).toContain(asset)
     const select = plan.find(step => step.id === 'select-draft')!
     expect(select.command).toContain('electron-release-draft-identity.ts select')
-    // P2-8：上传前断言选中 release draft=true 且 tag/commit 一致。
+    // P2-8 + 复审非阻塞 3：上传前按 tag 现查 release，与 selection 的 id 比对
+    // （同一 tag 解析面），并要求 isDraft=true、tagName 一致。
     const assertStep = plan.find(step => step.id === 'assert-selected-draft')!
-    expect(assertStep.command).toContain('jq -r .draft')
+    expect(assertStep.command).toContain('gh release view v0.119.0')
+    expect(assertStep.command).toContain('--json id,isDraft,tagName')
+    expect(assertStep.command).toContain('draft-release-by-tag.json')
+    expect(assertStep.command).toContain('jq -r .id')
+    expect(assertStep.command).toContain('jq -r .isDraft')
     expect(assertStep.command).toContain('= "true"')
-    expect(assertStep.command).toContain('jq -r .tag_name')
+    expect(assertStep.command).toContain('jq -r .tagName')
     expect(assertStep.command).toContain(`= "${planInput.tag}"`)
-    expect(assertStep.command).toContain('jq -r .target_commitish')
     const identity = plan.find(step => step.id === 'snapshot-identity')!
     expect(identity.command).toContain('electron-release-draft-identity.ts create')
     const dispatch = plan.find(step => step.id === 'dispatch-recovery')!
@@ -657,15 +762,21 @@ describe('mode 甲 publish plan (conditional create-draft)', () => {
     expect(buildPublishPlan('server-direct', planInput)).toEqual(buildServerDirectPlan(planInput))
   })
 
-  it('adds a REST single-query fallback to select-draft when GITHUB_REPOSITORY is missing (P2-6)', () => {
-    const fallback = buildGithubDraftPlan(planInput, { githubRepositoryKnown: false })
-    const select = fallback.find(step => step.id === 'select-draft')!
-    expect(select.command).toContain('/releases/tags/v0.119.0')
-    expect(select.command).toContain('github-release-by-tag.json')
-    expect(select.command).toContain('||')
-    expect(select.note).toContain('GraphQL 回退不可用')
-    const normal = buildGithubDraftPlan(planInput, { githubRepositoryKnown: true })
-    expect(normal.find(step => step.id === 'select-draft')!.command).not.toContain('/releases/tags/')
+  it('drops the dead REST single-query fallback and points at select’s built-in GraphQL fallback instead (review non-blocking 1)', () => {
+    const plan = buildGithubDraftPlan(planInput)
+    const select = plan.find(step => step.id === 'select-draft')!
+    // GET releases/tags/{tag} 返回单对象，asReleaseList 要数组必抛——回退是死代码。
+    expect(select.command).not.toContain('/releases/tags/')
+    expect(select.note).toContain('GITHUB_REPOSITORY')
+    expect(select.note).toContain('GH_TOKEN')
+  })
+
+  it('quotes ten-asset paths and the release dir so a sourceDir with spaces still works (review non-blocking 4)', () => {
+    const spaced = buildGithubDraftPlan({ ...planInput, sourceDir: '/tmp/release dir' })
+    const upload = spaced.find(step => step.id === 'upload-assets')!.command!
+    for (const asset of RELEASE_ASSET_NAMES) expect(upload).toContain(`'/tmp/release dir/${asset}'`)
+    expect(spaced.find(step => step.id === 'create-draft')!.command).toContain("'/tmp/release dir/Polo-AI-x64.exe'")
+    expect(spaced.find(step => step.id === 'snapshot-identity')!.command).toContain("--release-dir '/tmp/release dir'")
   })
 
   it('steps after select-draft: skip create when found, create + reselect when not found (P1-1)', () => {
@@ -741,9 +852,11 @@ describe('publish executor (--execute, injected exec; no network, no real comman
     }
   })
 
-  it('P2-1: a failure before publish does not compensate, a failure after publish does (cancel first)', async () => {
+  it('P2-1 + blocking 3: any failure after prepare-rollback compensates, and the sequence ends with staging cleanup', async () => {
     const root = await tempRoot()
-    // 上传失败（prepare 之后、publish 之前）→ 不补偿。
+    // 上传失败（prepare 之后、publish 之前）→ 必须补偿：生产机不能留 live
+    // .rollback-<v>.json，否则毒化之后正常发版的 assert-finalized 并把新版本
+    // 回滚（publish-electron-release.ts assertFinalizedLocked）。
     const uploadFail = makeExecutor(call => {
       const c = stepCommand(call)
       if (c.includes('df -P')) return { ...ok, stdout: dfOk }
@@ -753,7 +866,26 @@ describe('publish executor (--execute, injected exec; no network, no real comman
     await expect(
       executePublishPlan(root, metadata, 'server-direct', buildServerDirectPlan(planInput), uploadFail.deps),
     ).rejects.toThrow('stage-upload')
-    expect(uploadFail.calls.some(call => commandOf(call).includes('polo-release-job cancel'))).toBe(false)
+    const uploadCompensation = uploadFail.calls.map(stepCommand)
+      .filter(c => c.includes('polo-release-job') || c.includes('rollback') || c.includes('rm -rf'))
+    expect(uploadCompensation[0]).toContain('polo-release-job cancel')
+    expect(uploadCompensation.some(c => c.includes('rollback-failed'))).toBe(true)
+    expect(uploadCompensation.some(c => c.includes('assert-rollback-target'))).toBe(true)
+    // 补偿序列末尾清理 .incoming-local-<v> 远端暂存目录（失败与补偿路径也要清）。
+    expect(uploadCompensation[uploadCompensation.length - 1])
+      .toContain(`rm -rf /data/releases/electron/releases/.incoming-local-${metadata.version}`)
+
+    // stage-verify 失败同样在补偿范围内。
+    const verifyFail = makeExecutor(call => {
+      const c = stepCommand(call)
+      if (c.includes('df -P')) return { ...ok, stdout: dfOk }
+      if (c.includes('diff <(')) return { ...fail, stderr: 'hash mismatch' }
+      return ok
+    })
+    await expect(
+      executePublishPlan(root, metadata, 'server-direct', buildServerDirectPlan(planInput), verifyFail.deps),
+    ).rejects.toThrow('stage-verify')
+    expect(verifyFail.calls.some(call => commandOf(call).includes('polo-release-job cancel'))).toBe(true)
 
     // confirm 失败 → 补偿，先 cancel。
     const confirmFail = makeExecutor(call => {
@@ -883,6 +1015,38 @@ describe('publish executor (--execute, injected exec; no network, no real comman
     await rm(root, { recursive: true, force: true })
   })
 
+  it('mode 甲: a non-zero fetch-releases exit aborts before select and create (review non-blocking 2)', async () => {
+    const root = await tempRoot()
+    const { deps, calls } = makeExecutor(call => {
+      const c = stepCommand(call)
+      if (c.includes('gh api --paginate')) return { ...fail, stderr: 'Could not resolve host' }
+      return ok
+    })
+    await expect(
+      executePublishPlan(root, metadata, 'github-draft', buildGithubDraftPlan(planInput), deps),
+    ).rejects.toThrow('fetch-releases')
+    expect(calls.some(call => stepCommand(call).includes('electron-release-draft-identity.ts select'))).toBe(false)
+    expect(calls.some(call => stepCommand(call).includes('gh release create'))).toBe(false)
+    expect(calls.some(call => stepCommand(call).includes('gh release upload'))).toBe(false)
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('mode 甲: when the tag-resolved release is not the selected draft, abort before upload (review non-blocking 3)', async () => {
+    const root = await tempRoot()
+    const { deps, calls } = makeExecutor(call => {
+      const c = stepCommand(call)
+      // gh release view 现查与 selection 的 id 比对失败（exit 1）→ 不得上传。
+      if (c.includes('gh release view')) return { ...fail, stderr: 'assertion failed' }
+      return ok
+    })
+    await expect(
+      executePublishPlan(root, metadata, 'github-draft', buildGithubDraftPlan(planInput), deps),
+    ).rejects.toThrow('assert-selected-draft')
+    expect(calls.some(call => stepCommand(call).includes('gh release upload'))).toBe(false)
+    expect(calls.some(call => stepCommand(call).includes('electron-release-draft-identity.ts create'))).toBe(false)
+    await rm(root, { recursive: true, force: true })
+  })
+
   it('cleanup-staging failure after assert-confirmed is non-fatal', async () => {
     const root = await tempRoot()
     const { deps } = makeExecutor(call => {
@@ -924,7 +1088,7 @@ describe('import-assets (P1-6b)', () => {
     expect(result.problems.join('\n')).toContain('Polo-AI-arm64.dmg')
   })
 
-  it('imports win/linux assets, records sha256+size in the manifest, and copies into collected/', async () => {
+  it('imports win/linux assets, records sha256+size+sourcePath in the manifest, and copies into collected/', async () => {
     const root = await tempRoot()
     const fromDir = join(root, 'external-build')
     await mkdir(fromDir, { recursive: true })
@@ -935,20 +1099,43 @@ describe('import-assets (P1-6b)', () => {
     await writeFile(join(fromDir, '.DS_Store'), 'junk')
     const exit = await runImportAssets(root, [
       '--from', fromDir, '--version', metadata.version, '--commit', metadata.commit, '--repository', metadata.repository,
+      '--source-url', 'https://example.invalid/build/0.119.0', '--note', '外部构建（win/linux）',
     ])
     expect(exit).toBe(0)
     const manifest = JSON.parse(
       await readFile(join(root, LANE_DIR, metadata.version, 'imported-assets.json'), 'utf8'),
-    ) as { assets: Array<{ name: string, sha256: string, sizeBytes: number }> }
+    ) as { assets: Array<{ name: string, sha256: string, sizeBytes: number, sourcePath: string, sourceUrl?: string, note?: string }> }
     expect(manifest.assets.map(asset => asset.name)).toEqual(['latest-linux.yml', 'Polo-AI-x64.exe'])
     const exeEntry = manifest.assets.find(asset => asset.name === 'Polo-AI-x64.exe')!
     const hasher = new Bun.CryptoHasher('sha256')
     hasher.update(exeBytes)
     expect(exeEntry.sha256).toBe(hasher.digest('hex'))
     expect(exeEntry.sizeBytes).toBe(exeBytes.byteLength)
+    // 复审非阻塞 5：来源进 manifest——sourcePath 必有，sourceUrl/note 可得时记。
+    expect(exeEntry.sourcePath).toBe(join(fromDir, 'Polo-AI-x64.exe'))
+    expect(exeEntry.sourceUrl).toBe('https://example.invalid/build/0.119.0')
+    expect(exeEntry.note).toBe('外部构建（win/linux）')
     const collected = join(root, LANE_DIR, metadata.version, 'collected')
     expect([...new Uint8Array(await readFile(join(collected, 'Polo-AI-x64.exe')))]).toEqual([...exeBytes])
     expect(await readFile(join(collected, 'latest-linux.yml'), 'utf8')).toBe(ymlContent)
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('omits sourceUrl/note from the manifest when they are not provided (review non-blocking 5)', async () => {
+    const root = await tempRoot()
+    const fromDir = join(root, 'external-build')
+    await mkdir(fromDir, { recursive: true })
+    await writeFile(join(fromDir, 'latest-linux.yml'), 'version: 0.119.0\n')
+    await runImportAssets(root, [
+      '--from', fromDir, '--version', metadata.version, '--commit', metadata.commit, '--repository', metadata.repository,
+    ])
+    const manifest = JSON.parse(
+      await readFile(join(root, LANE_DIR, metadata.version, 'imported-assets.json'), 'utf8'),
+    ) as { assets: Array<{ name: string, sourcePath: string, sourceUrl?: string, note?: string }> }
+    const entry = manifest.assets[0]!
+    expect(entry.sourcePath).toBe(join(fromDir, 'latest-linux.yml'))
+    expect('sourceUrl' in entry).toBe(false)
+    expect('note' in entry).toBe(false)
     await rm(root, { recursive: true, force: true })
   })
 
@@ -1018,11 +1205,25 @@ describe('record shape', () => {
       checks: [],
       validation,
       crossBuiltTargets: ['win', 'linux'],
-      importedAssets: [{ name: 'Polo-AI-x64.exe', sha256: 'f'.repeat(64), sizeBytes: 12345 }],
+      importedAssets: [{
+        name: 'Polo-AI-x64.exe',
+        sha256: 'f'.repeat(64),
+        sizeBytes: 12345,
+        sourcePath: '/tmp/external/Polo-AI-x64.exe',
+        sourceUrl: 'https://example.invalid/build',
+        note: '外部构建',
+      }],
       notes: ['交叉构建、未真机验证：win, linux', 'x64 mac 产物为本机交叉构建＋交叉签名，未在 Intel 真机验证（首次演练确认）'],
     })
     expect(record.crossBuiltTargets).toEqual(['win', 'linux'])
-    expect(record.importedAssets).toEqual([{ name: 'Polo-AI-x64.exe', sha256: 'f'.repeat(64), sizeBytes: 12345 }])
+    expect(record.importedAssets).toEqual([{
+      name: 'Polo-AI-x64.exe',
+      sha256: 'f'.repeat(64),
+      sizeBytes: 12345,
+      sourcePath: '/tmp/external/Polo-AI-x64.exe',
+      sourceUrl: 'https://example.invalid/build',
+      note: '外部构建',
+    }])
     expect(record.notes?.join(';')).toContain('未在 Intel 真机验证')
     expect(record.notes?.join(';')).toContain('交叉构建、未真机验证')
   })
@@ -1032,6 +1233,9 @@ describe('record shape', () => {
     const debts = buildBookkeepingDebt('server-direct')
     expect(debts.join(';')).toContain('GitHub Release 尚未创建')
     expect(debts.join(';')).toContain('finalize')
+    // 复审阻塞 1（方案 A）：乙模式发号核验走本地 ref，远端补验欠账进 record。
+    expect(debts.join(';')).toContain('远端发号道未能核验（GitHub 不可达），恢复后须补验')
+    expect(buildBookkeepingDebt('github-draft').join(';')).not.toContain('远端发号道未能核验')
   })
 })
 
@@ -1070,5 +1274,89 @@ describe('publish execution guard', () => {
       expect(requiredCheckIdsForMode(mode)).toContain('mac-signing-identity')
       expect(requiredCheckIdsForMode(mode)).not.toContain('notarization-credentials')
     }
+  })
+})
+
+describe('build env forwarding (spawn injection; Bun/uv proxy + signing three-key env)', () => {
+  /** 宿主 shell 可能自带代理/CSC_NAME；测试里摘掉并在 finally 还原，保证确定性。 */
+  async function withEnvKeysCleared(keys: string[], body: () => Promise<void>): Promise<void> {
+    const saved = new Map(keys.map(key => [key, process.env[key]]))
+    for (const key of keys) delete process.env[key]
+    try {
+      await body()
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }
+
+  it('forwards proxy env from the lane env file into the dist child env, and the signing three-key env (from the file) drives macMode=signing', async () => {
+    await withEnvKeysCleared(['https_proxy', 'http_proxy', 'HTTPS_PROXY', 'HTTP_PROXY', 'CSC_NAME'], async () => {
+      const root = await tempRoot()
+      await mkdir(join(root, 'apps', 'electron'), { recursive: true })
+      await writeFile(join(root, 'apps', 'electron', 'package.json'), JSON.stringify({ version: metadata.version }))
+      await mkdir(join(root, '.pipeline'), { recursive: true })
+      await writeFile(join(root, '.pipeline', 'local-release-lane.env'), [
+        'https_proxy=http://127.0.0.1:7897',
+        'http_proxy=http://127.0.0.1:7897',
+        'APPLE_ID=release@example.com',
+        'APPLE_APP_SPECIFIC_PASSWORD=app-specific-password',
+        'APPLE_TEAM_ID=TEAM1234',
+        'POLO_AI_RELEASE_MACOS_TEAM_ID=TEAM1234',
+        'POLO_AI_RELEASE_MACOS_APP_REQUIREMENT=designated => anchor apple generic',
+        'POLO_AI_RELEASE_MACOS_UV_REQUIREMENT=designated => anchor uv',
+        'CSC_NAME=Developer ID Application: Polo AI Ltd (TEAM1234)',
+      ].join('\n'))
+      const { exec, calls } = fakeExec(call => {
+        if (call.command === 'git' && call.args[0] === 'rev-parse') return { ...ok, stdout: `${'b'.repeat(40)}\n` }
+        if (call.command === 'git' && call.args[0] === 'remote') return { ...ok, stdout: 'https://github.com/z-h-ai/polo.git\n' }
+        if (call.command === 'security') {
+          return { ...ok, stdout: ' 1) AAAABBBBCCCCDDDD000011112222333344455566 "Developer ID Application: Polo AI Ltd (TEAM1234)"\n' }
+        }
+        return ok
+      })
+      await runBuild(root, ['--targets', 'mac-arm64'], exec)
+      const distCall = calls.find(call => call.command === 'bun' && call.args.includes('electron:dist:mac'))!
+      expect(distCall).toBeDefined()
+      const env = distCall.env
+      expect(env).toBeDefined()
+      // 复审 Bun/uv 穿透项：lane 设置代理时 dist 子进程 env 含 https_proxy。
+      expect(env!.https_proxy).toBe('http://127.0.0.1:7897')
+      expect(env!.http_proxy).toBe('http://127.0.0.1:7897')
+      // 复审阻塞 2(a)：signing 三项由 lane env 文件提供，进 dist 子进程 env。
+      expect(env!.POLO_AI_RELEASE_MACOS_TEAM_ID).toBe('TEAM1234')
+      expect(env!.POLO_AI_RELEASE_MACOS_APP_REQUIREMENT).toContain('designated')
+      expect(env!.POLO_AI_RELEASE_MACOS_UV_REQUIREMENT).toContain('anchor uv')
+      // 复审阻塞 2(b)：APPLE_* 在 env 文件时 macMode 判定看到它们 → signing。
+      expect(env!.POLO_AI_ARTIFACT_VALIDATION_MODE).toBe('signing')
+      expect(env!.POLO_AI_RELEASE_SIGNING_AUDIT_FILE).toContain('release-signing-audit-macos-arm64.jsonl')
+      expect(env!.CSC_NAME).toBe('Polo AI Ltd (TEAM1234)')
+      await rm(root, { recursive: true, force: true })
+    })
+  })
+
+  it('degrades to smoke and still forwards the proxy when the env file lacks notarization keys', async () => {
+    await withEnvKeysCleared(['https_proxy', 'http_proxy', 'HTTPS_PROXY', 'HTTP_PROXY'], async () => {
+      const root = await tempRoot()
+      await mkdir(join(root, 'apps', 'electron'), { recursive: true })
+      await writeFile(join(root, 'apps', 'electron', 'package.json'), JSON.stringify({ version: metadata.version }))
+      await mkdir(join(root, '.pipeline'), { recursive: true })
+      await writeFile(join(root, '.pipeline', 'local-release-lane.env'), 'https_proxy=http://127.0.0.1:7897\n')
+      const { exec, calls } = fakeExec(call => {
+        if (call.command === 'git' && call.args[0] === 'rev-parse') return { ...ok, stdout: `${'b'.repeat(40)}\n` }
+        if (call.command === 'git' && call.args[0] === 'remote') return { ...ok, stdout: 'https://github.com/z-h-ai/polo.git\n' }
+        return ok
+      })
+      await runBuild(root, ['--targets', 'linux'], exec)
+      const distCall = calls.find(call => call.command === 'bun' && call.args.includes('electron:dist:linux'))!
+      expect(distCall).toBeDefined()
+      // 无身份（security 未设）+ 无公证凭据 → smoke；代理仍显式透传。
+      expect(distCall.env!.POLO_AI_ARTIFACT_VALIDATION_MODE).toBeUndefined()
+      expect(distCall.env!.https_proxy).toBe('http://127.0.0.1:7897')
+      expect(distCall.env!.POLO_AI_ALLOW_CROSS_PLATFORM_PACKAGING).toBe('1')
+      await rm(root, { recursive: true, force: true })
+    })
   })
 })
