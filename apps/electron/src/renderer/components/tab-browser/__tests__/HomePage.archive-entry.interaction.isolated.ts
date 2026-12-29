@@ -8,10 +8,11 @@ import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import {
   __resetProjectDirectoryCacheForTests,
   __resetProjectVisitsForTests,
+  readProjectDirectoryCache,
   type ProjectDirectoryEntry,
 } from '@/lib/project-directory'
 import { __resetProjectArchiveCapabilityForTests } from '@/lib/project-archive'
-import { setActiveProject } from '@/components/projects/projects-bus'
+import { publishProjectUpdated, setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 import { ClientPageProvider, useClientPage, type ClientPageContextValue } from '@/context/ClientPageContext'
 const { AppShellProvider: ShellProvider } = await import('@/context/AppShellContext')
@@ -627,6 +628,11 @@ describe('POO-586 归档 toast 双槽与「查看」跳转', () => {
 
     // The card left the default lists (the re-reads after the archive write).
     await waitFor(() => expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0))
+    // review fix 2 (小项5): pin the "directory SETTLED" premise — the wire
+    // re-read persisted its verified-empty answer, so the empty grid above is
+    // settled truth, not a cache flash (the falsifiable half of this test's
+    // setup).
+    expect(readProjectDirectoryCache(ACCOUNT_ID, CURRENT_ORG_ID)).toEqual([])
 
     // The restore write flips the fixtures back BEFORE its re-reads fire.
     pmRestoreProjectSpy.mockImplementationOnce(async () => {
@@ -673,6 +679,44 @@ describe('POO-586 review：取消归档失败文案共用（toast 取消路径�
     options.cancel.onClick()
     await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(2))
     expect(toastErrorSpy.mock.calls[1]?.[0]).toBe('取消归档失败，请稍后重试')
+    cleanup()
+  })
+})
+
+describe('POO-586 review fix 2 P1：首页挂载时目录 updated 事件驱动双列表重读', () => {
+  it('总线 updated（徽标恢复成功广播，同 AppShell 设置保存通道）→ reloadProjects＋reloadArchived 重发、归档卡回默认清单、空态面翻转', async () => {
+    wireProjects = []
+    setArchivedAnswer([archivedWireRow('pj-restored', '恢复项目')])
+    render(homeTreeWithClientPage())
+    // The all-archived empty face is up: the stale-value complaint's exact
+    // surface (网格/计数/指针/空态 all read the settled lists).
+    await waitFor(() => expect(screen.getByTestId('home-project-empty-view-archived')).toBeTruthy())
+    const projectReadsBefore = pmListProjectsSpy.mock.calls.length
+    const archivedReadsBefore = pmListArchivedSpy.mock.calls.length
+
+    // The fixtures flip (the restore write landed on the wire), then the
+    // success broadcast fires — the SAME event shape AppShell's settings
+    // save publishes.
+    wireProjects = [activeWireProject('pj-restored', '恢复项目')]
+    setArchivedAnswer([])
+    act(() => {
+      publishProjectUpdated({
+        id: 'pj-restored',
+        name: '恢复项目',
+        organizationProductSpaceId: CURRENT_ORG_ID,
+        organizationEnterpriseId: `ent-${CURRENT_ORG_ID}`,
+        myRole: 'member',
+      })
+    })
+
+    // BOTH lists re-read (the directive: the same dual re-read the card/toast
+    // path runs — no new event type, the existing `updated` channel).
+    await waitFor(() => expect(pmListProjectsSpy.mock.calls.length).toBeGreaterThan(projectReadsBefore))
+    await waitFor(() => expect(pmListArchivedSpy.mock.calls.length).toBeGreaterThan(archivedReadsBefore))
+    // The card returns to the default list and the all-archived empty face
+    // is gone — without any tab switch.
+    await waitFor(() => expect(activeCard('pj-restored')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-empty-view-archived')).toBeNull()
     cleanup()
   })
 })

@@ -119,7 +119,7 @@ function archivedProjectTab(myRole: 'owner' | 'manager' | 'member', overrides: R
   }
 }
 
-function productSpaceValue() {
+function productSpaceValue(overrides: { pendingSwitch?: unknown } = {}) {
   const activeSpace = {
     id: SPACE_ID,
     kind: 'enterprise',
@@ -138,7 +138,7 @@ function productSpaceValue() {
     personalProductSpaceId: 'space-personal-badge',
     productSpaceContextKey: createProductSpaceContextKey(ACCOUNT_ID, SPACE_ID),
     contextVersion: 1,
-    pendingSwitch: null,
+    pendingSwitch: overrides.pendingSwitch ?? null,
     onSelectProductSpace: () => {},
     onRequestSwitch: async () => {},
     onOpenCreateProject: () => {},
@@ -151,11 +151,11 @@ function productSpaceValue() {
   }
 }
 
-function Host(myRole: 'owner' | 'manager' | 'member'): ReactNode {
+function Host(myRole: 'owner' | 'manager' | 'member', spaceOverrides: { pendingSwitch?: unknown } = {}): ReactNode {
   return createElement(TooltipProvider, {
     delayDuration: 0,
     children: createElement(ProductSpaceProvider, {
-      value: productSpaceValue() as never,
+      value: productSpaceValue(spaceOverrides) as never,
       children: createElement(AppShellProvider, {
         value: { currentAdminUser: { username: 'member' } } as never,
         children: createElement(TabShellProvider, {
@@ -196,9 +196,9 @@ afterEach(cleanup)
 /** Mounts the shell with ONE archived project tab in the strip. `activate`
  * picks the P0-2 branch: the review's hard case is the NOT-active tab, where
  * a bubble from the popover would silently flip the active tab. */
-async function mountShellWithTab(myRole: 'owner' | 'manager' | 'member', options?: { activate?: boolean; projectOverrides?: Record<string, unknown> }) {
+async function mountShellWithTab(myRole: 'owner' | 'manager' | 'member', options?: { activate?: boolean; projectOverrides?: Record<string, unknown>; pendingSwitch?: unknown }) {
   const tab = archivedProjectTab(myRole, options?.projectOverrides)
-  const view = render(createElement(I18nextProvider, { i18n, children: Host(myRole) }))
+  const view = render(createElement(I18nextProvider, { i18n, children: Host(myRole, { pendingSwitch: options?.pendingSwitch }) }))
   await screen.findByTestId('app-topbar')
   await act(async () => {
     getDefaultStore().set(openTabsAtom, [POLO_TAB, tab])
@@ -247,12 +247,16 @@ describe('POO-586:「已归档」页签徽标 popover（恢复双入口，bar �
       await waitFor(() => expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull())
       // (The action's focus-return-to-badge contract is asserted on the
       // FAILURE branch below — on SUCCESS the badge itself unmounts the
-      // moment the reconcile flips the stamp, so there is nothing to focus.)
+      // moment the reconcile flips the stamp, so the success branch re-homes
+      // focus on the stable home tab button instead of document.body.)
       await waitFor(() => expect(screen.queryByTestId('topbar-tab-archived-badge')).toBeNull())
       const carried = getDefaultStore().get(openTabsAtom).find(candidate => candidate.id === tab.id)
       expect(carried?.project?.archivedAt).toBeNull()
       expect(getDefaultStore().get(activeTabIdAtom)).toBe('home')
       expect(reactivated).not.toHaveBeenCalled()
+      // review fix 2 (小项4): success focus lands on the home tab button — a
+      // reachable strip control, never document.body.
+      expect(document.activeElement).toBe(screen.getByTestId('topbar-home-tab'))
     } finally {
       window.removeEventListener(TAB_REACTIVATED_EVENT, reactivated)
     }
@@ -300,7 +304,7 @@ describe('POO-586:「已归档」页签徽标 popover（恢复双入口，bar �
     }
   })
 
-  it('权限类失败（coded prj_forbidden）→「恢复需联系管理员」；普通失败→通用文案；busy 期间二次点击不重入', async () => {
+  it('权限类失败（coded prj_forbidden）→「恢复需联系管理员」；普通失败→通用文案；焦点回徽标', async () => {
     const { tab } = await mountShellWithTab('manager')
     fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
     const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
@@ -331,7 +335,7 @@ describe('POO-586:「已归档」页签徽标 popover（恢复双入口，bar �
     void tab
   })
 
-  it('review P0-1 scope 戳防护：异 space 的页签负载不写（display 与执行同一把门）', async () => {
+  it('review P0-1 scope 戳防护（执行路径）：异 space 的页签负载不写、不关弹层、不 toast', async () => {
     await mountShellWithTab('manager', { projectOverrides: { organizationProductSpaceId: 'space-OTHER' } })
     fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
     const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
@@ -339,9 +343,58 @@ describe('POO-586:「已归档」页签徽标 popover（恢复双入口，bar �
     await act(async () => { await Promise.resolve() })
     await act(async () => { await Promise.resolve() })
     expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(0)
-    // The popover still closed (the click was consumed), but no write, no
-    // toast — the foreign-scope badge is not ours to restore.
+    // The space fence lives on the EXECUTE path only (the display gate is
+    // just canManage): the click is swallowed BEFORE the popover closes, so
+    // the control stays where the user left it — no write, no toast.
+    expect(screen.getByTestId('topbar-archived-unarchive')).toBeTruthy()
     expect(toastErrorSpy).toHaveBeenCalledTimes(0)
+  })
+
+  it('review fix 2 小项3：mid-switch scope（pendingSwitch）不提供恢复入口——不写、不关弹层', async () => {
+    await mountShellWithTab('manager', { pendingSwitch: { targetSpaceId: 'space-next' } as never })
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
+    fireEvent.click(unarchiveButton)
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { await Promise.resolve() })
+    // The same pendingSwitch discipline as the admin console entries: a
+    // mid-switch scope offers no entry — the popover stays open, nothing
+    // fires.
+    expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(0)
+    expect(screen.getByTestId('topbar-archived-unarchive')).toBeTruthy()
+    expect(toastErrorSpy).toHaveBeenCalledTimes(0)
+  })
+
+  it('review fix 2 小项2：busy 期间重开弹层再点不重入——写入仍只一次，释放后成功翻徽标', async () => {
+    await mountShellWithTab('manager')
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    // The write HANGS: the busy window is observable.
+    pmRestoreProjectSpy.mockImplementationOnce(() => gate)
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
+    fireEvent.click(unarchiveButton)
+    await waitFor(() => expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(1))
+    // The popover closed on the accepted click; reopen it WHILE the write is
+    // still pending and click again — the busy guard must swallow it.
+    await waitFor(() => expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull())
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    const retryButton = await screen.findByTestId('topbar-archived-unarchive')
+    fireEvent.click(retryButton)
+    await act(async () => { await Promise.resolve() })
+    expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('topbar-archived-unarchive')).toBeTruthy()
+
+    // The swallowed click leaves the popover open; the user dismisses it the
+    // normal way (another badge click toggles the trigger closed) while the
+    // write is still pending.
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    await waitFor(() => expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull())
+
+    // Release the pending write: it succeeds, the badge flips, focus re-homes.
+    release()
+    await waitFor(() => expect(screen.queryByTestId('topbar-tab-archived-badge')).toBeNull())
+    expect(document.activeElement).toBe(screen.getByTestId('topbar-home-tab'))
   })
 
   it('review S2：徽标上的 dragstart 是页签自己的拖拽（派发在可拖拽页签 div 上，dataTransfer 写入页签 id）', async () => {

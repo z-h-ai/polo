@@ -411,6 +411,10 @@ export function TopBar() {
   // the toast 取消) and re-reads on its next mount.
   const [archivedBadgeOpenTabId, setArchivedBadgeOpenTabId] = useState<string | null>(null)
   const archivedBadgeButtonRefs = useRef(new Map<string, HTMLButtonElement>())
+  // POO-586 review fix 2: the success path's focus re-home target — the home
+  // tab button never unmounts, so it is the stable strip neighbor the focus
+  // lands on when the badge itself disappears after a successful restore.
+  const homeTabButtonRef = useRef<HTMLButtonElement | null>(null)
   const unarchiveInFlightRef = useRef(false)
   const jotaiStore = useStore()
   const ensureBellProjectDirectory = () => {
@@ -498,6 +502,7 @@ export function TopBar() {
         <button
           type="button"
           data-testid="topbar-home-tab"
+          ref={homeTabButtonRef}
           onClick={() => (isHome ? reactivateTab(HOME_TAB_ID) : activateHome())}
           aria-label={t("topbar.home")}
           aria-current={isHome ? "page" : undefined}
@@ -591,21 +596,31 @@ export function TopBar() {
                 const canManage = projectArchiveRoleCanManage(project.myRole)
                 const popoverOpen = archivedBadgeOpenTabId === tab.id
                 const restoreFromBadge = () => {
-                  // The click-time scope re-read (the same discipline as the
-                  // admin entries above): a stale render never writes into a
-                  // foreign account, and the tab payload must belong to the
-                  // live committed space — the equivalent of the old intent's
-                  // account stamp, applied on BOTH the display gate and the
-                  // execute path.
+                  // The click-time re-read (the same discipline as the admin
+                  // entries above): the DISPLAY gate is only canManage (the
+                  // role the popover already rendered with); everything below
+                  // is the EXECUTE path — a stale render never writes into a
+                  // foreign account, a mid-switch scope offers no entry (the
+                  // same pendingSwitch discipline as openEnterpriseAdmin /
+                  // openCreatorCenter / openCreateEnterprise), and the tab
+                  // payload must belong to the live committed space. A click
+                  // stopped by any of these fences leaves the popover OPEN
+                  // (no write, no close, no toast — the control stays where
+                  // the user left it).
                   const scope = visibleProductSpaceRef.current
                   const active = scope?.activeProductSpace
                   if (!scope || !active) return
+                  if (scope.pendingSwitch) return
                   if (unarchiveInFlightRef.current) return
                   if (project.organizationProductSpaceId !== scope.activeProductSpaceId) return
                   unarchiveInFlightRef.current = true
                   setArchivedBadgeOpenTabId(null)
                   // Focus returns to the badge (the control the user came
-                  // from) — the popover unmounts, so re-focus explicitly.
+                  // from) — the popover unmounts, so re-focus explicitly. On
+                  // SUCCESS the badge itself unmounts (the reconcile flips the
+                  // stamp), so the success branch re-homes focus on the home
+                  // tab button — a stable strip neighbor — instead of leaving
+                  // it on document.body (keyboard reachability).
                   archivedBadgeButtonRefs.current.get(tab.id)?.focus()
                   void (async () => {
                     try {
@@ -628,6 +643,11 @@ export function TopBar() {
                         visibleProjects: [{ id: project.projectId, archivedAt: null }],
                         keepUnlistedProjectTabs: true,
                       })
+                      // Keyboard reachability: the badge is gone (flipped) and
+                      // the focus returned above landed on a now-unmounted
+                      // node → document.body. Re-home it on the home tab
+                      // button — a strip control that never unmounts.
+                      homeTabButtonRef.current?.focus()
                       publishProjectUpdated({
                         id: project.projectId,
                         name: project.name,

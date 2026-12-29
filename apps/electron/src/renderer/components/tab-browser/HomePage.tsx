@@ -50,7 +50,7 @@ import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/a
 import { clearProjectPanelIntent, enqueueProjectPanelIntent, type ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
 import { homeProjectSessionIndexAtom } from '@/atoms/home-session-index'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
-import { getActiveProjectFor } from '@/components/projects/projects-bus'
+import { getActiveProjectFor, subscribeProjectDirectory } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
@@ -1823,8 +1823,26 @@ export function HomePage({ onEnterProject }: {
   // from a non-home tab was a silent no-op — the executor moved to the bar,
   // and this component keeps its own entries: the archived card's
   // 取消归档 button and the archive toast's 取消 (both handleUnarchiveProject
-  // above). HomePage re-reads its surfaces on its next mount; no bus channel
-  // reaches into the directory from the bar.
+  // above).
+  // POO-586 review fix 2 (P1): the bar's restore success BROADCASTS the
+  // directory event (publishProjectUpdated, the AppShell settings-save
+  // channel) — while THIS home surface is mounted (home hub grid, 归档页
+  // counts, the search pointer, the all-archived empty state) it re-reads
+  // BOTH lists on that event instead of waiting for the next mount; that is
+  // the same dual re-read the card/toast path runs. Re-entry follows the
+  // existing reload idiom: each tick bump replaces any in-flight read of its
+  // surface (the read effect's cancelled flag drops the superseded one), and
+  // two synchronous bumps batch into one re-render → one effect run. Same
+  // semantics as the handlers above; no new event type, no debounce beyond
+  // that. NOTE the deliberate side effect: a project settings SAVE (the
+  // other publisher of `updated`, AppShell.handleProjectSaved) now also
+  // refreshes the mounted home grid — a rename follows without a remount.
+  // That is an improvement, recorded in the card.
+  useEffect(() => subscribeProjectDirectory(event => {
+    if (event.type !== 'updated') return
+    reloadProjects()
+    reloadArchived()
+  }), [reloadArchived, reloadProjects])
 
   // The handler bundle ProjectWorkCard / the two pages share.
   const projectDirectoryHandlers: ProjectDirectoryHandlers = useMemo(() => ({
