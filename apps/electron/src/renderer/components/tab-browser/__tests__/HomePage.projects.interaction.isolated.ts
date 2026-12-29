@@ -426,10 +426,14 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
 
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
     // POO-537 (N3-a/A1-a): the expand/collapse pair is RETIRED — 7 ≤ 9 shows
-    // every card with NO overflow control at all.
+    // every card with no in-place control. POO-586: the「全部 N 个 ›」page
+    // link is ALWAYS on while any unarchived project exists (the 全部项目
+    // page is the only route to the archived page's head link), so 7 shows
+    // it with the full unarchived count — N counts the directory, not the
+    // 9-cap.
     expect(screen.queryByTestId('home-project-expand')).toBeNull()
     expect(screen.queryByTestId('home-project-collapse')).toBeNull()
-    expect(screen.queryByTestId('home-project-all-link')).toBeNull()
+    expect(screen.getByTestId('home-project-all-link').textContent).toBe('全部 7 个')
     for (const id of ['pj-0', 'pj-2', 'pj-6']) {
       expect(card(id).className).not.toContain('hidden')
     }
@@ -653,7 +657,10 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
     expect(screen.queryByTestId('home-project-expand')).toBeNull()
-    expect(screen.queryByTestId('home-project-all-link')).toBeNull()
+    // POO-586: the page link is ALWAYS on while any unarchived project
+    // exists — a single project still hands over to the 全部项目 page (the
+    // only surface with the「已归档 (N) ›」head link).
+    expect(screen.getByTestId('home-project-all-link').textContent).toBe('全部 1 个')
     oneView.unmount()
 
     const projects = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
@@ -662,9 +669,9 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     const sevenView = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(7))
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
-    // POO-537: 7 ≤ 9 — no overflow link at 7 (the cap test above owns the
-    // >9 case).
-    expect(screen.queryByTestId('home-project-all-link')).toBeNull()
+    // POO-586: 7 ≤ 9 keeps the full grid AND the always-on page link (the
+    // cap test above owns the >9 case).
+    expect(screen.getByTestId('home-project-all-link').textContent).toBe('全部 7 个')
     sevenView.unmount()
 
     // POO-245: the 7-project read above wrote the device cache; this render

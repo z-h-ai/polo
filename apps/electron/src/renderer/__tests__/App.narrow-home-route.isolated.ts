@@ -412,6 +412,8 @@ function failFastElectronApi(): unknown {
       }
       if (prop in target) return target[prop]
       if (KNOWN_ON.has(prop)) return () => UNSUBSCRIBE
+      // 随车夹具补账（他线 192c9e49f 生产访问 takeWorkspacesRecoveryNotice，基线沙箱实测既有失败）：确定性 null
+      if (prop === 'takeWorkspacesRecoveryNotice') return async () => null
       throw new Error(`electronAPI fixture: unknown property "${prop}" — add it with a deterministic result or fix the production access`)
     },
     has(_target, prop: string | symbol) {
