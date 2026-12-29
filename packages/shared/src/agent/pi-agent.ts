@@ -4206,11 +4206,38 @@ export class PiAgent extends BaseAgent {
    * lives in); tests replace the whole sink (TU-03 fault injection). Not a
    * field-initializer arrow so the seam re-resolves the directory lazily per
    * event (a mid-session store-dir change follows automatically).
+   *
+   * P2-5 (POO-590 review): append failures ride the sink's LOCAL onWarn
+   * channel → {@link warnToolUsageFailureOnce} (the onDebug → sessionLog
+   * family, exactly like the delegate-log append warning). Never diag-log.
    */
   private toolUsageSink: ToolUsageSink = createJsonlFileToolUsageSink(() => {
     const sessionDir = this.resolveSessionDir();
     return sessionDir ? join(sessionDir, TOOL_USAGE_LOG_FILENAME) : undefined;
-  });
+  }, (reason) => this.warnToolUsageFailureOnce('write failed', reason));
+
+  /**
+   * P2-5 (POO-590 review) — LOCAL warn-once for counter write failures. A
+   * counter that silently drops every line is indistinguishable from a
+   * healthy one; a counter that warns per event spams the session log. So:
+   * the FIRST failure per reason per session warns through {@link onDebug}
+   * (production: sessionLog — the same channel the delegate-log append
+   * failure uses), and every later failure with the same reason stays
+   * silent. In-memory only (per agent = per session); HARD BOUNDARY: never
+   * diag-log, never any outbound mirror (plan §硬边界).
+   */
+  private toolUsageWarnedReasons = new Set<string>();
+
+  private warnToolUsageFailureOnce(cause: string, reason: string): void {
+    if (this.toolUsageWarnedReasons.has(reason)) return;
+    this.toolUsageWarnedReasons.add(reason);
+    try {
+      this.onDebug?.(`[PiAgent] tool-usage log ${cause} (local counters stay best-effort; not warned again for this reason): ${reason}`);
+    } catch {
+      // Even the warn channel is best-effort — a throwing host onDebug must
+      // not escape the counter's swallow contract (plan §失败语义).
+    }
+  }
 
   /**
    * Record ONE usage event. Fail-closed by contract (plan §失败语义): ANY
@@ -4218,8 +4245,14 @@ export class PiAgent extends BaseAgent {
    * resolution — is swallowed here and never reaches the session's main
    * path. Context fields (ts / sessionId / model / onDemandMode / backend)
    * are filled centrally so the wiring points stay one-liners.
+   *
+   * P1-1 (POO-590 review): {@link resolveCurrentOnDemandMode} re-reads the
+   * on-disk config on EVERY call, so the mode is resolved exactly ONCE per
+   * event here — never twice via the derived boolean gates — and the
+   * exposure loop passes its pre-resolved mode in (one resolution per turn,
+   * not one per catalog tool).
    */
-  private recordToolUsage(event: { kind: ToolUsageKind; tool: string; outcome: ToolUsageOutcome }): void {
+  private recordToolUsage(event: { kind: ToolUsageKind; tool: string; outcome: ToolUsageOutcome; onDemandMode?: PiOnDemandMode }): void {
     try {
       this.toolUsageSink.record({
         ts: Date.now(),
@@ -4228,15 +4261,18 @@ export class PiAgent extends BaseAgent {
         outcome: event.outcome,
         sessionId: this._sessionId,
         model: this.getModel(),
-        onDemandMode: !this.isOnDemandContextActive()
-          ? 'off'
-          : this.isUseToolDispatcherActive()
-            ? 'dispatcher'
-            : 'native',
+        onDemandMode: event.onDemandMode ?? this.resolveCurrentOnDemandMode(),
         backend: 'pi',
       } satisfies ToolUsageEvent);
-    } catch {
-      // Counters are best-effort — never break the turn.
+    } catch (error) {
+      // Counters are best-effort — never break the turn. P2-5: the failure is
+      // still surfaced locally, ONCE per session and reason (same channel
+      // family as the delegate-log append warning — sessionLog, never
+      // diag-log or any outbound mirror).
+      this.warnToolUsageFailureOnce(
+        'record failed',
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 
@@ -4248,14 +4284,19 @@ export class PiAgent extends BaseAgent {
    * "flow is active". outcome is always 'ok': exposure has no failure
    * concept. Called from chatImpl on EVERY send (replays and re-entries each
    * count; native already-loaded tools stay exposed every turn).
+   *
+   * P1-1 (POO-590 review): the mode is resolved ONCE for the whole catalog
+   * (a 60-tool turn would otherwise re-read the on-disk config 60 times
+   * through the per-event resolution) and passed down pre-resolved.
    */
   private recordCatalogExposure(
     catalogBlock: string,
     catalogTools: ReadonlyArray<{ name: string }>,
   ): void {
     if (!catalogBlock) return;
+    const onDemandMode = this.resolveCurrentOnDemandMode();
     for (const catalogTool of catalogTools) {
-      this.recordToolUsage({ kind: 'exposure', tool: catalogTool.name, outcome: 'ok' });
+      this.recordToolUsage({ kind: 'exposure', tool: catalogTool.name, outcome: 'ok', onDemandMode });
     }
   }
 

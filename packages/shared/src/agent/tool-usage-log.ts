@@ -58,14 +58,33 @@ export interface ToolUsageSink {
  * counter failure must never break the session's main path (plan §失败语义).
  * An absent path (session without a store directory) means nowhere to
  * persist: skip silently.
+ *
+ * POO-590 review P2-5: a swallowed failure is no longer fully silent — the
+ * caller may pass a LOCAL `onWarn` channel (the agent's onDebug → the
+ * session's sessionLog, the same channel family as the delegate-log append
+ * warning in SessionManager). It is invoked at most once per DISTINCT reason
+ * (in-memory Set on the sink instance) so a persistently broken target
+ * cannot spam the log; the state is per sink = per session. HARD BOUNDARY
+ * (plan §硬边界): this channel must never be wired to diag-log or any
+ * outbound pathway.
  */
-export function createJsonlFileToolUsageSink(resolvePath: () => string | undefined): ToolUsageSink {
+export function createJsonlFileToolUsageSink(
+  resolvePath: () => string | undefined,
+  onWarn?: (reason: string) => void,
+): ToolUsageSink {
+  const warnedReasons = new Set<string>();
   return {
     record(event: ToolUsageEvent): void {
       const path = resolvePath();
       if (!path) return;
-      void appendFile(path, `${JSON.stringify(event)}\n`, 'utf8').catch(() => {
-        // Swallow: local counters are best-effort by contract.
+      void appendFile(path, `${JSON.stringify(event)}\n`, 'utf8').catch((error) => {
+        // Swallow: local counters are best-effort by contract. Warn locally,
+        // once per distinct reason (deduped on this sink instance).
+        const reason = error instanceof Error ? error.message : String(error);
+        if (!warnedReasons.has(reason)) {
+          warnedReasons.add(reason);
+          onWarn?.(reason);
+        }
       });
     },
   };
