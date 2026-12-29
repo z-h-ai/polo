@@ -196,6 +196,7 @@ mock.module('@/components/projects/enter-project', () => ({
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { HomePage } = await import('../HomePage')
+const { ArchivedProjectsPageView } = await import('../ProjectDirectoryPages')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 
 beforeEach(async () => {
@@ -495,10 +496,15 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     // 置灰: no pin, no ⋯ menu on the archived card.
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="home-project-pin"]')).toBeNull()
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="home-project-menu"]')).toBeNull()
-    // Manager/owner sees the hover 取消归档; a plain member's card has none.
+    // Manager/owner sees the always-visible 取消归档 (POO-586: the hover
+    // reveal is gone); a plain member's card carries the honest
+    // 「恢复需联系管理员」 note instead of a dead control.
     expect(archivedCard('pj-arch-mgr').querySelector('[data-testid="archived-project-unarchive"]')).toBeTruthy()
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="archived-project-unarchive"]')).toBeTruthy()
     expect(archivedCard('pj-arch-old').querySelector('[data-testid="archived-project-unarchive"]')).toBeNull()
+    expect(archivedCard('pj-arch-old').querySelector('[data-testid="archived-project-restore-hint"]')?.textContent)
+      .toBe('恢复需联系管理员')
+    expect(archivedCard('pj-arch-new').querySelector('[data-testid="archived-project-restore-hint"]')).toBeNull()
 
     // The whole archived card enters the project (S5: 整卡可点).
     fireEvent.click(archivedCard('pj-arch-new'))
@@ -539,15 +545,24 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     expect(screen.queryByTestId('home-project-archive-confirm')).toBeNull()
     // S4: the device pin record is GONE after a successful archive.
     await waitFor(() => expect(readProjectPins(ACCOUNT_ID).length).toBe(0))
-    // The undoable toast: 「已归档「××」」 with a 取消 action.
+    // The undoable toast (POO-586 slots): 「已归档「××」」, 8s stay, the
+    // 「查看」 action opens the archived page and the undo 「取消」 moved to
+    // sonner's cancel slot (secondary) — the action slot is the jump.
     await waitFor(() => expect(toastSuccessSpy).toHaveBeenCalledTimes(1))
     expect(toastSuccessSpy.mock.calls[0]?.[0]).toBe('已归档「置顶再归档」')
-    expect((toastSuccessSpy.mock.calls[0]?.[1] as { action: { label: string } }).action.label).toBe('取消')
+    const toastOptions = toastSuccessSpy.mock.calls[0]?.[1] as {
+      duration: number
+      action: { label: string; onClick: () => void }
+      cancel: { label: string; onClick: () => void }
+    }
+    expect(toastOptions.duration).toBe(8000)
+    expect(toastOptions.action.label).toBe('查看')
+    expect(toastOptions.cancel.label).toBe('取消')
 
     // The toast's 取消 = the unarchive write; a FAILURE keeps everything
     // untouched and surfaces the error toast (HOME5-A-13), no success toast.
     unarchiveRpcSpy.mockImplementationOnce(async () => { throw new Error('transport down') })
-    ;(toastSuccessSpy.mock.calls[0]?.[1] as { action: { onClick: () => void } }).action.onClick()
+    toastOptions.cancel.onClick()
     await waitFor(() => expect(unarchiveRpcSpy).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
     expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('取消归档失败，请稍后重试')
@@ -607,5 +622,72 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     await waitFor(() => expect(card('pj-manager')).toBeTruthy())
     expect(card('pj-manager').querySelector('[data-testid="home-project-menu-archive"]')).toBeNull()
     expect(screen.queryByTestId('home-project-archived-link')).toBeNull()
+  })
+})
+
+// ── POO-586: the carried-in archived-page filter (the view renders it in
+// isolation — HomePage owns the filter STATE and hands it down). ─────────────
+
+describe('POO-586 已归档页筛选（ArchivedProjectsPageView 直渲）', () => {
+  const onClearFilterSpy = jest.fn()
+  const onBackSpy = jest.fn()
+  const activation = { onCardActivation: () => false, onCardKeyDown: () => false }
+  const handlers = { onEnter: jest.fn() }
+
+  function filterTree(overrides: { filter?: string; entries?: ProjectDirectoryEntry[]; backLabel?: string } = {}): ReactElement {
+    onClearFilterSpy.mockClear()
+    onBackSpy.mockClear()
+    return createElement(I18nextProvider, { i18n }, createElement(ArchivedProjectsPageView as never, {
+      entries: overrides.entries ?? [ARCHIVED_NEW, ARCHIVED_OLD_MEMBER],
+      onBack: onBackSpy,
+      ...(overrides.backLabel !== undefined ? { backLabel: overrides.backLabel } : {}),
+      ...(overrides.filter !== undefined ? { filter: overrides.filter, onClearFilter: onClearFilterSpy } : {}),
+      handlers,
+      enteringFor: () => false,
+      onUnarchive: jest.fn(),
+      unarchiveBusyId: null,
+      activation,
+    }))
+  }
+
+  beforeEach(() => {
+    handlers.onEnter.mockClear()
+  })
+
+  it('带词进入：pill 「筛选：××」＋「清除筛选」＋只渲染匹配卡；清除回调发出（状态在 HomePage）', () => {
+    render(filterTree({ filter: ' 新归档 ' }))
+    expect(screen.getByTestId('archived-filter-pill').textContent).toBe('筛选：新归档')
+    expect(screen.getByTestId('archived-filter-clear').textContent).toBe('清除筛选')
+    // Only the matching archived card renders; the other row is filtered out.
+    expect(screen.getAllByTestId('archived-project-card')).toHaveLength(1)
+    expect(screen.queryByTestId('archived-projects-empty')).toBeNull()
+    expect(screen.queryByTestId('archived-projects-no-matches')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('archived-filter-clear'))
+    expect(onClearFilterSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('筛选零命中：「没有匹配的已归档项目」＋「清除筛选」，不出 archivedEmpty 也不出网格', () => {
+    render(filterTree({ filter: '不存在的词' }))
+    expect(screen.getByTestId('archived-projects-no-matches').textContent).toContain('没有匹配的已归档项目')
+    expect(screen.getByTestId('archived-filter-clear').textContent).toBe('清除筛选')
+    expect(screen.queryByTestId('archived-project-card')).toBeNull()
+    expect(screen.queryByTestId('archived-projects-empty')).toBeNull()
+  })
+
+  it('无筛选维持原貌：无 pill、空清单出 archivedEmpty；back 默认「‹ 全部项目」、可覆盖为「‹ 首页」', () => {
+    const { unmount } = render(filterTree())
+    expect(screen.queryByTestId('archived-filter-row')).toBeNull()
+    expect(screen.getByTestId('archived-projects-back').textContent).toBe('‹ 全部项目')
+    expect(screen.getAllByTestId('archived-project-card')).toHaveLength(2)
+    unmount()
+
+    const emptyView = render(filterTree({ entries: [] }))
+    expect(screen.getByTestId('archived-projects-empty').textContent).toBe('还没有已归档项目')
+    emptyView.unmount()
+
+    const homeBackView = render(filterTree({ backLabel: '‹ 首页' }))
+    expect(homeBackView.getByTestId('archived-projects-back').textContent).toBe('‹ 首页')
+    homeBackView.unmount()
   })
 })

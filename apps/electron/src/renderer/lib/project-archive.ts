@@ -17,6 +17,7 @@
  */
 
 import type { ProjectDirectoryEntry } from './project-directory'
+import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 
 /** The archive surface needs exactly the committed-scope identity. The
  * `organizationEnterpriseId` rides along for ENTERPRISE scopes only (the
@@ -151,6 +152,18 @@ type OptionalBridge = ((input: unknown) => Promise<unknown>) | undefined
 function archiveBridge(name: 'pmArchiveProject' | 'pmRestoreProject' | 'pmListArchivedProjects'): OptionalBridge {
   const api = window.electronAPI as unknown as Record<string, OptionalBridge>
   return typeof api[name] === 'function' ? api[name] : undefined
+}
+
+/** POO-586: synchronous bridge-presence check for the archived-list channel.
+ * An absent bridge (stale preload, an isolated test mount without the seam)
+ * makes the C-02 verdict PROVABLY not-served WITHOUT any async probe, so the
+ * surfaces can trust the empty archived partition from the very first render —
+ * the all-archived empty-face flash guard must never delay a mount that has no
+ * seam to wait for. Never throws (window/electronAPI may both be absent). */
+export function projectArchiveBridgePresent(): boolean {
+  if (typeof window === 'undefined') return false
+  const api = window.electronAPI as unknown as Record<string, OptionalBridge> | undefined
+  return typeof api?.pmListArchivedProjects === 'function'
 }
 
 /** The per-scope C-02 verdict cache (`accountId:productSpaceId` → served?).
@@ -295,4 +308,24 @@ export async function requestProjectUnarchive(
     ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId, projectId }
     : { accountId: scope.accountId, productSpaceId: scope.productSpaceId, projectId }
   await bridge(input)
+}
+
+/**
+ * POO-586 review fix (P0-1): the ONE failure copy every 取消归档 entry speaks.
+ * The restore write rides an invokeCoded channel, so the permission verdict
+ * survives the context bridge — a member whose stale UI still offered a
+ * restore (role changed on another device) reads the honest
+ * 「恢复需联系管理员」 copy instead of a generic failure; everything else keeps
+ * the generic toast (HOME5-A-07/A-13). Shared by HomePage's handler and the
+ * TopBar badge executor so the two surfaces cannot drift. Pure — the
+ * translator is a parameter (React `t` or the bare `i18n.t` both fit).
+ */
+export function unarchiveFailureCopy(
+  error: unknown,
+  translate: (key: string) => string,
+): string {
+  const code = readRpcErrorCode(error)
+  return code === 'prj_forbidden' || code === 'forbidden'
+    ? translate('home.projects.archivedRestoreAdminHint')
+    : translate('home.projects.unarchiveFailed')
 }

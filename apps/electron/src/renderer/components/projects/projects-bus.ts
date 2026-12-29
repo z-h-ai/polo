@@ -233,6 +233,15 @@ export function clearLastActiveProjectIfLost(projectId: string): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// POO-586 review fix (P0-1): the archive INTENT channel is GONE. The badge's
+// 「取消归档」 used to publish an intent here for HomePage (the directory
+// owner) to execute — but HomePage only mounts on the home tab, so every
+// click from any other tab was a silent no-op. The TopBar now executes the
+// restore itself (requestProjectUnarchive + the single-row reconcile + the
+// `updated` broadcast above); this bus carries no archive-intent events.
+// ---------------------------------------------------------------------------
+
 /** Host-effect hygiene: drop the active project the moment its scope stamp
  * stops matching the committed account + organization space. Callers pass
  * their CURRENT live scope; a mismatch (or absence) is normalized to null. */

@@ -37,7 +37,9 @@ mock.module('@/context/AppShellContext', () => ({ useOptionalAppShellContext: ()
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 mock.module('@/context/ProductSpaceContext', () => ({ useOptionalProductSpaceContext: () => undefined }))
 mock.module('@/atoms/sessions', () => ({ sessionMetaMapAtom: {} }))
-mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}) }))
+// POO-586 review fix: the bar holds the jotai store for the badge restore
+// (never driven in this suite — a stub keeps the mount honest).
+mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}), useStore: () => ({ get: () => [], set: () => undefined }) }))
 mock.module('@/context/ClientPageContext', () => ({ useOptionalClientPage: () => ({ isHeaderLineVisible: false }) }))
 mock.module('@/context/TabShellContext', () => ({ useTabShell: () => ({
   activeTab: { type: 'home' }, activeTabId: 'home', openTabs: [], activateHome: () => {},

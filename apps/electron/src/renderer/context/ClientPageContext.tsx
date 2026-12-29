@@ -253,6 +253,17 @@ export interface ClientPageContextValue {
   scope: ClientPageScope
   route: ClientPageRoute
   canGoBack: boolean
+  /**
+   * POO-586 review fix (S1): the route kind `back()` will land on — the
+   * stack entry BELOW the current one, read-only. Null when the stack holds
+   * only the home root (no `back()` depth). A page's back link derives its
+   * label from THIS, never from component-local "where did I come from"
+   * state: the label must equal what `back()` actually does even when the
+   * page remounted fresh (a toast action can fire after its HomePage
+   * unmounted — the recorded target of a dead component must not rename the
+   * link).
+   */
+  parentRouteKind: ClientPageRoute['kind'] | null
   navigate: (route: ClientPageRoute) => void
   /**
    * Swaps the CURRENT route in place (no history depth) — the same-page state
@@ -324,6 +335,7 @@ export function ClientPageProvider({
     scope: stableScope,
     route: state.stack[state.stack.length - 1]!,
     canGoBack: state.stack.length > 1,
+    parentRouteKind: state.stack.length > 1 ? state.stack[state.stack.length - 2]!.kind : null,
     navigate: (route) => { dispatch({ type: 'navigate', route }) },
     replace: (route) => { dispatch({ type: 'replace', route }) },
     back: () => { dispatch({ type: 'back' }) },
