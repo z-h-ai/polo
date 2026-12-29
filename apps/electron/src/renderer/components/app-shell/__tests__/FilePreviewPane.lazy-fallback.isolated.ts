@@ -115,6 +115,7 @@ function installElectronApi(paths: Record<string, string>): void {
       throw new Error(`unexpected op ${request.op}`)
     },
     onSessionEvent: (_cb: unknown) => () => {},
+    takeWorkspacesRecoveryNotice: async () => null,
     readFileBinary: async () => new Uint8Array(),
     readFileDataUrl: async () => 'data:',
   }

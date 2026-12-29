@@ -71,6 +71,8 @@ describe('genui AUDIT_APP_PIN gate', () => {
       windowManager: { getWorkspaceForWindow: () => 'ws-1' },
       sessionManager: {
         getWorkspaces: () => [{ id: 'ws-1', rootPath: rootDir }],
+        takeWorkspacesRecoveryNotice: async () => null,
+
         getSessionPath: (sessionId: string) => join(sessionManagedRoot, 'sessions', sessionId),
       },
       sessionStorage: storage,

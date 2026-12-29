@@ -74,7 +74,15 @@ jobs:
             manual_installer: Polo-AI-x64.dmg
             upgrade_chain_check: false
             # The full/predecessor fixture runs the real x64 app — arm-unsafe.
-            validation_mode: smoke
+            # `signing` (the arm64 leg's mode) keeps the complete Developer ID
+            # identity audit: every check it runs (codesign, requirement,
+            # spctl, stapler) inspects signatures, not architectures, and the
+            # CLI smoke already runs the x64 wrapper under Rosetta. `smoke`
+            # produced NO signing audit records at all, so the unconditional
+            # "Require macOS Developer ID signing audit" step below failed
+            # this leg on every release since the cross-build switch
+            # (v0.116-v0.119 never reached the update channel).
+            validation_mode: signing
           # POL-268: the native Apple Silicon build participates in the
           # automatic-update contract. Its manifest is uploaded under a
           # distinct name so the draft job can merge both architectures into

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { createStore } from 'jotai'
 import { setupI18n } from '@polo-ai/shared/i18n'
 import { sendFailureAtomFamily } from '@/atoms/sessions'
-import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure } from '../send-failure-apply'
+import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure, clearSessionSendFailure } from '../send-failure-apply'
 import type { BillingLatchSourceLease } from '../billing-refresh'
 
 // U4 (product-closure 2026-10-27) — every send entry point funnels into the
@@ -117,6 +117,41 @@ describe('applySendBlockedByLatch (U4 pre-send stop)', () => {
     // Overwriting a prior prompt replaces it — the freshest blocked draft wins.
     applySendBlockedByLatch('s6', 'newer text', { store })
     expect(store.get(sendFailureAtomFamily('s6'))?.draft).toBe('newer text')
+  })
+})
+
+// POO-543 HOME5F-04 — one successful send makes EVERY residual failure prompt
+// for the session stale, the billing-blocked variant included (the composer is
+// disabled while latched, so no send can succeed through a live block). The
+// billing latch lives in the bannerDecision layer and is NOT touched here.
+describe('clearSessionSendFailure (POO-543 HOME5F-04 成功发送清横幅)', () => {
+  test('a settled send clears the plain failure prompt AND the billing-blocked variant', () => {
+    const { store, deps } = makeDeps()
+    applySendFailure(new Error('transport dropped'), { sessionId: 's-clear', draft: 'kept draft', hadGoalStartIntent: false }, deps)
+    expect(store.get(sendFailureAtomFamily('s-clear'))).not.toBeNull()
+    clearSessionSendFailure(store, 's-clear')
+    expect(store.get(sendFailureAtomFamily('s-clear'))).toBeNull()
+
+    const creditStore = makeDeps()
+    applySendFailure(CREDIT_ERROR, { sessionId: 's-clear-billing', draft: 'blocked draft', hadGoalStartIntent: false }, creditStore.deps)
+    expect(creditStore.store.get(sendFailureAtomFamily('s-clear-billing'))?.billingBlocked).toBe(true)
+    // Same one-call clear — no special-casing of the billing variant…
+    clearSessionSendFailure(creditStore.store, 's-clear-billing')
+    expect(creditStore.store.get(sendFailureAtomFamily('s-clear-billing'))).toBeNull()
+    // …and the Journey #1 latch record is untouched by the clear.
+    expect(creditStore.latch).toEqual([{ issue: 'insufficient-credit', quotaResetAt: undefined }])
+  })
+
+  test('idempotent with no failure prompt present (and scoped to ONE session)', () => {
+    const { store, deps } = makeDeps()
+    // Clearing a session that never failed is a silent no-op…
+    expect(() => clearSessionSendFailure(store, 's-never-failed')).not.toThrow()
+    expect(store.get(sendFailureAtomFamily('s-never-failed'))).toBeNull()
+    // …and it never leaks across the atom family: another session's prompt stays.
+    applySendFailure(new Error('other session failed'), { sessionId: 's-other', draft: 'd', hadGoalStartIntent: false }, deps)
+    clearSessionSendFailure(store, 's-untouched')
+    const prompt = store.get(sendFailureAtomFamily('s-other'))
+    expect(prompt?.detail).toBe('other session failed')
   })
 })
 

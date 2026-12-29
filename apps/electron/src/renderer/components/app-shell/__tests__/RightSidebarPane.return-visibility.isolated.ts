@@ -176,6 +176,7 @@ Object.defineProperty(window, 'electronAPI', {
     browserPane: {
       list: async () => [],
       onStateChanged: (_cb: unknown) => () => {},
+      takeWorkspacesRecoveryNotice: async () => null,
       onRemoved: (_cb: unknown) => () => {},
       onElementPickerEvent: (_cb: unknown) => () => {},
       onDownloadEvent: (_cb: unknown) => () => {},
