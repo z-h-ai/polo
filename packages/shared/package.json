@@ -1,6 +1,6 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.116.0",
+  "version": "0.118.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
   "type": "module",
@@ -69,13 +69,6 @@
     "./sources/types": "./src/sources/types.ts",
     "./skills": "./src/skills/index.ts",
     "./skills/managed": "./src/skills/managed.ts",
-    "./creator-app-publishing": {
-      "types": "./dist/admin/creator-app-publishing.d.ts",
-      "browser": "./dist/admin/creator-app-publishing.browser.cjs",
-      "node": "./dist/admin/creator-app-publishing.cjs",
-      "import": "./dist/admin/creator-app-publishing.cjs",
-      "default": "./dist/admin/creator-app-publishing.cjs"
-    },
     "./creator-skills": {
       "types": "./dist/creator-skills/index.d.ts",
       "node": "./dist/creator-skills/index.cjs",
@@ -94,6 +87,13 @@
       "node": "./dist/creator-skills/metadata.browser.cjs",
       "import": "./dist/creator-skills/metadata.browser.mjs",
       "default": "./dist/creator-skills/metadata.browser.cjs"
+    },
+    "./creator-app-publishing": {
+      "types": "./dist/admin/creator-app-publishing.d.ts",
+      "browser": "./dist/admin/creator-app-publishing.browser.cjs",
+      "node": "./dist/admin/creator-app-publishing.cjs",
+      "import": "./dist/admin/creator-app-publishing.cjs",
+      "default": "./dist/admin/creator-app-publishing.cjs"
     },
     "./feature-flags": "./src/feature-flags.ts",
     "./i18n": "./src/i18n/index.ts",

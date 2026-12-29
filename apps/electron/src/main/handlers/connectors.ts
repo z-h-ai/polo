@@ -1010,10 +1010,11 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         // POO-577 U4-C-2: residual QR pairing behind a non-connecting card.
         settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::wecom`, 'wecom')
       }
-      // POO-578 跨线协调（3a2611179 回归撤除）: the v0.115-era "saved
-      // credentials mean reconnect" short-circuit is NOT restored — the
-      // manual path stays deleted on forward dev (readStoredWecomCredentials
-      // below is removed with it); every connect runs the QR pairing.
+      const saved = await readStoredWecomCredentials(triple.accountId, triple.productSpaceId)
+      if (saved) {
+        instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId, triple.workspaceId)
+        return instances.find(row => row.connectorId === connectorId) ?? null
+      }
       const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
         onVerificationUrl: (url) => {
           const wm = deps.windowManager
@@ -1164,12 +1165,6 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
   })
 }
-
-// POO-578 跨线协调: readStoredWecomCredentials stays DELETED on forward dev
-// (3a2611179 restored its definition for the v0.115 squash lineage, where the
-// manual path still existed; POO-578 U6 removed that path by decision — the
-// archive cannot tell hand-filled from QR credentials apart, and the QR
-// settlement writes the same store for the beginWecomConnect long connection).
 
 /**
  * POO-486 U3 (真机重设计) — the WeCom QR pairing outcome wiring. The session

@@ -40,17 +40,6 @@ import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 export const PAIRING_CODE_RETRY_MS = 5_000
 
 /**
- * PAIR-01 微信修正（真机 e2e C11）：how long after `connectedAt` a FIRST-SEEN
- * connected row still counts as "just connected". WeChat's row is written
- * ONLY on the gateway's 'connected' event (no observable connecting phase —
- * reconcileWechatInstanceFromEvent), so the transition trigger below can
- * never fire for a fresh WeChat connect; a first sight of a row whose
- * connectedAt is inside this window IS the completed connect. Missing or
- * older connectedAt (restart-restored rows, PAIR-09) stays quiet.
- */
-export const PAIRING_FRESH_CONNECT_MS = 60_000
-
-/**
  * POO-578 复审 P1: MODULE-level pairing state — shared by every hook instance
  * in the app session (the double-host double-dialog fix). Module state on
  * purpose: the hosts re-mount per view, the once-per-key promise must not
@@ -64,12 +53,6 @@ const lastSeenStatus = new Map<string, string>()
 let pairingCodeRetryMs = PAIRING_CODE_RETRY_MS
 export function setPairingCodeRetryMsForTests(ms: number | null): void {
   pairingCodeRetryMs = ms ?? PAIRING_CODE_RETRY_MS
-}
-
-/** Testability seam: the wall clock for the fresh-connect judgement (production Date.now). */
-let pairingNow: () => number = () => Date.now()
-export function setPairingPromptNowForTests(now: (() => number) | null): void {
-  pairingNow = now ?? (() => Date.now())
 }
 
 /**
@@ -107,13 +90,8 @@ export function useConnectorPairingPrompt(instances: ConnectionInstance[]): Conn
   }, [accountId, productSpaceId])
 
   // 1. Auto-raise on the observed 非 connected → connected(unclaimed, messaging)
-  // transition — OR, for rows written straight into 'connected' (WeChat: the
-  // gateway only writes the row on its 'connected' event, so there is no
-  // observable connecting phase), on a FIRST SIGHT of a row whose connectedAt
-  // is fresh (PAIRING_FRESH_CONNECT_MS). Restart-restored rows (old or missing
-  // connectedAt) stay quiet — PAIR-09, the amber button is the way back. The
-  // shared module state makes the SECOND host's effect (same commit, runs
-  // after the first) see the key taken and skip.
+  // transition. The shared module state makes the SECOND host's effect (same
+  // commit, runs after the first) see the key taken and skip.
   useEffect(() => {
     for (const pkg of CONNECTOR_PACKAGES) {
       if (!pkg.components.messaging) continue
@@ -129,12 +107,10 @@ export function useConnectorPairingPrompt(instances: ConnectionInstance[]): Conn
       const previous = lastSeenStatus.get(key)
       lastSeenStatus.set(key, row.status)
       if (row.status !== 'connected' || row.owner !== undefined) continue
+      // First sight (undefined previous) is NOT a transition — a restart or a
+      // freshly mounted hook never auto-raises on boot-restored rows.
+      if (previous === undefined || previous === 'connected') continue
       if (promptedKeys.has(key)) continue
-      const isTransition = previous !== undefined && previous !== 'connected'
-      const isFreshFirstSight = previous === undefined
-        && typeof row.connectedAt === 'string'
-        && pairingNow() - new Date(row.connectedAt).getTime() < PAIRING_FRESH_CONNECT_MS
-      if (!isTransition && !isFreshFirstSight) continue
       promptedKeys.add(key)
       setActiveConnectorId(pkg.id)
     }
