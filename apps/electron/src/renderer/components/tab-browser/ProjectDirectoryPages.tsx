@@ -293,10 +293,12 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
 /**
  * The 已归档 card: greyed (muted name, muted secondary lines, no pin, no ⋯),
  * second line fixed to 「已归档 · M 月 D 日」 (literal date parse — never
- * `new Date('YYYY-MM-DD')`), the whole card enters the project, and the
- * hover-revealed bottom-right 「取消归档」 renders for managers/owners only
- * (a plain member's archived card has no hover action). Deep mode rides the
- * same tokens — nothing here is theme-conditional.
+ * `new Date('YYYY-MM-DD')`), the whole card enters the project. POO-586
+ * (恢复双入口): the manager/owner 「取消归档」 button is ALWAYS visible (the
+ * hover-reveal hid the only on-page restore behind an undiscoverable hover);
+ * a plain member's card shows the honest 「恢复需联系管理员」 line instead of
+ * a dead control. Deep mode rides the same tokens — nothing here is
+ * theme-conditional.
  */
 export function ArchivedProjectCard({ entry, entering, canManage, handlers, activation, onUnarchive, unarchiveBusy }: {
   entry: ProjectDirectoryEntry
@@ -354,16 +356,23 @@ export function ArchivedProjectCard({ entry, entering, canManage, handlers, acti
         </div>
       )}
       <div className="mt-auto flex items-center justify-end gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
-        {canManage && (
+        {canManage ? (
           <button
             type="button"
             data-testid="archived-project-unarchive"
             disabled={unarchiveBusy}
-            className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 disabled:cursor-wait disabled:opacity-60"
+            className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none hover:bg-foreground-5 focus-visible:bg-foreground-5 disabled:cursor-wait disabled:opacity-60"
             onClick={() => onUnarchive(entry)}
           >
             {t('home.projects.unarchive')}
           </button>
+        ) : (
+          <span
+            data-testid="archived-project-restore-hint"
+            className="truncate whitespace-nowrap"
+          >
+            {t('home.projects.archivedRestoreAdminHint')}
+          </span>
         )}
       </div>
     </article>
@@ -529,14 +538,25 @@ export function AllProjectsPageView({ title, entries, stateFace, staleBanner, em
 // ─── The 已归档项目 page (spec D2) ───────────────────────────────────────────
 
 /**
- * 「已归档项目」: left-top 「‹ 全部项目」, the title, NO search box (spec
- * r4 premise), the archived cards newest-archive first, managers get the
- * hover 「取消归档」. Empty only through a direct deep link (the header link
+ * 「已归档项目」: left-top back link (「‹ 全部项目」 for the header-link
+ * walk, 「‹ 首页」 for a straight-from-home entry — POO-586), the title, NO
+ * search box of its own (spec r4 premise), the archived cards newest-archive
+ * first, managers get the always-visible 「取消归档」. POO-586: the page may
+ * open CARRYING the home search's word (HomePage-local state, never a route
+ * parameter) — the 「筛选：××」 pill with its 「清除筛选」 outlet makes the
+ * carried filter visible and escapable; a zero-hit filter renders the honest
+ * no-matches face. Empty only through a direct deep link (the header link
  * is gated on N > 0) — the honest empty face covers that edge.
  */
-export function ArchivedProjectsPageView({ entries, onBack, handlers, enteringFor, onUnarchive, unarchiveBusyId, activation }: {
+export function ArchivedProjectsPageView({ entries, onBack, backLabel, filter, onClearFilter, handlers, enteringFor, onUnarchive, unarchiveBusyId, activation }: {
   entries: readonly ProjectDirectoryEntry[]
   onBack: () => void
+  /** POO-586: the back link's label — defaults to 「‹ 全部项目」. */
+  backLabel?: string
+  /** POO-586: the carried-in filter word; '' = unfiltered. */
+  filter?: string
+  /** POO-586: clears the carried-in filter (both pill and zero-hit outlets). */
+  onClearFilter?: () => void
   handlers: Pick<ProjectDirectoryHandlers, 'onEnter'>
   enteringFor: (entry: ProjectDirectoryEntry) => boolean
   onUnarchive: (entry: ProjectDirectoryEntry) => void
@@ -544,6 +564,23 @@ export function ArchivedProjectsPageView({ entries, onBack, handlers, enteringFo
   activation: ProjectCardActivationGates
 }) {
   const { t } = useTranslation()
+  // The carried-in filter: same normalize discipline as the resident search
+  // boxes (trim + lowercase substring match).
+  const normalizedFilter = (filter ?? '').trim().toLocaleLowerCase()
+  const filterActive = normalizedFilter.length > 0
+  const filtered = filterActive
+    ? entries.filter(entry => entry.name.toLocaleLowerCase().includes(normalizedFilter))
+    : entries
+  const clearFilterButton = onClearFilter && (
+    <button
+      type="button"
+      data-testid="archived-filter-clear"
+      className="inline-flex min-h-[26px] items-center whitespace-nowrap rounded-lg px-[8px] text-[12px] font-medium text-accent outline-none hover:bg-foreground-5 focus-visible:text-accent"
+      onClick={onClearFilter}
+    >
+      {t('home.projects.archivedFilterClear')}
+    </button>
+  )
   return (
     <main
       data-testid="archived-projects-page"
@@ -551,7 +588,7 @@ export function ArchivedProjectsPageView({ entries, onBack, handlers, enteringFo
       className="mx-auto w-full max-w-[1260px] px-[18px] pb-[50px] pt-[30px] text-[15px] text-foreground min-[761px]:px-[26px] min-[761px]:pb-[58px] min-[761px]:pt-[36px] min-[1081px]:px-[44px] min-[1081px]:pb-[72px] min-[1081px]:pt-[46px]"
     >
       <div className="mb-[18px] flex items-start gap-[18px]">
-        <PageBackLink label={t('home.projects.archivedPageBack')} onClick={onBack} testId="archived-projects-back" />
+        <PageBackLink label={backLabel ?? t('home.projects.archivedPageBack')} onClick={onBack} testId="archived-projects-back" />
         <div className="min-w-0 flex-1">
           <h1
             data-testid="archived-projects-title"
@@ -562,16 +599,40 @@ export function ArchivedProjectsPageView({ entries, onBack, handlers, enteringFo
         </div>
       </div>
 
-      {entries.length === 0 ? (
+      {/* POO-586: the carried-in filter is never silent — the pill names the
+      word, ONE 清除筛选 outlet is visible at a time (the pill row's while
+      matches exist; the no-matches face owns it on a zero-hit filter), and
+      the grid answers with exactly the matching archived cards. */}
+      {filterActive && (
+        <div className="mb-[16px] flex flex-wrap items-center gap-[10px]" data-testid="archived-filter-row">
+          <span
+            data-testid="archived-filter-pill"
+            className="inline-flex min-h-[26px] items-center whitespace-nowrap rounded-full border border-border bg-surface px-[10px] text-[12px] font-medium text-foreground-70"
+          >
+            {t('home.projects.archivedFilterLabel', { query: (filter ?? '').trim() })}
+          </span>
+          {filtered.length > 0 && clearFilterButton}
+        </div>
+      )}
+
+      {!filterActive && entries.length === 0 ? (
         <div
           className="rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
           data-testid="archived-projects-empty"
         >
           {t('home.projects.archivedEmpty')}
         </div>
+      ) : filtered.length === 0 ? (
+        <div
+          className="flex flex-col items-center gap-[12px] rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
+          data-testid="archived-projects-no-matches"
+        >
+          <p className="m-0">{t('home.projects.archivedNoMatches')}</p>
+          {clearFilterButton}
+        </div>
       ) : (
         <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
-          {entries.map(entry => (
+          {filtered.map(entry => (
             <ArchivedProjectCard
               key={entry.id}
               entry={entry}

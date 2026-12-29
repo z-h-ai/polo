@@ -153,6 +153,18 @@ function archiveBridge(name: 'pmArchiveProject' | 'pmRestoreProject' | 'pmListAr
   return typeof api[name] === 'function' ? api[name] : undefined
 }
 
+/** POO-586: synchronous bridge-presence check for the archived-list channel.
+ * An absent bridge (stale preload, an isolated test mount without the seam)
+ * makes the C-02 verdict PROVABLY not-served WITHOUT any async probe, so the
+ * surfaces can trust the empty archived partition from the very first render —
+ * the all-archived empty-face flash guard must never delay a mount that has no
+ * seam to wait for. Never throws (window/electronAPI may both be absent). */
+export function projectArchiveBridgePresent(): boolean {
+  if (typeof window === 'undefined') return false
+  const api = window.electronAPI as unknown as Record<string, OptionalBridge> | undefined
+  return typeof api?.pmListArchivedProjects === 'function'
+}
+
 /** The per-scope C-02 verdict cache (`accountId:productSpaceId` → served?).
  * A DEFINITIVE answer is cached for the session: r4 = served; a frozen r1/r2
  * body = the backend does not serve the slice (never re-asked — 失败按不可用

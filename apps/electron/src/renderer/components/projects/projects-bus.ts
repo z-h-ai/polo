@@ -233,6 +233,44 @@ export function clearLastActiveProjectIfLost(projectId: string): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// POO-586 — project ARCHIVE INTENT events (the TAB → DIRECTORY direction).
+//
+// The existing directory events above flow 目录→页签 (a settings save or a
+// removal reaches the open tabs). The archived project's TAB BADGE needs the
+// reverse direction: the TopBar renders the 「已归档」 mark on every surface
+// (home grid, chat, settings — wherever the tab strip is) and is the only
+// restore entry that works while the user is NOT on a directory surface. The
+// badge popover publishes a light INTENT (account + projectId); the directory
+// owner — HomePage, which keeps the busy guards, the failure toasts and the
+// dual re-read + reconcile — subscribes and executes its existing unarchive
+// handler. The bus carries no outcome: the write's result reaches every
+// surface through the standard re-read channels, zero optimistic changes.
+// ---------------------------------------------------------------------------
+
+export type ProjectArchiveIntentEvent = {
+  type: 'unarchive-requested'
+  /** Scope stamp — the consumer ignores events from a foreign account. */
+  accountId: string
+  projectId: string
+}
+
+const projectArchiveIntentListeners = new Set<(event: ProjectArchiveIntentEvent) => void>()
+
+/** Subscribe to archive intents (unarchive-requested). */
+export function subscribeProjectArchiveIntent(listener: (event: ProjectArchiveIntentEvent) => void): () => void {
+  projectArchiveIntentListeners.add(listener)
+  return () => { projectArchiveIntentListeners.delete(listener) }
+}
+
+/** The TopBar badge's 「取消归档」 click. Fire-and-forget: the publisher
+ * (TopBar) knows nothing of the write — the directory owner answers through
+ * the standard re-read + reconcile channels (the tab badge flips there). */
+export function publishProjectUnarchiveRequested(accountId: string, projectId: string): void {
+  const event: ProjectArchiveIntentEvent = { type: 'unarchive-requested', accountId, projectId }
+  for (const listener of projectArchiveIntentListeners) listener(event)
+}
+
 /** Host-effect hygiene: drop the active project the moment its scope stamp
  * stops matching the committed account + organization space. Callers pass
  * their CURRENT live scope; a mismatch (or absence) is normalized to null. */

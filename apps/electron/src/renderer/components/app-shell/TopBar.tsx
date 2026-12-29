@@ -47,6 +47,8 @@ import { isMac, isWebUI } from "@/lib/platform"
 import { requestNewMainWindow } from "@/lib/new-window-request"
 import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { publishProjectUnarchiveRequested } from "@/components/projects/projects-bus"
 import { ChevronRight } from "lucide-react"
 import {
   DropdownMenu,
@@ -386,6 +388,15 @@ export function TopBar() {
   const [bellProjectNames, setBellProjectNames] = useState<Map<string, string>>(() => new Map())
   const bellDirectorySpaceRef = useRef<string | null>(null)
   const bellDirectoryLoadingRef = useRef(false)
+  // POO-586 (恢复双入口): the 「已归档」 tab badge is now a POPOVER trigger —
+  // the only restore entry that works from EVERY surface (the badge renders
+  // wherever the tab strip does, including inside another project's tab). One
+  // open popover per bar (keyed by tab id); the trigger button refs let the
+  // action return focus to the badge after the popover closes. The click
+  // carries NOTHING but the intent: publish on the projects bus (HomePage,
+  // the directory owner, executes its existing unarchive handler) and close.
+  const [archivedBadgeOpenTabId, setArchivedBadgeOpenTabId] = useState<string | null>(null)
+  const archivedBadgeButtonRefs = useRef(new Map<string, HTMLButtonElement>())
   const ensureBellProjectDirectory = () => {
     const live = visibleProductSpaceRef.current
     const active = live?.activeProductSpace
@@ -542,15 +553,71 @@ export function TopBar() {
               「已归档」 tab badge — an archived project's tab stays fully
               usable (A2-b) and carries the small muted mark beside its name;
               the reconciliation refresh flips it live (A-08). Tokens only —
-              readable in both themes, never the destructive look. */}
-              {tab.type === "project" && tab.project?.archivedAt && (
-                <span
-                  data-testid="topbar-tab-archived-badge"
-                  className="flex-none whitespace-nowrap rounded-md border border-border bg-transparent px-[5px] py-[1px] text-[10px] font-medium leading-[1.4] text-muted-foreground"
-                >
-                  {t("home.projects.archivedBadge")}
-                </span>
-              )}
+              readable in both themes, never the destructive look.
+              POO-586: the badge is now a POPOVER trigger (the restore entry
+              that works from any surface). stopPropagation fences BOTH the
+              tab activation and the tab drag — the badge is its own control,
+              never a tab click. Managers/owners get the 「取消归档」 action
+              (an INTENT on the projects bus — HomePage owns the write), a
+              plain member only the honest 「恢复需联系管理员」 note. */}
+              {tab.type === "project" && tab.project?.archivedAt && (() => {
+                const project = tab.project
+                const canManage = project.myRole === "owner" || project.myRole === "manager"
+                const popoverOpen = archivedBadgeOpenTabId === tab.id
+                const restoreFromBadge = () => {
+                  // The click-time scope re-read (the same discipline as the
+                  // admin entries above): a stale render never publishes into
+                  // a foreign account.
+                  const scope = visibleProductSpaceRef.current
+                  if (!scope) return
+                  publishProjectUnarchiveRequested(scope.accountId, project.projectId)
+                  setArchivedBadgeOpenTabId(null)
+                  // Focus returns to the badge (the control the user came
+                  // from) — the popover unmounts, so re-focus explicitly.
+                  archivedBadgeButtonRefs.current.get(tab.id)?.focus()
+                }
+                return (
+                  <Popover
+                    open={popoverOpen}
+                    onOpenChange={(open) => setArchivedBadgeOpenTabId(open ? tab.id : null)}
+                  >
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        data-testid="topbar-tab-archived-badge"
+                        ref={(element) => {
+                          if (element) archivedBadgeButtonRefs.current.set(tab.id, element)
+                          else archivedBadgeButtonRefs.current.delete(tab.id)
+                        }}
+                        onClick={(event) => event.stopPropagation()}
+                        onDragStart={(event) => event.stopPropagation()}
+                        className="flex-none whitespace-nowrap rounded-md border border-border bg-transparent px-[5px] py-[1px] text-[10px] font-medium leading-[1.4] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring hover:bg-foreground/10 client-material-fg-hover"
+                      >
+                        {t("home.projects.archivedBadge")}
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" sideOffset={8} className="w-[220px] p-[12px]">
+                      {canManage ? (
+                        <button
+                          type="button"
+                          data-testid="topbar-archived-unarchive"
+                          className="inline-flex min-h-[30px] w-full items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground outline-none hover:bg-foreground-5 focus-visible:ring-2 focus-visible:ring-ring"
+                          onClick={restoreFromBadge}
+                        >
+                          {t("home.projects.unarchive")}
+                        </button>
+                      ) : (
+                        <p
+                          data-testid="topbar-archived-member-hint"
+                          className="m-0 text-[12px] leading-[1.5] text-muted-foreground"
+                        >
+                          {t("home.projects.archivedRestoreAdminHint")}
+                        </p>
+                      )}
+                    </PopoverContent>
+                  </Popover>
+                )
+              })()}
               {/* POO-104: the assistant is a permanent entry — no close
                   control, so a mis-click next door can never yank the
                   workbench back to Home. Regular webapp tabs keep theirs.
