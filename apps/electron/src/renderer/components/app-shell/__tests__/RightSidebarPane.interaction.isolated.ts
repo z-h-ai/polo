@@ -234,6 +234,7 @@ Object.defineProperty(window, 'electronAPI', {
       findInPage: capture(paneCalls, 'findInPage'),
       stopFindInPage: capture(paneCalls, 'stopFindInPage'),
       onStateChanged: (_cb: unknown) => () => {},
+      takeWorkspacesRecoveryNotice: async () => null,
       onRemoved: (_cb: unknown) => () => {},
       onElementPickerEvent: (_cb: unknown) => () => {},
       onDownloadEvent: (_cb: unknown) => () => {},

@@ -372,10 +372,15 @@ describe("Electron release workflow boundaries", () => {
     // cross-compiles x64 on Apple Silicon and defers the (architecture-
     // unsafe) upgrade-chain check to the next Intel-capable release. The
     // guard pins the deliberate shape instead of the retired Intel runner.
+    // The deferred leg runs `signing`, not `smoke`: smoke emits no signing
+    // audit records, so the unconditional audit step below failed every
+    // cross-built release (v0.116-v0.119 never reached the channel);
+    // `signing` is the arm64 leg's mode and its checks are arch-agnostic.
     expect(reusable).not.toContain("runner: macos-15-intel");
     expect(reusable).toContain("runner: macos-15");
     expect(reusable).toContain("upgrade_chain_check: false");
-    expect(reusable).toContain("validation_mode: smoke");
+    expect(reusable).toContain("validation_mode: signing");
+    expect(reusable).not.toContain("validation_mode: smoke");
     expect(reusable).toContain("arch: x64");
     expect(reusable).toContain("arch: arm64");
     expect(reusable).toContain("manual_installer: Polo-AI-x64.dmg");

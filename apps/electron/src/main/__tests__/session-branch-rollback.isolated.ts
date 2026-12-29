@@ -124,6 +124,8 @@ mock.module('@polo-ai/shared/config', () => ({
   CONFIG_DIR: mockConfigDir,
   getWorkspaceByNameOrId: (id: string) => (id === workspace.id ? workspace : null),
   getWorkspaces: () => [workspace],
+  takeWorkspacesRecoveryNotice: async () => null,
+
   loadConfigDefaults: () => ({
     workspaceDefaults: {
       permissionMode: 'ask',

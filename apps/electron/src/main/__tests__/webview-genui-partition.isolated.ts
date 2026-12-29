@@ -178,6 +178,7 @@ describe('genui canvas webview partition policy', () => {
     setGenUiGuestSrcValidator(createGenUiGuestSrcValidator({
       sessionManager: {
         getWorkspaces: () => [{ id: 'ws-1', rootPath: dataRoot }],
+
         getSessionPath: (sessionId: string) => join(dataRoot, 'sessions', sessionId),
       },
       sessionStorage: {

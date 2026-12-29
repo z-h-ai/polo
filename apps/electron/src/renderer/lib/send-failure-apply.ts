@@ -119,6 +119,25 @@ export function applySendBlockedByLatch(
   })
 }
 
+/** Journey #8 收尾（POO-543 HOME5F-04）：一次成功发送使本会话任何残留的
+ * 失败提示过时（含 billingBlocked 变体——block 期间 composer 本就禁发，
+ * 不存在 block 中的成功发送）。不触碰 billing latch（bannerDecision 层）。
+ * 永不抛出（本文件 :38 的同一纪律）：它跑在 NavigationContext 深链发送的
+ * `.then` 里——抛出会被后续 `.catch` 接住，给一次已成功的发送写失败横幅；
+ * 也跑在 App.handleSendMessage 的 try 内——抛出会触发 POO-415 的乐观气泡
+ * 回滚，剥掉服务端已经收下的消息。 */
+export function clearSessionSendFailure(
+  store: ReturnType<typeof getDefaultStore>,
+  sessionId: string,
+): void {
+  try {
+    store.set(sendFailureAtomFamily(sessionId), null)
+  } catch {
+    // A broken store must never turn a SETTLED send into a failure surface —
+    // the stale prompt survives and the next successful send retries the clear.
+  }
+}
+
 /**
  * POO-177 QUOTA-01 — apply the billing block a SESSION EVENT carried, for a
  * turn the server itself terminated (a post-persist admission rejection on
