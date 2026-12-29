@@ -366,28 +366,24 @@ describe("Electron release workflow boundaries", () => {
     expect(githubRollback).toBeLessThan(restoreDraft);
   });
 
-  it("builds and verifies both macOS manual installers (x64 cross-builds on arm, ab865affe user decision)", () => {
-    // 2026-12-28 (v0.115.0, user decision in ab865affe): the Intel runner
-    // pool kept cancelling the x64 job at queue time, so this version
-    // cross-compiles x64 on Apple Silicon and defers the (architecture-
-    // unsafe) upgrade-chain check to the next Intel-capable release. The
-    // guard pins the deliberate shape instead of the retired Intel runner.
-    // The deferred leg runs `signing`, not `smoke`: smoke emits no signing
-    // audit records, so the unconditional audit step below failed every
-    // cross-built release (v0.116-v0.119 never reached the channel);
-    // `signing` is the arm64 leg's mode and its checks are arch-agnostic.
-    expect(reusable).not.toContain("runner: macos-15-intel");
-    expect(reusable).toContain("runner: macos-15");
-    expect(reusable).toContain("upgrade_chain_check: false");
-    expect(reusable).toContain("validation_mode: signing");
-    expect(reusable).not.toContain("validation_mode: smoke");
+  it("builds and verifies both macOS manual installers on their native runners (POO-597)", () => {
+    // POO-597 (2026-12-29): the 12-28 cross-build switch misread the runner
+    // pools — run records show the Intel pool landed the x64 job 9/9 on
+    // 12-27/12-28 while the arm64 pool took the queue-time cancellations.
+    // x64 is back on macos-15-intel with the upgrade-chain check restored,
+    // and the arm64 leg runs the same check through its own predecessor
+    // inputs. No leg carries a validation-mode override anymore: every
+    // updater leg runs the same bootstrap-or-full ladder. The runner match
+    // below is newline-anchored because `macos-15` is a substring of
+    // `macos-15-intel`.
+    expect(reusable).toContain("runner: macos-15-intel");
+    expect(reusable).toContain("runner: macos-15\n");
+    expect(reusable).not.toContain("upgrade_chain_check: false");
+    expect(reusable).not.toContain("validation_mode");
     expect(reusable).toContain("arch: x64");
     expect(reusable).toContain("arch: arm64");
     expect(reusable).toContain("manual_installer: Polo-AI-x64.dmg");
     expect(reusable).toContain("manual_installer: Polo-AI-arm64.dmg");
-    expect(reusable).toContain(
-      "matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing'",
-    );
     expect(reusable).toContain("Require macOS Developer ID signing audit");
     expect(reusable).toContain(
       "release-signing-audit-macos-${{ matrix.arch }}.jsonl",
@@ -404,6 +400,25 @@ describe("Electron release workflow boundaries", () => {
     expect(release).toContain(
       'test "$(find existing-release -maxdepth 1 -type f | wc -l)" -eq 10',
     );
+  });
+
+  it("threads per-architecture macOS predecessor inputs through preflight into the build (POO-597)", () => {
+    // The arm64 mac leg upgrades through the schema-3 arm64 ZIP while the
+    // x64 keys keep their x64 semantics. Both new keys must survive the
+    // whole chain — reusable workflow_call inputs, preflight job outputs,
+    // build passthrough — or the arm64 leg silently loses its predecessor.
+    for (const key of ["previous_macos_arm64_name", "previous_macos_arm64_sha256"]) {
+      expect(reusable).toContain(`${key}:\n        type: string`);
+      expect(release).toContain(`${key}: \${{ steps.release.outputs.${key} }}`);
+      expect(release).toContain(`${key}: \${{ needs.preflight.outputs.${key} }}`);
+    }
+    // The scheduled caller stays bootstrap-only: it must not resolve a
+    // predecessor and keeps bootstrap: true (immutable-tag releases only).
+    const scheduledBuild = scheduled.slice(
+      scheduled.indexOf("uses: ./.github/workflows/electron-artifact-full.yml"),
+    );
+    expect(scheduledBuild).toContain("bootstrap: true");
+    expect(scheduledBuild).not.toContain("previous_macos_arm64");
   });
 
   it("grants contents write only to Draft assembly, GET-only Draft recovery, and production", () => {
