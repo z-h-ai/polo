@@ -366,12 +366,12 @@ describe("Electron release workflow boundaries", () => {
     expect(githubRollback).toBeLessThan(restoreDraft);
   });
 
-  it("builds and verifies both native macOS manual installers", () => {
-    // 2026-12-28 (v0.115.0): x64 mac cross-builds on the arm runner — the
-    // Intel runner pool kept cancelling the job at queue time. Both DMG
-    // installers still build; the upgrade-chain check and the full
-    // (predecessor-fixture) validation are deferred until the Intel pool
-    // recovers (see the matrix comment in the workflow).
+  it("builds and verifies both macOS manual installers (x64 cross-builds on arm, ab865affe user decision)", () => {
+    // 2026-12-28 (v0.115.0, user decision in ab865affe): the Intel runner
+    // pool kept cancelling the x64 job at queue time, so this version
+    // cross-compiles x64 on Apple Silicon and defers the (architecture-
+    // unsafe) upgrade-chain check to the next Intel-capable release. The
+    // guard pins the deliberate shape instead of the retired Intel runner.
     expect(reusable).not.toContain("runner: macos-15-intel");
     expect(reusable).toContain("runner: macos-15");
     expect(reusable).toContain("upgrade_chain_check: false");
