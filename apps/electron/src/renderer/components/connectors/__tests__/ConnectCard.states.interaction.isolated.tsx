@@ -653,7 +653,7 @@ describe('POO-577 U5 失败提示', () => {
     expect(connectorsConnect).not.toHaveBeenCalled()
     options.action.onClick()
     // No credentials option — the retry rides the saved flow.
-    await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined))
+    await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu'))
   })
 
   it('复审 8：已连接时「再试一次」不发 RPC；RPC 拒绝弹出诚实文案而非静默', async () => {
@@ -683,7 +683,7 @@ describe('POO-577 U5 失败提示', () => {
     })
     options.action.onClick()
     await waitFor(() => expect(toastError()).toHaveBeenLastCalledWith(i18n.t('connector.feishu.connectFailed')))
-    expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined)
+    expect(connectorsConnect).toHaveBeenCalledWith('feishu')
   })
 
   it('复审 11：去重窗口过后同因可再弹（接缝缩窗验证）', async () => {
