@@ -21,6 +21,17 @@ on:
       previous_macos_sha256:
         type: string
         default: ""
+      # POO-597: the arm64 mac leg upgrades through the schema-3 arm64 ZIP
+      # while previous_macos_* above keeps its x64 semantics. Empty on a
+      # schema <=2 online predecessor; the per-architecture env resolution
+      # below then fails closed in "Validate release inputs" instead of
+      # silently reusing the x64 artifact.
+      previous_macos_arm64_name:
+        type: string
+        default: ""
+      previous_macos_arm64_sha256:
+        type: string
+        default: ""
       previous_linux_name:
         type: string
         default: ""
@@ -59,36 +70,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 2026-12-28 (v0.115.0, user decision): the Intel runner pool kept
-          # cancelling this job at queue time, so the x64 mac build
-          # cross-compiles on an Apple Silicon runner this version. The
-          # upgrade-chain check runs a real x64 predecessor and is
-          # architecture-unsafe there — deferred to the next Intel-capable
-          # release (the 0.113.0->0.114.0 chain was verified on Intel).
+          # POO-597 (2026-12-29): the 2026-12-28 cross-build switch
+          # (ab865affe) was based on a misread of the runner pools. GitHub's
+          # run records for 12-27/12-28 show the Intel pool landed this x64
+          # mac job 9/9 (8 green, 1 red from a code defect); the queue-time
+          # cancellations all hit the ARM pool (32 queued, ~15 min each,
+          # cancelled by the platform). x64 therefore builds natively on
+          # Intel again and the upgrade-chain check is restored to its full
+          # semantics: install the real x64 predecessor -> install this
+          # build -> version flip -> terminal integration -> headless CLI
+          # lifecycle -> real desktop launch. Background, not a dependency:
+          # GitHub plans to serve Intel runner labels until ~2027-08
+          # (runner-images#13045/#15456); x64 retirement planning is D5,
+          # handled by its own card when due.
           - platform: macos
             arch: x64
-            runner: macos-15
+            runner: macos-15-intel
             updater: true
             manifest: latest-mac.yml
             artifact: Polo-AI-x64.zip
             manual_installer: Polo-AI-x64.dmg
-            upgrade_chain_check: false
-            # The full/predecessor fixture runs the real x64 app — arm-unsafe.
-            # `signing` (the arm64 leg's mode) keeps the complete Developer ID
-            # identity audit: every check it runs (codesign, requirement,
-            # spctl, stapler) inspects signatures, not architectures, and the
-            # CLI smoke already runs the x64 wrapper under Rosetta. `smoke`
-            # produced NO signing audit records at all, so the unconditional
-            # "Require macOS Developer ID signing audit" step below failed
-            # this leg on every release since the cross-build switch
-            # (v0.116-v0.119 never reached the update channel).
-            validation_mode: signing
+            upgrade_chain_check: true
           # POL-268: the native Apple Silicon build participates in the
           # automatic-update contract. Its manifest is uploaded under a
           # distinct name so the draft job can merge both architectures into
-          # the published latest-mac.yml. Updater validation stays on the
-          # `signing` mode below: the x64 predecessor upgrade fixture is
-          # architecture-unsafe on an arm64 runner.
+          # the published latest-mac.yml. POO-597: its predecessor ZIP is
+          # selected per architecture (previous_macos_arm64_*), so the arm64
+          # leg runs the same upgrade-chain check as the x64 leg — the real
+          # arm64 predecessor, on the arm64 runner, at the same validation
+          # strength. The offline rehearsal for this fixture is the manual
+          # Electron macOS Upgrade Rehearsal workflow.
           - platform: macos
             arch: arm64
             runner: macos-15
@@ -96,6 +107,7 @@ jobs:
             manifest: latest-mac-arm64.yml
             artifact: Polo-AI-arm64.zip
             manual_installer: Polo-AI-arm64.dmg
+            upgrade_chain_check: true
           - platform: linux
             arch: x64
             runner: ubuntu-latest
@@ -115,15 +127,20 @@ jobs:
       PREVIOUS_RELEASE_TAG: ${{ inputs.previous_release_tag }}
       PREVIOUS_RELEASE_VERSION: ${{ inputs.previous_release_version }}
       PREVIOUS_RELEASE_COMMIT_SHA: ${{ inputs.previous_release_commit_sha }}
-      EXPECTED_PREVIOUS_ARTIFACT_SHA256: ${{ (matrix.platform == 'macos' && inputs.previous_macos_sha256) || inputs.previous_linux_sha256 }}
+      # POO-597: predecessor inputs resolve per architecture, every clause
+      # carrying its own full platform+arch guard so no leg can fall through
+      # to another architecture's artifact. An arm64 leg with an empty arm64
+      # predecessor resolves to '' and fails closed in "Validate release
+      # inputs" (never silently upgrades through the x64 ZIP).
+      EXPECTED_PREVIOUS_ARTIFACT_SHA256: ${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.previous_macos_arm64_sha256) || (matrix.platform == 'macos' && matrix.arch != 'arm64' && inputs.previous_macos_sha256) || (matrix.platform != 'macos' && inputs.previous_linux_sha256) || '' }}
       EXPECTED_PREVIOUS_INSTALLER_SHA256: ${{ inputs.previous_installer_sha256 }}
-      PREVIOUS_ARTIFACT_NAME: ${{ (matrix.platform == 'macos' && inputs.previous_macos_name) || inputs.previous_linux_name }}
-      # Apple Silicon remains outside updater lifecycle manifests, but manual
-      # installation does not relax Developer ID/notarization/stapling gates.
-      # `signing` runs the complete macOS identity audit without requiring an
-      # architecture-unsafe x64 predecessor upgrade fixture.
-      POLO_AI_ARTIFACT_VALIDATION_MODE: ${{ matrix.validation_mode || ((matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing') || (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')) || 'smoke') }}
-      POLO_AI_PREVIOUS_ARTIFACT: ${{ github.workspace }}/previous/${{ (matrix.platform == 'macos' && inputs.previous_macos_name) || inputs.previous_linux_name }}
+      PREVIOUS_ARTIFACT_NAME: ${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.previous_macos_arm64_name) || (matrix.platform == 'macos' && matrix.arch != 'arm64' && inputs.previous_macos_name) || (matrix.platform != 'macos' && inputs.previous_linux_name) || '' }}
+      # POO-597: both updater legs run the same ladder — bootstrap trains take
+      # the shorter bootstrap mode, every formal release runs full (install
+      # predecessor -> install this build -> version flip -> real desktop
+      # launch). Windows keeps smoke (unsigned, manual-only).
+      POLO_AI_ARTIFACT_VALIDATION_MODE: ${{ (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')) || 'smoke' }}
+      POLO_AI_PREVIOUS_ARTIFACT: ${{ github.workspace }}/previous/${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.previous_macos_arm64_name) || (matrix.platform == 'macos' && matrix.arch != 'arm64' && inputs.previous_macos_name) || (matrix.platform != 'macos' && inputs.previous_linux_name) || '' }}
       POLO_AI_PREVIOUS_INSTALL_SCRIPT: ${{ github.workspace }}/previous/install-app.sh
       POLO_AI_RELEASE_MACOS_TEAM_ID: ${{ vars.POLO_AI_RELEASE_MACOS_TEAM_ID }}
       POLO_AI_RELEASE_MACOS_APP_REQUIREMENT: ${{ vars.POLO_AI_RELEASE_MACOS_APP_REQUIREMENT }}
