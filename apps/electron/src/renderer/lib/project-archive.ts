@@ -17,6 +17,7 @@
  */
 
 import type { ProjectDirectoryEntry } from './project-directory'
+import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 
 /** The archive surface needs exactly the committed-scope identity. The
  * `organizationEnterpriseId` rides along for ENTERPRISE scopes only (the
@@ -307,4 +308,24 @@ export async function requestProjectUnarchive(
     ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId, projectId }
     : { accountId: scope.accountId, productSpaceId: scope.productSpaceId, projectId }
   await bridge(input)
+}
+
+/**
+ * POO-586 review fix (P0-1): the ONE failure copy every 取消归档 entry speaks.
+ * The restore write rides an invokeCoded channel, so the permission verdict
+ * survives the context bridge — a member whose stale UI still offered a
+ * restore (role changed on another device) reads the honest
+ * 「恢复需联系管理员」 copy instead of a generic failure; everything else keeps
+ * the generic toast (HOME5-A-07/A-13). Shared by HomePage's handler and the
+ * TopBar badge executor so the two surfaces cannot drift. Pure — the
+ * translator is a parameter (React `t` or the bare `i18n.t` both fit).
+ */
+export function unarchiveFailureCopy(
+  error: unknown,
+  translate: (key: string) => string,
+): string {
+  const code = readRpcErrorCode(error)
+  return code === 'prj_forbidden' || code === 'forbidden'
+    ? translate('home.projects.archivedRestoreAdminHint')
+    : translate('home.projects.unarchiveFailed')
 }

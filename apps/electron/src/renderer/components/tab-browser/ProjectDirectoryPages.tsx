@@ -37,7 +37,10 @@ import {
   parseArchivedMonthDay,
   projectArchiveRoleCanManage,
 } from '@/lib/project-archive'
-import type { ProjectDirectoryEntry } from '@/lib/project-directory'
+import {
+  projectDirectoryMatchesQuery,
+  type ProjectDirectoryEntry,
+} from '@/lib/project-directory'
 import { formatHomeLastSessionLine } from './HomePage'
 import type { ProjectLastSession } from '@/lib/project-last-session'
 
@@ -436,8 +439,10 @@ export function AllProjectsPageView({ title, entries, stateFace, staleBanner, em
   const [query, setQuery] = useState('')
   const normalizedQuery = query.trim().toLocaleLowerCase()
   const queryActive = normalizedQuery.length > 0
+  // POO-586 review fix (S6): the shared directory matcher (one definition in
+  // lib/project-directory — the home hub and the archived pill speak it too).
   const filtered = queryActive
-    ? entries.filter(entry => entry.name.toLocaleLowerCase().includes(normalizedQuery))
+    ? entries.filter(entry => projectDirectoryMatchesQuery(entry, normalizedQuery))
     : entries
   return (
     <main
@@ -565,11 +570,12 @@ export function ArchivedProjectsPageView({ entries, onBack, backLabel, filter, o
 }) {
   const { t } = useTranslation()
   // The carried-in filter: same normalize discipline as the resident search
-  // boxes (trim + lowercase substring match).
+  // boxes (trim + lowercase substring match) — through the SHARED directory
+  // matcher (POO-586 review fix S6, one definition in lib/project-directory).
   const normalizedFilter = (filter ?? '').trim().toLocaleLowerCase()
   const filterActive = normalizedFilter.length > 0
   const filtered = filterActive
-    ? entries.filter(entry => entry.name.toLocaleLowerCase().includes(normalizedFilter))
+    ? entries.filter(entry => projectDirectoryMatchesQuery(entry, normalizedFilter))
     : entries
   const clearFilterButton = onClearFilter && (
     <button

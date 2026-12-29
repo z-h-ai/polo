@@ -1,14 +1,22 @@
 /** POO-586 — the「已归档」tab badge is the always-reachable restore entry:
  * the badge (on every surface the tab strip renders) opens a small popover —
- * managers/owners get the 「取消归档」 ACTION (an INTENT on the projects
- * bus; HomePage, the directory owner, executes the write), a plain member
- * gets only the honest 「恢复需联系管理员」 note. The badge click fences the
- * tab behavior: activating the tab and dragging it both stay fenced behind
- * stopPropagation, and focus returns to the badge after the action.
+ * managers/owners get the 「取消归档」 ACTION which the BAR executes itself
+ * (review P0-1: the bar is the resident surface — HomePage only mounts on
+ * the home tab, so the former bus intent sat unheard on every other tab; the
+ * write now goes straight through the archive seam under the bar's live
+ * scope, the badge flips through the single-row reconcile, and failures
+ * speak the shared 403-aware copy), a plain member gets only the honest
+ * 「恢复需联系管理员」 note. The badge click fences the tab activation; the
+ * POPOVER CONTENT fences it too (review P0-2: a Portal mounts under
+ * document.body, but React synthetic clicks still bubble along the component
+ * tree to the tab's onClick) — asserted from the NOT-ACTIVE tab, where a
+ * bubble would flip activeTabIdAtom; and a drag starting on the badge is the
+ * tab's OWN drag (review S2: the dragstart fires on the draggable tab div,
+ * never on the badge button — no fence, the tab's existing semantics).
  *
  * Harness pattern follows TabShell.project-topbar.interaction.isolated.ts:
  * the real TabShell + TabShellProvider mount (TabContent stubbed), a real
- * ProductSpaceProvider so the badge's publish reads a live scope, and the
+ * ProductSpaceProvider so the executor reads a live scope, and the
  * controllable matchMedia fixture. Real Radix popover — the content mounts
  * asynchronously on open.
  */
@@ -19,11 +27,8 @@ import { getDefaultStore } from 'jotai'
 import { I18nextProvider } from 'react-i18next'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import { activeTabIdAtom, openTabsAtom } from '@/atoms/tab-browser'
-import {
-  publishProjectUnarchiveRequested,
-  subscribeProjectArchiveIntent,
-  type ProjectArchiveIntentEvent,
-} from '@/components/projects/projects-bus'
+import { TAB_REACTIVATED_EVENT } from '@/lib/navigate'
+import { encodeRpcErrorCodeInMessage } from '../../../../shared/rpc-error-bridge'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 import { POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types'
@@ -36,6 +41,14 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
   default: 'data:application/javascript,',
 }))
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+// The failure toast is observed through the same sonner slot the app uses.
+const toastErrorSpy = jest.fn()
+mock.module('sonner', () => ({
+  toast: {
+    error: (...args: unknown[]) => toastErrorSpy(...args),
+    success: jest.fn(),
+  },
+}))
 // Keep the interaction test on TabShell wiring: the details column is stubbed
 // (the real pages are covered by their own suites).
 mock.module('@/pages/settings/settings-pages', () => ({
@@ -63,6 +76,8 @@ const ENTERPRISE_ID = 'ent-badge'
 
 let viewportWidth = 1280
 
+const pmRestoreProjectSpy = jest.fn(async (..._args: unknown[]): Promise<unknown> => ({}))
+
 function matchesMediaQuery(query: string, width: number): boolean {
   const minMatch = query.match(/min-width:\s*(\d+)px/)
   if (minMatch && width < Number(minMatch[1])) return false
@@ -86,7 +101,7 @@ function installMatchMedia(): void {
   })) as unknown as typeof window.matchMedia
 }
 
-function archivedProjectTab(myRole: 'owner' | 'manager' | 'member'): TabInstance {
+function archivedProjectTab(myRole: 'owner' | 'manager' | 'member', overrides: Record<string, unknown> = {}): TabInstance {
   return {
     id: 'project-archived',
     appId: 'project-archived',
@@ -99,6 +114,7 @@ function archivedProjectTab(myRole: 'owner' | 'manager' | 'member'): TabInstance
       organizationProductSpaceId: SPACE_ID,
       myRole,
       archivedAt: '2026-12-24T00:00:00.000Z',
+      ...overrides,
     },
   }
 }
@@ -157,6 +173,9 @@ beforeEach(async () => {
   viewportWidth = 1280
   installMatchMedia()
   localStorage.clear()
+  toastErrorSpy.mockClear()
+  pmRestoreProjectSpy.mockReset()
+  pmRestoreProjectSpy.mockImplementation(async () => ({}))
   getDefaultStore().set(openTabsAtom, [POLO_TAB])
   getDefaultStore().set(activeTabIdAtom, 'home')
   Object.defineProperty(window, 'electronAPI', {
@@ -167,31 +186,37 @@ beforeEach(async () => {
       onDeepLinkNavigate: () => () => {},
       isDebugMode: async () => false,
       onMenuToggleSidebar: () => () => {},
+      pmRestoreProject: (...args: unknown[]) => pmRestoreProjectSpy(...(args as [])),
     },
   })
   await i18n.changeLanguage('zh-Hans')
 })
 afterEach(cleanup)
 
-async function mountShellWithTab(myRole: 'owner' | 'manager' | 'member') {
-  const tab = archivedProjectTab(myRole)
+/** Mounts the shell with ONE archived project tab in the strip. `activate`
+ * picks the P0-2 branch: the review's hard case is the NOT-active tab, where
+ * a bubble from the popover would silently flip the active tab. */
+async function mountShellWithTab(myRole: 'owner' | 'manager' | 'member', options?: { activate?: boolean; projectOverrides?: Record<string, unknown> }) {
+  const tab = archivedProjectTab(myRole, options?.projectOverrides)
   const view = render(createElement(I18nextProvider, { i18n, children: Host(myRole) }))
   await screen.findByTestId('app-topbar')
   await act(async () => {
     getDefaultStore().set(openTabsAtom, [POLO_TAB, tab])
-    // The PROJECT tab is the ACTIVE one: the badge must work from inside it
-    // (the user is inside another project) without activating anything.
-    getDefaultStore().set(activeTabIdAtom, tab.id)
+    if (options?.activate) {
+      getDefaultStore().set(activeTabIdAtom, tab.id)
+    }
   })
   await waitFor(() => expect(screen.getByTestId('topbar-tab-archived-badge')).toBeTruthy())
   return { view, tab }
 }
 
-describe('POO-586:「已归档」页签徽标 popover（恢复双入口）', () => {
-  it('管理者：徽标可点开 popover 出「取消归档」；点击发意图并关弹层、焦点回徽标、页签不被激活', async () => {
-    const intents: ProjectArchiveIntentEvent[] = []
-    const unsubscribe = subscribeProjectArchiveIntent(event => intents.push(event))
+describe('POO-586:「已归档」页签徽标 popover（恢复双入口，bar 直接执行）', () => {
+  it('管理者、页签未激活：点「取消归档」直接写恢复（scope 信封＋projectId）、无页签切换、无 reactivated 事件、成功后徽标消失', async () => {
+    const reactivated = jest.fn()
+    window.addEventListener(TAB_REACTIVATED_EVENT, reactivated)
     try {
+      // The PROJECT tab is INACTIVE (home is active): the P0-1 scenario — the
+      // user is on another surface and the badge must still write.
       const { tab } = await mountShellWithTab('manager')
       const badge = screen.getByTestId('topbar-tab-archived-badge')
       badge.focus()
@@ -200,59 +225,138 @@ describe('POO-586:「已归档」页签徽标 popover（恢复双入口）', () 
       fireEvent.click(badge)
       const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
       expect(unarchiveButton.textContent).toBe('取消归档')
-      expect(getDefaultStore().get(activeTabIdAtom)).toBe(tab.id)
+      expect(getDefaultStore().get(activeTabIdAtom)).toBe('home')
 
-      // The action publishes the intent (account + projectId) and closes the
-      // popover; focus returns to the badge.
+      // The action writes through the seam under the LIVE scope (the real
+      // lib merges the projectId into the envelope — the mocked suites keep
+      // it a second argument; this file exercises the real lib over the
+      // mocked bridge).
       fireEvent.click(unarchiveButton)
-      await waitFor(() => expect(intents).toEqual([
-        { type: 'unarchive-requested', accountId: ACCOUNT_ID, projectId: 'pj-archived-tab' },
-      ]))
+      await waitFor(() => expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(1))
+      expect(pmRestoreProjectSpy.mock.calls[0]?.[0]).toEqual({
+        accountId: ACCOUNT_ID,
+        productSpaceId: SPACE_ID,
+        organizationEnterpriseId: ENTERPRISE_ID,
+        projectId: 'pj-archived-tab',
+      })
+      expect(pmRestoreProjectSpy.mock.calls[0]?.[1]).toBeUndefined()
+      // No tab switch, no reactivation — the popover click must never become
+      // a tab click (review P0-2).
+      expect(getDefaultStore().get(activeTabIdAtom)).toBe('home')
+      expect(reactivated).not.toHaveBeenCalled()
       await waitFor(() => expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull())
-      expect(document.activeElement).toBe(badge)
-      expect(getDefaultStore().get(activeTabIdAtom)).toBe(tab.id)
-      void tab
+      // (The action's focus-return-to-badge contract is asserted on the
+      // FAILURE branch below — on SUCCESS the badge itself unmounts the
+      // moment the reconcile flips the stamp, so there is nothing to focus.)
+      await waitFor(() => expect(screen.queryByTestId('topbar-tab-archived-badge')).toBeNull())
+      const carried = getDefaultStore().get(openTabsAtom).find(candidate => candidate.id === tab.id)
+      expect(carried?.project?.archivedAt).toBeNull()
+      expect(getDefaultStore().get(activeTabIdAtom)).toBe('home')
+      expect(reactivated).not.toHaveBeenCalled()
     } finally {
-      unsubscribe()
+      window.removeEventListener(TAB_REACTIVATED_EVENT, reactivated)
     }
   })
 
-  it('所有者同管理者；直接总线上的一家意图（对照投递形状）不受本挂载影响', async () => {
-    const intents: ProjectArchiveIntentEvent[] = []
-    const unsubscribe = subscribeProjectArchiveIntent(event => intents.push(event))
+  it('页签已激活时动作不回归：写入照旧、不发 reactivated（P0-2 的已激活对照）', async () => {
+    const reactivated = jest.fn()
+    window.addEventListener(TAB_REACTIVATED_EVENT, reactivated)
     try {
-      await mountShellWithTab('owner')
+      await mountShellWithTab('owner', { activate: true })
       fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
-      await screen.findByTestId('topbar-archived-unarchive')
-      // The owner branch renders the SAME action (role gate: owner|manager).
+      const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
       expect(screen.getByTestId('topbar-archived-unarchive').textContent).toBe('取消归档')
-
-      // The bus contract itself: a programmatic publish still delivers.
-      act(() => { publishProjectUnarchiveRequested(ACCOUNT_ID, 'pj-elsewhere') })
-      expect(intents.some(event => event.projectId === 'pj-elsewhere')).toBe(true)
+      fireEvent.click(unarchiveButton)
+      await waitFor(() => expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(1))
+      await waitFor(() => expect(screen.queryByTestId('topbar-tab-archived-badge')).toBeNull())
+      expect(reactivated).not.toHaveBeenCalled()
     } finally {
-      unsubscribe()
+      window.removeEventListener(TAB_REACTIVATED_EVENT, reactivated)
     }
   })
 
-  it('普通成员：popover 只出「恢复需联系管理员」说明，无取消归档动作', async () => {
-    await mountShellWithTab('member')
-    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
-    const hint = await screen.findByTestId('topbar-archived-member-hint')
-    expect(hint.textContent).toBe('恢复需联系管理员')
-    expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull()
+  it('review P0-2：点弹层内容区（非按钮）不沿 React 树冒泡激活页签、无 reactivated 事件', async () => {
+    const reactivated = jest.fn()
+    window.addEventListener(TAB_REACTIVATED_EVENT, reactivated)
+    try {
+      // The member branch renders only the <p> hint — clicking the popover
+      // content (and the hint inside it) exercises the bubbling fence on an
+      // INACTIVE tab, where a bubble would activate it.
+      const { tab } = await mountShellWithTab('member')
+      expect(getDefaultStore().get(activeTabIdAtom)).toBe('home')
+      fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+      const hint = await screen.findByTestId('topbar-archived-member-hint')
+      expect(hint.textContent).toBe('恢复需联系管理员')
+      expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull()
+
+      fireEvent.click(hint)
+      const content = hint.closest('[data-slot="popover-content"]') as HTMLElement | null
+      if (content) fireEvent.click(content)
+      expect(getDefaultStore().get(activeTabIdAtom)).toBe('home')
+      expect(getDefaultStore().get(openTabsAtom).find(candidate => candidate.id === tab.id)?.id).toBe(tab.id)
+      expect(reactivated).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener(TAB_REACTIVATED_EVENT, reactivated)
+    }
   })
 
-  it('徽标拖拽被围住：拖拽起点在徽标上时页签 dataTransfer 不被写入', async () => {
+  it('权限类失败（coded prj_forbidden）→「恢复需联系管理员」；普通失败→通用文案；busy 期间二次点击不重入', async () => {
+    const { tab } = await mountShellWithTab('manager')
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
+
+    // 403: the coded bridge error survives; the honest member copy surfaces
+    // (the SAME helper HomePage speaks — no drift).
+    pmRestoreProjectSpy.mockImplementationOnce(async () => {
+      throw new Error(encodeRpcErrorCodeInMessage('prj_forbidden', 'forbidden'))
+    })
+    fireEvent.click(unarchiveButton)
+    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
+    expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('恢复需联系管理员')
+    // The failure keeps the badge mounted — focus returned to it (the control
+    // the user came from).
+    expect(screen.getByTestId('topbar-tab-archived-badge')).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByTestId('topbar-tab-archived-badge'))
+
+    // Any other failure keeps the generic copy (HOME5-A-13).
+    await waitFor(() => expect(screen.queryByTestId('topbar-archived-unarchive')).toBeNull())
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    const retryButton = await screen.findByTestId('topbar-archived-unarchive')
+    pmRestoreProjectSpy.mockImplementationOnce(async () => { throw new Error('transport down') })
+    fireEvent.click(retryButton)
+    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(2))
+    expect(toastErrorSpy.mock.calls[1]?.[0]).toBe('取消归档失败，请稍后重试')
+    // The failure leaves the tab exactly as it was (the badge stays).
+    expect(screen.getByTestId('topbar-tab-archived-badge')).toBeTruthy()
+    void tab
+  })
+
+  it('review P0-1 scope 戳防护：异 space 的页签负载不写（display 与执行同一把门）', async () => {
+    await mountShellWithTab('manager', { projectOverrides: { organizationProductSpaceId: 'space-OTHER' } })
+    fireEvent.click(screen.getByTestId('topbar-tab-archived-badge'))
+    const unarchiveButton = await screen.findByTestId('topbar-archived-unarchive')
+    fireEvent.click(unarchiveButton)
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { await Promise.resolve() })
+    expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(0)
+    // The popover still closed (the click was consumed), but no write, no
+    // toast — the foreign-scope badge is not ours to restore.
+    expect(toastErrorSpy).toHaveBeenCalledTimes(0)
+  })
+
+  it('review S2：徽标上的 dragstart 是页签自己的拖拽（派发在可拖拽页签 div 上，dataTransfer 写入页签 id）', async () => {
     await mountShellWithTab('manager')
-    const badge = screen.getByTestId('topbar-tab-archived-badge')
-    // The tab container's React onDragStart writes `text/plain = tab.id` —
-    // the badge's synthetic stopPropagation must fence it, so the drag never
-    // becomes a tab reorder drag.
+    const tabDiv = document.querySelector('[data-tab-id="project-archived"]') as HTMLElement
+    expect(tabDiv).toBeTruthy()
+    // Real browser behavior: dragstart dispatches on the DRAGGABLE source —
+    // the tab container. The badge sits inside it, so a drag that starts on
+    // the badge IS a tab drag (the tab's existing reorder semantics; the
+    // former badge-side stopPropagation fence was dead code — the event
+    // never fired on the button).
     const setData = jest.fn()
     const dragEvent = new Event('dragstart', { bubbles: true })
     Object.defineProperty(dragEvent, 'dataTransfer', { value: { setData } })
-    badge.dispatchEvent(dragEvent)
-    expect(setData).not.toHaveBeenCalled()
+    tabDiv.dispatchEvent(dragEvent)
+    expect(setData).toHaveBeenCalledWith('text/plain', 'project-archived')
   })
 })

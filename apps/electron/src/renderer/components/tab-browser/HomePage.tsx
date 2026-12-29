@@ -50,11 +50,12 @@ import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/a
 import { clearProjectPanelIntent, enqueueProjectPanelIntent, type ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
 import { homeProjectSessionIndexAtom } from '@/atoms/home-session-index'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
-import { getActiveProjectFor, publishProjectUnarchiveRequested, subscribeProjectArchiveIntent } from '@/components/projects/projects-bus'
+import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
   pinProject,
+  projectDirectoryMatchesQuery,
   readProjectDirectoryCache,
   readProjectPins,
   readProjectVisitCount,
@@ -73,6 +74,7 @@ import {
   requestProjectArchive,
   requestProjectUnarchive,
   splitProjectDirectoryByArchive,
+  unarchiveFailureCopy,
   type ArchivedProjectRow,
 } from '@/lib/project-archive'
 import {
@@ -404,16 +406,6 @@ function projectDirectoryFallbackSnapshot(
   return cached
     ? { scopeKey, entries: cached, state: { status: 'ready' } }
     : { scopeKey, entries: [], state: { status: 'loading' } }
-}
-
-/** Case-insensitive name search over the project directory (app-scoped
- * search stays app-only; this one serves the expanded project list). */
-export function projectDirectoryMatchesQuery(
-  entry: ProjectDirectoryEntry,
-  normalizedQuery: string,
-): boolean {
-  if (!normalizedQuery) return true
-  return entry.name.toLocaleLowerCase().includes(normalizedQuery)
 }
 
 /**
@@ -1193,19 +1185,20 @@ export function HomePage({ onEnterProject }: {
   const [archivedReadOutcome, setArchivedReadOutcome] = useState<'pending' | 'ok' | 'not-served' | 'failed'>(
     () => (projectArchiveBridgePresent() ? 'pending' : 'not-served'),
   )
-  // POO-586 (方案3/4/7): the carried-in archived-page filter and the back
-  // target, BOTH HomePage-local state — the route kind stays parameterless
-  // (no ClientPageRoute/areClientPageRoutesEqual change), so a deep-linked
+  // POO-586 (方案3/4/7, review S1 修订): the carried-in archived-page filter
+  // stays HomePage-local state — the route kind stays parameterless (no
+  // ClientPageRoute/areClientPageRoutesEqual change), so a deep-linked
   // 已归档项目 page keeps its parameterless identity and the filter never
   // enters persistence or event payloads.
   // - `archivedFilterQuery` — the home search word handed over by the pointer
   //   line; '' = no filter. Cleared on leaving the page (back) and on the
   //   全部项目 header link (头链＝无筛选), and never crosses accounts.
-  // - `archivedReturnTarget` — where the back link promises to return: home
-  //   (toast「查看」/ empty-state button / search pointer) or 全部项目 (the
-  //   header-link walk, the default).
+  // - The BACK LABEL has no state at all: it derives from the route stack's
+  //   parentRouteKind, so it always names what back() actually does — even
+  //   when this page remounts fresh because a toast「查看」 fired after the
+  //   previous HomePage unmounted (a recorded component-local target would
+  //   have renamed the link to a route back() never visits).
   const [archivedFilterQuery, setArchivedFilterQuery] = useState('')
-  const [archivedReturnTarget, setArchivedReturnTarget] = useState<'home' | 'all-projects'>('all-projects')
   const reloadArchived = useCallback(() => setArchivedReloadTick(tick => tick + 1), [])
   // POO-537 追修 (E2E Bug2/3, HOME5-A-08 硬要求「不关活页签」): the archived
   // partition state the directory read's reconcile pairs with, kept in refs
@@ -1424,11 +1417,10 @@ export function HomePage({ onEnterProject }: {
     if (previousProjectsAccountIdRef.current !== projectsAccountId) {
       previousProjectsAccountIdRef.current = projectsAccountId
       setProjectQuery('')
-      // POO-586: the carried-in archived filter and back target belong to ONE
-      // account's directory — an account change clears them (same U9 rule as
-      // the home query above).
+      // POO-586: the carried-in archived filter belongs to ONE account's
+      // directory — an account change clears it (same U9 rule as the home
+      // query above).
       setArchivedFilterQuery('')
-      setArchivedReturnTarget('all-projects')
     }
   }, [projectsAccountId])
   const filteredProjects = useMemo(
@@ -1448,9 +1440,8 @@ export function HomePage({ onEnterProject }: {
     ? filteredProjects
     : filteredProjects.slice(0, HOME_PROJECTS_MAX)
   const showAllProjectsLink = sortedProjects.length >= 1
-  // POO-537 (spec D1/S2, HOME5-P-04): a home query that matches nothing
-  // active but DOES match an archived name offers the honest pointer line
-  // to the 已归档项目 page.
+  // POO-586: the archived matches under the CURRENT query — the count feeds
+  // the pointer line gated just below (see its 修订 note there).
   const archivedMatchesCount = useMemo(
     () => (projectQueryActive
       ? sortedArchivedProjects.filter(entry => projectDirectoryMatchesQuery(entry, normalizedProjectQuery)).length
@@ -1720,22 +1711,24 @@ export function HomePage({ onEnterProject }: {
   const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null)
   const [unarchiveBusyId, setUnarchiveBusyId] = useState<string | null>(null)
   // 取消归档 (spec D3): the archived card's 取消归档 button (POO-586: now
-  // always visible for managers), the archive toast's 取消 action AND the
-  // TopBar badge popover's intent (the bus subscription below) all land here.
-  // Success re-reads the directory (the project returns to the default lists
-  // — never re-pinned, S4); a failure leaves the card where it is and says so
-  // (HOME5-A-13).
+  // always visible for managers) and the archive toast's 取消 action land
+  // here. POO-586 review fix (P0-1): the TopBar badge popover NO LONGER
+  // publishes an intent into this handler — the bar executes its own write
+  // directly (it is the resident surface; this component only mounts on the
+  // home tab, so the old intent sat unheard on every other tab). Success
+  // re-reads the directory (the project returns to the default lists — never
+  // re-pinned, S4); a failure leaves the card where it is and says so
+  // (HOME5-A-13) with the SAME copy the TopBar path speaks (the shared
+  // unarchiveFailureCopy).
   // POO-586: every straight-from-home entry into the 已归档项目 page (the
   // archive toast's 「查看」, the all-archived empty-state button, the search
   // pointer) rides ONE opener. activateHome resets the home tab's route stack
   // to its root AND raises the tab (the toast can fire while a project tab is
   // active — a plain navigate never brings the home region forward); the
   // archived route then pushes fresh. The carried filter word (or its
-  // absence) and the back target are HomePage-local state, never route
-  // parameters.
+  // absence) is HomePage-local state, never a route parameter.
   const openArchivedPageFromHome = useCallback((options?: { filterQuery?: string }) => {
     setArchivedFilterQuery(options?.filterQuery ?? '')
-    setArchivedReturnTarget('home')
     activateHome()
     clientPage?.navigate({ kind: 'archived-projects' })
   }, [activateHome, clientPage])
@@ -1760,15 +1753,10 @@ export function HomePage({ onEnterProject }: {
         reloadProjects()
         reloadArchived()
       } catch (error) {
-        // POO-586 (HOME5-A-07 呈现): the restore write rides an invokeCoded
-        // channel, so the permission verdict survives the context bridge —
-        // a member whose stale UI still offered a restore (role changed on
-        // another device) reads the honest 「恢复需联系管理员」 copy instead
-        // of a generic failure; everything else keeps the generic toast.
-        const code = readRpcErrorCode(error)
-        toast.error(code === 'prj_forbidden' || code === 'forbidden'
-          ? t('home.projects.archivedRestoreAdminHint')
-          : t('home.projects.unarchiveFailed'))
+        // POO-586 (HOME5-A-07 呈现): the coded-403 → 管理员文案 fork lives in
+        // the shared lib helper — the same verdict copy the TopBar badge's
+        // own restore path speaks, so the two entry surfaces cannot drift.
+        toast.error(unarchiveFailureCopy(error, t))
       } finally {
         setUnarchiveBusyId(null)
       }
@@ -1829,22 +1817,14 @@ export function HomePage({ onEnterProject }: {
     })()
   }, [archiveBusyId, handleUnarchiveProject, openArchivedPageFromHome, projectsAccountId, projectsOrgScope, reloadArchived, reloadProjects, t, unarchiveBusyId])
 
-  // POO-586 (恢复双入口): the TopBar 「已归档」 badge popover publishes an
-  // unarchive intent on the projects bus (the badge renders on EVERY surface,
-  // including while the user is inside another project's tab — far from any
-  // directory surface). The directory owner (HERE) executes it through the
-  // SAME handleUnarchiveProject: busy guard, failure toast, dual re-read and
-  // the follow-up reconcile all reused — zero optimistic changes (spec D10).
-  // The intent carries the account (stale events from another scope are
-  // ignored) and the archived-partition lookup fences the rest: an id not in
-  // THIS scope's archived list is not ours to restore, so a foreign event
-  // degrades to a no-op instead of a wrong-scope write.
-  useEffect(() => subscribeProjectArchiveIntent(event => {
-    if (event.type !== 'unarchive-requested') return
-    if (event.accountId !== projectsAccountId) return
-    const entry = sortedArchivedProjects.find(candidate => candidate.id === event.projectId)
-    if (entry) handleUnarchiveProject(entry)
-  }), [handleUnarchiveProject, projectsAccountId, sortedArchivedProjects])
+  // POO-586 review fix (P0-1): the TopBar badge executes its own restore now
+  // (the bar is resident on every tab; this component is not). The former
+  // bus-intent subscription here was the only listener, so every badge click
+  // from a non-home tab was a silent no-op — the executor moved to the bar,
+  // and this component keeps its own entries: the archived card's
+  // 取消归档 button and the archive toast's 取消 (both handleUnarchiveProject
+  // above). HomePage re-reads its surfaces on its next mount; no bus channel
+  // reaches into the directory from the bar.
 
   // The handler bundle ProjectWorkCard / the two pages share.
   const projectDirectoryHandlers: ProjectDirectoryHandlers = useMemo(() => ({
@@ -2841,17 +2821,20 @@ export function HomePage({ onEnterProject }: {
   // The verified-empty face is honest ONLY for a settled, ready, truly-empty
   // directory (the P4 provenance gates above already own the skeleton).
   // POO-586 adds the archive-read gate: while a (re)read is in flight the
-  // face is WITHHELD (「项目都已归档」 must not flash in as「还没有项目」);
-  // a settled read with archived rows swaps the copy to the all-archived
-  // face; a settled read with none — including a definitive not-served
-  // backend and a FAILED read (unknown partition keeps the conservative
-  // copy, the known limitation: an all-archived device behind a failed read
-  // shows the old empty face until the read succeeds) — keeps the pointer.
+  // face is WITHHELD (「项目都已归档」 must not flash in as「还没有项目」) —
+  // POO-586 review fix (S3): the pending window renders the shared loading
+  // skeleton instead of a blank grid (判定中＝骨架, the same P4 posture the
+  // entry-pending window uses); a settled read with archived rows swaps the
+  // copy to the all-archived face; a settled read with none — including a
+  // definitive not-served backend and a FAILED read (unknown partition keeps
+  // the conservative copy, the known limitation: an all-archived device
+  // behind a failed read shows the old empty face until the read succeeds) —
+  // keeps the pointer.
   const projectsEmptyFace: ReactNode | null = projectsStateFace === null
     && projectsState.status === 'ready'
     && sortedProjects.length === 0
     ? (archivedReadOutcome === 'pending'
-      ? null
+      ? projectLoadingSkeleton
       : archivedReadOutcome === 'ok' && sortedArchivedProjects.length > 0
         ? projectAllArchivedFace
         : projectEmptyFace)
@@ -2880,10 +2863,10 @@ export function HomePage({ onEnterProject }: {
       onBack={() => clientPage?.navigate({ kind: 'home' })}
       // POO-586: the header link is the UNFILTERED entry (头链＝无筛选) — any
       // carried-in filter word from a previous pointer entry is dropped, and
-      // the back link keeps promising the 全部项目 page.
+      // the walk lands ON the stack (home → 全部项目 → 已归档项目), so the
+      // stack-derived back label names 全部项目 by itself.
       onOpenArchived={() => {
         setArchivedFilterQuery('')
-        setArchivedReturnTarget('all-projects')
         clientPage?.navigate({ kind: 'archived-projects' })
       }}
       handlers={projectDirectoryHandlers}
@@ -2899,21 +2882,28 @@ export function HomePage({ onEnterProject }: {
     <ArchivedProjectsPageView
       entries={sortedArchivedProjects}
       // POO-586: the carried-in filter word (the search pointer's handover)
-      // and the back label follow the recorded entry source — 「‹ 首页」 for
-      // a straight-from-home entry, 「‹ 全部项目」 for the header-link walk
-      // (the default). Leaving the page always clears the filter.
+      // rides HomePage-local state. POO-586 review fix (S1): the back label
+      // derives from the ROUTE STACK's parent (parentRouteKind) — it always
+      // names the route back() actually lands on, including the fresh-remount
+      // case (a toast「查看」 clicked after the previous HomePage unmounted
+      // used to relabel the link from a dead component's recorded target).
+      // The header-link walk is itself a stack walk (home → 全部项目 →
+      // 已归档项目), so one derivation covers both entries. Leaving the page
+      // always clears the filter.
       filter={archivedFilterQuery}
       onClearFilter={() => setArchivedFilterQuery('')}
-      backLabel={archivedReturnTarget === 'home'
-        ? t('home.projects.allPageBackHome')
-        : t('home.projects.archivedPageBack')}
+      backLabel={clientPage?.parentRouteKind === 'all-projects'
+        ? t('home.projects.archivedPageBack')
+        : t('home.projects.allPageBackHome')}
       onBack={() => {
         setArchivedFilterQuery('')
         // Pop the stack in the normal walks; a direct deep link (no stack
-        // above home) navigates to the recorded return target explicitly
-        // instead of landing on home.
+        // above home) navigates to the stack parent — the same route the
+        // label names, so the link never lies.
         if (clientPage?.canGoBack) clientPage.back()
-        else clientPage?.navigate({ kind: archivedReturnTarget === 'home' ? 'home' : 'all-projects' })
+        else clientPage?.navigate(clientPage.parentRouteKind === 'all-projects'
+          ? { kind: 'all-projects' }
+          : { kind: 'home' })
       }}
       handlers={projectDirectoryHandlers}
       enteringFor={isProjectEnteringFor}

@@ -14,8 +14,10 @@ import {
   probeProjectArchiveCapability,
   projectArchiveRoleCanManage,
   splitProjectDirectoryByArchive,
+  unarchiveFailureCopy,
 } from '../project-archive'
 import type { ProjectDirectoryEntry } from '../project-directory'
+import { encodeRpcErrorCodeInMessage } from '../../../shared/rpc-error-bridge'
 
 /**
  * POO-537 — the project-archive lib's PURE helpers and the C-02 capability
@@ -27,6 +29,8 @@ import type { ProjectDirectoryEntry } from '../project-directory'
  * - the capability probe: `contractVersion === 'poo205-contract-r4'` =
  *   served, cached per account+space; a frozen body, a missing bridge and a
  *   failure all read as not-served (C-02 keeps every entry hidden).
+ * POO-586 review fix (P0-1): the shared 取消归档 failure copy — the coded-403
+ * fork HomePage and the TopBar badge executor must speak identically.
  */
 
 function entry(overrides: Partial<ProjectDirectoryEntry>): ProjectDirectoryEntry {
@@ -45,6 +49,14 @@ describe('POO-537 project-archive 纯函数', () => {
     expect(projectArchiveRoleCanManage('manager')).toBe(true)
     expect(projectArchiveRoleCanManage('owner')).toBe(true)
     expect(projectArchiveRoleCanManage('member')).toBe(false)
+  })
+
+  it('unarchiveFailureCopy: coded prj_forbidden/forbidden → 管理员文案，其余 → 通用文案（HOME5-A-07/A-13）', () => {
+    const translate = (key: string) => (key === 'home.projects.archivedRestoreAdminHint' ? '恢复需联系管理员' : '取消归档失败，请稍后重试')
+    expect(unarchiveFailureCopy(new Error(encodeRpcErrorCodeInMessage('prj_forbidden', 'forbidden')), translate)).toBe('恢复需联系管理员')
+    expect(unarchiveFailureCopy(new Error(encodeRpcErrorCodeInMessage('forbidden', 'forbidden')), translate)).toBe('恢复需联系管理员')
+    expect(unarchiveFailureCopy(new Error('transport down'), translate)).toBe('取消归档失败，请稍后重试')
+    expect(unarchiveFailureCopy('not an error object', translate)).toBe('取消归档失败，请稍后重试')
   })
 
   it('splitProjectDirectoryByArchive: 无 archivedAt 的行全部视为未归档（D9 后台未上线同效），已归档按时间从新到旧', () => {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement, type ReactElement, type ReactNode } from 'react'
+import { createElement, useState, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { encodeRpcErrorCodeInMessage } from '../../../../shared/rpc-error-bridge'
@@ -11,31 +11,36 @@ import {
   type ProjectDirectoryEntry,
 } from '@/lib/project-directory'
 import { __resetProjectArchiveCapabilityForTests } from '@/lib/project-archive'
-import {
-  publishProjectUnarchiveRequested,
-  setActiveProject,
-  subscribeProjectArchiveIntent,
-} from '@/components/projects/projects-bus'
+import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 import { ClientPageProvider, useClientPage, type ClientPageContextValue } from '@/context/ClientPageContext'
 const { AppShellProvider: ShellProvider } = await import('@/context/AppShellContext')
 
 /**
  * POO-586 — the archive FINDABILITY flows on the home region (the locked
- * plan's items 2/3/4/6/7/5-bus): the always-on「全部 N 个 ›」flip lives in
- * HomePage.projects.interaction.isolated.ts; THIS suite owns
+ * plan's items 2/3/4/6/7/5) with the review fixes: the always-on
+ * 「全部 N 个 ›」flip lives in HomePage.projects.interaction.isolated.ts;
+ * THIS suite owns
  *
  * - the archived-matches search pointer's NEW condition (archived ≥ 1 match,
  *   even when active matches exist) and its carried-filter entry into the
  *   已归档项目 page;
  * - the all-archived empty face's THREE states (settled ok / read in flight
- *   / read failed) on the shared home-project-empty container;
+ *   with the shared loading skeleton — review S3/S4 — / read failed) on the
+ *   shared home-project-empty container;
  * - the archive toast's slot split (查看 action / 取消 cancel / 8s stay) and
  *   its 查看 jump (activateHome + route push);
- * - the projects-bus intent channel (TopBar badge → HomePage's existing
- *   unarchive handler) including the 403 presentation split;
- * - the back-target states of the deep archived-page entry (‹ 首页 vs
- *   ‹ 全部项目) and the filter-clearing exits.
+ * - the 取消归档 failure copy through the SHARED lib helper (review P0-1:
+ *   the coded-403 fork lives in unarchiveFailureCopy — HomePage's toast
+ *   cancel path and the TopBar badge's own executor speak the same copy);
+ * - the back label deriving from the ROUTE STACK (review S1): a toast
+ *   「查看」 fired after the HomePage unmounted still relabels the link
+ *   truthfully on the fresh remount;
+ * - the filter-clearing exits.
+ *
+ * (The badge intent channel is GONE — the TopBar executes its own restore;
+ * that surface's behavior is covered by
+ * TopBar.archived-badge.interaction.isolated.ts.)
  *
  * The archive wire seam is the REAL lib over a mocked bridge, so the
  * tri-state read (`ok` / `not-served` / `failed`) and the capability cache
@@ -186,6 +191,7 @@ beforeEach(async () => {
   toastErrorSpy.mockClear()
   openApp.mockClear()
   activateHomeSpy.mockClear()
+  toggleHomePageVisibility = null
   enterProjectLightweightSpy.mockReset()
   enterProjectLightweightSpy.mockImplementation(async (..._args: unknown[]): Promise<unknown> => null)
   pmListProjectsSpy.mockClear()
@@ -364,6 +370,60 @@ function homeTreeWithClientPage(): ReactElement {
   }) as ReactElement
 }
 
+// ── review S1 harness: HomePage can unmount/remount UNDER a living
+// ClientPageProvider — the toast「查看」 stale closure fires against the
+// provider while the directory owner is gone, exactly the production shape
+// (a toast outliving its surface after a tab switch). ──────────────────────
+
+let toggleHomePageVisibility: ((hidden: boolean) => void) | null = null
+
+function HomePageToggleHost(): ReactNode {
+  const [hidden, setHidden] = useState(false)
+  toggleHomePageVisibility = setHidden
+  return hidden
+    ? createElement(RouteProbe)
+    : createElement('div', null, createElement(RouteProbe), createElement(HomePage))
+}
+
+function homeTreeWithToggle(): ReactElement {
+  const activeSpace = enterpriseSpace(CURRENT_ORG_ID, '当前组织')
+  const value = {
+    accountId: ACCOUNT_ID,
+    activeProductSpaceId: activeSpace.id as string,
+    activeProductSpace: activeSpace,
+    productSpaces: [activeSpace],
+    allProductSpaces: [activeSpace],
+    personalProductSpaceId: PERSONAL_ID,
+    productSpaceContextKey: createProductSpaceContextKey(ACCOUNT_ID, activeSpace.id as string),
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: () => {},
+    onRetryFailedStops: () => {},
+    onRetryTargetLoad: () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: () => {},
+  }
+  appCatalogHook.productSpace = value
+  return createElement(ProductSpaceProvider, {
+    value: value as never,
+    children: createElement(I18nextProvider, { i18n }, createElement(
+      MemberCatalogProvider,
+      null,
+      createElement(ShellProvider as unknown as (props: { children?: ReactNode; value?: unknown }) => ReactElement, {
+        value: { activeWorkspaceId: 'ws-poo586', workspaces: [{ id: 'ws-poo586' }] },
+      }, createElement(
+        ClientPageProvider as unknown as (props: { scope: { accountId: string; productSpaceId: string; epoch: number }; children?: ReactNode[] }) => ReactElement,
+        { scope: { accountId: ACCOUNT_ID, productSpaceId: CURRENT_ORG_ID, epoch: 1 } },
+        createElement(HomePageToggleHost),
+      )),
+    )),
+  }) as ReactElement
+}
+
 function activeCard(projectId: string): HTMLElement {
   const cardElement = screen.getAllByTestId('home-project-card')
     .find(candidate => candidate.getAttribute('data-product-space-id') === projectId)
@@ -484,19 +544,23 @@ describe('POO-586 全归档空态三态（home-project-empty 共用容器）', (
     unmount()
   })
 
-  it('归档读未 settle：空态区先不渲染（既不出「还没有项目」也不出全归档面）', async () => {
+  it('归档读未 settle：判定中＝共享骨架（review S3/S4）——空态区不渲染、骨架在', async () => {
     wireProjects = []
     pmListArchivedSpy.mockImplementationOnce(async () => new Promise(() => {}))
     const { unmount } = render(homeTreeWithClientPage())
     // The directory read settles ready-empty; the archived read never does —
-    // flush the microtask queue past the directory settle and assert the
-    // whole empty area stays empty (no face, no cards).
+    // flush the microtask queue past the directory settle. The pending window
+    // renders the SHARED loading skeleton (判定中＝骨架 — the section is
+    // provably alive, not silently blank), and neither empty face shows.
     await waitFor(() => expect(pmListProjectsSpy.mock.calls.length).toBeGreaterThanOrEqual(1))
     await act(async () => { await Promise.resolve() })
     await act(async () => { await Promise.resolve() })
     expect(screen.queryByTestId('home-project-empty')).toBeNull()
     expect(screen.queryByTestId('home-project-empty-view-archived')).toBeNull()
     expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    // review S4: the falsifiable half — the skeleton MUST be there (the old
+    // all-absence assertions also passed for a crashed/blank section).
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
     unmount()
   })
 
@@ -582,80 +646,63 @@ describe('POO-586 归档 toast 双槽与「查看」跳转', () => {
   })
 })
 
-describe('POO-586 projects-bus 意图通道（页签徽标 → 目录主人）', () => {
-  it('意图触发既有 handleUnarchiveProject：写入、双列表重读、卡片回默认清单、无错误 toast', async () => {
-    wireProjects = []
-    setArchivedAnswer([archivedWireRow('pj-arch-a', 'Archive Alpha', { myRole: 'owner' })])
-    const { unmount } = render(homeTreeWithClientPage())
-    await waitFor(() => expect(screen.getByTestId('home-project-empty-view-archived')).toBeTruthy())
-
-    publishProjectUnarchiveRequested(ACCOUNT_ID, 'pj-arch-a')
-    // The intent reaches the handler synchronously (the write's spy call is
-    // sync), so the post-write fixtures flip BEFORE the re-reads consume them.
-    wireProjects = [activeWireProject('pj-arch-a', 'Archive Alpha')]
-    setArchivedAnswer([])
-    await waitFor(() => expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(1))
-    // The REAL seam merges the projectId into the scope envelope.
-    expect(pmRestoreProjectSpy.mock.calls[0]?.[0]).toEqual({
-      accountId: ACCOUNT_ID,
-      productSpaceId: CURRENT_ORG_ID,
-      organizationEnterpriseId: `ent-${CURRENT_ORG_ID}`,
-      projectId: 'pj-arch-a',
-    })
-    expect(pmRestoreProjectSpy.mock.calls[0]?.[1]).toBeUndefined()
-
-    // The post-write re-reads land: the project returns to the default list
-    // and leaves the archived partition.
-    await waitFor(() => expect(activeCard('pj-arch-a')).toBeTruthy())
-    expect(toastErrorSpy).toHaveBeenCalledTimes(0)
-    unmount()
-  })
-
-  it('异账号意图被忽略：不写、不 toast', async () => {
-    wireProjects = []
-    setArchivedAnswer([archivedWireRow('pj-arch-a', 'Archive Alpha')])
-    render(homeTreeWithClientPage())
-    await waitFor(() => expect(screen.getByTestId('home-project-empty-view-archived')).toBeTruthy())
-
-    publishProjectUnarchiveRequested('account-OTHER', 'pj-arch-a')
-    await act(async () => { await Promise.resolve() })
-    expect(pmRestoreProjectSpy).toHaveBeenCalledTimes(0)
-    expect(toastErrorSpy).toHaveBeenCalledTimes(0)
-    cleanup()
-  })
-
+describe('POO-586 review：取消归档失败文案共用（toast 取消路径）', () => {
   it('权限类失败（coded prj_forbidden）→「恢复需联系管理员」；普通失败→既有通用文案', async () => {
-    wireProjects = []
-    setArchivedAnswer([archivedWireRow('pj-arch-a', 'Archive Alpha')])
+    wireProjects = [activeWireProject('pj-undo', '可撤销项目', { myRole: 'manager' })]
+    setArchivedAnswer([])
     render(homeTreeWithClientPage())
-    await waitFor(() => expect(screen.getByTestId('home-project-empty-view-archived')).toBeTruthy())
+    await waitFor(() => expect(activeCard('pj-undo')).toBeTruthy())
+    await waitFor(() => expect(activeCard('pj-undo').querySelector('[data-testid="home-project-menu-archive"]')).toBeTruthy())
+    fireEvent.click(activeCard('pj-undo').querySelector('[data-testid="home-project-menu-archive"]')!)
+    await waitFor(() => expect(toastSuccessSpy).toHaveBeenCalledTimes(1))
+    const options = toastSuccessSpy.mock.calls[0]?.[1] as { cancel: { onClick: () => void } }
 
-    // 403: the coded bridge error survives; the honest member copy surfaces.
+    // 403: the coded bridge error survives; the honest member copy surfaces —
+    // through the SHARED unarchiveFailureCopy (review P0-1: the same helper
+    // the TopBar badge's own executor speaks, so the entry surfaces cannot
+    // drift).
     pmRestoreProjectSpy.mockImplementationOnce(async () => {
       throw new Error(encodeRpcErrorCodeInMessage('prj_forbidden', 'forbidden'))
     })
-    publishProjectUnarchiveRequested(ACCOUNT_ID, 'pj-arch-a')
+    options.cancel.onClick()
     await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
     expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('恢复需联系管理员')
-    toastErrorSpy.mockClear()
 
     // Any other failure keeps the generic copy (HOME5-A-13).
     pmRestoreProjectSpy.mockImplementationOnce(async () => { throw new Error('transport down') })
-    publishProjectUnarchiveRequested(ACCOUNT_ID, 'pj-arch-a')
-    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
-    expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('取消归档失败，请稍后重试')
+    options.cancel.onClick()
+    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(2))
+    expect(toastErrorSpy.mock.calls[1]?.[0]).toBe('取消归档失败，请稍后重试')
     cleanup()
   })
+})
 
-  it('订阅是总线契约本身：subscribeProjectArchiveIntent 挂/卸对称（退订后不再投递）', async () => {
-    const received: Array<{ accountId: string; projectId: string }> = []
-    const unsubscribe = subscribeProjectArchiveIntent(event => {
-      if (event.type === 'unarchive-requested') received.push({ accountId: event.accountId, projectId: event.projectId })
-    })
-    publishProjectUnarchiveRequested('acc-1', 'pj-1')
-    expect(received).toEqual([{ accountId: 'acc-1', projectId: 'pj-1' }])
-    unsubscribe()
-    publishProjectUnarchiveRequested('acc-1', 'pj-2')
-    expect(received).toEqual([{ accountId: 'acc-1', projectId: 'pj-1' }])
+describe('POO-586 review S1：归档页 back 标签由路由栈推导', () => {
+  it('HomePage 卸载后点 toast「查看」→ 重挂载的归档页标签按真实栈命名（‹ 首页），back 落点与标签一致', async () => {
+    wireProjects = [activeWireProject('pj-view', '可查看项目', { myRole: 'manager' })]
+    setArchivedAnswer([])
+    render(homeTreeWithToggle())
+    await waitFor(() => expect(activeCard('pj-view')).toBeTruthy())
+    await waitFor(() => expect(activeCard('pj-view').querySelector('[data-testid="home-project-menu-archive"]')).toBeTruthy())
+    fireEvent.click(activeCard('pj-view').querySelector('[data-testid="home-project-menu-archive"]')!)
+    await waitFor(() => expect(toastSuccessSpy).toHaveBeenCalledTimes(1))
+    const options = toastSuccessSpy.mock.calls[0]?.[1] as { action: { onClick: () => void } }
+
+    // The toast outlives the surface: HomePage unmounts (the user switched
+    // tabs), the stale 「查看」 closure fires against the still-living route
+    // provider, then the directory owner remounts INTO the pushed route.
+    act(() => { toggleHomePageVisibility?.(true) })
+    expect(screen.queryByTestId('home-app-hub')).toBeNull()
+    options.action.onClick()
+    act(() => { toggleHomePageVisibility?.(false) })
+    await waitFor(() => expect(screen.getByTestId('archived-projects-page')).toBeTruthy())
+    // The stack is [home, archived-projects] — the parent route is home, so
+    // the label names 首页 (the former recorded target died with the old
+    // mount and would have relabeled this link 「‹ 全部项目」).
+    expect(screen.getByTestId('archived-projects-back').textContent).toBe('‹ 首页')
+    // The label told the truth: back pops to the home hub.
+    fireEvent.click(screen.getByTestId('archived-projects-back'))
+    await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
+    cleanup()
   })
 })

@@ -34,7 +34,7 @@ import { useInsertionEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { Brain, ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, Plug, RefreshCw, Settings, X } from "lucide-react"
-import { useAtomValue } from "jotai"
+import { useAtomValue, useStore } from "jotai"
 import { sessionMetaMapAtom } from "@/atoms/sessions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
 import { useOptionalClientPage } from "@/context/ClientPageContext"
@@ -47,8 +47,11 @@ import { isMac, isWebUI } from "@/lib/platform"
 import { requestNewMainWindow } from "@/lib/new-window-request"
 import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
+import { i18n } from "@polo-ai/shared/i18n"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { publishProjectUnarchiveRequested } from "@/components/projects/projects-bus"
+import { publishProjectUpdated } from "@/components/projects/projects-bus"
+import { projectArchiveRoleCanManage, requestProjectUnarchive, unarchiveFailureCopy } from "@/lib/project-archive"
+import { reconcileOpenProjectTabs } from "@/components/projects/reconcile"
 import { ChevronRight } from "lucide-react"
 import {
   DropdownMenu,
@@ -388,15 +391,28 @@ export function TopBar() {
   const [bellProjectNames, setBellProjectNames] = useState<Map<string, string>>(() => new Map())
   const bellDirectorySpaceRef = useRef<string | null>(null)
   const bellDirectoryLoadingRef = useRef(false)
-  // POO-586 (恢复双入口): the 「已归档」 tab badge is now a POPOVER trigger —
-  // the only restore entry that works from EVERY surface (the badge renders
-  // wherever the tab strip does, including inside another project's tab). One
-  // open popover per bar (keyed by tab id); the trigger button refs let the
-  // action return focus to the badge after the popover closes. The click
-  // carries NOTHING but the intent: publish on the projects bus (HomePage,
-  // the directory owner, executes its existing unarchive handler) and close.
+  // POO-586 (恢复双入口, review P0-1 修订): the 「已归档」 tab badge is a
+  // POPOVER trigger — the only restore entry that works from EVERY surface
+  // (the badge renders wherever the tab strip does, including inside another
+  // project's tab). One open popover per bar (keyed by tab id); the trigger
+  // button refs let the action return focus to the badge after the popover
+  // closes. POO-586 review fix (P0-1): the badge EXECUTES the restore here —
+  // this bar is the one resident surface (it renders on every tab, while the
+  // home surface only mounts on the home tab, so the former bus intent sat
+  // unheard on every non-home tab). The write goes straight through the
+  // archive seam's restore bridge under the bar's LIVE scope (the same
+  // click-time re-read discipline as the admin entries); the busy guard is
+  // bar-local (one restore at a time — the same semantics as HomePage's
+  // card/toast path, not a shared atom). Success is NEVER optimistic: the
+  // single-row reconcile flips the open tab's badge (「不关活页签」 keep-first
+  // — no removals, no memory writes) and the directory-event broadcast gives
+  // every other holder the fresh row; failure speaks the shared
+  // unarchiveFailureCopy. HomePage keeps its own entries (the archived card,
+  // the toast 取消) and re-reads on its next mount.
   const [archivedBadgeOpenTabId, setArchivedBadgeOpenTabId] = useState<string | null>(null)
   const archivedBadgeButtonRefs = useRef(new Map<string, HTMLButtonElement>())
+  const unarchiveInFlightRef = useRef(false)
+  const jotaiStore = useStore()
   const ensureBellProjectDirectory = () => {
     const live = visibleProductSpaceRef.current
     const active = live?.activeProductSpace
@@ -554,27 +570,93 @@ export function TopBar() {
               usable (A2-b) and carries the small muted mark beside its name;
               the reconciliation refresh flips it live (A-08). Tokens only —
               readable in both themes, never the destructive look.
-              POO-586: the badge is now a POPOVER trigger (the restore entry
-              that works from any surface). stopPropagation fences BOTH the
-              tab activation and the tab drag — the badge is its own control,
-              never a tab click. Managers/owners get the 「取消归档」 action
-              (an INTENT on the projects bus — HomePage owns the write), a
-              plain member only the honest 「恢复需联系管理员」 note. */}
+              POO-586: the badge is a POPOVER trigger (the restore entry that
+              works from any surface). The badge's own click is fenced with
+              stopPropagation — the badge is its own control, never a tab
+              click; a drag STARTING on the badge is the tab's own drag (the
+              dragstart fires on the draggable tab div, not this button —
+              review S2: no fence here, the tab's existing drag semantics
+              apply). POO-586 review fix (P0-1): the popover's action
+              EXECUTES the restore right here — this bar is resident on every
+              tab, while the home surface (the former bus listener) only
+              mounts on the home tab, so an intent published elsewhere was a
+              silent no-op. Managers/owners get the 「取消归档」 action, a
+              plain member only the honest 「恢复需联系管理员」 note.
+              Review P0-2: the popover content stops the React-tree bubbling
+              too — a Portal mounts under document.body, but synthetic clicks
+              still propagate along the COMPONENT tree to the tab's onClick,
+              which would activate/reactivate the tab behind the popover. */}
               {tab.type === "project" && tab.project?.archivedAt && (() => {
                 const project = tab.project
-                const canManage = project.myRole === "owner" || project.myRole === "manager"
+                const canManage = projectArchiveRoleCanManage(project.myRole)
                 const popoverOpen = archivedBadgeOpenTabId === tab.id
                 const restoreFromBadge = () => {
                   // The click-time scope re-read (the same discipline as the
-                  // admin entries above): a stale render never publishes into
-                  // a foreign account.
+                  // admin entries above): a stale render never writes into a
+                  // foreign account, and the tab payload must belong to the
+                  // live committed space — the equivalent of the old intent's
+                  // account stamp, applied on BOTH the display gate and the
+                  // execute path.
                   const scope = visibleProductSpaceRef.current
-                  if (!scope) return
-                  publishProjectUnarchiveRequested(scope.accountId, project.projectId)
+                  const active = scope?.activeProductSpace
+                  if (!scope || !active) return
+                  if (unarchiveInFlightRef.current) return
+                  if (project.organizationProductSpaceId !== scope.activeProductSpaceId) return
+                  unarchiveInFlightRef.current = true
                   setArchivedBadgeOpenTabId(null)
                   // Focus returns to the badge (the control the user came
                   // from) — the popover unmounts, so re-focus explicitly.
                   archivedBadgeButtonRefs.current.get(tab.id)?.focus()
+                  void (async () => {
+                    try {
+                      await requestProjectUnarchive({
+                        accountId: scope.accountId,
+                        productSpaceId: scope.activeProductSpaceId,
+                        ...(active.kind === "enterprise"
+                          ? { organizationEnterpriseId: active.enterpriseId }
+                          : {}),
+                      }, project.projectId)
+                      // Zero optimistic UI: the restore write landed, now let
+                      // the standard channels repaint. (1) The single-row
+                      // reconcile flips THIS open tab's badge immediately —
+                      // keep-first semantics mean no removals and no memory
+                      // writes; (2) the directory-event broadcast hands every
+                      // other holder (open tabs, the active ref, the
+                      // last-active memory) the restored row; HomePage
+                      // re-reads on its next mount.
+                      reconcileOpenProjectTabs(jotaiStore, {
+                        visibleProjects: [{ id: project.projectId, archivedAt: null }],
+                        keepUnlistedProjectTabs: true,
+                      })
+                      publishProjectUpdated({
+                        id: project.projectId,
+                        name: project.name,
+                        ...(project.purpose ? { purpose: project.purpose } : {}),
+                        ...(project.instructions ? { instructions: project.instructions } : {}),
+                        ...(project.organizationEnterpriseId !== undefined
+                          ? { organizationEnterpriseId: project.organizationEnterpriseId }
+                          : {}),
+                        // POL-379 (POO-358): the tab payload's policy rides the
+                        // broadcast (a null = r1 unknown stays unknown).
+                        ...(project.fileEditPolicy !== undefined
+                          ? { fileEditPolicy: project.fileEditPolicy }
+                          : {}),
+                        organizationProductSpaceId: project.organizationProductSpaceId,
+                        myRole: project.myRole,
+                        // archivedAt ABSENT — the restored row is unarchived
+                        // (the same absence-means-unarchived rule the wire
+                        // rows follow).
+                      })
+                    } catch (error) {
+                      // Same copy as HomePage's entries (the shared helper —
+                      // the coded 403 keeps its honest 「恢复需联系管理员」);
+                      // called with the module i18n: this closure outlives any
+                      // render.
+                      toast.error(unarchiveFailureCopy(error, (key) => i18n.t(key)))
+                    } finally {
+                      unarchiveInFlightRef.current = false
+                    }
+                  })()
                 }
                 return (
                   <Popover
@@ -590,13 +672,17 @@ export function TopBar() {
                           else archivedBadgeButtonRefs.current.delete(tab.id)
                         }}
                         onClick={(event) => event.stopPropagation()}
-                        onDragStart={(event) => event.stopPropagation()}
                         className="flex-none whitespace-nowrap rounded-md border border-border bg-transparent px-[5px] py-[1px] text-[10px] font-medium leading-[1.4] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring hover:bg-foreground/10 client-material-fg-hover"
                       >
                         {t("home.projects.archivedBadge")}
                       </button>
                     </PopoverTrigger>
-                    <PopoverContent align="start" sideOffset={8} className="w-[220px] p-[12px]">
+                    <PopoverContent
+                      align="start"
+                      sideOffset={8}
+                      className="w-[220px] p-[12px]"
+                      onClick={(event) => event.stopPropagation()}
+                    >
                       {canManage ? (
                         <button
                           type="button"

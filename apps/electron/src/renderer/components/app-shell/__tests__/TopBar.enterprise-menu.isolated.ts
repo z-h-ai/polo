@@ -28,7 +28,9 @@ function setWebUI(active: boolean) {
 setWebUI(false)
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => ({ resolvedMode: themeMode, setMode: () => {} }) }))
 mock.module('@/atoms/sessions', () => ({ sessionMetaMapAtom: {} }))
-mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}) }))
+// POO-586 review fix: the bar holds the jotai store for the badge restore
+// (never driven in this suite — a stub keeps the mount honest).
+mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}), useStore: () => ({ get: () => [], set: () => undefined }) }))
 const selectLocalWorkspace = mock(() => {})
 // POO-326 U7: the entries gates and the tab flow live on AppShellContext —
 // the mock reads a mutable state object so each test shapes its own gates.
