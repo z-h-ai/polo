@@ -229,25 +229,42 @@ if [ "$gate_decision" = "skip" ]; then
   green_lanes=$((green_lanes+1))
 else
   {
-    readarray -t SWEEP_FILES <<< "$LANE3_FILES"
-    CHUNK=50
-    total=${#SWEEP_FILES[@]}
-    chunk_no=0
-    for ((start=0; start<total; start+=CHUNK)); do
-      chunk_no=$((chunk_no+1))
-      chunk=("${SWEEP_FILES[@]:start:CHUNK}")
-      ok=0
-      for attempt in 1 2 3; do
-        if run_lane "sweep chunk $chunk_no ($(( ${#chunk[@]} )) files, attempt $attempt)" 900 \
-            "${LANE_BUN[@]}" test --isolate --timeout=30000 "${chunk[@]}"; then
-          ok=1; break
-        fi
-        echo "  chunk $chunk_no attempt $attempt failed → retry"
+    # POO-621 评审采纳项（POO-622 落地）：sweep 前置断言——清单非空＋bash≥4。
+    # readarray 在 bash 3.2（macOS 系统 bash）不存在：SWEEP_FILES 落空 → total=0
+    # → 分块循环零跑 → chunk_fail 保持 0 → 泳道被静默记绿。两断言任一失败＝
+    # 泳道红（fail loud），绝不静默记绿。
+    sweep_precondition=0
+    if [ -z "$LANE3_FILES" ]; then
+      echo "── fast unit sweep ERROR: 文件清单为空（git ls-files 零命中，门禁坏而非绿）"
+      sweep_precondition=1
+    fi
+    if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+      echo "── fast unit sweep ERROR: bash ${BASH_VERSINFO[0]:-未知} < 4，readarray 分块会静默零跑（要求 bash≥4）"
+      sweep_precondition=1
+    fi
+    if [ "$sweep_precondition" -ne 0 ]; then
+      chunk_fail=1
+    else
+      readarray -t SWEEP_FILES <<< "$LANE3_FILES"
+      CHUNK=50
+      total=${#SWEEP_FILES[@]}
+      chunk_no=0
+      for ((start=0; start<total; start+=CHUNK)); do
+        chunk_no=$((chunk_no+1))
+        chunk=("${SWEEP_FILES[@]:start:CHUNK}")
+        ok=0
+        for attempt in 1 2 3; do
+          if run_lane "sweep chunk $chunk_no ($(( ${#chunk[@]} )) files, attempt $attempt)" 900 \
+              "${LANE_BUN[@]}" test --isolate --timeout=30000 "${chunk[@]}"; then
+            ok=1; break
+          fi
+          echo "  chunk $chunk_no attempt $attempt failed → retry"
+        done
+        [ "$ok" -eq 1 ] || { echo "── chunk $chunk_no FAILED after 3 attempts"; chunk_fail=1; }
       done
-      [ "$ok" -eq 1 ] || { echo "── chunk $chunk_no FAILED after 3 attempts"; chunk_fail=1; }
-    done
+    fi
     if [ "$chunk_fail" -ne 0 ]; then
-      echo "── fast unit sweep FAILED (some chunks red after retries)"
+      echo "── fast unit sweep FAILED (precondition or chunks red after retries)"
     fi
   } > >(tee "$CACHE_DIR/lane-sweep.log") 2>&1
   if [ "$chunk_fail" -ne 0 ]; then

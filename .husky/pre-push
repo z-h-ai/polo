@@ -48,6 +48,17 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
       fi
       rc=1
       ;;
+    # POO-622 云门绿标记的伪造面（机器把守）：refs/release/gate-green/* 只能由
+    # 云端 release-gate workflow 的 marker job 推（macos 绿才推）；本机一律拦。
+    # 用户明说放行走 refs/release/gate-override/<tag>（放行人/理由/期望树的标注
+    # 提交，内容与期望树由 preflight/甲模式校验）。CI 推送不经 husky，不受影响。
+    refs/release/gate-green/*)
+      blocked=$((blocked + 1))
+      echo "POO-622: 拒绝推送 $remote_ref —— 云门绿标记只能由云端 release-gate workflow 推，本机不许伪造。" >&2
+      echo "  等云门绿:   bun scripts/release-gate-cloud.ts run --ref <发布分支> --expected-sha <40位头提交>" >&2
+      echo "  用户放行:   推 refs/release/gate-override/<tag>（标注提交含放行人/理由/期望树）" >&2
+      rc=1
+      ;;
   esac
 done
 if [ "$rc" -ne 0 ] && [ "$pushed" -gt "$blocked" ]; then
