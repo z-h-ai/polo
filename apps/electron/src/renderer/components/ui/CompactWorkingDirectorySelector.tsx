@@ -22,6 +22,13 @@ export interface CompactWorkingDirectorySelectorProps {
   sessionFolderPath?: string
   isEmptySession?: boolean
   workspaceId?: string
+  /**
+   * POO-618 P1-4 — the same controlled open signal the desktop
+   * `WorkingDirectoryBadge` takes: an increment that differs from the last
+   * seen value opens the drawer once (the composer's floats raise it — the
+   * generic `@` menu's 「设置工作目录后可搜文件」 row; no global DOM queries).
+   */
+  openSignal?: number
 }
 
 /**
@@ -41,10 +48,21 @@ export function CompactWorkingDirectorySelector({
   sessionFolderPath,
   isEmptySession = false,
   workspaceId,
+  openSignal = 0,
 }: CompactWorkingDirectorySelectorProps) {
   const { t } = useTranslation()
   const [open, setOpen] = React.useState(false)
   const closeDrawer = React.useCallback(() => setOpen(false), [])
+  // P1-4 — the badge-click toggle stays; the signal path opens ONCE per
+  // increment, mirroring WorkingDirectoryBadge's lastOpenSignalRef effect.
+  const lastOpenSignalRef = React.useRef(openSignal)
+
+  React.useEffect(() => {
+    if (openSignal !== lastOpenSignalRef.current) {
+      lastOpenSignalRef.current = openSignal
+      setOpen(true)
+    }
+  }, [openSignal])
 
   const {
     homeDir,

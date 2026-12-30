@@ -73,7 +73,7 @@ function makeSandbox(label: string): {
   const scripts = join(root, 'scripts')
   mkdirSync(scripts, { recursive: true })
   const repoScripts = join(import.meta.dir, '..')
-  for (const file of ['run-test-lanes.sh', 'run-tests-per-file.sh', 'gate-cache.ts', 'gate-summary.ts']) {
+  for (const file of ['run-test-lanes.sh', 'run-tests-per-file.sh', 'gate-cache.ts', 'gate-summary.ts', 'test-lane-platform-guard.sh']) {
     copyFileSync(join(repoScripts, file), join(scripts, file))
   }
   mkdirSync(join(root, 'apps', 'electron', 'e2e', 'live-admin', 'journeys'), { recursive: true })
@@ -100,6 +100,11 @@ function makeSandbox(label: string): {
   )
   writeFileSync(join(scripts, 'test-lane-heavy.txt'), '# sandbox heavy\napps/cli/secret.test.ts\n')
   writeFileSync(join(scripts, 'test-lane-integration.txt'), '# sandbox integration\napps/cli/none.integration.test.ts\n')
+  // POO-628 平台守卫清单夹具：只含注释＝空清单（filter 对零条目 passthrough），
+  // 接线覆盖保留（run-test-lanes.sh 在沙箱里真实引用守卫脚本与本清单）、过滤
+  // 语义的钉测归 test-lane-platform-guard.test.ts——夹具条目若指向沙箱真实
+  // 测试文件，Linux 上 sweep 会确定性少跑文件（评审 P1：实测 12 通过/9 失败）。
+  writeFileSync(join(scripts, 'test-lane-darwin-only.txt'), '# sandbox darwin-only（POO-628 夹具：只含注释＝空清单 passthrough）\n')
   git(root, ['init', '-b', 'main'])
   git(root, ['add', '-A'])
   git(root, ['-c', 'user.name=poogate', '-c', 'user.email=poogate@example.com', 'commit', '--no-gpg-sign', '-m', 'init'])

@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 
-// POO-623 — CNB 备援测试段直推＋认领＋轮询器（GitHub 不可用时的显式选择，不自动切）。
+// POO-623/628 — CNB 测试主力直推＋认领＋轮询器（测试段主力执行位，POO-621 r3：
+// 用户裁决 CNB 升测试主力；跑与不跑仍是显式选择，不自动切；判据绑定与
+// .cnb.yml blob 机器守卫第二批实现）。
 //
 // 链路（只推不触发，POO-623 审查定案）：本地 git 直推 CNB 命名远端 cnb
 // （不经 GitHub）→ push 事件自动触发 .cnb.yml 构建 → `cnb build
@@ -41,7 +43,7 @@ import { parseArgs } from 'node:util'
 import { formatGateSummary } from './gate-summary'
 
 // ---------------------------------------------------------------------------
-// 常量（启用面：z-h-ai/polo 为 CNB 备援仓，源仓库在 GitHub z-h-ai/polo）
+// 常量（启用面：z-h-ai/polo 为 CNB 主力测试仓，源仓库在 GitHub z-h-ai/polo）
 // ---------------------------------------------------------------------------
 
 export const CNB_REPO = 'z-h-ai/polo'
@@ -141,49 +143,131 @@ export function buildLogsBySnArgs(opts: { cnbCli: string; repo: string; sn: stri
   return [opts.cnbCli, 'build', 'get-build-logs', '-v', '--repo', opts.repo, '--sn', opts.sn]
 }
 
+// ── POO-628（r3.2 第 2 条）机器守卫：拒推 .cnb.yml blob ≠ origin/dev 的分支 ──
+// 残余伪造面（与 GHA「推改过 workflow 的分支」同款同级）：推一个自带流水线
+// 定义的分支到 CNB 造 success 构建＝显性可审计伪造。守卫把「顺手抄近路」拦在
+// 机器上：被推提交的 .cnb.yml 必须与 origin/dev 的逐字节一致（blob 相等），
+// 要改流水线先改 dev。手推绕过脚本属显性（push 留痕可审计）。设计内代价：
+// .cnb.yml 变更后比它旧的提交（如「最近发布提交」补轮）被拒——先合 .cnb.yml
+// 变更进 dev 再补轮。
+export interface CnbYmlGuardBlobs {
+  /** 被推提交的 .cnb.yml blob（git rev-parse <sha>:.cnb.yml；读不到＝null）。 */
+  headBlob: string | null
+  /** origin/dev 的 .cnb.yml blob（git rev-parse origin/dev:.cnb.yml；读不到＝null）。 */
+  devBlob: string | null
+}
+
+export function cnbYmlGuardVerdict(blobs: CnbYmlGuardBlobs): { ok: true } | { ok: false; message: string } {
+  if (blobs.devBlob === null) {
+    return {
+      ok: false,
+      message:
+        '读不到 origin/dev 的 .cnb.yml（git rev-parse origin/dev:.cnb.yml 失败）——守卫需要与 dev 比对，先 git fetch origin dev 后重跑',
+    }
+  }
+  if (blobs.headBlob === null) {
+    return {
+      ok: false,
+      message: '读不到被推提交的 .cnb.yml（git rev-parse <sha>:.cnb.yml 失败）——被推提交里没有流水线定义，拒推',
+    }
+  }
+  if (blobs.headBlob !== blobs.devBlob) {
+    return {
+      ok: false,
+      message: `.cnb.yml 与 origin/dev 不一致（被推提交 ${blobs.headBlob.slice(0, 12)} ≠ dev ${blobs.devBlob.slice(0, 12)}）——自带流水线的分支造绿属显性可审计伪造，守卫拒推；要改流水线先改 dev。注：.cnb.yml 变更后比它旧的提交（如「最近发布提交」补轮）被拒属设计内`,
+    }
+  }
+  return { ok: true }
+}
+
 export function buildPollArgs(opts: { cnbCli: string; repo: string; sn: string }): string[] {
   return [opts.cnbCli, 'build', 'get-build-status', '-v', '--repo', opts.repo, '--sn', opts.sn]
 }
 
-/**
- * get-build-logs 输出 → {sn, url, sha}。CLI 的 -v 输出是 JSON，构建列表在
- * data（数组）或 data.data[0]（实测形状）；解析失败退正则（构建号形如
- * cnb-4fe-1kb34dr64）。抽不到返回空对象（由调用方按失联处理）。
- */
-export function parseBuildLogsOutput(text: string): { sn?: string; url?: string; sha?: string } {
-  for (const item of extractBuildItems(text)) {
-    const sn = str(item.sn) ?? str(item.buildSn) ?? str(item.buildNumber)
-    const sha = str(item.sha) ?? str(item.commitSha) ?? str(item.commitId)
-    const url = str(item.buildLogUrl) ?? str(item.webUrl) ?? str(item.url) ?? str(item.link)
-    if (sn || sha || url) return { sn, url, sha }
-  }
-  const snMatch = text.match(/\b(cnb-[0-9a-zA-Z]+-[0-9a-zA-Z]+)\b/)
-  const shaMatch = text.match(/\b([0-9a-f]{40})\b/i)
-  const urlMatch = text.match(/https?:\/\/[^\s"']+/)
-  return { sn: snMatch?.[1], url: urlMatch?.[0], sha: shaMatch?.[1]?.toLowerCase() }
+// ── CNB CLI -v 输出解析（2026-12-30 首跑实测收敛）──────────────────────────
+// 实测：`-v` 的 stdout 是一份完整 JSON 文档（无前缀行、stderr 为空）——
+// {status(HTTP 码), trace, header, contentType, data}；build/logs 载荷在
+// data.data（记录数组，顶层另带 hasMore/timestamp），status 载荷在
+// data.status + data.pipelinesStatus（键值对象）。首跑教训：构建尚未登记时
+// 接口返回「成功＋空记录」，旧实现掉到正则兜底把 JSON 头字段 x-cnb-page-size
+// 抓成 sn=cnb-page-size——现在只认结构化记录，正则抓取退役（抓不到＝null，
+// 调用方按「未登记继续重试／查不到」处理，fail-closed 方向不变）。
+
+export interface CnbBuildLogRecord {
+  sn?: string
+  sha?: string
+  status?: string
+  event?: string
+  sourceRef?: string
+  targetRef?: string
+  createTime?: string
+  buildLogUrl?: string
 }
 
-/** 从 get-build-logs 的各形状（data 数组 / data.data / data.list）抽出构建记录。 */
-function extractBuildItems(text: string): Array<Record<string, unknown>> {
-  const top = parseLooseJson(text)
-  if (!top) return []
-  const seen = new Set<unknown>()
-  const queue: unknown[] = [top.data, top]
-  while (queue.length > 0) {
-    const cur = queue.shift()
-    if (cur == null || typeof cur !== 'object' || seen.has(cur)) continue
-    seen.add(cur)
-    if (Array.isArray(cur)) {
-      const records = cur.filter(isRecord)
-      if (records.length > 0) return records
-      continue
-    }
-    for (const key of ['data', 'list', 'items', 'logs', 'builds']) {
-      const inner = (cur as Record<string, unknown>)[key]
-      if (inner != null && typeof inner === 'object') queue.push(inner)
-    }
+/** CLI -v 输出 → 顶层 JSON 对象（strict；非 JSON＝传输异常，返回 null）。 */
+export function parseCnbCliJson(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text.trim())
+    return parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
   }
-  return isRecord(top) ? [top] : []
+}
+
+/**
+ * build/logs 的 -v 输出 → 构建记录数组。主路径＝data.data[]（实测形状）；
+ * data 本身是数组时也认（belt，防 CLI 包装层差异）。形状整体认不出＝空数组
+ * （fail-closed：空＝没查到，绝不猜）。
+ */
+export function extractCnbLogRecords(text: string): CnbBuildLogRecord[] {
+  const top = parseCnbCliJson(text)
+  if (!top) return []
+  const payload = isRecord(top.data) ? top.data : top
+  const list = Array.isArray(payload.data) ? payload.data : []
+  return list.filter(isRecord).map((r) => ({
+    sn: str(r.sn) ?? str(r.buildSn),
+    sha: str(r.sha) ?? str(r.commitSha) ?? str(r.commitId),
+    status: str(r.status) ?? str(r.conclusion),
+    event: str(r.event) ?? str(r.triggerEvent) ?? str(r.eventType),
+    sourceRef: str(r.sourceRef) ?? str(r.sourceBranch),
+    targetRef: str(r.targetRef),
+    createTime: str(r.createTime),
+    buildLogUrl: str(r.buildLogUrl) ?? str(r.webUrl) ?? str(r.url),
+  }))
+}
+
+/**
+ * 认领（首跑实测口径）：sha 完全相等（大小写不敏感）＋sourceRef 等于 --branch
+ * ＋event=push（api_trigger 造的记录拒收——信任链承重件），取 createTime 最新
+ * 一条。查无匹配＝null：调用方继续重试到认领预算（push 构建登记有延迟），
+ * 预算耗尽按「未查到构建」走既有指引——绝不从文本抓 sn 顶数。
+ */
+export function parseBuildClaim(
+  text: string,
+  opts: { sha: string; branch: string },
+): { sn: string; url?: string; sha?: string; createTime?: string } | null {
+  const wantSha = opts.sha.toLowerCase()
+  const candidates = extractCnbLogRecords(text).filter(
+    (r) => r.event === 'push' && r.sn && r.sha?.toLowerCase() === wantSha && r.sourceRef === opts.branch,
+  )
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => (b.createTime ?? '').localeCompare(a.createTime ?? ''))
+  const best = candidates[0]!
+  return { sn: best.sn!, url: best.buildLogUrl, sha: best.sha, createTime: best.createTime }
+}
+
+/**
+ * build/logs -v 输出 → {sn, url, sha}（结构化记录，首条带任一关键字段的）。
+ * 只认结构化记录——正则抓取已退役（sn=cnb-page-size 事故，见上方首跑教训）；
+ * 抽不到返回空对象（由调用方按失联处理，绝不猜）。
+ */
+export function parseBuildLogsOutput(text: string): { sn?: string; url?: string; sha?: string } {
+  for (const r of extractCnbLogRecords(text)) {
+    if (r.sn || r.sha || r.buildLogUrl) return { sn: r.sn, url: r.buildLogUrl, sha: r.sha }
+  }
+  return {}
 }
 
 export interface StageStatusInfo {
@@ -205,19 +289,16 @@ export interface BuildStatusReport {
 }
 
 /**
- * get-build-status -v 输出 → 构建状态。注意顶层 JSON 的 status 是 HTTP
- * 码（200），构建状态在 data.status —— 绝不能拿顶层值当结论；data 里没有
- * 提交号（实测），树绑定走 get-build-logs --sn。
+ * get-build-status -v 输出 → 构建状态（实测形状：stdout 单份 JSON 文档，顶层
+ * status 是 HTTP 码（200），构建状态在 data.status，pipelinesStatus 是键值
+ * 对象）——绝不能拿顶层值当结论；data 里没有提交号（实测），树绑定走
+ * get-build-logs --sn。非 JSON（传输异常）＝unknown＋无明细（非终态，轮询
+ * 继续／按失联兜底，绝不猜一个结论）。
  */
 export function parseBuildStatusJson(text: string): BuildStatusReport {
-  const top = parseLooseJson(text)
-  const data = (top?.data ?? top ?? {}) as Record<string, unknown>
-  if (!top) {
-    // 非 JSON：退化为文本嗅探（只认 data: 之后的 status: 行，避开 CLI 的
-    // 顶层「status: 200」HTTP 行）。
-    const m = text.match(/^\s{2,}status:\s*(\S+)\s*$/m)
-    return { status: normalizeBuildStatus(m?.[1] ?? ''), pipelines: [] }
-  }
+  const top = parseCnbCliJson(text)
+  if (!top) return { status: 'unknown', pipelines: [] }
+  const data = (isRecord(top.data) ? top.data : top) as Record<string, unknown>
   const pipelinesRaw = (data.pipelinesStatus ?? {}) as Record<string, Record<string, unknown>>
   const pipelines = Object.values(pipelinesRaw).map((p) => ({
     name: str(p.name) ?? '(unknown)',
@@ -440,36 +521,6 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 /** 输出里可能混有非 JSON 行；取第一个能整体解析成对象的子串。 */
-function parseLooseJson(text: string): Record<string, unknown> | undefined {
-  const trimmed = text.trim()
-  if (trimmed.startsWith('{')) {
-    try {
-      return JSON.parse(trimmed) as Record<string, unknown>
-    } catch {
-      /* fallthrough */
-    }
-  }
-  const start = text.indexOf('{')
-  if (start < 0) return undefined
-  // 从最早的花括号起做递增尝试（JSON 外可能有 CLI 前缀行）。
-  let depth = 0
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i]
-    if (ch === '{') depth++
-    else if (ch === '}') {
-      depth--
-      if (depth === 0) {
-        try {
-          return JSON.parse(text.slice(start, i + 1)) as Record<string, unknown>
-        } catch {
-          return undefined
-        }
-      }
-    }
-  }
-  return undefined
-}
-
 // ---------------------------------------------------------------------------
 // 执行器（可注入）
 // ---------------------------------------------------------------------------
@@ -671,6 +722,21 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     if (!remoteReady) {
       deps.log('注：本仓尚未配置指向 cnb.cool 的远端（启用步骤 3：git remote add cnb …）；dry-run 仅本地自检')
     }
+    // POO-628 守卫结论预览（评审 P3：dry-run 也可见，但不拦计划——退出仍 0）。
+    let dryHeadBlob: string | null = null
+    let dryDevBlob: string | null = null
+    try {
+      dryHeadBlob = (await git(deps, ['rev-parse', `${sha}:.cnb.yml`])).trim()
+    } catch {
+      dryHeadBlob = null
+    }
+    try {
+      dryDevBlob = (await git(deps, ['rev-parse', 'origin/dev:.cnb.yml'])).trim()
+    } catch {
+      dryDevBlob = null
+    }
+    const dryGuard = cnbYmlGuardVerdict({ headBlob: dryHeadBlob, devBlob: dryDevBlob })
+    deps.log(`守卫预览：${dryGuard.ok ? 'OK（.cnb.yml 与 origin/dev 一致）' : `将拒推——${dryGuard.message}`}`)
     return 0
   }
 
@@ -723,6 +789,27 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   }
   const pushArgsRemote = buildPushArgs({ cnbCli, remote: remote.name, branch, sha, force: opts.force })
 
+  // POO-628 机器守卫（真实路径前置）：被推提交的 .cnb.yml 必须与 origin/dev
+  // 的 blob 一致（标准路径里被推提交＝分支头＝HEAD）。读不到 dev＝拒推；比对
+  // 对象是被推提交本身（CNB checkout 取的就是它），比 HEAD 更贴语义。
+  let headBlob: string | null = null
+  let devBlob: string | null = null
+  try {
+    headBlob = (await git(deps, ['rev-parse', `${sha}:.cnb.yml`])).trim()
+  } catch {
+    headBlob = null
+  }
+  try {
+    devBlob = (await git(deps, ['rev-parse', 'origin/dev:.cnb.yml'])).trim()
+  } catch {
+    devBlob = null
+  }
+  const ymlGuard = cnbYmlGuardVerdict({ headBlob, devBlob })
+  if (!ymlGuard.ok) {
+    deps.log(`拒推（POO-628 守卫）：${ymlGuard.message}`)
+    return 2
+  }
+
   // 首推是全量历史（本仓 pack 约 880MB），给足 60 分钟；后续为增量。
   const push = await deps.exec(pushArgsRemote, { timeoutMs: 3_600_000 })
   if (push.code !== 0) {
@@ -734,14 +821,16 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   }
   deps.log(`已直推 ${sha.slice(0, 7)} → ${remote.url}（远端 ${remote.name}）分支 ${branch}；push 事件将自动触发构建`)
 
-  // 认领：push 构建的登记有延迟，容忍重试到预算为止。
+  // 认领：push 构建的登记有延迟，容忍重试到预算为止。只认结构化匹配
+  // （sha＋sourceRef＋event=push，createTime 最新）——首跑教训：登记前接口
+  // 返回「成功＋空记录」，绝不为凑 sn 退化到文本抓取。
   const claimDeadline = deps.now() + CLAIM_BUDGET_SECS * 1_000
   let claimed: { sn?: string; url?: string } = {}
   while (deps.now() < claimDeadline) {
     const res = await deps.exec(claimArgs, { timeoutMs: 30_000 })
     if (res.code === 0) {
-      const parsed = parseBuildLogsOutput(res.stdout)
-      if (parsed.sn) {
+      const parsed = parseBuildClaim(res.stdout, { sha, branch })
+      if (parsed) {
         claimed = parsed
         break
       }

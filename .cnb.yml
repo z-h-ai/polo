@@ -1,10 +1,13 @@
-# CNB 备援测试段流水线（POO-623；依据权威规划卡 POO-621 r2.1）
+# CNB 测试主力流水线（POO-623/628；依据权威规划卡 POO-621 r2.1/r3）
 #
-# 定位：GitHub 不可用时测试段的显式备援（用户选择面见
-# .agents/skills/polo-ai-client-release-lane/references/cnb-fallback.md）。
-# 只跑测试段三段（与本地门禁逐字同源），不做构建/发布（那归本机备用链
-# POO-589）；mac 专属段不在本流水线——CNB 无 mac 机器，凡引本流水线结论
-# 一律带「不含 macOS 段，mac 结论未覆盖」标注（标注口径见备援文档）。
+# 定位（POO-621 r3 用户裁决）：测试段主力执行位——Linux runner 跑测试段三段
+# （与本地门禁逐字同源；scripts/test-lane-darwin-only.txt 平台守卫清单剔除
+# darwin-only 文件），不做构建/发布（那归本机备用链 POO-589）；mac 行为段不在
+# 本流水线——CNB 无 mac 机器，凡引本流水线结论一律带「不含 macOS 段，mac 结论
+# 未覆盖」标注（标注口径见 cnb-fallback.md）。`cloud_gate_backend=cnb` 时
+# release-gate-cnb.ts 的结论是切云判据来源（判据查询体第二批实现）；GHA
+# macos/portable 同步降为通报面。用户选择面与启用清单见
+# .agents/skills/polo-ai-client-release-lane/references/cnb-fallback.md。
 # 结构参照 z-h-ai/polo-admin 的 .cnb.yml（经 T0–T6 试验验证的先例）：
 # 顶级键＝分支（checkout 只取触发分支），事件键只有 push——push 事件自动
 # 触发构建；api_trigger_gate 事件键已按审查定案移除（「只推不触发」）：
