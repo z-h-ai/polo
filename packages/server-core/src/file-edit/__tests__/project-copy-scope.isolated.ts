@@ -27,6 +27,9 @@ process.env.POLO_AI_CONFIG_DIR = configDir
 
 // Under ~/Documents so the classifier's personal-folder rules apply — the
 // projectLocalDir territory must WIN over that classification.
+// POO-628（run cnb-76e）：runner 容器的 home 下 Documents 目录不存在——mkdtemp
+// 不建父链直接 ENOENT；先递归建父目录（夹具语义＝~/Documents 下的个人夹，保持不变）。
+mkdirSync(join(homedir(), 'Documents'), { recursive: true })
 const ROOT = mkdtempSync(join(homedir(), 'Documents', '.polo450-projcopy-root-'))
 const REGISTRY_DIR = mkdtempSync(join(tmpdir(), 'polo450-projcopy-reg-'))
 
@@ -196,15 +199,19 @@ bunDescribe('tmpdir/home territory comparison resolves symlinks (POO-450 review 
     const tempFile = join(tmpdir(), `.polo450-tmp-shape-${process.pid}-${Date.now()}.md`)
     writeFileSync(tempFile, 'temp\n', 'utf-8')
     try {
-      // Unresolved shape (macOS: /var/folders/…): compared against a
-      // RESOLVED tmpdir root it used to fall outside its own territory.
+      // 未解析形态：与 RESOLVED tmpdir 根比较，曾经判出自己领地之外——平台
+      // 无关的语义，两种平台都断言。
       expect(resolveWriteScope(tempFile, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
-      // Real shape (/private/var/folders/…): the territory roots must be
-      // resolved the same way or this judged out-of-scope of ITSELF.
       const { realpathSync } = await import('fs')
       const real = realpathSync.native(tempFile)
-      expect(real).not.toBe(tempFile) // only meaningful where /var is a symlink
-      expect(resolveWriteScope(real, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
+      if (process.platform === 'darwin') {
+        // /var → /private/var 别名是 macOS 专属（Linux 上 /private/var 不是
+        // tmpdir 的别名，断言不适用）——第二形态仅在 darwin 断言。
+        expect(real).not.toBe(tempFile) // only meaningful where /var is a symlink
+        expect(resolveWriteScope(real, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
+      } else {
+        expect(real).toBe(tempFile)
+      }
     } finally {
       rmSync(tempFile, { force: true })
     }

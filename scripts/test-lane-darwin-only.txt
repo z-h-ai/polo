@@ -17,6 +17,22 @@ packages/shared/src/agent/core/__tests__/local-access-scope-whole-machine.test.t
 packages/shared/src/agent/core/__tests__/local-access-scope.test.ts # POO-425 授权模型：/System/Volumes/Data/Users 等 darwin 卷路径语义（内容实证）
 scripts/local-release-lane.test.ts # 本机发版链＝macOS 发版语义：security find-identity -v -p codesigning 钥匙串解析、Developer ID/公证凭据面（内容实证；Linux 无 security 工具）
 infra/updates-static/PoloCaddyfile.test.ts # 需 docker 环境：caddy 校验经 docker 跑（run cnb-0vb-1kb45b5qn 实录 Executable not found: docker，services:[docker] 未把 CLI 带进 runner 容器；darwin 有 docker 照跑）
+# —— CNB r3 isolated 段新增（run cnb-76e-1kb47pr8l，Linux 首次真跑暴露）——
+#   POO-425 授权模型族：目录学按 activePlatform=process.platform 门控（local-access-scope.ts:519），
+#   darwin 的 app-data 目录（~/Library/Containers 等）在 Linux 不生效→决策 prompt 变 allow；
+#   与首批 local-access-scope *.test.ts 同族同因（isolated 版此前被过滤器 bug 掩盖）。
+packages/shared/src/agent/core/__tests__/pre-tool-use-location-card.isolated.ts # POO-425 授权模型（44 条断言 darwin app-data 目录学；run cnb-76e-1kb47pr8l 实录 44 fail）
+packages/shared/src/agent/core/__tests__/pre-tool-use-checks.isolated.ts # POO-425 授权模型（21 条 local access guard step 1.5；run cnb-76e-1kb47pr8l 实录 21 fail）
+packages/shared/src/agent/core/__tests__/pre-tool-use-turn-memory.isolated.ts # POO-425 授权模型（8 条 turn allowance 按 app-data 根；run cnb-76e-1kb47pr8l 实录 8 fail）
+packages/shared/src/agent/core/__tests__/pre-tool-use-turn-lifecycle.isolated.ts # POO-425 授权模型（2 条 turn lifecycle；run cnb-76e-1kb47pr8l 实录 2 fail）
+packages/shared/src/agent/__tests__/permission-presentation-metadata.isolated.ts # POO-425 授权模型（17 条 attended app-folder card；run cnb-76e-1kb47pr8l 实录 17 fail）
+#   macOS 快捷键族：断言 ⌘（meta）加速器表，linux 键位表不同→null
+apps/electron/src/main/__tests__/menu-webview-shortcuts.isolated.ts # macOS ⌘ 快捷键决策 J（9 条；run cnb-76e-1kb47pr8l 实录 9 fail，meta 键位）
+apps/electron/src/main/__tests__/browser-pane-manager.shortcuts.isolated.ts # macOS ⌘ 快捷键页面分发（6 条；run cnb-76e-1kb47pr8l 实录 6 fail，meta 键位）
+#   DMG 自动安装：osascript 提权＋macOS 安装语义
+apps/electron/src/main/dmg-auto-install/__tests__/dmg-auto-install.isolated.ts # DMG 安装器（15 条：osascript 提权/ps 信号链/mac 安装链；run cnb-76e-1kb47pr8l 实录 15 fail）
+#   登录项：macOS API（login item）
+apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.isolated.ts # 登录项/配置读取爆炸注入（login item＝macOS API；run cnb-76e-1kb47pr8l 实录 login item exploded）
 #
 # —— 待 Linux 实跑归因（红因可疑：Linux 测试缺陷／GHA 环境泄漏／负载抖动；不进守卫，CNB 首轮实跑后逐条归因再定去留）——
 #   packages/server-core/src/project-context/__tests__/line-text.test.ts                    两个 run 均「重试后通过」＝负载抖动（评审实录）

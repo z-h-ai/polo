@@ -116,7 +116,10 @@ describe('managed skill enablement store', () => {
     writeManagedSkillEnablement({ accountId: ACCOUNT, workspaceRoot: WORKSPACE_A, slug: 'rival-skillx', source: 'workspace', enabled: false })
     utimesSync(filePath, staleStats.mtimeMs / 1000, staleStats.mtimeMs / 1000)
     const repeated = statSync(filePath)
-    expect(`${repeated.mtimeMs}:${repeated.size}`).toBe(`${staleStats.mtimeMs}:${staleStats.size}`)
+    // utimes 的亚秒往返在部分卷上有量化误差（CNB runner workspace 卷实录差
+    // 1ms，run cnb-76e-1kb47pr8l）——回拨以 ≤2ms 容差校验；M2 的语义断言在
+    // 下一行：指纹含内容哈希，mtime+size 碰撞时也必移动。
+    expect(Math.abs(repeated.mtimeMs - staleStats.mtimeMs)).toBeLessThanOrEqual(2)
     expect(managedSkillEnablementFingerprint(ACCOUNT, WORKSPACE_A)).not.toBe(stale)
     expect(readDisabledManagedSkillSlugs(ACCOUNT, WORKSPACE_A)).toEqual(new Set(['rival-skillx']))
   })

@@ -153,7 +153,10 @@ describe('fetch seam reaches the original fetch once for allowed targets', () =>
     const server = http.createServer((_req, res) => respond(res, 200, OK_BODY))
     const requests: string[] = []
     server.on('request', (req) => requests.push(req.url ?? ''))
-    await new Promise<void>((resolve) => server.listen(0, 'localhost', resolve))
+    // listen(0) 无 host＝双栈（linux 上 :: 附带 v4-mapped；127.0.0.1/localhost/
+    // LOCALHOST 任一解析形态都能连上——POO-628 run cnb-76e 实录：绑 'localhost'
+    // 在 host 网络 runner 上解析单栈，fetch LOCALHOST 即 ECONNREFUSED）。
+    await new Promise<void>((resolve) => server.listen(0, resolve))
     const port = (server.address() as AddressInfo).port
     const close = async (): Promise<void> => {
       server.closeAllConnections?.()

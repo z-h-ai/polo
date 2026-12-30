@@ -27,9 +27,12 @@ export interface CallbackServer {
 function tryBind(server: Server, port: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    // Use 'localhost' consistently for both the bind address and the URL
-    // that callers construct (avoids subtle mismatches between 127.0.0.1 and localhost).
-    server.listen(port, 'localhost', () => {
+    // Bind 127.0.0.1 explicitly (RFC 8252 §8.3: native apps SHOULD use
+    // 127.0.0.1/[::1] rather than "localhost" — "localhost" resolution order
+    // differs per platform (IPv6-first containers left the loopback server
+    // unreachable, POO-628 CNB run cnb-76e ECONNREFUSED) while the URL
+    // callers construct stays deterministic on the same literal address.
+    server.listen(port, '127.0.0.1', () => {
       server.removeListener('error', reject);
       resolve();
     });
@@ -73,7 +76,7 @@ export async function createCallbackServer(options?: CreateCallbackServerOptions
   // any requests can arrive (the browser isn't opened until after we return).
   const requestHandler = async (req: import('http').IncomingMessage, res: import('http').ServerResponse) => {
     try {
-      const url = new URL(req.url || '/', `http://localhost:${boundPort}`);
+      const url = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
 
       if (!allowedPaths.has(url.pathname)) {
         res.writeHead(404, {
@@ -186,7 +189,7 @@ export async function createCallbackServer(options?: CreateCallbackServerOptions
     throw new Error(`No available port found in range ${START_PORT}-${START_PORT + MAX_PORT_ATTEMPTS - 1}`);
   }
 
-  const callbackUrl = `http://localhost:${boundPort}`;
+  const callbackUrl = `http://127.0.0.1:${boundPort}`;
 
   return {
     promise: callbackPromise,

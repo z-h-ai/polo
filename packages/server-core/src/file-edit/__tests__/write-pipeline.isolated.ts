@@ -62,7 +62,8 @@ bunDescribe('write pipeline (POO-450 U2)', () => {
     expect(readFileSync(FILE, 'utf-8')).toBe('base\n')
   })
 
-  it('is atomic: a failing write leaves the target unchanged and history has the pre-change snapshot', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('is atomic: a failing write leaves the target unchanged and history has the pre-change snapshot', async () => {
     const rev = await seed('before\n')
     // Make the target directory read-only so the temp write fails.
     chmodSync(WORK, 0o555)
@@ -102,7 +103,8 @@ bunDescribe('write pipeline (POO-450 U2)', () => {
     if (result.status === 'refused') expect(result.reason).toBe('too-large')
   })
 
-  it('blocks ~/.polo-ai internals outside the session dir', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('blocks ~/.polo-ai internals outside the session dir', async () => {
     const internal = join(configDir, 'remembered-grants.json')
     writeFileSync(internal, '{"version":1,"scopes":{}}')
     const result = await writeTextFile({ path: internal, content: 'evil', reason: 'ai-edit' }, ctx)

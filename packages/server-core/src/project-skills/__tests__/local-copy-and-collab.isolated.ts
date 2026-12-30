@@ -942,7 +942,8 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     expect(state2?.localErrorCode).toBe('base_version_unknown')
   })
 
-  it('every localError carries its stable localErrorCode (render-review R1-4): skill_md_missing / symlink / read_failed / over_limit', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('every localError carries its stable localErrorCode (render-review R1-4): skill_md_missing / symlink / read_failed / over_limit', async () => {
     seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'coded-errors', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
     await pskillGetLocalState(deps(), ctx(), scopeOf())
     const dir = skillDir('coded-errors')
