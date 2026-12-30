@@ -13,7 +13,8 @@
  * 保留 heavy 串行归属 → 映射不到的改动默认回落快速泳道全集
  * （宁多勿漏）→ sdk 命中时先补 packages/sdk 前置构建（dist 缺失才建）→ 按清单
  * 归属归类泳道纪律（journeys 目录→串行 isolate；heavy 清单→每文件串行 60s；
- * 其余→快速泳道分块重试，与 run-test-lanes.sh 同参数）→ 跑选中集合，结果 JSON +
+ * 其余→每文件独立进程（POO-595 执行器 scripts/run-tests-per-file.sh，单文件
+ * 计时＋串行重试一次，与 run-test-lanes.sh 的 lane 3 同款）→ 跑选中集合，结果 JSON +
  * 全量日志落盘，末行四字段汇总（总结论 / 真跑泳道的绿数 / 失败清单优先取失败
  * 文件名截 10 条 / 日志路径；空泳道不计入绿数字）。
  *
@@ -33,12 +34,20 @@ export const SDK_PREFIX = 'packages/sdk/'
 export const DEFAULT_HEAVY_MANIFEST = 'scripts/test-lane-heavy.txt'
 export const DEFAULT_INTEGRATION_MANIFEST = 'scripts/test-lane-integration.txt'
 export const DEFAULT_LANE_MAP = join(import.meta.dir, 'test-lane-map.json')
-const FAST_CHUNK = 50
-const FAST_ATTEMPTS = 3
 const JOURNEYS_WATCHDOG_MS = 600_000
 const HEAVY_WATCHDOG_MS = 300_000
-const FAST_WATCHDOG_MS = 900_000
 const SDK_BUILD_WATCHDOG_MS = 300_000
+// POO-595：fast 泳道交给每文件独立执行器（scripts/run-tests-per-file.sh）。
+// 外层兜底 = 执行器自身预算（FAST_TEST_BUDGET_SECS，与执行器同一 env、同一回落
+// 规则，R9）+ 60s 清场余量；killSignal 必须 SIGTERM——执行器的 trap 靠它清进程
+// 组，SIGKILL 会留孤儿。
+const FAST_EXECUTOR = join(import.meta.dir, 'run-tests-per-file.sh')
+const FAST_BUDGET_SECS = (() => {
+  const raw = process.env.FAST_TEST_BUDGET_SECS
+  const n = Number(raw)
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 5400
+})()
+const FAST_OUTER_WATCHDOG_MS = (FAST_BUDGET_SECS + 60) * 1000
 
 export type LaneName = 'journeys' | 'heavy' | 'fast'
 
@@ -291,29 +300,53 @@ function runHeavyLane(files: string[], worktree: string, log: string[]): boolean
   return !failed
 }
 
-function runFastLane(files: string[], worktree: string, log: string[]): boolean {
-  let failed = false
-  for (let start = 0; start < files.length; start += FAST_CHUNK) {
-    const chunk = files.slice(start, start + FAST_CHUNK)
-    console.log(`── directed lane: fast chunk (isolate, ${chunk.length} file(s))`)
-    let ok = false
-    for (let attempt = 1; attempt <= FAST_ATTEMPTS; attempt += 1) {
-      const code = runTest(
-        ['--isolate', '--timeout=30000', ...chunk],
-        worktree,
-        FAST_WATCHDOG_MS,
-        log,
-      )
-      if (code === 0) {
-        ok = true
-        break
-      }
-      log.push(`[retry] fast chunk attempt ${attempt} failed (exit ${code})\n`)
-    }
-    if (!ok) failed = true
+/** POO-595：解析每文件执行器的 results.tsv（制表符分隔，首行 # 注释）。
+ *  坏行跳过不抛错（红文件摘录摘不到时调用方回落 extractFailedFiles）。 */
+export interface PerFileResult {
+  seq: string
+  path: string
+  final: string
+  attempts: string
+  first: string
+  last: string
+}
+
+export function parsePerFileResults(text: string): PerFileResult[] {
+  const rows: PerFileResult[] = []
+  for (const line of text.split('\n')) {
+    if (line === '' || line.startsWith('#')) continue
+    const parts = line.split('\t')
+    if (parts.length < 6 || !parts[0] || !parts[1] || !parts[2]) continue
+    rows.push({ seq: parts[0]!, path: parts[1]!, final: parts[2]!, attempts: parts[3] ?? '', first: parts[4] ?? '', last: parts[5] ?? '' })
   }
-  console.log(`── directed lane: fast → ${failed ? 'FAILED' : 'ok'}`)
-  return !failed
+  return rows
+}
+
+/** fast 泳道（POO-595）：清单交给每文件执行器——每文件独立进程、单文件计时、
+ *  串行重试一次；红文件清单优先读 fastDir/results.tsv（调用方 parsePerFileResults），
+ *  摘不到回落 extractFailedFiles。外层兜底 SIGTERM（见 FAST_OUTER_WATCHDOG_MS）。 */
+function runFastLane(files: string[], worktree: string, log: string[], fastDir: string): boolean {
+  console.log(`── directed lane: fast (per-file executor, ${files.length} file(s))`)
+  mkdirSync(fastDir, { recursive: true })
+  const manifest = join(fastDir, 'fast-files.txt')
+  writeFileSync(manifest, files.join('\n') + '\n')
+  const res = spawnSync(
+    'bash',
+    [FAST_EXECUTOR, '--list', manifest, '--worktree', worktree, '--log-dir', fastDir],
+    {
+      cwd: worktree,
+      encoding: 'utf8',
+      timeout: FAST_OUTER_WATCHDOG_MS,
+      killSignal: 'SIGTERM',
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  )
+  const output = (res.stdout ?? '') + (res.stderr ?? '')
+  log.push(output)
+  if (res.error) log.push(`[spawn] ${String(res.error)}\n`)
+  const code = res.status ?? 1
+  console.log(`── directed lane: fast → ${code === 0 ? 'ok' : `FAILED (exit ${code})`}`)
+  return code === 0
 }
 
 /**
@@ -474,18 +507,28 @@ async function main(): Promise<void> {
   }
 
   // 每条泳道自己的日志：红泳道摘录取本泳道末尾，不混其他泳道输出。
-  const laneRuns: Array<LaneRun & { log: string[] }> = []
+  // secs 供「── 耗时:」行（POO-595）。
+  const laneRuns: Array<LaneRun & { log: string[]; secs: number }> = []
+  const fastDir = join(runDir, 'fast')
   const runOne = (lane: LaneName, files: string[], run: (laneLog: string[]) => boolean): void => {
     if (files.length === 0) {
-      laneRuns.push({ lane, files, status: 'empty', log: [] })
+      laneRuns.push({ lane, files, status: 'empty', log: [], secs: 0 })
       return
     }
     const laneLog: string[] = []
-    laneRuns.push({ lane, files, status: run(laneLog) ? 'green' : 'red', log: laneLog })
+    const t0 = Date.now()
+    const ok = run(laneLog)
+    laneRuns.push({
+      lane,
+      files,
+      status: ok ? 'green' : 'red',
+      log: laneLog,
+      secs: Math.round((Date.now() - t0) / 1000),
+    })
   }
   runOne('journeys', plan.journeys, (laneLog) => runJourneysLane(plan.journeys, worktree, laneLog))
   runOne('heavy', plan.heavy, (laneLog) => runHeavyLane(plan.heavy, worktree, laneLog))
-  runOne('fast', plan.fast, (laneLog) => runFastLane(plan.fast, worktree, laneLog))
+  runOne('fast', plan.fast, (laneLog) => runFastLane(plan.fast, worktree, laneLog, fastDir))
 
   const redLanes = laneRuns.filter((lane) => lane.status === 'red')
   const decidedLanes = laneRuns.filter((lane) => lane.status !== 'empty')
@@ -494,8 +537,21 @@ async function main(): Promise<void> {
   // 混进两条空泳道撑数字。
   const greenLanes = decidedLanes.filter((lane) => lane.status === 'green').length
   const verdict = failedLanes.length === 0 ? 'green' : 'red'
-  // 失败清单优先取红泳道日志里的失败文件名（截断 10 条），摘不到再回落泳道名。
-  const failedFiles = [...new Set(redLanes.flatMap((lane) => extractFailedFiles(lane.log.join(''))))]
+  // 失败清单（POO-595）：fast 泳道优先读执行器 results.tsv 的红文件精确路径
+  // （failed 原样、timeout 带 (timeout)、未执行带 (未执行)，截 10 条），摘不到
+  // 回落 extractFailedFiles，再回落泳道名。
+  const redFileLists = redLanes.map((lane) => {
+    if (lane.lane === 'fast' && existsSync(join(fastDir, 'results.tsv'))) {
+      const red = parsePerFileResults(readFileSync(join(fastDir, 'results.tsv'), 'utf8'))
+        .filter((row) => row.final !== 'ok')
+        .map((row) =>
+          row.final === 'timeout' ? `${row.path}(timeout)` : row.final === 'notrun' ? `${row.path}(未执行)` : row.path,
+        )
+      if (red.length > 0) return red
+    }
+    return extractFailedFiles(lane.log.join(''))
+  })
+  const failedFiles = [...new Set(redFileLists.flat())]
   const failures = failedFiles.length > 0
     ? [...failedFiles.slice(0, 10), ...(failedFiles.length > 10 ? [`…等 ${failedFiles.length - 10} 条未列`] : [])]
     : failedLanes
@@ -534,6 +590,12 @@ async function main(): Promise<void> {
     }
   }
   writeFileSync(logPath, header.join('') + laneRuns.map((lane) => lane.log.join('')).join('') + summaryLine + '\n')
+  // 耗时行（POO-595）：紧挨四字段行之前；空泳道计 0s。
+  const laneSecs = (name: LaneName): number => laneRuns.find((lane) => lane.lane === name)?.secs ?? 0
+  const totalSecs = laneRuns.reduce((sum, lane) => sum + lane.secs, 0)
+  console.log(
+    `── 耗时: journeys=${laneSecs('journeys')}s heavy=${laneSecs('heavy')}s fast=${laneSecs('fast')}s 合计=${totalSecs}s`,
+  )
   console.log(summaryLine)
   process.exit(redLanes.length === 0 ? 0 : 1)
 }
