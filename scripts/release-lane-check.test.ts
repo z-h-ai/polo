@@ -7,6 +7,7 @@ import {
   evaluateCloudGate,
   evaluateReleaseLane,
   isLaneEnabled,
+  markerTreeForRef,
   parseGateGreenRefs,
   parseGateOverrideMessage,
   parseLaneSha,
@@ -372,6 +373,19 @@ describe('evaluateCloudGate (tree equality is the only machine proof)', () => {
     expect(verdict.ok).toBe(false)
     if (!verdict.ok) expect(verdict.reason).toBe('no-marker')
   })
+  it('truncates the marker list in the refusal message (复核 P3h：最多 5 条＋共 N 条)', () => {
+    // marker 不自动清理后数量会涨：拒绝信息最多列 5 条，其余用「…共 N 条已比对」。
+    const markers = ['1', '2', '3', '4', '5', '6', '7'].map((n) => ({ ref: `refs/release/gate-green/${n.repeat(40)}`, tree: n.repeat(40) }))
+    const verdict = evaluateCloudGate({ tag, tagTree: commit, markers, override: null })
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) {
+      expect(verdict.message).toContain('…共 7 条已比对')
+      expect(verdict.message).toContain('1'.repeat(40))
+      expect(verdict.message).toContain('5'.repeat(40))
+      expect(verdict.message).not.toContain('6'.repeat(40))
+      expect(verdict.message).not.toContain('7'.repeat(40))
+    }
+  })
   it('passes via a well-formed override and echoes its annotation faithfully', () => {
     const verdict = evaluateCloudGate({
       tag,
@@ -587,16 +601,94 @@ describe('release-lane-check CLI cloud gate (POO-622)', () => {
     rmSync(config)
   })
 
-  it('evaluates the green markers before ever reading the override ref (override 只兜底)', () => {
-    // 绿标记命中即放行：即使 override 引用不存在（无 override 可兜底）也通过。
+  it('evaluates the green markers before ever reading the override ref (复核 P3i：夹具含坏 override)', () => {
+    // 绿标记命中即放行：即使远端存在一个无效 override（缺字段标注）也不读它
+    // ——若实现先读 override，这里会因「缺 approver / reason / expected-tree」拒绝。
     setMode('enforce')
-    const squash = commitTreeAtTag('squash equivalent, marker hit, no override anywhere')
+    const squash = commitTreeAtTag('squash equivalent, marker hit, invalid override must be ignored')
     pushMarker(`refs/release/gate-green/${squash}`, squash)
+    const badOverride = commitTreeAtTag('gate-override v1.2.3\napprover: 用户\nreason: 缺 expected-tree，无效标注\n')
+    pushMarker('refs/release/gate-override/v1.2.3', badOverride)
     const result = runCli()
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('云门树校验通过')
     expect(result.stdout).toContain(squash)
+    expect(result.stdout).not.toContain('gate-override 放行')
+    expect(result.stdout).not.toContain('视为无效')
     git(remote, ['update-ref', '-d', `refs/release/gate-green/${squash}`])
+    git(remote, ['update-ref', '-d', 'refs/release/gate-override/v1.2.3'])
+  })
+
+  it('sweeps stale refs/poo622-gate-read/* left by a killed process (复核 P3a)', () => {
+    // 上一次超时被杀的进程会在 work 仓残留一次性临时引用；本次核对开头必须清掉。
+    setMode('shadow')
+    git(work, ['update-ref', 'refs/poo622-gate-read/leftover-killed-pid', tagCommit])
+    const result = runCli()
+    expect(result.status).toBe(0)
+    const leftover = spawnSync('git', ['-C', work, 'rev-parse', '--verify', 'refs/poo622-gate-read/leftover-killed-pid'], { encoding: 'utf8' })
+    expect(leftover.status).not.toBe(0)
+  })
+})
+
+// 复核 P3d：归类三路（成功 fetch／对象缺失／网络性）＋临时引用必删。
+describe('markerTreeForRef (exported for review pins)', () => {
+  let base = ''
+  let builder = ''
+  let work = ''
+  let remote = ''
+  let commitSha = ''
+  let commitTree = ''
+
+  beforeAll(() => {
+    base = mkdtempSync(join(tmpdir(), 'polo-marker-tree-'))
+    builder = join(base, 'builder')
+    work = join(base, 'work')
+    remote = join(base, 'remote.git')
+    expect(spawnSync('git', ['init', '-q', '--bare', remote]).status).toBe(0)
+    expect(spawnSync('git', ['init', '-q', '-b', 'main', builder]).status).toBe(0)
+    // work 是空仓（无对象）：逼 markerTreeForRef 走 fetch 路径。
+    expect(spawnSync('git', ['init', '-q', '-b', 'main', work]).status).toBe(0)
+    writeFileSync(join(builder, 'f.txt'), 'v1\n')
+    spawnSync('git', ['-C', builder, 'add', '.'])
+    spawnSync('git', ['-C', builder, '-c', 'user.email=gate@test', '-c', 'user.name=gate', 'commit', '-m', 'c1'])
+    commitSha = spawnSync('git', ['-C', builder, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim()
+    commitTree = spawnSync('git', ['-C', builder, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).stdout.trim()
+    expect(spawnSync('git', ['-C', builder, 'push', '-q', remote, 'main'], { encoding: 'utf8' }).status).toBe(0)
+  })
+  afterAll(() => {
+    if (base !== '') rmSync(base, { recursive: true, force: true })
+  })
+
+  function noTempRefsLeft(): boolean {
+    const listed = spawnSync('git', ['-C', work, 'for-each-ref', '--format=%(refname)', 'refs/poo622-gate-read/'], { encoding: 'utf8' })
+    return listed.stdout.trim() === ''
+  }
+
+  it('success path: fetches the object, returns the tree, deletes the temp ref', () => {
+    const read = markerTreeForRef(remote, 'refs/heads/main', commitSha, work)
+    expect(read.tree).toBe(commitTree)
+    expect(noTempRefsLeft()).toBe(true)
+  })
+
+  it('missing path: remote has no such ref → ls-remote --exit-code 2 → ignored (not fatal)', () => {
+    const read = markerTreeForRef(remote, 'refs/heads/never-pushed', 'd'.repeat(40), work)
+    expect(read.tree).toBeNull()
+    if (read.tree === null) {
+      expect(read.fatal).toBe(false)
+      expect(read.note).toContain('远端已无该引用')
+      expect(read.note).toContain('已忽略')
+    }
+    expect(noTempRefsLeft()).toBe(true)
+  })
+
+  it('network path: unreachable remote → not exit 2 → fatal (unreadable, stops the check)', () => {
+    const read = markerTreeForRef(join(base, 'no-such-remote.git'), 'refs/heads/main', 'e'.repeat(40), work)
+    expect(read.tree).toBeNull()
+    if (read.tree === null) {
+      expect(read.fatal).toBe(true)
+      expect(read.note).toContain('网络性')
+    }
+    expect(noTempRefsLeft()).toBe(true)
   })
 })
 

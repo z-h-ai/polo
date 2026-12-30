@@ -244,13 +244,17 @@ export function evaluateCloudGate(input: CloudGateEvaluateInput): CloudGateVerdi
   }
   const known = input.markers.filter((marker) => marker.tree !== null)
   const missing = input.markers.filter((marker) => marker.tree === null)
-  // 每条读取失败的原因都随 message 打印（note 不再静默丢弃）。
-  const markersText = known
-    .map((marker) => `${marker.ref}→${marker.tree}${marker.note ? `（${marker.note}）` : ''}`)
-    .join('；')
+  // 每条读取失败的原因都随 message 打印（note 不再静默丢弃）；标记清单截断
+  // （复核 P3h）：marker 不自动清理后数量会涨，拒绝信息最多列 5 条＋「…共 N 条」。
+  const MAX_LISTED_MARKERS = 5
+  const knownLines = known.map((marker) => `${marker.ref}→${marker.tree}${marker.note ? `（${marker.note}）` : ''}`)
+  const markersText =
+    knownLines.slice(0, MAX_LISTED_MARKERS).join('；') +
+    (knownLines.length > MAX_LISTED_MARKERS ? `；…共 ${knownLines.length} 条已比对` : '')
+  const missingLines = missing.map((marker) => `${marker.ref}：${marker.note ?? '原因未记录'}`)
   const missingText =
     missing.length > 0
-      ? `；另有 ${missing.length} 个标记对象读不到（已忽略；${missing.map((marker) => `${marker.ref}：${marker.note ?? '原因未记录'}`).join('；')}）`
+      ? `；另有 ${missing.length} 个标记对象读不到（已忽略；${missingLines.slice(0, MAX_LISTED_MARKERS).join('；')}${missingLines.length > MAX_LISTED_MARKERS ? `；…共 ${missingLines.length} 条` : ''}）`
       : ''
   return {
     ok: false,
@@ -391,48 +395,65 @@ function privateFetchRef(sha: string): string {
   return `refs/poo622-gate-read/${sha.slice(0, 12)}-${process.pid}-${Date.now()}`
 }
 
-/**
- * 单个绿标记的树解析（复核修订）：ls-remote 已给出 sha，先本地 rev-parse
- * （preflight 全量检出常已有对象，零 fetch）；本地缺对象才 fetch 进一次性私有
- * 命名空间。fetch 失败区分归因——远端已无该引用＝对象真缺失，按「忽略并提示」
- * 记 null 树；其余（网络性）＝fatal，整个核对按 unreadable 停（下一步重跑本
- * job），失败原因随 note 打印。
- */
 type MarkerTreeRead = { ref: string; tree: string } | { ref: string; tree: null; note: string; fatal: boolean }
 
-function markerTreeForRef(remote: string, ref: string, sha: string, cwd: string): MarkerTreeRead {
+/**
+ * 单个绿标记的树解析（复核修订 + 复审 P3）：ls-remote 已给出 sha，先本地
+ * rev-parse（preflight 全量检出常已有对象，零 fetch）；本地缺对象才 fetch 进
+ * 一次性私有命名空间。fetch 失败用 `git ls-remote --exit-code` 归类（P3c：
+ * 2＝远端已无该引用＝对象真缺失→「忽略并提示」；0/128/其他＝引用还在、网络性
+ * →fatal，整个核对 unreadable＋「重跑本 job」；stderr 文本判据退役）。临时
+ * 引用 try/finally 必删（P3a）；进程被超时杀掉清不掉的残留由下一次云门读取
+ * 开头的 sweepStalePrivateFetchRefs 兜底。失败原因随 note 打印。
+ */
+export function markerTreeForRef(remote: string, ref: string, sha: string, cwd: string): MarkerTreeRead {
   const local = gitRun(['rev-parse', '--verify', `${sha}^{tree}`], cwd)
   if (local.exitCode === 0) {
     return { ref, tree: local.stdout.trim() }
   }
   const tmpRef = privateFetchRef(sha)
-  const fetched = gitRun(['fetch', '--force', '--no-tags', remote, `${ref}:${tmpRef}`], cwd)
-  if (fetched.exitCode !== 0) {
-    const reason = fetched.stderr.trim().split('\n')[0] ?? ''
-    if (/couldn't find remote ref/i.test(fetched.stderr)) {
-      return { ref, tree: null, note: `远端已无该引用（对象缺失，已忽略）：${reason}`, fatal: false }
+  try {
+    const fetched = gitRun(['fetch', '--force', '--no-tags', remote, `${ref}:${tmpRef}`], cwd)
+    if (fetched.exitCode !== 0) {
+      const reason = fetched.stderr.trim().split('\n')[0] ?? ''
+      const probe = gitRun(['ls-remote', '--exit-code', remote, ref], cwd, LS_REMOTE_TIMEOUT_MS)
+      if (probe.exitCode === 2) {
+        return { ref, tree: null, note: `远端已无该引用（对象缺失，已忽略）：${reason}`, fatal: false }
+      }
+      return { ref, tree: null, note: `fetch 失败（网络性，读不到就停；ls-remote --exit-code=${probe.exitCode}）：${reason}`, fatal: true }
     }
-    return { ref, tree: null, note: `fetch 失败（网络性，读不到就停）：${reason}`, fatal: true }
-  }
-  const tree = gitRun(['rev-parse', '--verify', `${tmpRef}^{tree}`], cwd)
-  if (tree.exitCode !== 0) {
+    const tree = gitRun(['rev-parse', '--verify', `${tmpRef}^{tree}`], cwd)
+    if (tree.exitCode !== 0) {
+      return { ref, tree: null, note: `fetch 成功后仍读不到树（读不到就停）：${tree.stderr.trim().split('\n')[0] ?? ''}`, fatal: true }
+    }
+    return { ref, tree: tree.stdout.trim() }
+  } finally {
     gitRun(['update-ref', '-d', tmpRef], cwd)
-    return { ref, tree: null, note: `fetch 成功后仍读不到树（读不到就停）：${tree.stderr.trim().split('\n')[0] ?? ''}`, fatal: true }
   }
-  const result = { ref, tree: tree.stdout.trim() }
-  gitRun(['update-ref', '-d', tmpRef], cwd)
-  return result
+}
+
+/**
+ * 清扫上一次被杀进程残留的一次性临时引用（P3a 兜底）：命名空间只由云门读取
+ * 写入，残留引用都是已死进程的 fetch 副本，全部删除是幂等的。
+ */
+function sweepStalePrivateFetchRefs(cwd: string): void {
+  const listed = gitRun(['for-each-ref', '--format=%(refname)', 'refs/poo622-gate-read/'], cwd)
+  if (listed.exitCode !== 0) return
+  for (const ref of listed.stdout.split('\n').map((line) => line.trim())) {
+    if (ref !== '') gitRun(['update-ref', '-d', ref], cwd)
+  }
 }
 
 /**
  * POO-622 云门核对（cloud_gate 非 off 时在发号道校验通过后执行）。全部走 git 面
  * （ls-remote / fetch / rev-parse / show），零新增 API 权限——electron-release.yml
  * preflight 只有 contents: read、checkout 已 fetch-depth: 0，够用（评审实证）。
- * 读取面（复核修订）：标记先本地解析、缺对象才 fetch 进一次性私有命名空间；
- * fetch 失败按网络性/对象缺失归因（网络性→unreadable＋「重跑本 job」，对象缺失
- * →忽略并提示）；每条失败原因随 note 打印；override 只在绿标记未命中时才读
- * （绿标记命中即放行，override 只兜底，不预读）。读不到就停：tag 提交的树在
- * 本地读不到（不该发生，preflight 是全量检出）按拒绝处理。
+ * 读取面（复核修订 + 复审 P3）：开头清扫残留临时引用；标记先本地解析、缺对象
+ * 才 fetch 进一次性私有命名空间（try/finally 必删）；fetch 失败用 ls-remote
+ * --exit-code 归因（2＝对象缺失→忽略并提示；其余网络性→unreadable＋「重跑本
+ * job」）并即中止不再读剩余标记；每条失败原因随 note 打印；override 只在绿
+ * 标记未命中时才读（绿标记命中即放行，override 只兜底，不预读）。读不到就停：
+ * tag 提交的树在本地读不到（不该发生，preflight 是全量检出）按拒绝处理。
  */
 function cloudGateVerdictForRun(
   remote: string,
@@ -446,18 +467,23 @@ function cloudGateVerdictForRun(
   }
   const tagTree = tagTreeResult.stdout.trim()
 
+  // 先清上一次被杀进程的一次性临时引用残留（P3a 兜底），再开始读标记。
+  sweepStalePrivateFetchRefs(cwd)
+
   const markers = listRemoteRefs(remote, GATE_GREEN_REF_GLOB)
   if (!markers.ok) {
     return { outcome: 'unreadable', verdict: null, message: markers.message }
   }
-  const markerReads: MarkerTreeRead[] = markers.refs.map(({ ref, sha }) => markerTreeForRef(remote, ref, sha, cwd))
-  const fatal = markerReads.find((read): read is Extract<MarkerTreeRead, { tree: null }> => read.tree === null && read.fatal)
-  if (fatal) {
-    return { outcome: 'unreadable', verdict: null, message: `读不到云门绿标记 ${fatal.ref} 的对象（${fatal.note}）：核对未完成，不能判绿也不能判红` }
+  // 逐个解析，fatal 即中止（P3b）：断网时不在剩余标记上继续空耗（每个 fetch
+  // 最坏 3×30s 重试，N 个标记就是 N×90s——第一个 fatal 就该停）。
+  const markerTrees: CloudGateMarker[] = []
+  for (const { ref, sha } of markers.refs) {
+    const read = markerTreeForRef(remote, ref, sha, cwd)
+    if (read.tree === null && read.fatal) {
+      return { outcome: 'unreadable', verdict: null, message: `读不到云门绿标记 ${read.ref} 的对象（${read.note}）：核对未完成，不能判绿也不能判红` }
+    }
+    markerTrees.push(read.tree === null ? { ref: read.ref, tree: null, note: read.note } : { ref: read.ref, tree: read.tree })
   }
-  const markerTrees: CloudGateMarker[] = markerReads.map((read) =>
-    read.tree === null ? { ref: read.ref, tree: null, note: read.note } : { ref: read.ref, tree: read.tree },
-  )
 
   // 绿标记先行判定（override 只兜底）：树等命中即放行，连 override 引用都不读。
   const greenOnly = evaluateCloudGate({ tag, tagTree, markers: markerTrees, override: null })
@@ -478,11 +504,14 @@ function cloudGateVerdictForRun(
       messageResult = gitRun(['show', '-s', '--format=%B', overrideSha], cwd)
     } else {
       const tmpRef = privateFetchRef(overrideSha)
-      const fetched = gitRun(['fetch', '--force', '--no-tags', remote, `${overrideRef}:${tmpRef}`], cwd)
-      if (fetched.exitCode !== 0) {
-        fetchErr = fetched.stderr.trim()
-      } else {
-        messageResult = gitRun(['show', '-s', '--format=%B', tmpRef], cwd)
+      try {
+        const fetched = gitRun(['fetch', '--force', '--no-tags', remote, `${overrideRef}:${tmpRef}`], cwd)
+        if (fetched.exitCode !== 0) {
+          fetchErr = fetched.stderr.trim()
+        } else {
+          messageResult = gitRun(['show', '-s', '--format=%B', tmpRef], cwd)
+        }
+      } finally {
         gitRun(['update-ref', '-d', tmpRef], cwd)
       }
     }
