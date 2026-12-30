@@ -26,10 +26,12 @@
 - 来源 tag：`v0.119.0`
 - 原路径：`.github/workflows/electron-artifact-full.yml`
 - 提取命令：`git show v0.119.0:.github/workflows/electron-artifact-full.yml > artifact-workflow-v0119-smoke.txt`
-- 当年烧掉的版本号：**v0.116、v0.117、v0.118、v0.119**（跨编译切到 Apple Silicon
-  后 macos-x64 腿的 `validation_mode: smoke` 不产签名审计记录，而被
+- 验证档账目（更正，与卡面账本一致）：v0.116–v0.122 七班车都带 smoke 腿；
+  作废的是 **v0.119 与 v0.122**（其余班车各有别的死因：v0.116/117 出口表重复键、
+  v0.118 架构校验、v0.120 发布说明对账、v0.121 version 键重复）。跨编译切到
+  Apple Silicon 后 macos-x64 腿的 `validation_mode: smoke` 不产签名审计记录，而被
   `matrix.platform == 'macos'` 覆盖的「Require macOS Developer ID signing audit」
-  一步必然要它——这四版从未到达更新通道；现行工作树已把该腿改为 `signing`）
+  一步必然要它；现行工作树已把该腿改为 `signing`）
 
 ## 出口表合并时比对（不落夹具文件，测试现取现比）
 

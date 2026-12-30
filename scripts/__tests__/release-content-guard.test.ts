@@ -7,7 +7,7 @@
 // generated with String.prototype.repeat.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, describe, expect, it } from 'bun:test'
@@ -29,6 +29,7 @@ import {
   extractExportsEntries,
   findDuplicateJsonKeys,
   indexModeReport,
+  phaseFromGitFlowEnv,
   runNotesReconciliation,
   runRendererBuild,
   scanConflictMarkersInText,
@@ -64,6 +65,49 @@ function gitShow(ref: string, path: string): string {
   if (r.status !== 0) throw new Error(`git show ${ref}:${path} failed: ${r.stderr}`)
   return r.stdout
 }
+
+/** true when the object (or `<rev>:<path>` blob) exists locally. */
+function gitObjectReadable(rev: string, path?: string): boolean {
+  const spec = path === undefined ? `${rev}^{commit}` : `${rev}:${path}`
+  return spawnSync('git', ['cat-file', '-e', spec], { cwd: REPO_ROOT }).status === 0
+}
+
+/**
+ * 应修6：依赖 git 历史的用例先验对象存在——CI checkout 默认 depth=1 拿不到
+ * 历史对象，取不到就跳过并打原因；本机（完整克隆）仍全跑。
+ */
+function skipWhenHistoryMissing(checks: { rev: string; path?: string }[], testName: string): boolean {
+  const missing = checks.filter((c) => !gitObjectReadable(c.rev, c.path))
+  if (missing.length === 0) return false
+  console.warn(`[skip] ${testName}：本地取不到 git 对象（${missing.map((m) => m.rev).join('、')}）——CI 浅克隆（depth=1）会让历史对象缺失，跳过本用例`)
+  return true
+}
+
+/** 参数化最小 workflow YAML：验证档用例共用（matrix 段由调用方给全）。 */
+function workflowYaml(opts: { envMode: string; matrix: string; auditIf?: string }): string {
+  return `name: T
+on:
+  workflow_call:
+    inputs:
+      bootstrap:
+        required: true
+        type: boolean
+jobs:
+  build:
+    strategy:
+      matrix:
+${opts.matrix}
+    env:
+      POLO_AI_ARTIFACT_VALIDATION_MODE: ${opts.envMode}
+    steps:
+      - name: Require macOS Developer ID signing audit
+        if: ${opts.auditIf ?? "matrix.platform == 'macos'"}
+        run: echo ok
+`
+}
+
+const MACOS_X64_INCLUDE = ['        include:', '          - platform: macos', '            arch: x64', '            updater: true'].join('\n')
+const LINUX_X64_INCLUDE = ['        include:', '          - platform: linux', '            arch: x64', '            updater: false'].join('\n')
 
 /** Batched ReferenceSearch over a historical tag tree: one `git grep -z -n -F <tag>`. */
 function makeTagReferenceSearch(tag: string): ReferenceSearch {
@@ -127,6 +171,24 @@ describe('冲突标记（行扫描）', () => {
     expect(hits.map((h) => h.line)).toEqual([1, 3, 5])
   })
 
+  it('只有 ||||||| 的 markdown 文件不红（diff3 只在成对语境计入）', () => {
+    // 回归（建议7）：markdown 空表格行（全空单元格）恰是行首 7 条竖线
+    expect(scanConflictMarkersInText([DIFF3_MARK, 'more'].join('\n'))).toEqual([])
+    const dir = makeTempDir('release-guard-diff3-lone-')
+    writeFileSync(join(dir, 'table.md'), DIFF3_MARK + '\n')
+    const conflict = dirModeReport(dir).findings.filter((f) => f.check === 'conflict-markers')
+    expect(conflict).toHaveLength(0)
+  })
+
+  it('diff3 与 ======= 在有开始／结尾标记的文件里都计入', () => {
+    const text = [START_MARK, 'ours', DIFF3_MARK, 'base', SEP_MARK, 'theirs', END_MARK].join('\n')
+    const hits = scanConflictMarkersInText(text)
+    expect(hits.map((h) => h.kind)).toEqual(['start', 'diff3', 'separator-paired', 'end'])
+    // 只有结尾标记的文件同样成对
+    const endOnly = ['x', END_MARK, SEP_MARK, DIFF3_MARK, 'y'].join('\n')
+    expect(scanConflictMarkersInText(endOnly).map((h) => h.kind)).toEqual(['end', 'separator-paired', 'diff3'])
+  })
+
   it('干净文本 0 条', () => {
     expect(scanConflictMarkersInText(['plain line', 'another line'].join('\n'))).toEqual([])
   })
@@ -152,6 +214,31 @@ describe('冲突标记（目录模式）', () => {
     const conflict = dirModeReport(dir).findings.filter((f) => f.check === 'conflict-markers')
     expect(conflict).toHaveLength(1)
     expect(conflict[0].problem).toContain('结束标记')
+  })
+})
+
+describe('读文件对账（目录模式，建议16）', () => {
+  it('二进制 .json 无法检查 → file-read 红（fail-closed）；普通二进制不红', () => {
+    const dir = makeTempDir('release-guard-binjson-')
+    writeFileSync(join(dir, 'good.json'), '{"a":1}')
+    // 二进制 .json：里面藏着会被丢的重复键——按设计跳过检查但必须走红
+    writeFileSync(join(dir, 'corrupt.json'), Buffer.concat([Buffer.from([0x00, 0x01]), Buffer.from('{"a":1,"a":2}')]))
+    writeFileSync(join(dir, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d]))
+    const report = dirModeReport(dir)
+    const recon = report.findings.filter((f) => f.check === 'file-read')
+    expect(recon).toHaveLength(1)
+    expect(recon[0].problem).toContain('corrupt.json')
+    expect(recon[0].problem).not.toContain('icon.png')
+    // 二进制 .json 里的重复键没有被静默放过（它没被检查，红来自对账本身）
+    expect(report.findings.some((f) => f.check === 'json-duplicate-keys' && f.file === 'corrupt.json')).toBe(false)
+  })
+
+  it('全部文件可读可查 → 无 file-read 红（回放绿树不受普通二进制影响）', () => {
+    const dir = makeTempDir('release-guard-recon-ok-')
+    writeFileSync(join(dir, 'a.json'), '{"x":1}')
+    writeFileSync(join(dir, 'asset.bin'), Buffer.from([0x00, 0xff]))
+    writeFileSync(join(dir, 'readme.md'), '# ok')
+    expect(dirModeReport(dir).findings.filter((f) => f.check === 'file-read')).toHaveLength(0)
   })
 })
 
@@ -210,6 +297,33 @@ describe('JSON 重复键', () => {
     const findings = findDuplicateJsonKeys('broken.json', '{"a":')
     expect(findings).toHaveLength(1)
     expect(findings[0].problem).toContain('JSON 解析失败')
+  })
+})
+
+describe('JSON 严格文法（根值之后与字面量）', () => {
+  it('根值之后还有多余内容：多一个右括号 → 红', () => {
+    const findings = findDuplicateJsonKeys('extra-brace.json', '{"a":1}}')
+    expect(findings).toHaveLength(1)
+    expect(findings[0].problem).toContain('根值之后还有多余内容')
+  })
+
+  it('两个对象相连 → 红', () => {
+    const findings = findDuplicateJsonKeys('two-roots.json', '{"a":1}{"b":2}')
+    expect(findings).toHaveLength(1)
+    expect(findings[0].problem).toContain('根值之后还有多余内容')
+  })
+
+  it('字面量拼错（tru）→ 红', () => {
+    const findings = findDuplicateJsonKeys('misspell.json', '{"a":tru}')
+    expect(findings).toHaveLength(1)
+    expect(findings[0].problem).toContain('JSON 解析失败')
+    expect(findings[0].problem).toContain('tru')
+  })
+
+  it('坏数字：前导零 01、悬空指数 1e → 红；合法数字不误报', () => {
+    expect(findDuplicateJsonKeys('leading-zero.json', '{"a":01}').length).toBe(1)
+    expect(findDuplicateJsonKeys('dangling-exp.json', '{"a":1e}').length).toBe(1)
+    expect(findDuplicateJsonKeys('good-numbers.json', '{"a":-1.5e+10,"b":0,"c":0.25}')).toEqual([])
   })
 })
 
@@ -286,6 +400,53 @@ describe('验证档（能力表）', () => {
     expect(modes).toEqual(['smoke'])
     expect(modes.every((m: ExprValue) => typeof m === 'string')).toBe(true)
   })
+
+  it('阻断2：macos 腿 env 写 ${{ matrix.updater }} 求出布尔 → (a)(b) 都红', () => {
+    const doc = load(workflowYaml({ envMode: '${{ matrix.updater }}', matrix: MACOS_X64_INCLUDE }))
+    const { findings, plan } = analyzeValidationModes(doc, 'wf.yml')
+    expect(plan!.legs[0].modes).toEqual([true])
+    // 不变量 (a)（∈合法集）与 (b)（审计覆盖集）都必须红
+    expect(findings).toHaveLength(2)
+    expect(findings.every((f) => f.locator === 'include[0] macos/x64')).toBe(true)
+    expect(findings.some((f) => f.problem.includes('非字符串') && f.problem.includes('合法集'))).toBe(true)
+    expect(findings.some((f) => f.problem.includes('非字符串结果') && f.problem.includes('签名审计'))).toBe(true)
+  })
+
+  it('阻断2：去掉 || smoke 兜底，linux 腿求出 false → 红（不被审计覆盖只红 (a)）', () => {
+    const expr = "matrix.validation_mode || ((matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing') || (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')))"
+    const doc = load(workflowYaml({ envMode: `\${{ ${expr} }}`, matrix: LINUX_X64_INCLUDE }))
+    const { findings } = analyzeValidationModes(doc, 'wf.yml')
+    expect(findings).toHaveLength(1)
+    expect(findings[0].problem).toContain('非字符串')
+    expect(findings[0].problem).toContain('false')
+  })
+
+  it('应修3：模式表达式引用非 boolean input → ExpressionUnsupportedError', () => {
+    const decls = { mode: { type: 'string', default: 'smoke' } } as Record<string, WorkflowInputDecl>
+    expect(() => evaluatePossible("inputs.mode || 'smoke'", { matrix: {}, inputDecls: decls })).toThrow(ExpressionUnsupportedError)
+    expect(() => evaluatePossible("inputs.mode || 'smoke'", { matrix: {}, inputDecls: decls })).toThrow(/不是 boolean/)
+    expect(() => resolveEntryValidationModes({ updater: true }, "inputs.mode || 'smoke'", decls)).toThrow(ExpressionUnsupportedError)
+  })
+
+  it('建议8：env 值不带 ${{ }} 按字面量（signing 不再报「不支持的记号」）', () => {
+    const doc = load(workflowYaml({ envMode: 'signing', matrix: MACOS_X64_INCLUDE }))
+    const { findings, plan } = analyzeValidationModes(doc, 'wf.yml')
+    expect(findings).toEqual([])
+    expect(plan!.legs[0].modes).toEqual(['signing'])
+    // 字面量越界同样红（字面量也是要过合法集核对的模式）
+    const bad = load(workflowYaml({ envMode: 'debug', matrix: LINUX_X64_INCLUDE }))
+    const badResult = analyzeValidationModes(bad, 'wf.yml')
+    expect(badResult.findings.length).toBeGreaterThan(0)
+    expect(badResult.findings[0].problem).toContain('debug')
+  })
+
+  it('建议9：matrix 出现 include 以外的键（exclude）→ 结构红（fail-closed）', () => {
+    const matrix = MACOS_X64_INCLUDE + '\n        exclude:\n          - platform: windows'
+    const { findings, plan } = analyzeValidationModes(load(workflowYaml({ envMode: "${{ 'smoke' }}", matrix })), 'wf.yml')
+    expect(plan).toBeNull()
+    expect(findings).toHaveLength(1)
+    expect(findings[0].problem).toContain('exclude')
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -293,10 +454,12 @@ describe('验证档（能力表）', () => {
 // ---------------------------------------------------------------------------
 
 describe('出口表（静态条）', () => {
-  it('现行 exports：96 条字面量目标全部存在（0 缺失）', () => {
+  it('现行 exports：全部字面量目标存在（0 缺失），数量按当前树推导（建议18）', () => {
     const { entries } = extractExportsEntries(readFileSync(SHARED_PKG_PATH, 'utf8'))
     const res = checkExportsStatic(entries, (treePath) => existsSync(join(REPO_ROOT, treePath)))
-    expect(res.checked).toBe(96)
+    const expected = entries.filter((e) => e.strValue !== null && e.strValue.startsWith('./src/') && !e.strValue.includes('*') && e.key.startsWith('.')).length
+    expect(res.checked).toBe(expected)
+    expect(expected).toBeGreaterThanOrEqual(50)
     expect(res.findings).toEqual([])
   })
 
@@ -327,6 +490,7 @@ describe('出口表（静态条）', () => {
 
 describe('出口表（合并时）', () => {
   it('v0.115.0 相对第一父提交丢 ./sessions/permission-state-codec（结果树仍有引用，含渲染层）→ 红', () => {
+    if (skipWhenHistoryMissing([{ rev: '83230fbea', path: 'packages/shared/package.json' }, { rev: 'v0.115.0', path: 'packages/shared/package.json' }], 'v0.115.0 丢键')) return
     const sources = [{ label: '83230fbea', keys: exportKeysOf(gitShow('83230fbea', 'packages/shared/package.json')) }]
     const resultEntries: ExportEntry[] = extractExportsEntries(gitShow('v0.115.0', 'packages/shared/package.json')).entries
     const { lost, findings } = checkExportsMerge({ sources, resultEntries, searchReferences: makeTagReferenceSearch('v0.115.0') })
@@ -339,6 +503,7 @@ describe('出口表（合并时）', () => {
   })
 
   it('v0.117.0 相对第一父提交丢 53 键（含 ./interceptor）→ 红', () => {
+    if (skipWhenHistoryMissing([{ rev: '94eb8c3e8', path: 'packages/shared/package.json' }, { rev: 'v0.117.0', path: 'packages/shared/package.json' }], 'v0.117.0 丢 53 键')) return
     const sources = [{ label: '94eb8c3e8', keys: exportKeysOf(gitShow('94eb8c3e8', 'packages/shared/package.json')) }]
     const resultEntries: ExportEntry[] = extractExportsEntries(gitShow('v0.117.0', 'packages/shared/package.json')).entries
     const { lost, findings } = checkExportsMerge({ sources, resultEntries, searchReferences: makeTagReferenceSearch('v0.117.0') })
@@ -349,6 +514,7 @@ describe('出口表（合并时）', () => {
   }, 60_000)
 
   it('v0.123.0 相对第一父提交丢 0 键 → 绿', () => {
+    if (skipWhenHistoryMissing([{ rev: 'v0.123.0', path: 'packages/shared/package.json' }, { rev: 'v0.123.0^', path: 'packages/shared/package.json' }], 'v0.123.0 对照组')) return
     const sources = [{ label: 'v0.123.0^', keys: exportKeysOf(gitShow('v0.123.0^', 'packages/shared/package.json')) }]
     const resultEntries: ExportEntry[] = extractExportsEntries(gitShow('v0.123.0', 'packages/shared/package.json')).entries
     const { lost, findings } = checkExportsMerge({ sources, resultEntries, searchReferences: makeTagReferenceSearch('v0.123.0') })
@@ -376,6 +542,41 @@ describe('出口表（合并时）', () => {
     expect(findings).toHaveLength(2)
     expect(findings[0].locator).toBe('./zzz-renderer')
     expect(findings[0].problem).toContain('渲染层')
+  })
+
+  it('应修5：来处 exports 解析失败 → 红（不得当空键集）', async () => {
+    // HEAD（main）的 package.json 是坏的（尾逗号），且它有会被丢的键 ./gone；
+    // 发布分支 other 的包完好并有 ./gone；索引里的结果包丢了 ./gone 且无引用。
+    // 修复前来处坏包被当成空键集 → 静默放过；修复后必须红。
+    const repo = makeTempDir('release-guard-repo-srcparse-')
+    const git = (args: string[]): void => {
+      const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' })
+      if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
+    }
+    git(['init', '-q', '-b', 'main'])
+    git(['config', 'user.email', 'guard-test@example.invalid'])
+    git(['config', 'user.name', 'guard-test'])
+    mkdirSync(join(repo, 'packages/shared/src'), { recursive: true })
+    writeFileSync(join(repo, 'packages/shared/src/index.ts'), 'export {}\n')
+    // HEAD 一侧：malformed（尾逗号）且含 ./gone
+    writeFileSync(join(repo, 'packages/shared/package.json'), '{"name":"@polo-ai/shared","exports":{"./index":"./src/index.ts","./gone":"./src/index.ts",}}\n')
+    git(['add', '-A'])
+    git(['commit', '-qm', 'base with malformed exports'])
+    git(['checkout', '-qb', 'other'])
+    writeFileSync(join(repo, 'packages/shared/package.json'), '{"name":"@polo-ai/shared","exports":{"./index":"./src/index.ts","./gone":"./src/index.ts"}}\n')
+    git(['add', '-A'])
+    git(['commit', '-qm', 'branch fixes exports'])
+    git(['checkout', '-q', 'main'])
+    // 结果树（索引）：丢 ./gone
+    writeFileSync(join(repo, 'packages/shared/package.json'), '{"name":"@polo-ai/shared","exports":{"./index":"./src/index.ts"}}\n')
+    git(['add', 'packages/shared/package.json'])
+
+    const report = await indexModeReport(repo, { phase: 'merged', releaseBranch: 'other' })
+    const mergeFindings = report.findings.filter((f) => f.check === 'exports-merge')
+    expect(mergeFindings.length).toBeGreaterThan(0)
+    expect(mergeFindings.some((f) => f.problem.includes('解析失败'))).toBe(true)
+    // 铁证：不是「丢键」的形，而是来处解析失败的红
+    expect(mergeFindings.some((f) => f.problem.includes('HEAD'))).toBe(true)
   })
 })
 
@@ -457,22 +658,81 @@ describe('check 模式（索引语义，临时 git 仓）', () => {
 })
 
 // ---------------------------------------------------------------------------
+// 阶段判定：GIT_FLOW_RELEASE_BRANCH（建议10）
+// ---------------------------------------------------------------------------
+
+describe('阶段判定（GIT_FLOW_RELEASE_BRANCH）', () => {
+  it('未定义＝静态；空串＝合并后（无分支名）；非空＝合并后带分支', () => {
+    expect(phaseFromGitFlowEnv(undefined)).toEqual({ phase: 'static' })
+    expect(phaseFromGitFlowEnv('')).toEqual({ phase: 'merged', releaseBranch: undefined })
+    expect(phaseFromGitFlowEnv('rel/v0.9.9')).toEqual({ phase: 'merged', releaseBranch: 'rel/v0.9.9' })
+  })
+
+  it('CLI 空串走合并后路径：exports-merge 因分支取不到而红（断言走的是合并后）', async () => {
+    const repo = await stageTempRepo()
+    const r = spawnSync('bun', [join(REPO_ROOT, 'scripts', 'release-content-guard.ts'), 'check', '--json'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { ...process.env, GIT_FLOW_RELEASE_BRANCH: '' },
+      timeout: 120_000,
+    })
+    // 有（哪怕空串）＝合并后
+    expect(r.stdout).toContain('"phase": "merged"')
+    // 合并后但没有分支名 → 出口表合并比对红（fail-closed）
+    expect(r.stdout).toContain('出口表合并')
+    expect(r.status).toBe(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // 守卫对自身树跑绿
 // ---------------------------------------------------------------------------
 
 describe('守卫对自身树跑绿', () => {
-  it('当前工作树索引：静态四查 0 命中', async () => {
+  it('当前工作树索引：静态四查 0 命中（数量按当前树推导，建议18）', async () => {
     const report = await indexModeReport(REPO_ROOT, { phase: 'static' })
     expect(report.findings).toEqual([])
-    expect(report.meta.exportsStaticChecked).toBe(96)
-    expect(report.meta.matrixLegs).toBe(4)
-    expect(report.meta.auditCoveredLegs).toBe(2)
+    const { entries } = extractExportsEntries(readFileSync(SHARED_PKG_PATH, 'utf8'))
+    const expectedExports = entries.filter((e) => e.strValue !== null && e.strValue.startsWith('./src/') && !e.strValue.includes('*') && e.key.startsWith('.')).length
+    expect(report.meta.exportsStaticChecked).toBe(expectedExports)
+    const workflowDoc = load(readFileSync(WORKFLOW_PATH, 'utf8')) as { jobs?: { build?: { strategy?: { matrix?: { include?: Record<string, unknown>[] } } } } }
+    const include = workflowDoc.jobs?.build?.strategy?.matrix?.include ?? []
+    expect(report.meta.matrixLegs).toBe(include.length)
+    expect(report.meta.matrixLegs).toBeGreaterThanOrEqual(4)
+    const macosLegs = include.filter((e) => e.platform === 'macos').length
+    expect(report.meta.auditCoveredLegs).toBe(macosLegs)
   }, 60_000)
 })
 
 // ---------------------------------------------------------------------------
 // 三态防御：检查五（渲染层打包）与检查六（发布说明对账）的可注入路径
 // ---------------------------------------------------------------------------
+
+/** 共用 mock run：对账链路的 git/online_version 应答可编程（模块级，多个 describe 共用）。 */
+function fakeNotesRun(captured: { cmd: string[]; env: Record<string, string> | undefined }[], notesStatus: number | null, notesStdout: string, timedOut = false): RunFn {
+  return (cmd, opts) => {
+    captured.push({ cmd, env: opts?.env })
+    if (cmd[0] === 'bash') return { status: 0, stdout: '1.2.2\n', stderr: '' } // .release-lane.json online_version
+    if (cmd[0] === 'git') {
+      const ref = cmd[cmd.length - 1]
+      if (cmd[1] === 'rev-parse') {
+        if (ref === 'v1.2.2^{commit}') return { status: 0, stdout: 'a'.repeat(40) + '\n', stderr: '' }
+        if (ref === 'refs/heads/rel/branch') return { status: 0, stdout: 'b'.repeat(40) + '\n', stderr: '' }
+        return { status: 1, stdout: '', stderr: '' }
+      }
+      if (cmd[1] === 'write-tree') return { status: 0, stdout: 'c'.repeat(40) + '\n', stderr: '' }
+    }
+    if (cmd[0] === 'bun') return { status: notesStatus, stdout: notesStdout, stderr: '', timedOut }
+    return { status: 0, stdout: '', stderr: '' }
+  }
+}
+
+function makeReconRoot(): string {
+  const root = makeTempDir('release-guard-notes-')
+  writeFileSync(join(root, 'package.json'), '{"name":"polo","version":"9.9.9"}\n')
+  writeFileSync(join(root, '.release-lane.json'), '{"online_version":["bash","-c","echo 1.2.2"]}\n')
+  return root
+}
 
 describe('检查五：渲染层真实打包（mock run）', () => {
   it('无 node_modules：打印未执行，不红', () => {
@@ -483,7 +743,7 @@ describe('检查五：渲染层真实打包（mock run）', () => {
     expect(res.notes[0].message).toContain('无依赖目录')
   })
 
-  it('有 node_modules 且打包失败：红，全量日志落盘', () => {
+  it('有 node_modules 且打包失败：红，全量日志落盘（logDir 内）', () => {
     const dir = makeTempDir('release-guard-renderer-fail-')
     const logDir = makeTempDir('release-guard-renderer-log-')
     mkdirSync(join(dir, 'node_modules'))
@@ -492,51 +752,41 @@ describe('检查五：渲染层真实打包（mock run）', () => {
     expect(res.finding).toBeDefined()
     expect(res.finding!.problem).toContain('渲染层真实打包失败')
     expect(res.logPath).toBeDefined()
+    expect(res.logPath!.startsWith(logDir)).toBe(true)
     expect(existsSync(res.logPath!)).toBe(true)
     expect(readFileSync(res.logPath!, 'utf8')).toContain('boom')
   })
 
   it('有 node_modules 且打包通过：不红，报日志路径', () => {
     const dir = makeTempDir('release-guard-renderer-ok-')
+    const logDir = makeTempDir('release-guard-renderer-log-ok-')
     mkdirSync(join(dir, 'node_modules'))
-    const res = runRendererBuild({ root: dir, run: () => ({ status: 0, stdout: 'done', stderr: '' }) })
+    const res = runRendererBuild({ root: dir, run: () => ({ status: 0, stdout: 'done', stderr: '' }), logDir })
     expect(res.finding).toBeUndefined()
     expect(res.notes[0].message).toContain('通过')
+    expect(res.logPath!.startsWith(logDir)).toBe(true)
+  })
+
+  it('打包超时（timedOut）＝未执行，不红（建议11）', () => {
+    const dir = makeTempDir('release-guard-renderer-timeout-')
+    const logDir = makeTempDir('release-guard-renderer-log-timeout-')
+    mkdirSync(join(dir, 'node_modules'))
+    const run: RunFn = () => ({ status: null, stdout: '', stderr: '', timedOut: true })
+    const res = runRendererBuild({ root: dir, run, logDir })
+    expect(res.finding).toBeUndefined()
+    expect(res.notes[0].message).toContain('未执行')
+    expect(res.notes[0].message).toContain('超时')
   })
 })
 
 describe('检查六：发布说明对账（mock run，不真调外部脚本）', () => {
-  function fakeNotesRun(captured: { cmd: string[]; env: Record<string, string> | undefined }[], notesStatus: number, notesStdout: string): RunFn {
-    return (cmd, opts) => {
-      captured.push({ cmd, env: opts?.env })
-      if (cmd[0] === 'bash') return { status: 0, stdout: '1.2.2\n', stderr: '' } // .release-lane.json online_version
-      if (cmd[0] === 'git') {
-        const ref = cmd[cmd.length - 1]
-        if (cmd[1] === 'rev-parse') {
-          if (ref === 'v1.2.2^{commit}') return { status: 0, stdout: 'a'.repeat(40) + '\n', stderr: '' }
-          if (ref === 'refs/heads/rel/branch') return { status: 0, stdout: 'b'.repeat(40) + '\n', stderr: '' }
-          return { status: 1, stdout: '', stderr: '' }
-        }
-        if (cmd[1] === 'write-tree') return { status: 0, stdout: 'c'.repeat(40) + '\n', stderr: '' }
-      }
-      if (cmd[0] === 'bun') return { status: notesStatus, stdout: notesStdout, stderr: '' }
-      return { status: 0, stdout: '', stderr: '' }
-    }
-  }
-
-  function makeReconRoot(): string {
-    const root = makeTempDir('release-guard-notes-')
-    writeFileSync(join(root, 'package.json'), '{"name":"polo","version":"9.9.9"}\n')
-    writeFileSync(join(root, '.release-lane.json'), '{"online_version":["bash","-c","echo 1.2.2"]}\n')
-    return root
-  }
-
   it('对账脚本不认识新旗标（退出非 0、输出非 JSON）→ 打印未执行，不红', () => {
     const captured: { cmd: string[]; env: Record<string, string> | undefined }[] = []
     const res = runNotesReconciliation({
       root: makeReconRoot(),
       releaseBranch: 'rel/branch',
       env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
       run: fakeNotesRun(captured, 1, 'error: unknown option --diff-tree'),
     })
     expect(res.finding).toBeUndefined()
@@ -566,7 +816,8 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
     const res = runNotesReconciliation({
       root: makeReconRoot(),
       releaseBranch: 'rel/branch',
-      env: {},
+      env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
       run: fakeNotesRun([], 1, '{"result":"refuse","missing":["POO-1"]}'),
     })
     expect(res.finding).toBeDefined()
@@ -574,15 +825,83 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
     expect(res.finding!.problem).toContain('POO-1')
   })
 
-  it('升级后的对账脚本通过（退出 0 且输出 JSON）→ 不红', () => {
+  it('三态 status=pass（退出 0）→ 打绿不红', () => {
+    const res = runNotesReconciliation({
+      root: makeReconRoot(),
+      releaseBranch: 'rel/branch',
+      env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
+      run: fakeNotesRun([], 0, '{"status":"pass"}'),
+    })
+    expect(res.finding).toBeUndefined()
+    expect(res.notes.some((n) => n.message.includes('发布说明对账：通过'))).toBe(true)
+  })
+
+  it('三态 status=hint（退出 0）→ ⚠ 提示≠通过，不红', () => {
+    const res = runNotesReconciliation({
+      root: makeReconRoot(),
+      releaseBranch: 'rel/branch',
+      env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
+      run: fakeNotesRun([], 0, '{"status":"hint","reason":"卡 POO-9 无随车差异"}'),
+    })
+    expect(res.finding).toBeUndefined()
+    const note = res.notes.find((n) => n.message.includes('提示≠通过'))
+    expect(note).toBeDefined()
+    expect(note!.message).toContain('POO-9')
+  })
+
+  it('三态 status=skip（退出 0）→ ⚠ 不可判，不红', () => {
+    const res = runNotesReconciliation({
+      root: makeReconRoot(),
+      releaseBranch: 'rel/branch',
+      env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
+      run: fakeNotesRun([], 0, '{"status":"skip","reason":"读不到基线"}'),
+    })
+    expect(res.finding).toBeUndefined()
+    const note = res.notes.find((n) => n.message.includes('不可判'))
+    expect(note).toBeDefined()
+    expect(note!.message).toContain('读不到基线')
+  })
+
+  it('三态：认识的 status 字段都没有（未知形状）→ 「未执行：对账输出不认识」不红', () => {
+    const res = runNotesReconciliation({
+      root: makeReconRoot(),
+      releaseBranch: 'rel/branch',
+      env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
+      run: fakeNotesRun([], 0, '{"result":"pass","verdict":"ok"}'),
+    })
+    expect(res.finding).toBeUndefined()
+    expect(res.notes.some((n) => n.message.includes('未执行') && n.message.includes('对账输出不认识'))).toBe(true)
+  })
+
+  it('建议12：缺 RELEASE_NOTES → 「未执行：发版工具未升级」，不照跑对账脚本', () => {
+    const captured: { cmd: string[]; env: Record<string, string> | undefined }[] = []
     const res = runNotesReconciliation({
       root: makeReconRoot(),
       releaseBranch: 'rel/branch',
       env: {},
-      run: fakeNotesRun([], 0, '{"result":"pass"}'),
+      logDir: makeTempDir('release-guard-notes-log-'),
+      run: fakeNotesRun(captured, 0, '{"status":"pass"}'),
     })
     expect(res.finding).toBeUndefined()
-    expect(res.notes.some((n) => n.message.includes('通过'))).toBe(true)
+    expect(res.notes.some((n) => n.message.includes('未执行') && n.message.includes('发版工具未升级'))).toBe(true)
+    // 不照跑：对账脚本一次都没被调（旧脚本会回退读 HEAD 提交信息，语义不对）
+    expect(captured.some((c) => c.cmd[0] === 'bun')).toBe(false)
+  })
+
+  it('建议11：对账脚本超时 → 未执行，不红', () => {
+    const res = runNotesReconciliation({
+      root: makeReconRoot(),
+      releaseBranch: 'rel/branch',
+      env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
+      logDir: makeTempDir('release-guard-notes-log-'),
+      run: fakeNotesRun([], null, '', true),
+    })
+    expect(res.finding).toBeUndefined()
+    expect(res.notes.some((n) => n.message.includes('未执行') && n.message.includes('超时'))).toBe(true)
   })
 
   it('线上前序版本命令失败 → 未执行，不红', () => {
@@ -590,7 +909,7 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
       if (cmd[0] === 'bash') return { status: 1, stdout: '', stderr: 'network down' }
       return { status: 0, stdout: 'x'.repeat(40) + '\n', stderr: '' }
     }
-    const res = runNotesReconciliation({ root: makeReconRoot(), releaseBranch: 'rel/branch', env: {}, run })
+    const res = runNotesReconciliation({ root: makeReconRoot(), releaseBranch: 'rel/branch', env: { RELEASE_NOTES: 'notes' }, logDir: makeTempDir('release-guard-notes-log-'), run })
     expect(res.finding).toBeUndefined()
     expect(res.notes.some((n) => n.message.includes('未执行') && n.message.includes('线上前序版本'))).toBe(true)
   })
@@ -603,8 +922,29 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
       if (cmd[0] === 'git' && cmd[1] === 'write-tree') return { status: 128, stdout: '', stderr: 'error: Unmerged paths.' }
       return { status: 0, stdout: '', stderr: '' }
     }
-    const res = runNotesReconciliation({ root: makeReconRoot(), releaseBranch: 'rel/branch', env: {}, run })
+    const res = runNotesReconciliation({ root: makeReconRoot(), releaseBranch: 'rel/branch', env: { RELEASE_NOTES: 'notes' }, logDir: makeTempDir('release-guard-notes-log-'), run })
     expect(res.finding).toBeDefined()
     expect(res.finding!.problem).toContain('write-tree')
+  })
+})
+
+describe('日志落盘卫生（建议13）', () => {
+  it('对账与打包日志只落在指定 logDir，系统 tmp 不新增 release-content-guard-* 文件', () => {
+    const before = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('release-content-guard-')))
+    const logDir = makeTempDir('release-guard-log-hygiene-')
+    // 对账：走完整 happy path（会写 notes 日志）
+    runNotesReconciliation({
+      root: makeReconRoot(),
+      releaseBranch: 'rel/branch',
+      env: { RELEASE_NOTES: 'notes' },
+      logDir,
+      run: fakeNotesRun([], 0, '{"status":"pass"}'),
+    })
+    // 打包：走成功路径（会写 renderer 日志）
+    const dir = makeTempDir('release-guard-hygiene-root-')
+    mkdirSync(join(dir, 'node_modules'))
+    runRendererBuild({ root: dir, run: () => ({ status: 0, stdout: '', stderr: '' }), logDir })
+    const after = readdirSync(tmpdir()).filter((f) => f.startsWith('release-content-guard-'))
+    expect(after.filter((f) => !before.has(f))).toEqual([])
   })
 })

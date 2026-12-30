@@ -337,13 +337,16 @@ export function evaluatePossible(expr: string, context: ExprEvalContext): ExprVa
     if (!decl) {
       throw new ExpressionUnsupportedError(`inputs.${name} 未在工作流 inputs 段声明，无法枚举它的取值`)
     }
-    if (decl.type === 'boolean') {
-      domains.push({ name, values: [true, false] })
-    } else if (decl.type === 'string') {
-      domains.push({ name, values: [decl.default ?? ''] })
-    } else {
-      throw new ExpressionUnsupportedError(`inputs.${name} 的声明类型不受支持（只有 boolean 会按 {true,false} 枚举，string 用默认值）`)
+    if (decl.type !== 'boolean') {
+      // 设计「不支持即红」（POO-593 U0 review 应修3）：模式表达式只能引用
+      // boolean 输入。string／other 型输入（哪怕带 default）一旦被表达式引
+      // 用，就无法按 {true,false} 枚举来证明「每个可能结果都落在合法集」，
+      // 必须直接抛错走红，不能拿默认值当唯一取值混过去。
+      throw new ExpressionUnsupportedError(
+        `inputs.${name} 的声明类型不是 boolean（${decl.type}${decl.type === 'string' ? `，default ${JSON.stringify(decl.default ?? '')}` : ''}），无法按 {true,false} 枚举它的取值`,
+      )
     }
+    domains.push({ name, values: [true, false] })
   }
   const results: ExprValue[] = []
   const seen = new Set<string>()
@@ -376,6 +379,23 @@ export function stripExpressionWrapper(raw: string): string {
     return trimmed.slice(3, -2).trim()
   }
   return trimmed
+}
+
+/**
+ * Turn a GitHub env VALUE into something the expression evaluator can read
+ * (POO-593 U0 review 建议8). GitHub only treats an env value as an expression
+ * when it is wrapped in `${{ }}`; a plain value like
+ * `POLO_AI_ARTIFACT_VALIDATION_MODE: signing` is the literal string "signing"
+ * and must not be tokenized (the bare word would fail the tokenizer with
+ * 「不支持的记号」 — a false red). `if:` keys are ALWAYS expressions and never
+ * go through here.
+ */
+export function envValueToExpression(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.includes('${{')) return stripExpressionWrapper(trimmed)
+  // plain literal: quote it so the evaluator sees a string literal; GitHub
+  // escapes an embedded single quote by doubling it
+  return `'${trimmed.replace(/'/g, "''")}'`
 }
 
 /**

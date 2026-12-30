@@ -20,18 +20,23 @@
 // Phase selection: the GIT_FLOW_RELEASE_BRANCH env var present = post-merge
 // phase (all checks run); absent = static phase (conflict markers, JSON
 // duplicate keys, validation-mode capability table, exports static entries).
-// The current branch name is never read.
+// An EMPTY value still counts as present (= merged phase, 设计「有＝合并后」);
+// the merge-time checks then fail closed on the missing branch name. The
+// current branch name is never read.
 //
 // Exit codes: any finding = 1; all green = 0; git unavailable / repo
 // unreadable = red (exit 1, fail-closed). Undecidable states (unsupported
 // expression syntax, missing workflow structure) are also red.
 //
 // Checks:
-//   1. conflict markers (line-start `<<<<<<< `/`>>>>>>> `, diff3 `|||||||`,
-//      and `=======` only when paired with a start marker in the same file)
+//   1. conflict markers (line-start `<<<<<<< `/`>>>>>>> `, and diff3
+//      `|||||||` / `=======` only when the same file ALSO has a start or end
+//      marker — a lone document divider or markdown table row is fine)
 //   2. JSON duplicate keys over every staged `.json` (own linear tokenizer —
 //      JSON.parse silently keeps the last duplicate, which is the bug this
-//      check exists for; bun.lock is JSONC and does not match `*.json`)
+//      check exists for; bun.lock is JSONC and does not match `*.json`).
+//      Strict JSON grammar: trailing content after the root value, misspelled
+//      literals and non-JSON numbers (`01`, `1e`, `tru`) are all red.
 //   3. validation-mode capability table over
 //      .github/workflows/electron-artifact-full.yml (see
 //      ./release-validation-modes.ts — the single source of truth)
@@ -44,15 +49,22 @@
 //      Known gap (accepted): a wildcard key's reference check greps the
 //      prefix before `*`, so it can be wrongly exempted when references are
 //      built dynamically (e.g. import('@polo-ai/shared/' + name)) — the leak
-//      is documented here instead of silently dropped.
+//      is documented here instead of silently dropped. A SOURCE-side package
+//      json that fails to parse is red (never treated as an empty key set).
 //   5. renderer real build (post-merge, only when <root>/node_modules
-//      exists): `bun run electron:build:renderer`, full log to os.tmpdir()
-//   6. release-notes reconciliation (post-merge). POO-593 plan note: U0 ships
-//      this call site defensively — scripts/release-notes-check.ts does not
-//      yet accept these flags (U6 upgrades it). Until then every failure of
-//      the call (non-zero exit without parseable --json output, missing
-//      inputs) degrades to a 「未执行」 note and never blocks. `git
-//      write-tree` failing is an index-level breakage and stays red.
+//      exists): `bun run electron:build:renderer`, full log to os.tmpdir().
+//      Timeout cap 10 minutes: a timeout is 「未执行」 and NOT red — keeping
+//      the version dispatcher from wedging beats blocking on a hung build.
+//   6. release-notes reconciliation (post-merge). Requires the release tool
+//      to hand over RELEASE_NOTES (design Q4-4A); without it the check is
+//      「未执行：发版工具未升级」 and never runs — the old script would
+//      wrongly fall back to the HEAD commit message. The --json `status`
+//      field dispatches pass (green) / hint / skip (⚠ notes, not red) / an
+//      unknown shape (「未执行：对账输出不认识」) — placeholder values until
+//      U6 upgrades scripts/release-notes-check.ts; correct them against the
+//      script's actual output then. Subprocess timeouts (online_version 30s,
+//      reconciliation 60s) are 「未执行」 and not red. `git write-tree`
+//      failing is an index-level breakage and stays red.
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -64,6 +76,7 @@ import {
   AUDIT_PRODUCING_MODES,
   ExpressionUnsupportedError,
   LEGAL_MODES,
+  envValueToExpression,
   evaluatePossible,
   isAuditProducingMode,
   isLegalMode,
@@ -80,6 +93,7 @@ import {
 
 export type CheckName =
   | 'git'
+  | 'file-read'
   | 'conflict-markers'
   | 'json-duplicate-keys'
   | 'validation-modes'
@@ -185,19 +199,30 @@ export function parseJsonDocument(src: string): JsonDocument {
     }
   }
 
+  // Shared sticky scanner for string bodies (POO-593 U0 review 建议15): jump
+  // segment-by-segment to the next special spot instead of walking one char
+  // at a time — the naive per-char loop cost ~1s across a full-tree index
+  // scan. The alternation tries the escape pair `\\.` FIRST, so an escaped
+  // quote `\"` is consumed as a pair and never reads as the terminator. Reset
+  // per call; parseJsonDocument is synchronous.
+  const STRING_SPECIAL = /\\.|["\n]/g
+
   const readString = (): string | null => {
     // src[i] === '"'; returns the DECODED value, null on unterminated string
-    let raw = ''
     i++
-    while (i < n) {
-      const c = src[i]
-      if (c === '\\' && i + 1 < n) {
-        raw += c + src[i + 1]
-        i += 2
-        continue
+    let raw = ''
+    STRING_SPECIAL.lastIndex = i
+    for (;;) {
+      const m = STRING_SPECIAL.exec(src)
+      if (m === null) {
+        i = n
+        fail('字符串没有闭合')
+        return null
       }
-      if (c === '"') {
-        i++
+      raw += src.slice(i, m.index)
+      const hit = m[0]
+      if (hit === '"') {
+        i = m.index + 1
         try {
           return JSON.parse('"' + raw + '"')
         } catch {
@@ -205,15 +230,18 @@ export function parseJsonDocument(src: string): JsonDocument {
           return ''
         }
       }
-      if (c === '\n') {
+      if (hit === '\n') {
+        // raw newline: strict JSON forbids it — record the failure but keep
+        // scanning so this file's duplicate keys still get reported
         line++
+        i = m.index + 1
         fail('字符串未闭合就换行（严格 JSON 不允许）')
+        continue
       }
-      raw += c
-      i++
+      // escape pair (\x): keep it raw; JSON.parse validates it below
+      raw += hit
+      i = m.index + hit.length
     }
-    fail('字符串没有闭合')
-    return null
   }
 
   const emitDupsAndPop = (frame: Frame): string => {
@@ -342,11 +370,24 @@ export function parseJsonDocument(src: string): JsonDocument {
       i++
       return { type: 'lit', value: '', line: startLine }
     }
-    return { type: 'lit', value: src.slice(start, i), line: startLine }
+    // 严格 JSON 文法（POO-593 U0 review 阻断1）：字面量只认 true|false|null，
+    // 数字按 `-?0|[1-9]\d*`（可选小数与指数）——`01`、`1e`、`tru` 都红。
+    // 宽松之处只在重复键容错，文法本身不放松。
+    const word = src.slice(start, i)
+    if (!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(word)) {
+      fail(`字面量「${word}」不是合法 JSON 字面量/数字（只认 true|false|null 与 JSON 数字文法）`)
+    }
+    return { type: 'lit', value: word, line: startLine }
   }
 
   skipWs()
   const root = parseValue(null)
+  // 根值解析完还必须校验收尾（阻断1）：skipWs 之后还有内容＝红——
+  // `{"a":1}}`（多右括号）、`{}{}`（两对象相连）以前会静默通过。
+  skipWs()
+  if (i < n) {
+    fail('根值之后还有多余内容')
+  }
   return { root, error, dupRecords }
 }
 
@@ -440,28 +481,29 @@ const MARKER_PROBLEM: Record<MarkerKind, string> = {
 }
 
 /**
- * Line-scan one text body. `=======` at line start only counts when the SAME
- * file contains a start marker (a lone document divider is fine).
+ * Line-scan one text body. `=======` and the diff3 baseline separator
+ * `|||||||` at line start only count when the SAME file also has a start
+ * (`<<<<<<< `) or end (`>>>>>>> `) marker — a lone document divider or a
+ * markdown table rule is fine (POO-593 U0 review 建议7; the markdown empty
+ * table row `|||||||||` used to false-red here).
  */
 export function scanConflictMarkersInText(content: string): { line: number; kind: MarkerKind }[] {
   const lines = content.split('\n')
   const out: { line: number; kind: MarkerKind }[] = []
-  let hasStart = false
-  const separatorLines: number[] = []
+  let hasBlockMarker = false
+  const pairedLines: number[] = []
   lines.forEach((text, idx) => {
     if (/^(<<<<<<<|>>>>>>>) /.test(text)) {
-      hasStart = true
+      hasBlockMarker = true
       out.push({ line: idx + 1, kind: text.startsWith('<<<<<<< ') ? 'start' : 'end' })
       return
     }
-    if (/^\|{7}/.test(text)) {
-      out.push({ line: idx + 1, kind: 'diff3' })
-      return
-    }
-    if (/^=======$/.test(text)) separatorLines.push(idx + 1)
+    if (/^\|{7}/.test(text) || /^=======$/.test(text)) pairedLines.push(idx + 1)
   })
-  if (hasStart) {
-    for (const line of separatorLines) out.push({ line, kind: 'separator-paired' })
+  if (hasBlockMarker) {
+    for (const line of pairedLines) {
+      out.push({ line, kind: /^=======$/.test(lines[line - 1]) ? 'separator-paired' : 'diff3' })
+    }
   }
   out.sort((a, b) => a.line - b.line)
   return out
@@ -486,6 +528,8 @@ export interface RunResult {
   stdout: string
   stderr: string
   spawnError?: string
+  /** opts.timeoutMs elapsed and the child was killed (spawnSync ETIMEDOUT). */
+  timedOut?: boolean
 }
 
 export type RunFn = (
@@ -507,8 +551,24 @@ export const defaultRun: RunFn = (cmd, opts = {}) => {
     stdout: r.stdout ?? '',
     stderr: r.stderr ?? '',
     spawnError: r.error ? String(r.error) : undefined,
+    timedOut: (r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT',
   }
 }
+
+// ---------------------------------------------------------------------------
+// Subprocess timeouts (POO-593 U0 review 建议11): each cap turns its check
+// into a 「未执行」 note, never a red — 防 the release dispatcher (发号器)
+// wedging beats blocking on a hung child. The reconciliation and renderer
+// caps keep the post-merge phase bounded; the online-version cap bounds a
+// network call.
+// ---------------------------------------------------------------------------
+
+/** 渲染层真实打包上限：10 分钟（真实安装依赖后的完整 vite 构建很重）。 */
+const RENDERER_BUILD_TIMEOUT_MS = 10 * 60 * 1000
+/** 发布说明对账子进程上限：60 秒（本地 git 差异计算，不该更久）。 */
+const NOTES_RECON_TIMEOUT_MS = 60_000
+/** 线上前序版本命令（走网络）上限：30 秒。 */
+const ONLINE_VERSION_TIMEOUT_MS = 30_000
 
 /** git grep failed for a real reason (not "no match"): the guard fails closed. */
 export class GuardGitError extends Error {
@@ -724,6 +784,20 @@ export function checkExportsStatic(
   return { findings, checked }
 }
 
+/**
+ * Source-side exports keys for the merge-time comparison (POO-593 U0 review
+ * 应修5). A source file (HEAD / release branch / replay parent) that fails to
+ * parse must be RED — treating it as an empty key set would silently pass a
+ * merge that dropped everything. Throws GuardGitError; callers fail closed.
+ */
+function exportKeysOrThrow(content: string, sourceLabel: string): string[] {
+  const extracted = extractExportsEntries(content)
+  if (extracted.error !== null) {
+    throw new GuardGitError(`来处「${sourceLabel}」的 packages/shared/package.json 解析失败：${extracted.error}——不得当空键集（fail-closed）`)
+  }
+  return extracted.entries.map((e) => e.key)
+}
+
 // ---------------------------------------------------------------------------
 // Check 3: validation-mode capability table over the artifact workflow
 // ---------------------------------------------------------------------------
@@ -760,16 +834,28 @@ export function computeValidationModePlan(doc: unknown): { plan: ValidationModeP
   const buildObj = build as Record<string, unknown>
   const strategy = buildObj.strategy as Record<string, unknown> | undefined
   const matrix = strategy && typeof strategy === 'object' ? (strategy as Record<string, unknown>).matrix : undefined
-  const include = matrix && typeof matrix === 'object' ? (matrix as Record<string, unknown>).include : undefined
+  if (!matrix || typeof matrix !== 'object' || Array.isArray(matrix)) {
+    return { plan: null, structuralError: '读不到 jobs.build.strategy.matrix（应为对象）' }
+  }
+  const matrixObj = matrix as Record<string, unknown>
+  // fail-closed（建议9）：include 以外的键——exclude、维度数组形态——都无法
+  // 逐腿枚举「有效模式」，直接红，不做部分解析
+  const nonIncludeKeys = Object.keys(matrixObj).filter((k) => k !== 'include')
+  if (nonIncludeKeys.length > 0) {
+    return { plan: null, structuralError: `strategy.matrix 出现 include 以外的键（${nonIncludeKeys.join('、')}）：exclude／维度数组形态无法逐腿判定有效模式` }
+  }
+  const include = matrixObj.include
   if (!Array.isArray(include) || include.length === 0) {
     return { plan: null, structuralError: '读不到 jobs.build.strategy.matrix.include（应为非空数组）' }
   }
   const env = buildObj.env as Record<string, unknown> | undefined
   const envRaw = env && typeof env === 'object' ? env.POLO_AI_ARTIFACT_VALIDATION_MODE : undefined
   if (typeof envRaw !== 'string') {
-    return { plan: null, structuralError: '读不到 jobs.build.env.POLO_AI_ARTIFACT_VALIDATION_MODE（应为字符串表达式）' }
+    return { plan: null, structuralError: '读不到 jobs.build.env.POLO_AI_ARTIFACT_VALIDATION_MODE（应为字符串）' }
   }
-  const envExpr = stripExpressionWrapper(envRaw)
+  // GitHub 只有包在 `${{ }}` 内才是表达式（建议8）；`POLO_AI_ARTIFACT_
+  // VALIDATION_MODE: signing` 这类字面量直接当字面模式名，不进求值器
+  const envExpr = envValueToExpression(envRaw)
 
   const inputsRaw = (doc as { on?: { workflow_call?: { inputs?: Record<string, Record<string, unknown>> } } }).on?.workflow_call?.inputs
   const inputDecls: Record<string, WorkflowInputDecl> = {}
@@ -870,7 +956,28 @@ export function analyzeValidationModes(doc: unknown, workflowLabel: string): Val
       })
       continue
     }
-    const illegal = leg.modes.filter((m) => typeof m === 'string' && !isLegalMode(m))
+    // 不变量 (a)＋(b)（POO-593 U0 review 阻断2）：有效模式求值结果含非字符
+    // 串（布尔等）时，两条不变量都无法核对——(a) 无法证明 ∈ 合法集，
+    // (b) 无法证明恒产审计——都必须红，不能拿 typeof 过滤混过去。
+    const hasNonString = leg.modes.some((m) => typeof m !== 'string')
+    if (hasNonString) {
+      findings.push({
+        ...base,
+        locator: leg.label,
+        problem: `${leg.label} 的有效模式求值结果含非字符串（${leg.modes.join(' / ')}），无法核对「∈合法集（${LEGAL_MODES.join(' / ')}）」不变量`,
+        fix: '给该腿显式写 validation_mode，或给表达式补上字符串兜底（如 || \'smoke\'）',
+      })
+      if (isAuditProducingCovered(plan, leg.index)) {
+        findings.push({
+          ...base,
+          locator: leg.label,
+          problem: `${leg.label} 被「${AUDIT_STEP_NAME}」（if: ${plan.auditIf}）覆盖，但其可能的有效模式（${leg.modes.join(' / ')}）含非字符串结果，无法证明恒产签名审计`,
+          fix: '把该腿改成 signing（完整 Developer ID 审计）',
+        })
+      }
+      continue
+    }
+    const illegal = leg.modes.filter((m): m is string => typeof m === 'string' && !isLegalMode(m))
     if (illegal.length > 0) {
       findings.push({
         ...base,
@@ -881,7 +988,7 @@ export function analyzeValidationModes(doc: unknown, workflowLabel: string): Val
       continue
     }
     if (isAuditProducingCovered(plan, leg.index)) {
-      const notAudit = leg.modes.filter((m) => typeof m === 'string' && !isAuditProducingMode(m))
+      const notAudit = leg.modes.filter((m): m is string => typeof m === 'string' && !isAuditProducingMode(m))
       if (notAudit.length > 0 || leg.modes.length === 0) {
         findings.push({
           ...base,
@@ -945,10 +1052,10 @@ export function runRendererBuild(opts: { root: string; run?: RunFn; logDir?: str
   }
   const logDir = opts.logDir ?? tmpdir()
   const logPath = join(logDir, `release-content-guard-renderer-${timestampSlug()}.log`)
-  const r = run(['bun', 'run', 'electron:build:renderer'], { cwd: opts.root })
+  const r = run(['bun', 'run', 'electron:build:renderer'], { cwd: opts.root, timeoutMs: RENDERER_BUILD_TIMEOUT_MS })
   const logBody = [
     `$ bun run electron:build:renderer (cwd=${opts.root})`,
-    `exit=${r.status}`,
+    `exit=${r.status}${r.timedOut ? ' (timeout)' : ''}`,
     '--- stdout ---',
     r.stdout,
     '--- stderr ---',
@@ -958,6 +1065,13 @@ export function runRendererBuild(opts: { root: string; run?: RunFn; logDir?: str
     writeFileSync(logPath, logBody)
   } catch {
     // log write failure must not mask the verdict
+  }
+  // 超时（或无法启动）＝该检查未执行，不红（建议11）：发号器不被卡死优先于拦截
+  if (r.timedOut || r.status === null) {
+    return {
+      notes: [{ check: 'renderer-build', message: `渲染层真实打包：未执行（超时${RENDERER_BUILD_TIMEOUT_MS / 1000}秒或无法启动，exit=${r.status}）` }],
+      logPath,
+    }
   }
   if (r.status === 0) {
     return { notes: [{ check: 'renderer-build', message: `渲染层真实打包：通过（全量日志 ${logPath}）` }], logPath }
@@ -1001,6 +1115,12 @@ function timestampSlug(): string {
   return new Date().toISOString().replace(/[:.]/g, '-')
 }
 
+/** 对账 --json 里的 reason 字段（有就摘一句进 note，方便不看日志定位）。 */
+function notesReasonSuffix(parsed: unknown): string {
+  const reason = (parsed as { reason?: unknown } | null)?.reason
+  return typeof reason === 'string' && reason.trim() !== '' ? `：${reason.trim().slice(0, 160)}` : ''
+}
+
 export function runNotesReconciliation(opts: {
   root: string
   releaseBranch: string
@@ -1018,6 +1138,14 @@ export function runNotesReconciliation(opts: {
   }
   const logDir = opts.logDir ?? tmpdir()
   const logPath = join(logDir, `release-content-guard-notes-${timestampSlug()}.log`)
+
+  // 设计 Q4-4A：发版工具把说明文本经 RELEASE_NOTES 交给对账（只在合并后那
+  // 一次直调周围导出）。缺它＝发版工具未升级——旧脚本会回退读 HEAD 提交
+  // 信息（语义不对），所以不照跑，打「未执行」不拦（建议12）。
+  if (opts.env.RELEASE_NOTES === undefined) {
+    note('发布说明对账：未执行：发版工具未升级（缺 RELEASE_NOTES 输入，不照跑）')
+    return { notes, logPath: writeLog(logPath, logLines) }
+  }
 
   const version = extractTopLevelString(readFileSyncSafe(join(opts.root, 'package.json')) ?? '', 'version')
   if (!version) {
@@ -1037,9 +1165,12 @@ export function runNotesReconciliation(opts: {
       if (!cmd || cmd.length === 0) {
         note('发布说明对账：未执行：.release-lane.json 没有 online_version 命令')
       } else {
-        const r = run(cmd, { cwd: opts.root, timeoutMs: 10_000 })
+        // 30 秒上限（建议11）：走网络的查询，超时＝未执行不拦
+        const r = run(cmd, { cwd: opts.root, timeoutMs: ONLINE_VERSION_TIMEOUT_MS })
         const out = r.stdout.trim()
-        if (r.status !== 0 || out === '') {
+        if (r.timedOut) {
+          note(`发布说明对账：未执行：线上前序版本命令超时（${ONLINE_VERSION_TIMEOUT_MS / 1000} 秒，提示不拦）`)
+        } else if (r.status !== 0 || out === '') {
           note(`发布说明对账：未执行：线上前序版本命令失败（exit=${r.status}，提示不拦）`)
         } else {
           laneOnline = out.startsWith('v') ? out : `v${out}`
@@ -1096,21 +1227,36 @@ export function runNotesReconciliation(opts: {
     laneOnline,
     '--json',
   ]
-  const envPatch: Record<string, string> = {}
-  if (opts.env.RELEASE_NOTES !== undefined) envPatch.RELEASE_NOTES = opts.env.RELEASE_NOTES
+  const envPatch: Record<string, string> = { RELEASE_NOTES: opts.env.RELEASE_NOTES }
   logLines.push(`$ ${cmd.join(' ')}`)
-  const r = run(cmd, { cwd: opts.root, env: Object.keys(envPatch).length > 0 ? envPatch : undefined })
+  // 60 秒上限（建议11）：对账是本地 git 差异计算，超时＝不可判，不拦
+  const r = run(cmd, { cwd: opts.root, env: envPatch, timeoutMs: NOTES_RECON_TIMEOUT_MS })
   logLines.push(`exit=${r.status}`, '--- stdout ---', r.stdout, '--- stderr ---', r.stderr)
+  if (r.timedOut) {
+    note(`发布说明对账：未执行：对账脚本超时（${NOTES_RECON_TIMEOUT_MS / 1000} 秒，不拦）`)
+    return { notes, logPath: writeLog(logPath, logLines) }
+  }
   if (r.spawnError !== undefined) {
     note(`发布说明对账：未执行：无法启动对账脚本（${r.spawnError.slice(0, 80)}）`)
     return { notes, logPath: writeLog(logPath, logLines) }
   }
   const parsed = tryExtractJson(r.stdout)
   if (r.status === 0) {
-    if (parsed === undefined) {
-      note('发布说明对账：未执行：对账脚本退出 0 但输出解析不出 --json（不拦）')
-    } else {
+    if (parsed === undefined || parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      note('发布说明对账：未执行：对账脚本退出 0 但输出解析不出 --json 对象（不拦）')
+      return { notes, logPath: writeLog(logPath, logLines) }
+    }
+    // 三态分流（POO-593 U0 review 应修4）：status 字段名与取值先按
+    // pass|hint|skip 实现——U6 升级 release-notes-check.ts 时以其实际输出为准校正。
+    const status = typeof (parsed as { status?: unknown }).status === 'string' ? (parsed as { status: string }).status : null
+    if (status === 'pass') {
       notes.push({ check: 'release-notes', message: '发布说明对账：通过' })
+    } else if (status === 'hint') {
+      notes.push({ check: 'release-notes', message: `⚠ 发布说明对账：提示≠通过（status=hint${notesReasonSuffix(parsed)}）——不拦，但发布前最好补齐` })
+    } else if (status === 'skip') {
+      notes.push({ check: 'release-notes', message: `⚠ 发布说明对账：不可判（status=skip${notesReasonSuffix(parsed)}）——不拦` })
+    } else {
+      note('发布说明对账：未执行：对账输出不认识（status 不是 pass/hint/skip，不拦）')
     }
     return { notes, logPath: writeLog(logPath, logLines) }
   }
@@ -1178,9 +1324,10 @@ function listIndexEntries(root: string, run: RunFn): IndexEntry[] {
 }
 
 /** `git cat-file --batch` streaming over the wanted shas (index blobs only). */
-async function readIndexBlobs(root: string, wanted: { path: string; sha: string }[]): Promise<Map<string, string>> {
-  const map = new Map<string, string>()
-  if (wanted.length === 0) return map
+async function readIndexBlobs(root: string, wanted: { path: string; sha: string }[]): Promise<{ contents: Map<string, string>; missingShas: string[] }> {
+  const contents = new Map<string, string>()
+  const missingShas: string[] = []
+  if (wanted.length === 0) return { contents, missingShas }
   const proc = Bun.spawn(['git', 'cat-file', '--batch'], {
     cwd: root,
     stdin: 'pipe',
@@ -1213,14 +1360,14 @@ async function readIndexBlobs(root: string, wanted: { path: string; sha: string 
       if (!Number.isFinite(size) || offset + size > output.length) {
         throw new GuardGitError(`git cat-file --batch 响应被截断（${header}）`)
       }
-      map.set(parts[0], output.subarray(offset, offset + size).toString('utf8'))
+      contents.set(parts[0], output.subarray(offset, offset + size).toString('utf8'))
       offset += size + 1 // trailing \n after the body
     } else {
-      // `missing`, or anything else: record as unreadable for that key
-      map.set(parts[0] ?? header, '')
+      // `missing`（或其它非 blob 应答）：记入缺失，调用方对账走红（建议16）
+      missingShas.push(parts[0] ?? header)
     }
   }
-  return map
+  return { contents, missingShas }
 }
 
 function walkFiles(root: string, prefix = ''): { relative: string; absolute: string }[] {
@@ -1250,8 +1397,9 @@ function walkFiles(root: string, prefix = ''): { relative: string; absolute: str
 // Orchestrators
 // ---------------------------------------------------------------------------
 
-const CONFLICT_GREP_PATTERNS = ['^(<<<<<<<|>>>>>>>) ', '^\\|{7}']
-const SEPARATOR_GREP_PATTERN = '^=======$'
+const CONFLICT_GREP_PATTERNS = ['^(<<<<<<<|>>>>>>>) ']
+// diff3 基线分隔与 ======= 同规则：只在成对语境（同文件有开头/结尾标记）计入
+const PAIRED_GREP_PATTERNS = ['^\\|{7}', '^=======$']
 
 function staticPhaseNote(mode: GuardReport['mode'], phase: 'static' | 'merged', releaseBranch?: string): GuardNote {
   return {
@@ -1261,6 +1409,20 @@ function staticPhaseNote(mode: GuardReport['mode'], phase: 'static' | 'merged', 
         ? `阶段：合并后（GIT_FLOW_RELEASE_BRANCH=${releaseBranch ?? ''}）——做全部检查`
         : `阶段：静态（GIT_FLOW_RELEASE_BRANCH 未设置；${mode} 模式只做：冲突标记、JSON 重复键、验证档、出口表静态条）`,
   }
+}
+
+/**
+ * Phase selection from GIT_FLOW_RELEASE_BRANCH only (建议10): the var PRESENT
+ * (even as an empty string) = post-merge phase — the release tool exports it
+ * only around the one post-merge direct call (设计「有＝合并后」). undefined =
+ * static phase. An empty value selects the merged phase with no branch name;
+ * the merge-time checks then fail closed on the missing branch (which the
+ * design accepts: the variable existing at all means the release tool is on
+ * the merged path). The current branch name is never read.
+ */
+export function phaseFromGitFlowEnv(value: string | undefined): { phase: 'static' | 'merged'; releaseBranch?: string } {
+  if (value === undefined) return { phase: 'static' }
+  return { phase: 'merged', releaseBranch: value === '' ? undefined : value }
 }
 
 export async function indexModeReport(root: string, opts: { phase: 'static' | 'merged'; releaseBranch?: string; run?: RunFn }): Promise<GuardReport> {
@@ -1304,14 +1466,15 @@ export async function indexModeReport(root: string, opts: { phase: 'static' | 'm
 
   // check 1: conflict markers via `git grep --cached`
   try {
-    const startHits = grepIndexMatches(root, CONFLICT_GREP_PATTERNS, run)
-    const filesWithStart = new Set(startHits.filter((h) => h.text.startsWith('<<<<<<< ')).map((h) => h.file))
-    const separatorHits = grepIndexMatches(root, [SEPARATOR_GREP_PATTERN], run).filter((h) => filesWithStart.has(h.file))
-    for (const hit of startHits) {
-      findings.push(markerFinding(hit.file, { line: hit.line, kind: hit.text.startsWith('<<<<<<< ') ? 'start' : hit.text.startsWith('>>>>>>> ') ? 'end' : 'diff3' }))
+    const blockHits = grepIndexMatches(root, CONFLICT_GREP_PATTERNS, run)
+    // diff3 与 ======= 与文本扫描同规则（建议7）：同文件存在开头或结尾标记才计入
+    const filesWithBlockMarker = new Set(blockHits.map((h) => h.file))
+    const pairedHits = grepIndexMatches(root, PAIRED_GREP_PATTERNS, run).filter((h) => filesWithBlockMarker.has(h.file))
+    for (const hit of blockHits) {
+      findings.push(markerFinding(hit.file, { line: hit.line, kind: hit.text.startsWith('<<<<<<< ') ? 'start' : 'end' }))
     }
-    for (const hit of separatorHits) {
-      findings.push(markerFinding(hit.file, { line: hit.line, kind: 'separator-paired' }))
+    for (const hit of pairedHits) {
+      findings.push(markerFinding(hit.file, { line: hit.line, kind: hit.text.startsWith('======') ? 'separator-paired' : 'diff3' }))
     }
     meta.conflictFilesScanned = stageZero.size
   } catch (err) {
@@ -1323,13 +1486,24 @@ export async function indexModeReport(root: string, opts: { phase: 'static' | 'm
   meta.jsonFilesScanned = jsonPaths.length
   let sharedPackageJson: string | null = null
   try {
-    const blobs = await readIndexBlobs(
+    const { contents, missingShas } = await readIndexBlobs(
       root,
       jsonPaths.map((p) => ({ path: p, sha: stageZero.get(p)! })),
     )
+    // 读文件对账（建议16，索引侧）：cat-file 拿不到的索引对象计数并走红——
+    // ls 到的 .json 数必须与实际检查数一致（fail-closed）
+    if (missingShas.length > 0) {
+      const shaToPath = new Map(jsonPaths.map((p) => [stageZero.get(p)!, p] as const))
+      const shown = missingShas.slice(0, 5).map((s) => shaToPath.get(s) ?? s).join('、')
+      findings.push({
+        check: 'file-read',
+        problem: `索引对象读取缺失 ${missingShas.length} 个 .json（如 ${shown}）：cat-file 拿不到内容，重复键检查覆盖不完整`,
+        fix: '修复 git 对象库（git fsck）后重跑（fail-closed）',
+      })
+    }
     const byPath = new Map<string, string>()
     for (const p of jsonPaths) {
-      const content = blobs.get(stageZero.get(p)!)
+      const content = contents.get(stageZero.get(p)!)
       if (content === undefined) continue
       byPath.set(p, content)
       findings.push(...findDuplicateJsonKeys(p, content))
@@ -1409,8 +1583,8 @@ export async function indexModeReport(root: string, opts: { phase: 'static' | 'm
       const searchReferences = batchedReferenceSearch(root, { cached: true }, run)
       const merge = checkExportsMerge({
         sources: [
-          { label: 'HEAD', keys: extractExportsEntries(headPkg.stdout).entries.map((e) => e.key) },
-          { label: opts.releaseBranch, keys: extractExportsEntries(branchPkg.stdout).entries.map((e) => e.key) },
+          { label: 'HEAD', keys: exportKeysOrThrow(headPkg.stdout, 'HEAD') },
+          { label: opts.releaseBranch, keys: exportKeysOrThrow(branchPkg.stdout, opts.releaseBranch) },
         ],
         resultEntries: extractExportsEntries(resultPkg).entries,
         searchReferences,
@@ -1459,17 +1633,48 @@ export function dirModeReport(root: string): GuardReport {
   const files = walkFiles(root)
   meta.conflictFilesScanned = files.length
   const jsonFiles: { relative: string; content: string }[] = []
+  const binaryJson: string[] = []
+  const unreadable: string[] = []
+  let textFilesChecked = 0
+  let binaryCount = 0
   for (const file of files) {
-    let content: string
+    let buf: Buffer
     try {
-      const buf = readFileSync(file.absolute)
-      if (buf.includes(0)) continue // binary: skip the conflict scan
-      content = buf.toString('utf8')
+      buf = readFileSync(file.absolute)
     } catch {
+      unreadable.push(file.relative)
       continue
     }
+    if (buf.includes(0)) {
+      // 二进制：冲突扫描按设计跳过；但二进制 `.json` 连重复键检查都做不了，
+      // 计数并对账走红（建议16，fail-closed）
+      binaryCount++
+      if (file.relative.endsWith('.json')) binaryJson.push(file.relative)
+      continue
+    }
+    textFilesChecked++
+    const content = buf.toString('utf8')
     for (const hit of scanConflictMarkersInText(content)) findings.push(markerFinding(file.relative, hit))
     if (file.relative.endsWith('.json')) jsonFiles.push({ relative: file.relative, content })
+  }
+  // 读文件对账（建议16）：walkFiles 列到的每个文件都必须落到「已检查／二进
+  // 制／读失败」三桶之一且加总相等；对不上＝记账有洞，红（fail-closed）。
+  // 普通二进制文件不红（回放树里有图标等资产是常态），二进制 .json 与读失
+  // 败才红。
+  if (textFilesChecked + binaryCount + unreadable.length !== files.length) {
+    findings.push({
+      check: 'file-read',
+      problem: `文件读取对账不一致：列到 ${files.length} 个文件，只核对 ${textFilesChecked} 个文本、${binaryCount} 个二进制、${unreadable.length} 个读取失败`,
+      fix: '排查文件系统读取问题后重跑（fail-closed）',
+    })
+  }
+  if (binaryJson.length > 0 || unreadable.length > 0) {
+    const shown = [...binaryJson, ...unreadable].slice(0, 5).join('、')
+    findings.push({
+      check: 'file-read',
+      problem: `${binaryJson.length} 个二进制 .json 与 ${unreadable.length} 个读失败文件无法检查（${shown}）：内容未核对`,
+      fix: '二进制内容请改后缀别叫 .json；读失败排查权限后重跑（fail-closed）',
+    })
   }
   meta.jsonFilesScanned = jsonFiles.length
   for (const f of jsonFiles) findings.push(...findDuplicateJsonKeys(f.relative, f.content))
@@ -1581,7 +1786,7 @@ function replayReport(tag: string, parent: string | undefined, run: RunFn): Guar
       }
       const searchReferences = batchedReferenceSearch(root, { rev: tag }, run)
       const merge = checkExportsMerge({
-        sources: [{ label: `parent ${parent}`, keys: extractExportsEntries(parentPkg.stdout).entries.map((e) => e.key) }],
+        sources: [{ label: `parent ${parent}`, keys: exportKeysOrThrow(parentPkg.stdout, `parent ${parent}`) }],
         resultEntries: extractExportsEntries(tagPkg).entries,
         searchReferences,
       })
@@ -1605,6 +1810,7 @@ function replayReport(tag: string, parent: string | undefined, run: RunFn): Guar
 
 const CHECK_TITLES: Record<CheckName, string> = {
   git: 'git 可用性／索引',
+  'file-read': '文件读取对账',
   'conflict-markers': '检查一 冲突标记',
   'json-duplicate-keys': '检查二 JSON 重复键',
   'validation-modes': '检查三 验证档（能力表）',
@@ -1627,7 +1833,7 @@ export function renderHuman(report: GuardReport): string {
   for (const note of report.notes) {
     if (note.check === 'phase') lines.push(note.message)
   }
-  const order: CheckName[] = ['git', 'conflict-markers', 'json-duplicate-keys', 'validation-modes', 'exports-static', 'exports-merge', 'renderer-build', 'release-notes']
+  const order: CheckName[] = ['git', 'file-read', 'conflict-markers', 'json-duplicate-keys', 'validation-modes', 'exports-static', 'exports-merge', 'renderer-build', 'release-notes']
   for (const check of order) {
     const all = report.findings.filter((f) => f.check === check)
     if (all.length === 0) continue
@@ -1695,7 +1901,8 @@ async function main(argv: string[]): Promise<number> {
   }
   const { positionals, values } = parsed
   const sub = positionals[0]
-  const out = (text: string): void => process.stdout.write(text)
+  // process.stdout.write returns boolean — the annotation must say so (建议14)
+  const out = (text: string): boolean => process.stdout.write(text)
 
   try {
     if (sub === 'check' && values.dir) {
@@ -1715,11 +1922,8 @@ async function main(argv: string[]): Promise<number> {
         process.stderr.write(`读不到 git 仓库（fail-closed）：${root.stderr.trim()}\n`)
         return 1
       }
-      const releaseBranch = process.env.GIT_FLOW_RELEASE_BRANCH
-      const report = await indexModeReport(root.stdout.trim(), {
-        phase: releaseBranch !== undefined && releaseBranch !== '' ? 'merged' : 'static',
-        releaseBranch: releaseBranch || undefined,
-      })
+      const { phase, releaseBranch } = phaseFromGitFlowEnv(process.env.GIT_FLOW_RELEASE_BRANCH)
+      const report = await indexModeReport(root.stdout.trim(), { phase, releaseBranch })
       out(values.json ? renderJson(report) : renderHuman(report) + '\n')
       return report.findings.length > 0 ? 1 : 0
     }
