@@ -74,6 +74,17 @@ describe('test-lane-platform-guard.sh filter（纯函数面，平台＝参数注
     expect(noStdin.stdout).toBe('')
   })
 
+  it('find 形态输入（./ 前缀）照样剔除（评审 P1：隔离段守卫静默空转的回归钉）', () => {
+    // run-isolated-tests.sh 的 find 原样输出 ./ 前缀，清单是仓库相对裸路径——
+    // 整行精确匹配此前一条不滤。守卫在匹配前统一剥行首 ./；过滤后的输出为
+    // 归一化裸路径（对 bun test --isolate 等价，sweep 面本就是裸路径）。
+    const manifest = makeManifest('apps/a.test.ts # darwin 夹具\n')
+    const result = runFilter('Linux', manifest, './apps/a.test.ts\n./kept/c.test.ts\nkept/d.test.ts\n')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe('kept/c.test.ts\nkept/d.test.ts\n')
+    expect(result.stderr).toContain('已按平台守卫跳过 1 个 darwin-only 文件')
+  })
+
   it('真仓清单＋真仓根：blob 解析得到 40 位哈希（清单已提交进 HEAD 后）', () => {
     // 清单落 commit 后 run-test-lanes 的标记行能带真 blob；此钉用仓根跑 entries
     // 验证解析路径（blob 在 darwin 注入下不产生，故只钉条目解析）。
@@ -101,9 +112,10 @@ describe('清单定稿钉（scripts/test-lane-darwin-only.txt）', () => {
       expect(path.startsWith('/')).toBe(false)
       // 路径在盘上存在（清单与仓库同步演进，防手改名后清单悬空）。
       expect(existsSync(join(repoRoot, path))).toBe(true)
-      // 归因注释给出证据出处（内容实证／run 号），不接受无归因条目。
+      // 归因注释给出证据出处（run 号／内容实证／缺陷定性），不接受无归因条目
+      // （「测试缺陷…暂列守卫」也是定性：评审修7，写明缺陷与去留口径）。
       expect(note.length).toBeGreaterThan(10)
-      expect(/run \d{9,}|内容实证|测试注释自证/.test(note)).toBe(true)
+      expect(/run \d{9,}|内容实证|测试注释自证|测试缺陷/.test(note)).toBe(true)
     }
   })
 

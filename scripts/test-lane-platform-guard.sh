@@ -48,15 +48,24 @@ case "$command" in
       exit 0
     fi
     patterns="$(mktemp "${TMPDIR:-/tmp}/poo628-guard.XXXXXX")"
-    trap 'rm -f "$patterns"' EXIT
+    tmp_in="$(mktemp "${TMPDIR:-/tmp}/poo628-guard-in.XXXXXX")"
+    tmp_norm="$(mktemp "${TMPDIR:-/tmp}/poo628-guard-norm.XXXXXX")"
+    # 三个临时文件都进 trap（评审 P3：tmp_in 此前只在 trap 外，异常退出会泄漏）。
+    trap 'rm -f "$patterns" "$tmp_in" "$tmp_norm"' EXIT
     "$0" entries "$manifest" > "$patterns" 2>/dev/null
     if [ ! -s "$patterns" ]; then
       # 清单在但零条目：剔除零条也是正确结果，passthrough、无标记行。
+      # （先判空再读 stdin——stdin 原样透传，不被消费。）
       cat
       exit 0
     fi
-    tmp_in="$(mktemp "${TMPDIR:-/tmp}/poo628-guard-in.XXXXXX")"
     cat > "$tmp_in"
+    # stdin 规范化（评审 P1）：find 原样输出带 ./ 前缀而清单是仓库相对裸路径——
+    # 整行精确匹配此前一条不滤，隔离段守卫静默空转；git ls-files 无前缀，
+    # 去掉行首 ./ 对它零影响。写回另一临时文件再换名（不能重定向进读入文件）；
+    # 过滤后的输出统一为归一化裸路径（对 bun test 等价，sweep 面本就是裸路径）。
+    awk '{ sub(/^\.\//, ""); print }' "$tmp_in" > "$tmp_norm"
+    tmp_in="$tmp_norm"
     # -F 固定串＋-x 整行精确匹配：清单条目就是仓库相对路径，不做通配语义
     # （POO-344 教训：bun/grep 的通配组合行为不一致，显式列表没有歧义）。
     kept="$(grep -v -F -x -f "$patterns" "$tmp_in" || true)"
