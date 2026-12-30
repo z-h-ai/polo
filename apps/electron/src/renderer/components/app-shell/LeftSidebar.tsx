@@ -103,6 +103,41 @@ export type SidebarItem = LinkItem | SeparatorItem
 export const isSeparatorItem = (item: SidebarItem): item is SeparatorItem =>
   'type' in item && item.type === 'separator'
 
+/** One row of the flattened, currently-visible sidebar keyboard-nav list. */
+export interface FlattenedVisibleSidebarItem {
+  id: string
+  action?: () => void
+  expandable?: boolean
+  expanded?: boolean
+  onToggle?: () => void
+}
+
+/**
+ * Depth-first flattening of the sidebar tree restricted to what the renderer
+ * shows right now: a group's children join the list only while that group is
+ * expanded, separators never participate. The expand check reads the same
+ * `link.expanded` the render does, so the keyboard list can never drift from
+ * the visible rows (the old hand-maintained AppShell memo shipped both
+ * invisible rows and missing ones).
+ */
+export function flattenVisibleSidebarItems(links: SidebarItem[]): FlattenedVisibleSidebarItem[] {
+  const result: FlattenedVisibleSidebarItem[] = []
+  for (const item of links) {
+    if (isSeparatorItem(item)) continue
+    result.push({
+      id: item.id,
+      action: item.onClick,
+      expandable: item.expandable,
+      expanded: item.expanded,
+      onToggle: item.onToggle,
+    })
+    if (item.expandable && item.expanded && item.items) {
+      result.push(...flattenVisibleSidebarItems(item.items))
+    }
+  }
+  return result
+}
+
 export interface SidebarUserQuota {
   used: number
   total: number
