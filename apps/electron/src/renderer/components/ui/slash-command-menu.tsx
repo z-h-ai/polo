@@ -552,6 +552,9 @@ export function InlineSlashCommand({
           // to app/system shortcuts (⌘Enter sends) — never a row pick, and
           // the composer's released ⌘Enter must not be swallowed here.
           if (e.metaKey || e.ctrlKey || e.altKey) return
+          // POO-619 r2 (mention/label 同款): Shift+Enter inserts a newline in
+          // the draft — never a row pick.
+          if (e.shiftKey) return
           e.preventDefault()
           if (flatItems[selectedIndex]) {
             handleSelect(flatItems[selectedIndex])
