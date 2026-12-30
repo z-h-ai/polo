@@ -6,9 +6,13 @@ import { execFileSync } from 'node:child_process'
 
 // docker CLI 不可用的环境（CNB runner 容器无 docker，POO-628 run cnb-0vb 实录）
 // 显式跳过整个套件（GHA ubuntu 与 darwin 桌面有 docker 照跑）。
+// fail-open 缓解标记（审查 P2-9）：跳过是本套件唯一一条 fail-open 面——Caddyfile
+// 契约在跳过环境零验证，故落机读标记行 [SKIP-REASON]，泳道日志 grep 可见，
+// 与静默跳过区分。
 const dockerAvailable = (() => {
   try { execFileSync('docker', ['info'], { stdio: 'pipe', timeout: 15_000 }); return true } catch { return false }
 })()
+if (!dockerAvailable) console.error('[SKIP-REASON] docker unavailable — updates-static Caddy cache contract skipped (fail-open mitigated marker)')
 
 async function docker(args: string[]): Promise<string> {
   const process = Bun.spawn(['docker', ...args], { stdout: 'pipe', stderr: 'pipe' })
