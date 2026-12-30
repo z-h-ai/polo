@@ -18,7 +18,7 @@
  *
  * Run: bun test ./packages/server-core/src/file-edit/__tests__/project-copy-scope.isolated.ts
  */
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, rmdirSync } from 'fs'
 import { tmpdir, homedir } from 'os'
 import { join } from 'path'
 
@@ -28,9 +28,13 @@ process.env.POLO_AI_CONFIG_DIR = configDir
 // Under ~/Documents so the classifier's personal-folder rules apply — the
 // projectLocalDir territory must WIN over that classification.
 // POO-628（run cnb-76e）：runner 容器的 home 下 Documents 目录不存在——mkdtemp
-// 不建父链直接 ENOENT；先递归建父目录（夹具语义＝~/Documents 下的个人夹，保持不变）。
-mkdirSync(join(homedir(), 'Documents'), { recursive: true })
-const ROOT = mkdtempSync(join(homedir(), 'Documents', '.polo450-projcopy-root-'))
+// 不建父链直接 ENOENT；先递归建父目录（夹具语义＝~/Documents 下的个人夹，保持
+// 不变）。审查 P2-6：记录创建前的存在性——若 ~/Documents 是本测试建出来的，
+// afterAll 里非递归 rmdir 还原（仅在空时成功，不吞别人家目录里的内容）。
+const documentsDir = join(homedir(), 'Documents')
+const documentsExistedBefore = existsSync(documentsDir)
+mkdirSync(documentsDir, { recursive: true })
+const ROOT = mkdtempSync(join(documentsDir, '.polo450-projcopy-root-'))
 const REGISTRY_DIR = mkdtempSync(join(tmpdir(), 'polo450-projcopy-reg-'))
 
 const {
@@ -92,6 +96,14 @@ bunDescribe('project local copy write scope (POO-450 review P0)', () => {
     setProjectContextLocalRootForTests(null)
     setProjectContextRegistryDirForTests(null)
     rmSync(ROOT, { recursive: true, force: true })
+    // ~/Documents 仅当是本测试建出来时才拆（非递归：空目录才成功）。
+    if (!documentsExistedBefore) {
+      try {
+        rmdirSync(documentsDir)
+      } catch {
+        /* 目录非空——还有别的内容在，不动它 */
+      }
+    }
   })
 
   it('the session-bound resolver hands the project dir to the scope (tool-shape ctx)', async () => {
@@ -210,7 +222,9 @@ bunDescribe('tmpdir/home territory comparison resolves symlinks (POO-450 review 
         expect(real).not.toBe(tempFile) // only meaningful where /var is a symlink
         expect(resolveWriteScope(real, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
       } else {
-        expect(real).toBe(tempFile)
+        // 产物断言（审查 P3）：不再断言环境形状（real===tempFile 只在扁平
+        // TMPDIR 成立），改断产品判定——解析后的形状同样判 own。
+        expect(resolveWriteScope(real, { sessionDir: SESSION_DIR })).toEqual({ scope: 'own' })
       }
     } finally {
       rmSync(tempFile, { force: true })
