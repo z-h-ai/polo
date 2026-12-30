@@ -31,21 +31,20 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 - 门禁唯一入口是 `scripts/release-gate.sh`：无参数全量绿才算门禁过（`--list`/`--only` 只用于查看与单步复跑，不算门禁过）。测试怎么跑见测试门禁技能（`../polo-ai-client-test-gates/SKILL.md`）。
 - 门禁第一步 content-guard 红了先看它的逐条报告（文件:行＋改法），不要跳过直接重跑。
 
-### 云门（测试门禁上云，POO-621/622）
+### 云门（测试门禁上云＋CNB 主力化，POO-621/622/628）
 
-`.release-lane.json` 的 `cloud_gate` 三态（`off|shadow|enforce`；缺失=off，非法值=拒绝）决定门禁在哪跑、谁挡车。云门主力＝GitHub `release-gate` workflow（三段命令与本地门禁逐字同源；macos job 挡车判据，ubuntu 只记录不判）；触发/等待脚本＝`scripts/release-gate-cloud.ts`；双轨记录与切云判据＝`scripts/gate-dual-track.ts`；键语义见 `.release-lane.json.keys.md`。
+`.release-lane.json` 的 `cloud_gate` 三态（`off|shadow|enforce`；缺失=off，非法值=拒绝）与 `cloud_gate_backend`（POO-628：`github|cnb`；缺失=github 沿用现行为，非法值=拒绝）决定判据读哪个后端、谁挡车。**读取顺序＝总闸 `enabled` → 三态 → backend → 核对**；`off` 不读 backend（零变化）。六组合语义见 `.release-lane.json.keys.md`。r3 方向（2026-12-30 用户裁决）：测试段主力＝CNB Linux（`backend=cnb` 时判据来源＝`scripts/release-gate-cnb.ts` 结论，启用配方见 [references/cnb-fallback.md](references/cnb-fallback.md)）；GHA `release-gate` workflow 不删——`backend=cnb` 时 macos/portable job 降为通报面（红不自动挡车，是否照发由用户明说），`backend=github` 时维持现状（macos job 挡车判据，ubuntu 只记录不判）。触发/等待脚本＝`scripts/release-gate-cloud.ts`（GHA 面）；CNB 面＝`scripts/release-gate-cnb.ts`（第二批补判据查询体与 `.cnb.yml` blob 守卫）；双轨记录与切云判据＝`scripts/gate-dual-track.ts`。
 
 - **触发与等待**：取号前（发车会话收尾前）对最终头触发并等绿——`bun scripts/release-gate-cloud.ts run --ref <发布分支> --expected-sha <40位头提交>`。等待预算 210 分钟（workflow job 超时 150 分钟，留 60 分钟排队余量）；出口 0=绿（两个事实都成立才算：macos job 绿 **且** marker job success——此时 `refs/release/gate-green/<头提交>` 轻量引用才确定已推；macos 绿而 marker 未 success＝出口 2，按输出里的 `gh run rerun` 提示重跑标记 job）、1=红（真红，必须处理）、2=失联类（总结论=失联，不写 red；等待超时→用输出里的 `--attach` 命令续等同一 run；run 被新 run 取代→脚本自动改认最新；startup_failure→自动重派发一次（保留原 boot_probe 入参、不认回旧 run）；macos 绿但 marker 未 success→按提示重跑 marker；已到终态但没有可用结论→带真实结论原文停下上报；action_required→停下上报）。日志落盘＋四字段回报，结论行带 run 链接与树哈希。
 - **失联政策（POO-621 定案 Q8）**：停下等；用户明说放行才可带病发车，卡与发布记录如实记载。
 - **树预演（取号前，与 renumber 并列的重触发条件）**：收尾前跑 `git merge-tree --write-tree main <发布分支>`，树≠绿标记树（main 前移／热修回流进分支）→ 先并 main 进发布分支、重跑云门、再收尾。
 - **renumber 口径**：发号器停下改写版本文件后只在本地提交、不推送——流程是「先推发布分支，对最终头等云门绿，再 `--resume`」。机器闸在发布流水线 preflight（`release-lane-check.ts check` 核树等），主闸在取号前（含树预演）；两层分工：主闸省号，preflight 拦纪律违规。
 - **双轨期口径（shadow）**：云门只记录不挡车，挡车的仍是本地门禁（`release-gate.sh`）。每轮把两边结论与红名单记进 `.gate-dual-track/rounds.jsonl`（`gate-dual-track.ts record`），真实发车顺带记＋手动挑树补轮（最近发布提交或 dev 头，POO-621 定案 Q6）。
-- **切云判据（定案 Q5，`gate-dual-track.ts judge`）**：云端红＝真红必须处理；本机多出的红须逐条拿到负载/环境假红证据（现行三条证据链）记进归因字段才不算分歧；两边绿或归因后等价＝该轮算数；连续 3 轮算数→「可切」。结论权注记＝macos 挡车、ubuntu 只记录与通报（切云后 ubuntu 红 likewise 只通报，是否照发由用户明说）。
+- **切云判据（定案 Q5，`gate-dual-track.ts judge`）**：云端红＝真红必须处理；本机多出的红须逐条拿到负载/环境假红证据（现行三条证据链）记进归因字段才不算分歧（落在平台守卫清单内的本机红不算——CNB 侧被守卫跳过，judge 按清单口径过滤，POO-628）；两边绿或归因后等价＝该轮算数；连续 3 轮算数→「可切」。结论权注记随 `--backend`（缺省 github）＝macos 挡车、ubuntu 只记录与通报；`--backend cnb`＝判据来源＝release-gate-cnb.ts 结论、GHA macos/portable 通报面。红名单条目语法＝仓库相对路径（文件级）或「路径::用例名」，record 拒绝泳道级汇总（用 executor results.tsv 展开到文件级）；轮次记录钉守卫清单 blob，清单变更＝口径变更重新起算（POO-628）。
 - **本机停跑时点（定案 Q7）**：切 `enforce` 后本地门禁完全停跑，只留触发与等结果（`release-gate-cloud.ts`）；mac 段若经双轨数据定型回本地，则只保留那一段。
 - **override**：`refs/release/gate-override/<tag>`，用户明说放行后会话推送；标注提交说明含 `approver:`/`reason:`/`expected-tree:` 三行并校验（期望树≠当前 tag 树仍拒绝）。renumber 班按正式号推 override。`--abandon` 作废时删该引用（防旧 override 静默放行重发号）。本机甲模式（`local-release-lane.ts` 的 check 调用面）同读该引用；乙模式不经云门、不把守（POO-589 定案），其测试证据＝用户选择的 CNB 轮次。
 - **伪造面**：本机直推 `refs/release/gate-green/*` 被 `.husky/pre-push` 拦截（CI 推送不经 husky）；`gate-override` 前缀放行。删除（带外清理）同理：本机 `git push --delete` 会被拦，走 `gh api -X DELETE repos/z-h-ai/polo/git/refs/release/gate-green/<sha>`；删前先核对现存 v* tag 的树是否仍被该标记覆盖（对比 tag 提交树与标记指向提交树），被需要的永不删（命令见 `.release-lane.json.keys.md`）。
-- **GitHub 不可用时**：测试段备援走 CNB（启用面、mac 段不覆盖的结论标注口径见 [references/cnb-fallback.md](references/cnb-fallback.md)，POO-623）。
-  <!-- 该链接由 POO-623 分支提供 references/cnb-fallback.md；本分支合并前文件暂不存在、链接不可解析，POO-623 合入后即解析，不在此分支内造占位文件。 -->
+- **CNB 面（测试主力，POO-628）**：测试段主力执行位＝CNB Linux（平台守卫清单剔除 darwin-only 文件后跑同三段）；触发脚本＝`scripts/release-gate-cnb.ts`（直推＋认领＋轮询＋四字段＋树哈希）。启用清单（网页建仓→只读 PAT `repo-cnb-history:r`→GitHub secret `CNB_TOKEN`→首跑取证）、残余伪造面声明与守卫路线见 [references/cnb-fallback.md](references/cnb-fallback.md)；`cloud_gate_backend=cnb` 的判据核对体（enforce 查 CNB 构建历史元数据）第二批实现，落地上前 enforce+cnb 拒绝不放行（不静默）。
 
 ### 可选测试宿主 wow2（同事 Mac mini，闲置时用；POO-626）
 

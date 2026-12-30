@@ -5,8 +5,11 @@
 #     scripts/release-gate.sh 的 step_command）——云端无缓存跳段全量跑，云端是权威。
 #   - 不做沙箱审计（POO-621 定案 Q4：沙箱保护对象是本机真实配置数据，云端新机器
 #     没有这份数据；测试越界由既有用例级夹具继续守）。
-# 结论权（r2.1 第 1 条）：
-#   - macos job ＝ 挡车判据（现行门禁语义的忠实承接）；
+# 结论权（r2.1 第 1 条；POO-628 起 backend=github 时维持下述分工，backend=cnb
+# 时本 workflow 的 macos/portable job 整体降为通报面——红不自动挡车，判据来源
+# ＝release-gate-cnb.ts 结论，见 .release-lane.json.keys.md 六组合表）：
+#   - macos job ＝ backend=github 时挡车判据（现行门禁语义的忠实承接；
+#     backend=cnb 时为通报面，尽力跑出数据）；
 #   - portable（ubuntu）job ＝ 增量覆盖，continue-on-error: true 只记录不判
 #     （shadow 期只记录；切云后红只通报不自动挡车）；
 #   - marker job ＝ 独立 job、仅在 macos success 时按 macos 的 outputs.tested_sha
@@ -175,7 +178,7 @@ jobs:
           echo "树哈希=$tree"
           echo "结论权=本 job 是 portable（ubuntu）：只记录不判；挡车判据在 macos job（POO-621 r2.1）"
 
-  # ── macos：挡车判据 job（结论权在此）──────────────────────────────────
+  # ── macos：backend=github 时挡车判据 job（结论权在此；backend=cnb 时通报面）──
   macos:
     # 显式钉住显示名＝id（release-gate-cloud.ts 的 macosJobConclusion 按
     # j.name === 'macos' 取结论；GHA 无 name 时显示名虽默认等于 id，但显式

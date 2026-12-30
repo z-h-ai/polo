@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 
-// POO-623 — CNB 备援测试段直推＋认领＋轮询器（GitHub 不可用时的显式选择，不自动切）。
+// POO-623/628 — CNB 测试主力直推＋认领＋轮询器（测试段主力执行位，POO-621 r3：
+// 用户裁决 CNB 升测试主力；跑与不跑仍是显式选择，不自动切；判据绑定与
+// .cnb.yml blob 机器守卫第二批实现）。
 //
 // 链路（只推不触发，POO-623 审查定案）：本地 git 直推 CNB 命名远端 cnb
 // （不经 GitHub）→ push 事件自动触发 .cnb.yml 构建 → `cnb build
@@ -41,7 +43,7 @@ import { parseArgs } from 'node:util'
 import { formatGateSummary } from './gate-summary'
 
 // ---------------------------------------------------------------------------
-// 常量（启用面：z-h-ai/polo 为 CNB 备援仓，源仓库在 GitHub z-h-ai/polo）
+// 常量（启用面：z-h-ai/polo 为 CNB 主力测试仓，源仓库在 GitHub z-h-ai/polo）
 // ---------------------------------------------------------------------------
 
 export const CNB_REPO = 'z-h-ai/polo'
