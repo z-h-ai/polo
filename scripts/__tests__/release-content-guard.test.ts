@@ -348,11 +348,15 @@ describe('验证档（能力表）', () => {
     expect(plan!.auditCovered).toContain(0)
   })
 
-  it('现行工作树工作流全绿：macos 两条 signing、linux {bootstrap,full}、windows smoke，审计步覆盖两条 macos', () => {
+  // POO-597 合并适配（2026-12-30）：Intel x64 腿恢复后工作流不再有任何
+  // validation_mode 覆盖，两条 macos 腿回到 bootstrap/full 阶梯——都在审计
+  // 产出行列，不变量「审计步覆盖的腿恒产签名审计」不变；期望形状随工作流
+  // 演进更新（旧形状 macos 两条 signing 见 git 历史 POO-593 U4）。
+  it('现行工作树工作流全绿：macos 两条 {bootstrap,full}、linux {bootstrap,full}、windows smoke，审计步覆盖两条 macos', () => {
     const doc = load(readFileSync(WORKFLOW_PATH, 'utf8'))
     const { findings, plan } = analyzeValidationModes(doc, WORKFLOW_PATH.slice(REPO_ROOT.length + 1))
     expect(findings).toEqual([])
-    expect(plan!.legs.map((l) => l.modes)).toEqual([['signing'], ['signing'], ['bootstrap', 'full'], ['smoke']])
+    expect(plan!.legs.map((l) => l.modes)).toEqual([['bootstrap', 'full'], ['bootstrap', 'full'], ['bootstrap', 'full'], ['smoke']])
     expect(plan!.auditCovered).toEqual([0, 1])
   })
 

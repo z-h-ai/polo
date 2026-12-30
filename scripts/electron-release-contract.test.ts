@@ -3,6 +3,7 @@ import {
   BOOTSTRAP_VERSIONS,
   RELEASE_CONTRACT_SCHEMA_VERSION,
   evaluateReleasePreflight,
+  formatPreflightGithubOutputs,
   parseReleaseContract,
   type ReleaseContract,
 } from './electron-release-contract'
@@ -139,5 +140,55 @@ describe('release preflight', () => {
     expect(() => evaluateReleasePreflight(input({
       onlineContract: contract(BOOTSTRAP_VERSIONS[0]!),
     }))).toThrow('must be greater')
+  })
+})
+
+// POO-597: the preflight's GitHub output surface is what the release
+// workflow's build inputs consume, so its exact shape is pinned here.
+describe('release preflight outputs', () => {
+  const newer = nextPatch(BOOTSTRAP_VERSIONS[0]!)
+  const previousVersion = BOOTSTRAP_VERSIONS[0]!
+
+  it('exports the arm64 predecessor name and sha256 for a schema-3 online predecessor', () => {
+    const result = evaluateReleasePreflight(input({
+      tag: `v${newer}`, rootVersion: newer, electronVersion: newer,
+      onlineContract: contract(previousVersion),
+    }))
+    expect(formatPreflightGithubOutputs(result)).toEqual([
+      'bootstrap=false',
+      `version=${newer}`,
+      `previous_tag=v${previousVersion}`,
+      `previous_version=${previousVersion}`,
+      `previous_commit_sha=${'b'.repeat(40)}`,
+      'previous_macos_name=Polo-AI-x64.zip',
+      `previous_macos_sha256=${'1'.repeat(64)}`,
+      'previous_macos_arm64_name=Polo-AI-arm64.zip',
+      `previous_macos_arm64_sha256=${'6'.repeat(64)}`,
+      'previous_linux_name=Polo-AI-x64.AppImage',
+      `previous_linux_sha256=${'3'.repeat(64)}`,
+      `previous_installer_sha256=${'5'.repeat(64)}`,
+    ])
+  })
+
+  it('exports no arm64 predecessor lines for a schema-2 online predecessor', () => {
+    const result = evaluateReleasePreflight(input({
+      tag: `v${newer}`, rootVersion: newer, electronVersion: newer,
+      onlineContract: previousSchemaContract(previousVersion),
+    }))
+    const outputs = formatPreflightGithubOutputs(result)
+    expect(outputs.filter((line) => line.startsWith('previous_macos_arm64_'))).toEqual([])
+    // The x64 face the build always consumed is unchanged.
+    expect(outputs).toContain(`previous_macos_name=Polo-AI-x64.zip`)
+    expect(outputs).toContain(`previous_macos_sha256=${'1'.repeat(64)}`)
+  })
+
+  it('exports only bootstrap and version when bootstrapping', () => {
+    const result = evaluateReleasePreflight(input({
+      tag: `v${previousVersion}`, rootVersion: previousVersion, electronVersion: previousVersion,
+    }))
+    expect(formatPreflightGithubOutputs(result)).toEqual([
+      'bootstrap=true',
+      `version=${previousVersion}`,
+    ])
   })
 })

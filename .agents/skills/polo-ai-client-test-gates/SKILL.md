@@ -5,7 +5,7 @@ description: polo 客户端仓库「测试与门禁」这一步的规定——�
 
 # polo 测试与门禁
 
-规定「自检」这一步在本仓怎么做：跑多少、怎么跑、结果怎么复用、怎么回报。入口（`AGENTS.md`）只留一句指路，细则都在这里。发布门禁的唯一入口在发版技能（`../polo-ai-client-release-lane/SKILL.md`）。
+规定「自检」这一步在本仓怎么做：跑多少、怎么跑、结果怎么复用、怎么回报。入口（`AGENTS.md`）只留一句指路，细则都在这里。发布门禁的唯一入口在发版技能（`../polo-ai-client-release-lane/SKILL.md`）。门禁执行地（POO-621/622）：双轨期（`cloud_gate=off|shadow`）照旧——本地 `release-gate.sh` 是唯一挡车入口，云端 release-gate workflow 只记录；切云（`enforce`）后本地门禁停跑，本地只保留触发器（`scripts/release-gate-cloud.ts` 触发并等云端结论），三态语义见 `.release-lane.json.keys.md`。
 
 ## 何时用
 
@@ -29,7 +29,7 @@ description: polo 客户端仓库「测试与门禁」这一步的规定——�
 
 以下命令在仓库根目录执行，具体定义以 `package.json` 为准：
 
-- 测试：`bun run test`（POO-344 起为三层泳道：journeys 串行 isolate → 重集成文件串行 60s 超时 → 其余并行快跑；清单与看门狗见 `scripts/run-test-lanes.sh`）。环境敏感集成族（真实 CLI/服务子进程链）不进门禁：单独跑 `bun run test:integration`（需安静机器）。单文件检查可用 `bun test <test-file>`。
+- 测试：`bun run test`（POO-344 起为三层泳道：journeys 串行 isolate → 重集成文件串行 60s 超时 → 其余每文件独立进程——POO-595：并发 3、单文件超时 180s、失败串行重试一次，执行器 `scripts/run-tests-per-file.sh`；泳道清单与看门狗见 `scripts/run-test-lanes.sh`）。环境敏感集成族（真实 CLI/服务子进程链）不进门禁：单独跑 `bun run test:integration`（需安静机器）。单文件检查可用 `bun test <test-file>`。
 - CLI runtime：`bun test apps/cli/src/runtime*.test.ts apps/cli/src/managed-provenance.integration.test.ts packages/server-core/src/sessions/cli-execution-authority.test.ts`（真实 server + Pi worker；应为 0 fail）。
 - CLI managed：`bun test apps/cli/src/managed-controlled.integration.test.ts apps/cli/src/managed-lifecycle.integration.test.ts packages/shared/src/credentials/__tests__/desktop-managed-proxy.test.ts`（真实 Broker/proxy/Admin client + HTTP fixtures；应为 0 fail，不能作为真实计费验收）。
 - 画布数据链路回归：`bun test packages/server-core/src/sessions/tool-payload-integrity.test.ts packages/server-core/src/sessions/genui-generation.integration.test.ts packages/shared/src/sessions/__tests__/jsonl-genui-path-recovery.test.ts apps/electron/src/renderer/components/app-shell/__tests__/genui-webview-lifecycle.test.ts`（应为 4 pass、0 fail；真实 Electron 渲染验证：`bun apps/electron/e2e/poo161-canvas-recovery/run.mjs`，cwd=/ 下写端完整性/读端恢复/三入口渲染/重启恢复，ALL PASS 为通过线）。
@@ -58,11 +58,11 @@ description: polo 客户端仓库「测试与门禁」这一步的规定——�
 
 ### 2. 并行负载下的假红判据（2026-12-25/26，POO-532/547）
 
-首跑失败、空载恒过 = 疑似负载假红；先串行/单文件复跑再定性，不改阈值。同类已实证：重集成与 isolated 计时用例负载红、polo-admin 侧 9 族并发 Postgres 死锁假红。
+首跑失败、空载恒过 = 疑似负载假红；先串行/单文件复跑再定性，不改阈值。同类已实证：重集成与 isolated 计时用例负载红、polo-admin 侧 9 族并发 Postgres 死锁假红。POO-595 起 fast 泳道的串行重试自动完成了「串行复跑再定性」这一步——执行器 results.tsv 的 first/last 两列就是证据。
 
 ### 3. 泳道 runner 分块超时死锁（2026-12，POO-518 起）
 
-分块同步等待子进程撞 30 秒超时后 runner 自身死锁，现象是「测试进程被杀后运行器卡住不动」。处置：按精确 PID 收尾后重跑该泳道（同指纹下绿泳道自动跳过，不会全量重跑；看门狗在 `scripts/run-test-lanes.sh`）。
+分块同步等待子进程撞 30 秒超时后 runner 自身死锁，现象是「测试进程被杀后运行器卡住不动」。处置：按精确 PID 收尾后重跑该泳道（同指纹下绿泳道自动跳过，不会全量重跑；看门狗在 `scripts/run-test-lanes.sh`）。POO-595 起 fast 泳道已无整组同步等待（每文件独立进程），本条只适用于 journeys 与 heavy 泳道。
 
 ### 4. `scripts/` 不在门禁 typecheck 范围（2026-12，POO-549 发现 dev 既有 4 处类型错）
 
@@ -75,7 +75,7 @@ scripts 下的类型错误不红门禁、会越积越多。根 tsconfig 的 incl
 - 既有红不在本卡顺手修：登记遗留单独跟进（负载敏感既有红先导入图定责再登记）；gate 失败先用未改动基线整场对照判 flake，对照树用后即删；偶发红归并统一族清单；全量失败逐名与基线对照留痕，禁按数量/印象豁免。
 - 分锅对照两侧同条件才有效：排除基线侧闹钟截断（慢文件假绿）与两侧包内并行干扰（假红），可疑文件双方单跑对照；判「既有失败」用列车起点临时工作树实测，不采信中途基线对照。
 - 基线对照的聚合结论回原始日志逐条核对：失败集按测试名集合对照（bun 慢测试延后打印会归错文件）、只取末次汇总、两侧标签写反曾反转结论。
-- watchdog 杀掉的失败轮留下容器/进程占端口污染重试轮：重试前按「killed dangling process」线索先清理残留。
+- watchdog 杀掉的失败轮留下容器/进程占端口污染重试轮：重试前按「killed dangling process」线索先清理残留。POO-595 起 fast 泳道强杀按进程组（登记表只按精确 pgid，绝不按进程名 pkill），杀后组内仍有存活的会在汇总块记 `── RESIDUAL:` 行——看该行再清，不跨组杀。
 - 全量失败成批时做一次全仓 isolated 扫描（逐文件、继续于失败）一次盘完，配合合入点归因矩阵，不一条一跑挤牙膏。
 
 ### 测试判别力
@@ -113,10 +113,10 @@ scripts 下的类型错误不红门禁、会越积越多。根 tsconfig 的 incl
 
 ### 跑法覆盖与混包纪律
 
-- `*.isolated.ts` 必须走唯一跑法验证（根脚本串或 `bun test --isolate <file>` 连跑≥3）；`bun test` 会把文件名当过滤器静默不跑——用 `./` 前缀逐文件显式执行并在门禁结论核对实际执行条数与文件数；新增/搬移测试文件先确认落在哪条跑法。
+- `*.isolated.ts` 必须走唯一跑法验证（根脚本串或 `bun test --isolate <file>` 连跑≥3）；`bun test` 会把文件名当过滤器静默不跑——用 `./` 前缀逐文件显式执行并在门禁结论核对实际执行条数与文件数；新增/搬移测试文件先确认落在哪条跑法。POO-595 起 fast 执行器自带执行数守恒检查（结果条数 < 清单条数即红并列「未执行」清单）。
 - 门禁含「全部隔离文件可装载 0 错误」前置检查；带环境开关的条件测试缺开关时整文件跳过仍报通过——关键单元证据禁落在默认跳过的测试里，Plan 落盘前按原样命令预跑验证序列。
-- macOS 禁在仓库根裸跑整仓 `bun test`（混包静默挂死＋同包干扰假红）；三层泳道入口 `bun run test` 已分包分块，不在此列。不同包测试不进同一条 bun test。
-- 门禁 chunk 级 exit 137 甄别：大分组父进程并发负载下楔死被看门狗击杀≠断言红，对该 chunk 文件清单逐文件隔离跑（全绿且秒级即证明分组方式楔死），等清场后全量复跑。
+- macOS 禁在仓库根裸跑整仓 `bun test`（混包静默挂死＋同包干扰假红）；三层泳道入口 `bun run test` 已分包、fast 逐文件独立进程（POO-595），不在此列。不同包测试不进同一条 bun test。
+- 门禁红甄别（POO-595 后按单文件级）：执行器汇总块的 TIMEOUT≠断言红（是单文件计时超限）；exit 137 而无 TIMEOUT 标记说明被外部信号所杀；两类都按该文件清单逐文件单跑复核（全绿且秒级即证环境性假红），等清场后全量复跑。
 - 跑终门前先把树与构建产物对齐：fresh worktree 缺 gitignored 历史产物（pi-agent-server dist 等）、workspace 内部包 dist 未构建、陈旧 dist、软链解析到别树源码全是假红——先补齐同形态产物再归因。
 - 泳道/门禁命令在全新工作树冷启动验证（预构建产物是隐藏前置）；新树先装依赖＋显式构建内部包 dist。
 - 门禁入口核验：package.json 重复/错位同名键会静默跑错脚本（三泳道键被旧配置遮蔽，门禁长期没生效）。
@@ -167,6 +167,11 @@ scripts 下的类型错误不红门禁、会越积越多。根 tsconfig 的 incl
 ## 由机器把守的部分
 
 - 泳道清单、串行超时与看门狗：`scripts/run-test-lanes.sh`。
+- 快跑泳道的每文件执行器：`scripts/run-tests-per-file.sh`（POO-595）。
 - 定向映射：`scripts/test-lane-map.json`，由 `scripts/run-directed-tests.ts` 读取。
 - 结果缓存的指纹与只补红：`scripts/gate-cache.ts`。
 - 发布门禁的唯一入口：`scripts/release-gate.sh`（用法见发版技能）。
+
+### 5. `--isolate` 不是进程隔离（2026-12-29，POO-594/595）
+
+bun 的 `--isolate` 只是每个测试文件换新全局对象，文件仍在同一进程里——跨文件的全局/模块级可变状态（缓存 Map、环境开关、绑定解析器）照旧共享，偶发互相污染的假红（bundled-skill 线实证）来源在此。根治是每文件独立进程（`scripts/run-tests-per-file.sh`），不是逐个给模块加重置钩子。

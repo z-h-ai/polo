@@ -122,7 +122,7 @@ describe('inspectAuthPartition（离线验活四态）', () => {
   test('unknown：cookie 全是会话 cookie（expires_utc=0）→ 未读到可判定的持久 cookie，Local Storage 目录不作数', () => {
     const root = rootOf('inspect-session-only')
     // expires_utc=0（真会话 cookie，无到期时间）：没有持久 cookie，落 unknown（fail-safe）。
-    const dir = makePartition(root, { cookies: [{ host: '.feishu.cn', session: true }], localStorage: true })
+    const dir = makePartition(root, { cookies: [{ host: '.feishu.cn', atMs: PAST, session: true }], localStorage: true })
     const verdict = inspectAuthPartition(dir)
     expect(verdict.status).toBe('unknown')
     expect(verdict.detail).toContain('未读到可判定的持久 cookie')
@@ -133,7 +133,7 @@ describe('inspectAuthPartition（离线验活四态）', () => {
     expect(verdict.earliestExpiryIso).toBeUndefined()
     // 混合形态：会话 cookie 之外还有一条已过期持久 cookie → expired（有过期凭据就报过期）。
     const mixed = makePartition(mkOut(root, 'mixed'), {
-      cookies: [{ host: '.feishu.cn', session: true }, { host: '.feishu.cn', atMs: PAST }],
+      cookies: [{ host: '.feishu.cn', atMs: PAST, session: true }, { host: '.feishu.cn', atMs: PAST }],
     })
     const mixedVerdict = inspectAuthPartition(mixed)
     expect(mixedVerdict.status).toBe('expired')
@@ -288,7 +288,7 @@ describe('recaptureAuthPartition（先验活再写；原子换名）', () => {
   test('全会话 cookie（expires_utc=0）→ unknown：不覆盖夹具，Local Storage 目录在也不采', () => {
     const root = rootOf('recapture-session-only')
     const fixtureDir = makeFixture(root, 'fixture-original')
-    makePartition(root, { cookies: [{ host: '.feishu.cn', session: true }], localStorage: true })
+    makePartition(root, { cookies: [{ host: '.feishu.cn', atMs: PAST, session: true }], localStorage: true })
     const outcome = recaptureAuthPartition(join(root, 'instance-907'), fixtureDir)
     expect(outcome.status).toBe('kept-fixture')
     expect(outcome.detail).toContain('验活不过')

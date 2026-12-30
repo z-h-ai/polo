@@ -10,8 +10,8 @@
  */
 
 export interface GateSummaryFields {
-  /** green = 全绿（含自愈成功）；red = 存在 blocked/失败项 */
-  verdict: 'green' | 'red'
+  /** green = 全绿（含自愈成功）；red = 存在 blocked/失败项；失联 = 读不到结论（POO-622 云门出口 2，与 POO-623 lost 口径统一——失联不是红，不能误导成「门禁测红了」） */
+  verdict: 'green' | 'red' | '失联'
   /** 数字字段：如「5/5 通过」「泳道 2/3 绿」 */
   counts: string
   /** 数字字段的键名（默认「检查」） */

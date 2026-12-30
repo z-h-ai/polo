@@ -10,8 +10,12 @@ import { isStrictSemver, parseStrictSemverTag } from './strict-semver'
 // Schema 3 adds the arm64 macOS updater ZIP (POL-268): both macOS
 // architectures must participate in the automatic-update contract.
 export const RELEASE_CONTRACT_SCHEMA_VERSION = 3 as const
-// The online predecessor still publishes schema 2 (x64-only updater ZIP);
-// preflight must keep parsing it until the first schema-3 release is live.
+// Parsing keeps accepting schema <=2 predecessors so a rolled-back online
+// contract still parses. The live contract has been schema 3 since v0.123.0
+// (POL-268): only schema 3 carries the arm64 updater ZIP, so preflight's
+// arm64 output lines (see formatPreflightGithubOutputs) exist for a schema-3
+// predecessor only — a schema <=2 predecessor leaves the arm64 build inputs
+// empty and the arm64 leg fails closed in the workflow's input validation.
 export const PREVIOUS_RELEASE_CONTRACT_SCHEMA_VERSION = 2 as const
 // Temporary: allows re-bootstrapping the release chain while no schema-3
 // contract is online. v0.19.2 re-anchored the previously broken chain (its
@@ -345,6 +349,31 @@ function appendOutput(lines: string[], key: string, value: string | boolean): vo
   lines.push(`${key}=${String(value)}`)
 }
 
+// Pure so the contract's GitHub output surface is unit-testable: the two
+// arm64 predecessor lines exist only for a schema-3 online predecessor (the
+// only schema that carries the arm64 updater ZIP); bootstrap exports only
+// bootstrap and version.
+export function formatPreflightGithubOutputs(result: ReleasePreflightResult): string[] {
+  const output: string[] = []
+  appendOutput(output, 'bootstrap', result.bootstrap)
+  appendOutput(output, 'version', result.version)
+  if (result.previous) {
+    appendOutput(output, 'previous_tag', result.previous.tag)
+    appendOutput(output, 'previous_version', result.previous.version)
+    appendOutput(output, 'previous_commit_sha', result.previous.commitSha)
+    appendOutput(output, 'previous_macos_name', result.previous.artifacts.macosZip.fileName)
+    appendOutput(output, 'previous_macos_sha256', result.previous.artifacts.macosZip.sha256)
+    if (result.previous.schemaVersion === RELEASE_CONTRACT_SCHEMA_VERSION) {
+      appendOutput(output, 'previous_macos_arm64_name', result.previous.artifacts.macosArm64Zip.fileName)
+      appendOutput(output, 'previous_macos_arm64_sha256', result.previous.artifacts.macosArm64Zip.sha256)
+    }
+    appendOutput(output, 'previous_linux_name', result.previous.artifacts.linuxAppImage.fileName)
+    appendOutput(output, 'previous_linux_sha256', result.previous.artifacts.linuxAppImage.sha256)
+    appendOutput(output, 'previous_installer_sha256', result.previous.installApp.sha256)
+  }
+  return output
+}
+
 async function runPreflight(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -388,19 +417,7 @@ async function runPreflight(argv: string[]): Promise<void> {
     electronVersion: electronPackage.version,
     onlineContract,
   })
-  const output: string[] = []
-  appendOutput(output, 'bootstrap', result.bootstrap)
-  appendOutput(output, 'version', result.version)
-  if (result.previous) {
-    appendOutput(output, 'previous_tag', result.previous.tag)
-    appendOutput(output, 'previous_version', result.previous.version)
-    appendOutput(output, 'previous_commit_sha', result.previous.commitSha)
-    appendOutput(output, 'previous_macos_name', result.previous.artifacts.macosZip.fileName)
-    appendOutput(output, 'previous_macos_sha256', result.previous.artifacts.macosZip.sha256)
-    appendOutput(output, 'previous_linux_name', result.previous.artifacts.linuxAppImage.fileName)
-    appendOutput(output, 'previous_linux_sha256', result.previous.artifacts.linuxAppImage.sha256)
-    appendOutput(output, 'previous_installer_sha256', result.previous.installApp.sha256)
-  }
+  const output = formatPreflightGithubOutputs(result)
   if (values['github-output']) {
     await writeFile(resolve(values['github-output']), `${output.join('\n')}\n`, { flag: 'a' })
   } else {
