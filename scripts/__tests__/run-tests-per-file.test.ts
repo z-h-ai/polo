@@ -290,6 +290,31 @@ describe('POO-595 每文件独立进程执行器', () => {
     expect(jobsRes.stderr).toContain('FAST_TEST_JOBS')
     expect(jobsRes.stderr).toContain('回落 3')
 
+    // 0 与前导零形态（00）三个既有旋钮一并回落（POO-629 终轮必修）：`00` 是
+    // 全数字会穿过旧 `0` 分支——JOBS=00 分片当 0 → 零 worker → $((block % JOBS))
+    // 除零脚本当场死（exit 1 无汇总）；TIMEOUT/BUDGET=00 落到 `sleep 00`＝
+    // sleep 0 → 看门狗/预算立刻开火。修复后 warning 走 stderr 且正常跑完
+    // （假 bun 秒过 → exit 0、调用数不变）。
+    for (const [knob, fallback] of [
+      ['FAST_TEST_JOBS', '回落 3'],
+      ['FAST_TEST_TIMEOUT_SECS', '回落 180'],
+      ['FAST_TEST_BUDGET_SECS', '回落 5400'],
+    ] as const) {
+      for (const zero of ['0', '00'] as const) {
+        const zeroSandbox = makeSandbox(`zero-${knob}-${zero}`)
+        // FAST_TEST_PER_TEST_TIMEOUT_MS 显式传空串闭掉父环境（沿 SLOW-01 缺省
+        // 钉先例）：invocations 是逐字断言，父环境带该旋钮会改写 --timeout。
+        const zeroRes = runExecutor(zeroSandbox, 'ok1.test.ts\n', {
+          [knob]: zero,
+          FAST_TEST_PER_TEST_TIMEOUT_MS: '',
+        })
+        expect(zeroRes.status).toBe(0)
+        expect(zeroRes.stderr).toContain(`${knob}='${zero}'`)
+        expect(zeroRes.stderr).toContain(fallback)
+        expect(zeroRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+      }
+    }
+
     const unknown = makeSandbox('unknown-arg')
     const res = spawnSync('bash', [unknown.script, '--list', '-', '--bogus'], {
       encoding: 'utf8',
@@ -298,7 +323,7 @@ describe('POO-595 每文件独立进程执行器', () => {
     })
     expect(res.status).toBe(2)
     expect(res.stderr).toContain('未知参数')
-  })
+  }, { timeout: 60_000 })
 
   it('PFR-05: 清单格式守恒——空行跳过、重复保留首次、顺序保持，文件与 stdin 两种来源一致', () => {
     const manifest = ['a.test.ts', '', 'b.test.ts', 'a.test.ts', './a.test.ts', ''].join('\n')
@@ -445,7 +470,8 @@ describe('POO-595 每文件独立进程执行器', () => {
 
       // 旋钮生效：慢机场景设 90000。它管的是没有显式超时的慢用例——用例内
       // `{ timeout: ... }` 压过 CLI --timeout（审查实证），gate-cache GATE-09
-      // 自带显式 `{ timeout: 90_000 }`（gate-cache.test.ts:410），不受本旋钮管。
+      // 自带显式 `{ timeout: 90_000 }`，不受本旋钮管（只引测试编号不引行号：
+      // re-pin 后行号漂移，POO-629 终轮）。
       const knob = makeSandbox('per-test-timeout-knob')
       const knobRes = runExecutor(knob, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: '90000' })
       expect(knobRes.status).toBe(0)

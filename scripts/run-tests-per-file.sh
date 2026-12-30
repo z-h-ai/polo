@@ -43,9 +43,8 @@
 #                          an in-test `{ timeout: ... }` overrides this CLI
 #                          flag (reviewer-verified), so gate-cache GATE-09 is
 #                          NOT governed by it: that test sets its own
-#                          `{ timeout: 90_000 }` (gate-cache.test.ts:410;
-#                          wow2 90 s single-test evidence, 2026-12-30,
-#                          POO-629).
+#                          `{ timeout: 90_000 }` (wow2 90 s single-test
+#                          evidence, 2026-12-30, POO-629).
 #
 # Per-file command (single variable = process boundary; with the knob unset
 # the line is byte-identical to the pre-POO-629 constant):
@@ -103,27 +102,32 @@ if [ -n "${POO_LANE_TEST_BIN:-}" ]; then
 fi
 read -r -a TEST_BIN_CMD <<< "$TEST_BIN"
 
+# 0[0-9]*：前导零形态（00/000）四个旋钮一并拒绝——`00` 是全数字，会穿过旧的
+# `0` 分支，且各有静默失效形态（POO-629 终轮复核实证，2026-12-30）：JOBS=00
+# 在 `[ -lt ]` 里当 0 → 零 worker，第一处 $((block % JOBS)) 即除零，脚本当场
+# 死亡（exit 1、无汇总无结果，预算看门狗成孤儿）；TIMEOUT_SECS/BUDGET_SECS=00
+# 落到 `sleep 00`＝sleep 0 → 看门狗/预算立刻开火＝每个文件都 timeout / 预算
+# 秒破；PER_TEST_TIMEOUT_MS 的 00 经 bun 把 --timeout=0 当无上限＝静默关掉单
+# 测试超时。
 JOBS="${FAST_TEST_JOBS:-3}"
 case "$JOBS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_JOBS='$JOBS' 不是正整数，回落 3" >&2
     JOBS=3 ;;
 esac
 TIMEOUT_SECS="${FAST_TEST_TIMEOUT_SECS:-180}"
 case "$TIMEOUT_SECS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_TIMEOUT_SECS='$TIMEOUT_SECS' 不是正整数，回落 180" >&2
     TIMEOUT_SECS=180 ;;
 esac
 BUDGET_SECS="${FAST_TEST_BUDGET_SECS:-5400}"
 case "$BUDGET_SECS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_BUDGET_SECS='$BUDGET_SECS' 不是正整数，回落 5400" >&2
     BUDGET_SECS=5400 ;;
 esac
 PER_TEST_TIMEOUT_MS="${FAST_TEST_PER_TEST_TIMEOUT_MS:-30000}"
-# 0[0-9]*：前导零形态（00/000）同样拒绝——bun 把 --timeout=0 当无上限，`00`
-# 会穿透 `0` 分支＝静默关掉单测试超时（2026-12-30 审查实证）。
 case "$PER_TEST_TIMEOUT_MS" in
   ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_PER_TEST_TIMEOUT_MS='$PER_TEST_TIMEOUT_MS' 不是正整数，回落 30000" >&2
