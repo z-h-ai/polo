@@ -34,6 +34,9 @@ apps/electron/src/main/__tests__/browser-pane-manager.shortcuts.isolated.ts # ma
 #   其余 100+ 条平台中立照跑，不再占整文件剔除。
 #   登录项：macOS API（login item）
 apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.isolated.ts # 测试缺陷（mock 注入错误：login item/config 读取爆炸注入未按平台收口，产品 API 本身平台感知）——二次归因后修测试或维持守卫（run cnb-76e-1kb47pr8l 实录 login item exploded；POO-628 fix4 如实口径）
+#   shell 环境收集：产品 loadShellEnv darwin 门（shell-env.ts:286 非 darwin 直接
+#   return——GUI 应用最小环境仅 mac 有此问题），缓存面 4 用例经 loadShellEnv 走
+apps/electron/src/main/__tests__/shell-env.cache.isolated.ts # 产品 darwin 门（shell-env.ts:286；run cnb-g71-1kb4ig4gi 实录 4 fail 全在 cache paths 族，同文件 non-macOS-skip 用例自证该门；POO-628 fix4 终验轮归因）
 #
 # —— 待 Linux 实跑归因（红因可疑：Linux 测试缺陷／GHA 环境泄漏／负载抖动；不进守卫，CNB 首轮实跑后逐条归因再定去留）——
 #   packages/server-core/src/project-context/__tests__/line-text.test.ts                    两个 run 均「重试后通过」＝负载抖动（评审实录）
@@ -78,4 +81,14 @@ apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.
 #   （三连 retry ok 实录，重试机制兜底，不动）；callback-server／host-completion-
 #   policy／publish-electron-release 待复核（runner host 网络 localhost 形态，本地
 #   容器两轮无法复现，待构建页摘录二次归因）。
+# —— CNB gate/r4 终验轮残余（run cnb-g71-1kb4ig4gi，树 d3be567e7；fix4 后首次
+#    全量真跑：validate 绿＋三泳道 1193/1194＋isolated 554/557，summary RED）——
+#   scripts/publish-electron-release.test.ts                                    sweep 唯一红（r3 同因重演：Release already exists with different
+#                                                                               contents；本地 darwin＋同基座 root 容器均绿，疑 runner workspace
+#                                                                               卷 FS 语义，维持待复核登记）
+#   apps/electron/src/renderer/components/project-context/__tests__/
+#     ProjectFileLibrary.interaction.isolated.ts                               单用例「slow revalidation 2px 线」68s waitFor 超时（darwin 绿；
+#                                                                              runner 负载抖动族，同 line-text「重试后通过」判据，不动）；
+#   file-edit-grant R3#5 两用例 ＝ ~/Documents 父链 ENOENT 已按同族修法修测试
+#   （mkdir -p，见上）；shell-env.cache 4 用例＝产品 darwin 门，已入清单（见上）。
 # journeys 泳道不进守卫（首跑绿）；日后红了在测试层加平台 skip（POO-621 r3.1 第 4 条）。
