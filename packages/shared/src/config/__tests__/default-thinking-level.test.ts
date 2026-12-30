@@ -115,6 +115,11 @@ describe('default thinking level storage', () => {
     expect(output).toBe('medium')
   })
 
+  // POO-595 (2026-12-30): per-test budget raised from bun's 5s default to 30s.
+  // This case spawns ~2 bun subprocesses per thinking level serially (~1.3s each
+  // under contention); the 5s default was never an assertion, and with Docker
+  // resident on the gate machine it overran deterministically (dev tree 3/3
+  // fail, same signature as the POO-518 wait-budget family).
   it('supports every thinking level', () => {
     const { configDir } = setupWorkspaceConfigDir()
     for (const level of THINKING_LEVEL_IDS) {
@@ -122,7 +127,7 @@ describe('default thinking level storage', () => {
       const output = runEval(configDir, "console.log(String(getDefaultThinkingLevel()))")
       expect(output).toBe(level)
     }
-  })
+  }, 30_000)
 
   it('migrates legacy "think" value to "medium"', () => {
     const { configDir, configPath } = setupWorkspaceConfigDir()
