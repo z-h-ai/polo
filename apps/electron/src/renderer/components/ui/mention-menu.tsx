@@ -92,11 +92,13 @@ export interface InlineMentionMenuProps {
   listId?: string
   /**
    * POO-620 PSH-01 — reports the highlighted row's DOM id while the menu is
-   * open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``), null
-   * when closed or nothing is selectable. The host feeds it to the composer
-   * input's aria-activedescendant so screen readers follow the highlight.
+   * open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``). While
+   * OPEN the list id is always reported (POO-620 审查 P3-3: the zero-row faces
+   * keep the editor's aria-controls alive) — only optionId may be null there;
+   * null (whole report) means closed. The host feeds the list to aria-controls
+   * and the row to aria-activedescendant so screen readers follow.
    */
-  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
+  onActiveOptionChange?: (active: { listId: string; optionId: string | null } | null) => void
 }
 
 // ============================================================================
@@ -367,14 +369,17 @@ export function InlineMentionMenu({
   const hasSelectableTail = !filter && !basePath && !!onOpenWorkingDirectory
 
   // POO-620 PSH-01 — keep the composer's aria-activedescendant on the row the
-  // keyboard highlight sits on (and clear it when the menu closes or nothing
-  // is selectable). Only fires when the host wired `listId`.
+  // keyboard highlight sits on. While open the LIST id is always reported
+  // (POO-620 审查 P3-3: the zero-row faces still own aria-controls) — only
+  // optionId drops when nothing is selectable. Closed → null. Only fires when
+  // the host wired `listId`.
   React.useEffect(() => {
-    if (!open || !listId || (flatItems.length === 0 && !hasSelectableTail)) {
+    if (!open || !listId) {
       onActiveOptionChange?.(null)
       return
     }
-    onActiveOptionChange?.({ listId, optionId: `${listId}-opt-${selectedIndex}` })
+    const hasSelectableRow = flatItems.length > 0 || hasSelectableTail
+    onActiveOptionChange?.({ listId, optionId: hasSelectableRow ? `${listId}-opt-${selectedIndex}` : null })
   }, [open, listId, selectedIndex, flatItems.length, hasSelectableTail, onActiveOptionChange])
 
   // Keyboard navigation

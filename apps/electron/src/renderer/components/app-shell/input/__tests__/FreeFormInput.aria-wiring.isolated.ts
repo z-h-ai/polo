@@ -226,26 +226,26 @@ describe('PSH-01 — the editor points at the open @ menu and its highlighted ro
     harness()
     typeComposerText('@p')
 
-    // The real menu is open with two matching skill rows.
+    // The real menu is open with two matching skill rows. The list id is
+    // instance-suffixed (POO-620 审查 P3-1) — the composer prefix stays stable.
     expect(screen.getByTestId('inline-mention-menu')).toBeTruthy()
-    expect(document.getElementById('composer-mention-list')).toBeTruthy()
+    expect(ariaControls()).toMatch(/^composer-mention-list/)
 
-    expect(ariaControls()).toBe('composer-mention-list')
-    expect(ariaActiveDescendant()).toBe('composer-mention-list-opt-0')
-    expectActiveRow('composer-mention-list', ariaActiveDescendant())
+    expect(ariaActiveDescendant()).toBe(`${ariaControls()}-opt-0`)
+    expectActiveRow(ariaControls()!, ariaActiveDescendant())
 
     // ↑↓ moves the highlight; the editor's descendant pointer follows and the
     // newly reported row is the one carrying aria-selected="true".
     fireEvent.keyDown(document, { key: 'ArrowDown' })
-    expect(ariaActiveDescendant()).toBe('composer-mention-list-opt-1')
-    expectActiveRow('composer-mention-list', ariaActiveDescendant())
-    expect(document.getElementById('composer-mention-list-opt-0')!.getAttribute('aria-selected')).toBe('false')
+    expect(ariaActiveDescendant()).toBe(`${ariaControls()}-opt-1`)
+    expectActiveRow(ariaControls()!, ariaActiveDescendant())
+    expect(document.getElementById(`${ariaControls()}-opt-0`)!.getAttribute('aria-selected')).toBe('false')
   })
 
   it('closing the @ menu clears both attributes (no dangling descendant)', () => {
     harness()
     typeComposerText('@p')
-    expect(ariaActiveDescendant()).toBe('composer-mention-list-opt-0')
+    expect(ariaActiveDescendant()).toBe(`${ariaControls()}-opt-0`)
 
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByTestId('inline-mention-menu')).toBeNull()
@@ -253,14 +253,18 @@ describe('PSH-01 — the editor points at the open @ menu and its highlighted ro
     expect(ariaActiveDescendant()).toBeUndefined()
   })
 
-  it('a zero-row face (no match) reports null — no descendant points at a missing row', () => {
+  // POO-620 审查 P3-3 — a zero-row face is still an OPEN listbox: it keeps the
+  // editor's aria-controls (the screen reader knows the list is there) and
+  // drops only the descendant (nothing may point at a missing row).
+  it('a zero-row face (no match) keeps aria-controls, drops only the descendant', () => {
     harness()
     typeComposerText('@zzz')
     // The no-results face renders (status row, no options)…
     expect(screen.getByTestId('inline-mention-menu')).toBeTruthy()
-    expect(document.getElementById('composer-mention-list-opt-0')).toBeNull()
-    // …so the editor carries NO activedescendant.
-    expect(ariaControls()).toBeUndefined()
+    expect(document.getElementById(`${ariaControls()}-opt-0`)).toBeNull()
+    // …so the editor keeps pointing at the open list but carries NO
+    // activedescendant.
+    expect(ariaControls()).toMatch(/^composer-mention-list/)
     expect(ariaActiveDescendant()).toBeUndefined()
   })
 })
@@ -271,16 +275,48 @@ describe('PSH-01 — the editor points at the open # menu', () => {
     typeComposerText('#')
 
     expect(screen.getByTestId('inline-label-menu')).toBeTruthy()
-    expect(ariaControls()).toBe('composer-label-list')
-    expect(ariaActiveDescendant()).toBe('composer-label-list-opt-0')
-    expectActiveRow('composer-label-list', ariaActiveDescendant())
+    expect(ariaControls()).toMatch(/^composer-label-list/)
+    expect(ariaActiveDescendant()).toBe(`${ariaControls()}-opt-0`)
+    expectActiveRow(ariaControls()!, ariaActiveDescendant())
 
     fireEvent.keyDown(document, { key: 'ArrowDown' })
-    expect(ariaActiveDescendant()).toBe('composer-label-list-opt-1')
-    expectActiveRow('composer-label-list', ariaActiveDescendant())
+    expect(ariaActiveDescendant()).toBe(`${ariaControls()}-opt-1`)
+    expectActiveRow(ariaControls()!, ariaActiveDescendant())
 
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(ariaControls()).toBeUndefined()
     expect(ariaActiveDescendant()).toBeUndefined()
+  })
+})
+
+// ============================================================================
+// POO-620 审查 P3-1 — the floats' list ids are per-instance: two same-screen
+// composers (each with its @ menu open) must not render duplicate listbox
+// ids, or the editor's aria pointer could land in the OTHER composer's panel.
+// String-level uniqueness of the rendered ids is the contract under test.
+// ============================================================================
+describe('PSH-01 — the list ids are instance-unique (POO-620 审查 P3-1)', () => {
+  it('two same-screen composers render distinct mention list ids', () => {
+    harness()
+    const firstEditor = latestInputProps.current
+    harness()
+    const secondEditor = latestInputProps.current
+    expect(firstEditor).toBeTruthy()
+    expect(secondEditor).toBeTruthy()
+
+    // Open the @ menu in BOTH composers (each drives its own instance state).
+    act(() => {
+      for (const editorProps of [firstEditor, secondEditor]) {
+        ;(editorProps!.onChange as (value: string) => void)?.('@p')
+        ;(editorProps!.onInput as (value: string, caret: number) => void)?.('@p', 2)
+      }
+    })
+
+    const lists = document.querySelectorAll('[role="listbox"][id^="composer-mention-list"]')
+    expect(lists).toHaveLength(2)
+    expect(lists[0]!.id).not.toBe(lists[1]!.id)
+    // Both stay real listboxes.
+    expect(lists[0]!.getAttribute('role')).toBe('listbox')
+    expect(lists[1]!.getAttribute('role')).toBe('listbox')
   })
 })

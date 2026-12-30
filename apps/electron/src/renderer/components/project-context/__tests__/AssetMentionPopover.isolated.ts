@@ -182,7 +182,7 @@ function mountHarness(options: {
   /** POO-620 PSH-01: the composer's listbox id wiring. */
   listId?: string
   /** POO-620 PSH-01: captures the highlighted-row reports. */
-  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
+  onActiveOptionChange?: (active: { listId: string; optionId: string | null } | null) => void
 }) {
   const calls: string[] = []
   const applied: Array<{ value: string; cursor: number }> = []
@@ -713,7 +713,7 @@ describe('AssetMentionPopover POO-619 — the caret anchor uses the shared resol
 // ============================================================================
 describe('AssetMentionPopover — aria 接线（POO-620 PSH-01）', () => {
   it('reports the highlighted row while open and null when closed', async () => {
-    const reported: Array<{ listId: string; optionId: string } | null> = []
+    const reported: Array<{ listId: string; optionId: string | null } | null> = []
     mountHarness({
       listId: 'composer-asset-list',
       onActiveOptionChange: (active) => reported.push(active),
@@ -744,8 +744,11 @@ describe('AssetMentionPopover — aria 接线（POO-620 PSH-01）', () => {
     expect(reported[reported.length - 1]).toBeNull()
   })
 
-  it('the status faces (no options) report null — nothing points at a missing row', async () => {
-    const reported: Array<{ listId: string; optionId: string } | null> = []
+  // POO-620 审查 P3-3 — a status face is still an OPEN listbox: the report
+  // keeps the list id (the editor's aria-controls stays alive) and drops only
+  // the optionId (nothing may point at a missing row).
+  it('the status faces (no options) keep the list id, drop only the option', async () => {
+    const reported: Array<{ listId: string; optionId: string | null } | null> = []
     mountHarness({
       listId: 'composer-asset-list',
       onActiveOptionChange: (active) => reported.push(active),
@@ -756,7 +759,7 @@ describe('AssetMentionPopover — aria 接线（POO-620 PSH-01）', () => {
     // The zero-hit face renders (no option rows exist)…
     expect(screen.getByTestId('pc-mention-popover')).toBeTruthy()
     expect(document.getElementById('composer-asset-list-opt-0')).toBeNull()
-    // …and the report stays null (no dangling descendant).
-    expect(reported[reported.length - 1]).toBeNull()
+    // …and the report carries the list with NO option id.
+    expect(reported[reported.length - 1]).toEqual({ listId: 'composer-asset-list', optionId: null })
   })
 })

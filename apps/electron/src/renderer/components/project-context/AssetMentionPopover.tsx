@@ -550,11 +550,14 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, o
   listId?: string
   /**
    * POO-620 PSH-01 — reports the highlighted row's DOM id while the popover
-   * is open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``),
-   * null when closed or nothing is selectable. The host feeds it to the
-   * composer input's aria-activedescendant so screen readers follow.
+   * is open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``).
+   * While OPEN the list id is always reported (POO-620 审查 P3-3: the status
+   * faces keep the editor's aria-controls alive) — only optionId may be null
+   * there; null (whole report) means closed. The host feeds the list to
+   * aria-controls and the row to aria-activedescendant so screen readers
+   * follow.
    */
-  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
+  onActiveOptionChange?: (active: { listId: string; optionId: string | null } | null) => void
   className?: string
 }) {
   const { t } = useTranslation()
@@ -594,16 +597,19 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, o
   useCloseOnViewportResize(isOpen, () => state.close())
 
   // POO-620 PSH-01 — keep the composer's aria-activedescendant on the row the
-  // keyboard highlight sits on (and clear it when the popover closes or
-  // nothing is selectable — the status faces carry no option rows). Only
-  // fires when the host wired `listId`.
+  // keyboard highlight sits on. While open the LIST id is always reported
+  // (POO-620 审查 P3-3: the status faces still own aria-controls) — only
+  // optionId drops when nothing is selectable. Closed → null. Only fires when
+  // the host wired `listId`.
   React.useEffect(() => {
-    const hasSelectableRow = isOpen && state.selectableCount > 0
-    if (!hasSelectableRow || !listId) {
+    if (!isOpen || !listId) {
       onActiveOptionChange?.(null)
       return
     }
-    onActiveOptionChange?.({ listId, optionId: `${listId}-opt-${state.selectedIndex}` })
+    onActiveOptionChange?.({
+      listId,
+      optionId: state.selectableCount > 0 ? `${listId}-opt-${state.selectedIndex}` : null,
+    })
   }, [isOpen, listId, state.selectedIndex, state.selectableCount, onActiveOptionChange])
 
   // POO-618 规则 12 — card-following geometry, the same set as the slash/$

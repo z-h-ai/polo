@@ -909,9 +909,18 @@ export function FreeFormInput({
   // aria-controls / aria-activedescendant so screen readers follow the
   // highlight while the caret stays in the input. Null whenever no float is
   // open (each float reports null on close) → no attributes on the editor.
-  const [composerAriaActive, setComposerAriaActive] = React.useState<{ listId: string; optionId: string } | null>(null)
+  // POO-620 审查 P3-3: while a float is OPEN its listId is always reported —
+  // only optionId may be null (the zero-row faces keep aria-controls alive).
+  const [composerAriaActive, setComposerAriaActive] = React.useState<{ listId: string; optionId: string | null } | null>(null)
+  // POO-620 审查 P3-1 — per-instance list ids: two same-screen composers (a
+  // second docked input) must not render duplicate listbox ids. React.useId()
+  // supplies the instance suffix; the stable prefix stays the anchor for
+  // tests and readers.
+  const mentionListId = `composer-mention-list-${React.useId()}`
+  const assetListId = `composer-asset-list-${React.useId()}`
+  const labelListId = `composer-label-list-${React.useId()}`
   const handleComposerActiveOptionChange = React.useCallback(
-    (active: { listId: string; optionId: string } | null) => setComposerAriaActive(active),
+    (active: { listId: string; optionId: string | null } | null) => setComposerAriaActive(active),
     [],
   )
 
@@ -2520,7 +2529,7 @@ export function FreeFormInput({
           composerWidth={composerWidth}
           basePath={workingDirectory}
           onOpenWorkingDirectory={onWorkingDirectoryChange ? openWorkingDirectoryFromMentionMenu : undefined}
-          listId="composer-mention-list"
+          listId={mentionListId}
           onActiveOptionChange={handleComposerActiveOptionChange}
         />
 
@@ -2534,7 +2543,7 @@ export function FreeFormInput({
           onOpenLibrary={onOpenProjectFilesView}
           composerRef={containerRef}
           composerWidth={composerWidth}
-          listId="composer-asset-list"
+          listId={assetListId}
           onActiveOptionChange={handleComposerActiveOptionChange}
         />
 
@@ -2637,7 +2646,7 @@ export function FreeFormInput({
           onSelectState={handleInlineStateSelect}
           composerRef={containerRef}
           composerWidth={composerWidth}
-          listId="composer-label-list"
+          listId={labelListId}
           onActiveOptionChange={handleComposerActiveOptionChange}
         />
 
@@ -2861,8 +2870,9 @@ export function FreeFormInput({
           // POO-620 PSH-01 — the editor stays the single focus point; the open
           // float's highlighted row rides aria-activedescendant (and the list
           // via aria-controls) so screen readers announce highlight moves.
+          // optionId is null on the zero-row faces — the attribute goes away.
           aria-controls={composerAriaActive?.listId}
-          aria-activedescendant={composerAriaActive?.optionId}
+          aria-activedescendant={composerAriaActive?.optionId ?? undefined}
         />
         )}
 
