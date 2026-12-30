@@ -14,6 +14,7 @@ import {
   clampFloatLeft,
   clampFloatBottom,
 } from '@/components/ui/viewport-portal'
+import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import type { LabelConfig } from '@polo-ai/shared/labels'
 import { createLabelMenuItems, filterItems, segmentScore, type LabelMenuItem } from './label-menu-utils'
 import { getStatusLabel, getStatusIconStyle, type SessionStatus } from '@/config/session-status-config'
@@ -437,19 +438,14 @@ export function useInlineLabelMenu({
       setFilter(filterText)
 
       if (inputRef.current) {
-        // Try to get actual caret position
-        const caretRect = inputRef.current.getCaretRect?.()
-        if (caretRect && caretRect.x > 0) {
-          setPosition({ x: caretRect.x, y: caretRect.y })
-        } else {
-          // Fallback: position at input element's left edge
-          const rect = inputRef.current.getBoundingClientRect()
-          const lineHeight = 20
-          const linesBeforeCursor = textBeforeCursor.split('\n').length - 1
-          setPosition({
-            x: rect.left,
-            y: rect.top + (linesBeforeCursor + 1) * lineHeight,
-          })
+        // POO-619 COR-01 — ONE caret-anchor cadence with every composer float:
+        // the shared resolver (real caret measurement first, container
+        // fallback with the ACTUAL computed line-height, empty-rect defense,
+        // container clamp). Replaces the old hand-copied fallback that
+        // hardcoded a 20px line-height and had no zero-rect guard.
+        const anchor = resolveComposerFloatAnchor(inputRef.current, textBeforeCursor)
+        if (anchor) {
+          setPosition(anchor)
         }
       }
 

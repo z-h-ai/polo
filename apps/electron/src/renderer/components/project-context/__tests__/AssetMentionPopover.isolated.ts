@@ -41,6 +41,10 @@ function Harness(props: {
   listDefault?: () => Promise<PcAssetListResponse>
   /** POO-618: the 「查看全部资料」 exit (project files view switch stand-in). */
   onOpenLibrary?: () => void
+  /** POO-619: the caret rect the stubbed editor reports (anchor primary path). */
+  caretRect?: DOMRect | null
+  /** POO-619: the container rect the stubbed editor reports (anchor fallback). */
+  containerRect?: DOMRect
 }) {
   const inputRef = useRef<MentionInputElement | null>(null)
   const [applied, setApplied] = useState({ value: '', cursor: 0 })
@@ -68,8 +72,8 @@ function Harness(props: {
         // happy-dom types selectionStart as nullable; adapt to the hook's
         // MentionInputElement contract (caret rect stays on the fallback path).
         inputRef.current = {
-          getBoundingClientRect: () => el.getBoundingClientRect(),
-          getCaretRect: () => null,
+          getBoundingClientRect: () => props.containerRect ?? el.getBoundingClientRect(),
+          getCaretRect: () => (props.caretRect !== undefined ? props.caretRect : null),
           value: el.value,
           selectionStart: el.selectionStart ?? el.value.length,
         }
@@ -162,6 +166,10 @@ function mountHarness(options: {
   onPick?: (hit: AssetMentionHit) => void
   listDefault?: () => Promise<PcAssetListResponse>
   onOpenLibrary?: () => void
+  /** POO-619: stubbed caret rect (anchor primary path). */
+  caretRect?: DOMRect | null
+  /** POO-619: stubbed container rect (anchor fallback). */
+  containerRect?: DOMRect
 }) {
   const calls: string[] = []
   const applied: Array<{ value: string; cursor: number }> = []
@@ -184,6 +192,8 @@ function mountHarness(options: {
       handles,
       listDefault: options.listDefault,
       onOpenLibrary: options.onOpenLibrary,
+      caretRect: options.caretRect,
+      containerRect: options.containerRect,
     }),
   ))
   return { calls, applied, picks, handles, view }
@@ -551,5 +561,61 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
     await screen.findByTestId('pc-mention-option-asset-1')
     expect(screen.queryByTestId('pc-mention-preparing')).toBeNull()
     expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('results')
+  })
+})
+
+/**
+ * POO-619 COR-01 — the caret anchor goes through the SHARED resolver
+ * (`resolveComposerFloatAnchor`), not a hand-copied fallback. The hook's
+ * `position` is the observable: primary = the editor's real caret rect,
+ * fallback = the container estimate (the MentionInputElement stub carries no
+ * `element`, so the resolver's deterministic 20px default line-height applies).
+ */
+describe('AssetMentionPopover POO-619 — the caret anchor uses the shared resolver', () => {
+  function makeRect(init: { left: number; top: number; width: number; height: number }): DOMRect {
+    return {
+      left: init.left,
+      top: init.top,
+      width: init.width,
+      height: init.height,
+      right: init.left + init.width,
+      bottom: init.top + init.height,
+      x: init.left,
+      y: init.top,
+      toJSON: () => ({}),
+    } as unknown as DOMRect
+  }
+
+  it('prefers the editor caret rect for the anchor (primary path)', () => {
+    const { handles } = mountHarness({
+      caretRect: makeRect({ left: 321, top: 445, width: 1, height: 18 }),
+    })
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    expect(handles.state!.position).toEqual({ x: 321, y: 445 })
+  })
+
+  it('falls back to the container estimate when the caret is not measurable', () => {
+    const { handles } = mountHarness({
+      caretRect: null,
+      containerRect: makeRect({ left: 100, top: 200, width: 400, height: 200 }),
+    })
+    // No caret rect → the resolver anchors to the container's left edge and
+    // estimates the caret row's bottom edge (top + 1 × 20 — the single-line
+    // stub feed has no newline before the caret; no `element` is exposed on
+    // the stub, so the resolver's default line-height applies).
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    expect(handles.state!.position).toEqual({ x: 100, y: 200 + 1 * 20 })
+  })
+
+  it('keeps the last anchor when the container rect carries no layout (zero-rect defense)', () => {
+    const { handles } = mountHarness({ caretRect: null })
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    // happy-dom reports an all-zero container rect — the shared resolver
+    // refuses to anchor (the old hand-copied fallback would have "anchored"
+    // to rect.top + 20 regardless).
+    expect(handles.state!.position).toEqual({ x: 0, y: 0 })
   })
 })

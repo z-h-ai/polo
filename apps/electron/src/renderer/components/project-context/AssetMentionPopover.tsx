@@ -9,6 +9,7 @@ import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 // P2-8: ONE `@` trigger rule everywhere — the constant lives with the generic
 // mention menu and both surfaces match the exact same regex (no drifted copy).
 import { INLINE_MENTION_TRIGGER, type MentionInputElement } from '@/components/ui/mention-menu'
+import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import { ViewportPortal, useCloseOnViewportResize, clampFloatLeft, clampFloatBottom } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
 import {
@@ -335,14 +336,15 @@ export function useAssetMention({
     triggerStartRef.current = triggerStart
 
     if (inputRef.current) {
-      const caretRect = inputRef.current.getCaretRect?.()
-      if (caretRect && caretRect.x > 0) {
-        setPosition({ x: caretRect.x, y: caretRect.y })
-      } else {
-        const rect = inputRef.current.getBoundingClientRect()
-        const lineHeight = 20
-        const linesBeforeCursor = textBeforeCursor.split('\n').length - 1
-        setPosition({ x: rect.left, y: rect.top + (linesBeforeCursor + 1) * lineHeight })
+      // POO-619 COR-01 — ONE caret-anchor cadence with every composer float:
+      // the shared resolver (real caret measurement first, container fallback
+      // with the ACTUAL computed line-height, empty-rect defense, container
+      // clamp). The old hand-copied fallback hardcoded a 20px line-height,
+      // had no zero-rect defense and no clamp — it drifted onto the wrong row
+      // on long multi-line drafts and could anchor outside the input box.
+      const anchor = resolveComposerFloatAnchor(inputRef.current, textBeforeCursor)
+      if (anchor) {
+        setPosition(anchor)
       }
     }
 
