@@ -177,10 +177,6 @@ mock.module('@polo-ai/ui', () => {
     isPreviewableFileName: () => true,
     legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
-    // POO-585 viewer-chrome barrel: covered by the real-module block above
-    // (createViewerChromeRegistry/ViewerChromeProvider/...). The earlier inert
-    // stub block that used to live here duplicated those keys (TS1117 on the
-    // merged tree) — deduped, keeping the real-module link.
   }
 })
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({

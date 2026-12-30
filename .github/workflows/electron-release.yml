@@ -59,6 +59,13 @@ jobs:
       # workflow — refs/release/lane must exist and point at this tag's commit.
       - name: Verify the tag was issued by the release lane issuer
         shell: bash
+        env:
+          # POO-628（r3.2）：仅当 .release-lane.json 的 cloud_gate_backend=cnb 时
+          # 本步骤经 CNB OpenAPI 查构建历史（repo-cnb-history:r 只读 PAT）；
+          # backend=github（缺省）时本变量不被消费，零影响。CNB env 只出现在
+          # preflight 与 recover-draft 两处 check 步骤（钉测见
+          # scripts/electron-release-workflow.test.ts），不新增任何步骤。
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
           bun scripts/release-lane-check.ts check \
             --tag "$GITHUB_REF_NAME" \
@@ -269,6 +276,10 @@ jobs:
       # lane must still point at the input recover_commit.
       - name: Verify the recovery target was issued by the release lane issuer
         shell: bash
+        env:
+          # POO-628：与 preflight 的 lane 校验步骤同款——CNB_TOKEN 只在这两处
+          # check 步骤注入（backend=cnb 时消费；github 时零影响）。
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
           bun scripts/release-lane-check.ts check \
             --tag "$RELEASE_TAG" \

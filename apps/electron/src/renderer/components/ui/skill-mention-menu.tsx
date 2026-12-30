@@ -168,8 +168,10 @@ export interface UseInlineSkillMentionReturn {
   handleInputChange: (value: string, cursorPosition: number) => void
   close: () => void
   /** Replaces the trigger + filter with the mention; returns the new value
-   * and the caret position right after the inserted badge text. */
-  handleSelect: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number }
+   * and the caret position right after the inserted badge text.
+   * POO-619 COR-04: `triggerStart` rides along so the composer can insert
+   * the badge through the editor's undo-able execCommand path. */
+  handleSelect: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number; triggerStart: number }
 }
 
 export function useInlineSkillMention({
@@ -241,14 +243,15 @@ export function useInlineSkillMention({
   // keep its ref on the freshest handler closure (see usePinyinLandingRerun).
   handleInputChangeRef.current = handleInputChange
 
-  const handleSelect = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number } => {
-    let result = { value: '', cursorPosition: 0 }
+  const handleSelect = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number; triggerStart: number } => {
+    let result = { value: '', cursorPosition: 0, triggerStart: -1 }
     if (triggerStart >= 0) {
       const { value: currentValue, cursorPosition } = currentInputRef.current
       // D3: ONE insertion path for every skill mention — build the same
       // MentionItem the `@` menu builds (project-scope source → bare slug)
       // and let insertMentionText do the splice.
-      result = insertMentionText(currentValue, cursorPosition, triggerStart, composerSkillMentionItem(skill))
+      const inserted = insertMentionText(currentValue, cursorPosition, triggerStart, composerSkillMentionItem(skill))
+      result = { ...inserted, triggerStart }
     }
 
     // NOTE: no side-effect callback here — the PANEL layer owns the pick

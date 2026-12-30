@@ -1161,6 +1161,11 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     setPcRefHighlightAssetId({ id: assetId, nonce: pcRefJumpNonceRef.current })
     setProjectTab('files')
   }, [])
+  // POO-618 定案 Q3: the @ popover's 「查看全部资料」 exit rides the SAME
+  // files-view switch the header button uses (projectTab) — no new route.
+  const handleOpenProjectFilesView = React.useCallback(() => {
+    setProjectTab('files')
+  }, [])
   // POO-328 D10: the entry jump lands on the FILES view — the facts page
   // merged into it; the library flips its type filter to 事实 and opens the
   // entry's detail (fetching it directly when it is not on a loaded page).
@@ -1699,6 +1704,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onAttachmentsChange={handleAttachmentsChange}
                   elementReferencesValue={elementRefsValue}
                   onElementReferencesChange={handleElementRefsChange}
+                  onOpenProjectFilesView={handleOpenProjectFilesView}
                   sources={enabledSources}
                   skills={skills}
                   sessionStatuses={sessionStatuses}
@@ -1825,6 +1831,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onFileSelectionRefsChange={handleFileSelectionRefsChange}
               projectAssetRefsValue={projectAssetRefsValue}
               onProjectAssetRefsChange={handleProjectAssetRefsChange}
+              onOpenProjectFilesView={handleOpenProjectFilesView}
               sources={enabledSources}
               skills={skills}
               labels={labels}

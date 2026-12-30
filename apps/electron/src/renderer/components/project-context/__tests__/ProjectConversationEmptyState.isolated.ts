@@ -68,6 +68,10 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
     toolbarLeadingSlot?: ReactElement
     promptTemplates?: ReadonlyArray<{ name: string }>
     onCreatePrompt?: () => void
+    // P1-2: the landing composer's bare-@ shelf feed and the faces'
+    // 查看全部资料 exit — observable as raw wiring.
+    projectAssetMention?: { listDefault?: () => unknown }
+    onOpenProjectFilesView?: () => void
   }) => {
     // Populate the handle the way the real RichTextInput would.
     if (props.inputRef && typeof props.inputRef === 'object') {
@@ -85,6 +89,8 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
         ? props.promptTemplates.map(prompt => prompt.name).join('|')
         : '',
       'data-has-create-prompt': props.onCreatePrompt ? 'true' : 'false',
+      // P1-2: the shelf feed is wired iff a listDefault came through.
+      'data-list-default-wired': props.projectAssetMention?.listDefault ? 'true' : 'false',
     },
       props.gateNotice
         ? createElement('div', { 'data-testid': 'project-entry-send-notice', role: 'status' }, props.gateNotice)
@@ -101,6 +107,11 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
         type: 'button',
         'data-testid': 'empty-state-type',
         onClick: () => props.onInputChange?.('拦截前的原始草稿'),
+      }),
+      createElement('button', {
+        type: 'button',
+        'data-testid': 'empty-state-open-files-view',
+        onClick: () => props.onOpenProjectFilesView?.(),
       }),
       createElement('button', {
         type: 'button',
@@ -456,6 +467,32 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
       return element
     })
     expect(composer.getAttribute('data-has-create-prompt')).toBe('true')
+  })
+
+  // P1-2 — the landing composer is wired like the conversation composer: the
+  // bare-@ shelf feed (same scope triple, active view) and the faces'
+  // 查看全部资料 exit lands on THIS surface's own files view.
+  it('the landing composer gets the shelf listDefault and a working 查看全部资料 exit (P1-2)', async () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+
+    const composer = await waitFor(() => {
+      const element = screen.getByTestId('empty-state-composer')
+      expect(element.getAttribute('data-list-default-wired')).toBe('true')
+      return element
+    })
+    expect(composer).toBeTruthy()
+
+    // The exit switches THIS surface to the files view (library pane visible).
+    expect(screen.queryByTestId('pc-library')).toBeNull()
+    fireEvent.click(screen.getByTestId('empty-state-open-files-view'))
+    expect(screen.getByTestId('pc-library')).toBeTruthy()
   })
 
   it('POO-221 D2: a compact host keeps the pc-tabs strip and gets NO header icon cluster', () => {
