@@ -117,8 +117,31 @@ mock.module('@polo-ai/ui', () => {
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   const passthrough = (tag: string) => ({ children, content }: any) => createElement(tag, null, children ?? content ?? null)
+  // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
+  // chain names the viewer-chrome barrel exports (RightSidebarPane:
+  // createViewerChromeRegistry/ViewerChromeProvider; BrowserAreaNavRow:
+  // ViewerChromeOutlet; FilePreviewPane: ViewerChromePortal/useViewerChrome/
+  // useViewerChromeCapabilities/useViewerChromeLayout; AiQuietMarker:
+  // useViewerChromeLayout). This suite renders the REAL pane shell, whose
+  // BrowserAreaChrome calls setWidth/setOutlet/getLayout on the registry, so
+  // link the REAL pure-react module (bun loads it directly; a shallow stub
+  // breaks those calls).
+  const viewerChrome = require(new URL(
+    '../../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx',
+    import.meta.url,
+  ).pathname) as Record<string, any>
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    // POO-585 ride-along: the real viewer-chrome exports (see note above).
+    createViewerChromeRegistry: viewerChrome.createViewerChromeRegistry,
+    ViewerChromeProvider: viewerChrome.ViewerChromeProvider,
+    ViewerChromeOutlet: viewerChrome.ViewerChromeOutlet,
+    ViewerChromePortal: viewerChrome.ViewerChromePortal,
+    useViewerChrome: viewerChrome.useViewerChrome,
+    useViewerChromeLayout: viewerChrome.useViewerChromeLayout,
+    useViewerChromeCapabilities: viewerChrome.useViewerChromeCapabilities,
+    useViewerChromeMenuActions: viewerChrome.useViewerChromeMenuActions,
+    useViewerChromeZoom: viewerChrome.useViewerChromeZoom,
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
