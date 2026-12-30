@@ -48,7 +48,17 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 
 - **定位＝可选，不是依赖**：没有 wow2 时发布流程照常；wow2 只承接「本机不方便跑的重活」——双轨本地对照、验收 E2E、门禁补跑。只跑测试与验收：不进部署链（不碰 deploy 契约）、不发号不收尾、机密凭据不上机。
 - **起跑前三看**：uptime 负载、`who` 活跃会话、有无重活在跑——同事在用就回本机或改期；一次只跑一个重活；不占机过夜空跑；同事要用随时让。
-- **环境**（2026-12-30 就绪，WOW2-01 四项实证）：`ssh wow2`（WowdeMac-mini，arm64 10 核 16GB）；homebrew 已在但非交互 PATH 看不见——**跑门禁要 `export PATH=/opt/homebrew/bin:$PATH` 再 `bash scripts/release-gate.sh`**（系统 bash 3.2 会被 sweep 断言按设计拒跑；bun 走 brew 版 1.4.5，对仓内 frozen-lockfile 实证兼容，若将来锁文件不兼容再钉 1.3.14 用户级）。检出在 `~/project/z-h-ai/polo`（全量 clone、跟 dev，勿改浅克隆——updates-static-deploy 测试要 origin/dev）。`~/.polo-ai` 是哨兵目录（门禁沙箱金丝雀的目标，留 README 说明），勿删。
+- **环境**（2026-12-30 就绪并全链实证）：`ssh wow2`（WowdeMac-mini，arm64 10 核 16GB）。检出在 `~/project/z-h-ai/polo`（全量 clone、跟 dev，勿改浅克隆——updates-static-deploy 测试要 origin/dev）；`~/.polo-ai` 是哨兵目录（门禁沙箱金丝雀的目标，留 README 说明），勿删。
+- **门禁起跑配方**（每项都有实证理由，缺一会红）：
+  ```bash
+  ssh wow2
+  export PATH=$HOME/.bun/bin:/opt/homebrew/bin:$PATH   # bun 钉 1.3.14（~/.bun，brew 的 1.4.5 在嵌套 spawn/stdin 场景行为不同会假红）＋homebrew bash 5.3（系统 3.2 被 sweep 断言按设计拒跑）
+  export TMPDIR=$(echo "${TMPDIR:-/var/folders}" | sed 's|^/var/|/private/var/')  # 符链形态：/var 形态会让夹具挂载变空、realpath 断言错位
+  export DOCKER_CONFIG=~/project/z-h-ai/polo/.docker-config-for-gate  # 绕开同事残留的 credsStore=desktop（引用不存在的凭据助手）；同事 ~/.docker 原件未动
+  export FAST_TEST_PER_TEST_TIMEOUT_MS=90000 FAST_TEST_TIMEOUT_SECS=300  # 慢机余量（POO-629 旋钮，缺省值对本机零变化）
+  bash scripts/release-gate.sh
+  ```
+- **docker 类测试前置**（PoloCaddyfile 要起真 caddy 容器）：`colima start`（colima 0.10.3 已装；VM 系统镜像下载必须走同事的系统代理 `export https_proxy=http://127.0.0.1:7897`——直连拉 GitHub 资产会 94 分钟后 EOF）＋`docker pull caddy:2.10-alpine`（VM 内 docker hub 直连可用）。起跑前 colima 没起就先起，用完 `colima stop` 还机器给同事。
 - 清理按精确 PID；wow2 上不装常驻服务、不建 cron/launchd。
 
 ## 发号器的用法与规则
