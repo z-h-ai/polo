@@ -476,6 +476,28 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
     })
   })
 
+  // POO-619 COR-03 — Shift+Enter breaks a line in the draft; over a full
+  // shelf it must NOT pick the highlighted row.
+  it('Shift+Enter is never a row pick (COR-03); plain Enter still picks', () => {
+    const picks: AssetMentionHit[] = []
+    const { handles } = mountHarness({
+      listDefault: () => Promise.resolve(SHELF),
+      onPick: (hit) => picks.push(hit),
+    })
+    type('@')
+    return waitFor(() => {
+      expect(handles.state?.options.length).toBeGreaterThan(0)
+    }).then(() => {
+      const consumed = handles.state!.handleKeyDown({ key: 'Enter', shiftKey: true })
+      expect(consumed).toBe(false)
+      expect(picks).toHaveLength(0)
+      // Plain Enter still picks (control).
+      const picked = handles.state!.handleKeyDown({ key: 'Enter' })
+      expect(picked).toBe(true)
+      expect(picks).toHaveLength(1)
+    })
+  })
+
   // P1-3 — the shelf fires IMMEDIATELY on the bare `@` while typing only
   // schedules a debounced search (300ms). A shelf response that lands in that
   // window must be DROPPED, never rendered as if it matched the query the

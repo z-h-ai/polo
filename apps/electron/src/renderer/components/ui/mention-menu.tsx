@@ -384,6 +384,11 @@ export function InlineMentionMenu({
           // to app/system shortcuts (⌘Enter sends) — never a row pick, and
           // the composer's released ⌘Enter must not be swallowed here.
           if (e.metaKey || e.ctrlKey || e.altKey) return
+          // POO-619 COR-03: Shift+Enter inserts a newline in the draft (and
+          // Shift+Tab is focus traversal) — never a row pick. Covers the
+          // start face's tail row too (r2 review: Shift+Enter over the tail
+          // activated it instead of breaking the line).
+          if (e.shiftKey) return
           e.preventDefault()
           if (flatItems[selectedIndex]) {
             onSelect(flatItems[selectedIndex])

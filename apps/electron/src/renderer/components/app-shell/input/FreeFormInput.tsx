@@ -2113,9 +2113,12 @@ export function FreeFormInput({
     // POO-306 D1: while the 「+」 menu floats, its keys route to the menu's
     // own document listener — never to the send gate. POO-618 Q5: ⌘/Ctrl+Enter
     // is the exception — the old branch preventDefault'ed even that combo,
-    // deadlocking the send while the panel was open.
+    // deadlocking the send while the panel was open. POO-619 COR-03:
+    // Shift+Enter is the other exception — it breaks a line in the draft
+    // (the panel's own listener skips shiftKey), it must not be swallowed.
     if (plusMenuOpen) {
-      if (!modifierEnter && ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) {
+      const shiftNewline = e.key === 'Enter' && e.shiftKey
+      if (!modifierEnter && !shiftNewline && ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) {
         e.preventDefault()
         return
       }

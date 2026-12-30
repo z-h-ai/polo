@@ -181,6 +181,9 @@ export function InlineLabelMenu({
           // POO-618 Q5 (useFlatPanelKeyboard L4 同款): modifier combos belong
           // to app/system shortcuts (⌘Enter sends) — never a row pick.
           if (e.metaKey || e.ctrlKey || e.altKey) return
+          // POO-619 COR-03: Shift+Enter inserts a newline in the draft (and
+          // Shift+Tab is focus traversal) — never a row pick.
+          if (e.shiftKey) return
           e.preventDefault()
           if (showAddLabel) {
             onAddLabel?.(filter)

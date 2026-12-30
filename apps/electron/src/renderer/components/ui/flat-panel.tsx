@@ -335,6 +335,9 @@ export function useFlatPanelKeyboard({
           // L4: 修饰键组合属于应用/系统快捷键（⌘Enter 提交、⌘Tab 切换等），
           // 不路由成「选中」——否则「+」面板里 ⌘Enter 会执行第 0 行。
           if (e.metaKey || e.ctrlKey || e.altKey) return
+          // POO-619 COR-03: Shift+Enter 在草稿里换行（Shift+Tab 是焦点遍历），
+          // 不路由成「选中」。空格激活不受影响（shift+space 仍按面板口径）。
+          if (e.key !== ' ' && e.shiftKey) return
           e.preventDefault()
           e.stopPropagation()
           rows[selectedIndex]?.run?.()

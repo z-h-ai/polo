@@ -155,7 +155,7 @@ export interface UseAssetMentionResult {
    *  Returns true while the `@` trigger is active (popover owns the caret). */
   handleInputChanged: (value: string, cursorPosition: number) => boolean
   /** Route keydowns here FIRST; true = consumed (popover owns this key). */
-  handleKeyDown: (event: { key: string; metaKey?: boolean; ctrlKey?: boolean }) => boolean
+  handleKeyDown: (event: { key: string; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }) => boolean
   /** POO-618 Q3 — replays the LAST non-empty search (the error face's exit). */
   retry: () => void
   /** Pick the highlighted option (Enter/click). */
@@ -448,7 +448,7 @@ export function useAssetMention({
     pickHit(hit)
   }, [pickHit])
 
-  const handleKeyDown = React.useCallback((event: { key: string; metaKey?: boolean; ctrlKey?: boolean }) => {
+  const handleKeyDown = React.useCallback((event: { key: string; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }) => {
     if (!isOpen) return false
     switch (event.key) {
       case 'ArrowDown':
@@ -462,6 +462,9 @@ export function useAssetMention({
         // POO-618 Q5: modifier combos belong to the send shortcut — never a
         // row pick, even over a full shelf.
         if (event.metaKey || event.ctrlKey) return false
+        // POO-619 COR-03: Shift+Enter inserts a newline in the draft (and
+        // Shift+Tab is focus traversal) — never a row pick.
+        if (event.shiftKey) return false
         // Enter only consumes when a row is highlighted-and-available; with
         // zero rows the send must keep working.
         if (selectableCount > 0) {

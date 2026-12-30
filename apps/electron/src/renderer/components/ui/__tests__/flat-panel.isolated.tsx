@@ -243,3 +243,58 @@ describe('useFlatPanelKeyboard — 零可选行（POO-402 U4）', () => {
     expect(closes).toBe(1)
   })
 })
+
+// ============================================================================
+// POO-619 COR-03 — Shift+Enter 换行：useFlatPanelKeyboard 的 Enter/Tab 分支
+// 放行 shiftKey（不 preventDefault、不选中）；空格激活口径不变。
+// ============================================================================
+describe('useFlatPanelKeyboard — Shift+Enter 换行（POO-619 COR-03）', () => {
+  function renderRowsHarness(rows: FlatSelectableRow[], options: { spaceActivates?: boolean; onClose?: () => void } = {}) {
+    const runs: string[] = []
+    const closed: number[] = []
+    function Harness() {
+      flat.useFlatPanelKeyboard({
+        open: true,
+        rows: rows.map(row => ({ ...row, run: () => runs.push(row.id) })),
+        onClose: options.onClose ?? (() => closed.push(1)),
+        spaceActivates: options.spaceActivates ?? true,
+      })
+      return createElement('div', { 'data-testid': 'kb-harness' })
+    }
+    render(createElement(Harness))
+    return { runs, closed }
+  }
+
+  it('Shift+Enter is not a row pick and does not preventDefault (newline reaches the draft)', () => {
+    const { runs, closed } = renderRowsHarness([itemRow('row-0', '第一行'), itemRow('row-1', '第二行')])
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    fireEvent(document, event)
+    expect(runs).toEqual([])
+    expect(closed).toHaveLength(0)
+    expect(event.defaultPrevented).toBe(false)
+    // Plain Enter still picks (control).
+    fireEvent.keyDown(document, { key: 'Enter' })
+    expect(runs).toEqual(['row-0'])
+  })
+
+  it('Shift+Tab is not a row pick either (focus traversal keeps its native meaning)', () => {
+    const { runs } = renderRowsHarness([itemRow('row-0', '第一行')])
+    const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+    fireEvent(document, event)
+    expect(runs).toEqual([])
+    expect(event.defaultPrevented).toBe(false)
+  })
+
+  it('shift+space keeps the 「+」 activation contract unchanged', () => {
+    const { runs } = renderRowsHarness([itemRow('row-0', '第一行')])
+    fireEvent.keyDown(document, { key: ' ', shiftKey: true })
+    expect(runs).toEqual(['row-0'])
+  })
+
+  it('$-panel style spaceActivates=false keeps swallowing space, shift or not', () => {
+    const { runs } = renderRowsHarness([itemRow('row-0', '第一行')], { spaceActivates: false })
+    fireEvent.keyDown(document, { key: ' ' })
+    fireEvent.keyDown(document, { key: ' ', shiftKey: true })
+    expect(runs).toEqual([])
+  })
+})

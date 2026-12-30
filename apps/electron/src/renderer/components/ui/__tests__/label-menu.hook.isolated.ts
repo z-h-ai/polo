@@ -21,10 +21,10 @@ setupI18n()
 // stops before ThemeContext (import.meta.glob is Vite-only, unavailable to bun).
 mock.module('@/components/ui/label-icon', () => ({ LabelIcon: () => null }))
 
-const { cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen } = await import('@testing-library/react')
 const { createElement, useRef, useState } = React
 
-const { useInlineLabelMenu } = await import('../label-menu')
+const { useInlineLabelMenu, InlineLabelMenu } = await import('../label-menu')
 
 function makeRect(init: { left: number; top: number; width: number; height: number }): DOMRect {
   return {
@@ -130,5 +130,48 @@ describe('useInlineLabelMenu caret anchor (POO-619 shared resolver)', () => {
     // happy-dom reports an all-zero container rect — the shared resolver
     // refuses to anchor (the old hand-copied fallback "anchored" blindly).
     expect(handles.current!.position).toEqual({ x: 0, y: 0 })
+  })
+})
+
+// ============================================================================
+// POO-619 COR-03 — the # menu's keyboard Enter branch must let Shift+Enter
+// break a line in the draft (no preventDefault, no selection, menu stays
+// open), exactly like the @ menu and the flat panels.
+// ============================================================================
+describe('InlineLabelMenu Shift+Enter (POO-619 COR-03)', () => {
+  function renderMenu(props: {
+    onSelect: (labelId: string) => void
+    onOpenChange: (open: boolean) => void
+  }) {
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineLabelMenu, {
+      open: true,
+      onOpenChange: props.onOpenChange,
+      items: [{ id: 'bug', label: 'Bug', config: { id: 'bug', name: 'Bug' } }],
+      onSelect: props.onSelect,
+      position: { x: 100, y: 100 },
+    })))
+  }
+
+  it('Shift+Enter neither picks nor preventDefaults; plain Enter still picks', () => {
+    const selected: string[] = []
+    const openChanges: boolean[] = []
+    renderMenu({
+      onSelect: (id) => selected.push(id),
+      onOpenChange: (open) => openChanges.push(open),
+    })
+
+    expect(screen.getByTestId('inline-label-menu')).toBeTruthy()
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    act(() => {
+      document.dispatchEvent(event)
+    })
+    expect(selected).toEqual([])
+    expect(openChanges).toEqual([])
+    expect(event.defaultPrevented).toBe(false)
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(selected).toEqual(['bug'])
   })
 })
