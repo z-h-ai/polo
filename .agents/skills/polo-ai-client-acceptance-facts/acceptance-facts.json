@@ -88,11 +88,6 @@
       "item": "钥匙串 Safe Storage 条目是否按 POLO_AI_APP_NAME 隔离——已部分实证（POO-587 run-2）：打包验收实例（POLO_AI_APP_NAME=\"Polo AI Acceptance <N>\" + 隔离 env）完成一次真实 staging 登录后 login keychain 零新增条目（dump-keychain 前后 diff 为空；四个候选名 find-generic-password 均 not found），登录态走实例目录 credentials/credentials.enc（POLO_AI_SHARED_CREDENTIALS_DIR 指向实例目录）与 config.json，完全不落真实钥匙串；真实 app 侧的 Safe Storage 条目命名隔离仍待专项核实",
       "blocks": [],
       "until": "对真实 app（日常在用那份，POLO_AI_APP_NAME 未设）专项核实 Safe Storage 条目命名后更新 SKILL.md 第 5 节"
-    },
-    {
-      "item": "连接器授权窗的飞书网页登录态不随身份夹具播种：登录态在实例 user-data 的 Partitions/connector-auth，launch 重建实例即清空，验「连接流程」本身时每次都要重新登录（有登录态时不需要扫码）",
-      "blocks": ["connector-connect-flow"],
-      "until": "立卡做 connector-auth 分区的夹具播种与回采（同 POO-546 身份夹具的做法）"
     }
   ]
 }

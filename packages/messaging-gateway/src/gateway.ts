@@ -933,8 +933,9 @@ export class MessagingGateway {
 
   /** TTL sweep: routes older than the window are dropped (a turn that never
    * completes must not pin its reply route forever). Same rhythm also keeps
-   * the guidance bookkeeping (lastChatOrigins / guidedUnboundSessions) from
-   * growing without bound (POO-578 审查修复 P2-2). */
+   * the guidance bookkeeping (lastChatOrigins / sessionsInChatTurn /
+   * guidedUnboundSessions) from growing without bound (POO-578 审查修复
+   * P2-2; the sessionsInChatTurn sweep rides the origin TTL — P3-d 复审修复). */
   private sweepDeliveryRoutes(): void {
     const cutoff = Date.now() - DELIVERY_ROUTE_TTL_MS
     for (const [key, route] of this.deliveryRoutes) {
@@ -945,6 +946,13 @@ export class MessagingGateway {
     }
     for (const [sessionId, origin] of this.lastChatOrigins) {
       if (origin.at < cutoff) this.lastChatOrigins.delete(sessionId)
+    }
+    // P3-d (复审修复): the in-chat-turn markers sweep by the SAME origin TTL
+    // — a marker whose chat origin expired (or vanished) can never fire the
+    // guidance again and must not outlive it.
+    for (const sessionId of this.sessionsInChatTurn) {
+      const origin = this.lastChatOrigins.get(sessionId)
+      if (!origin || origin.at < cutoff) this.sessionsInChatTurn.delete(sessionId)
     }
     if (this.guidedUnboundSessions.size > 500) this.guidedUnboundSessions.clear()
   }
@@ -1248,6 +1256,14 @@ export class MessagingGateway {
     const targets = this.fanOutTargets(event)
     if (targets.length === 0) {
       this.maybeSendUnboundGuidance(event)
+      // P3-d (复审修复): the early return below SKIPS the complete-branch
+      // cleanup — the in-chat-turn marker must still die WITH the turn's own
+      // complete, whether or not the guidance fired. Left set, a later
+      // zero-target complete of the same session would find the marker
+      // armed and the stale guidance could fire again.
+      if (event.type === 'complete') {
+        this.sessionsInChatTurn.delete(event.sessionId)
+      }
       return
     }
 
