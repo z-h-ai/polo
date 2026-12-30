@@ -388,6 +388,27 @@ describe('POO-624 members preview — 目录缓存卫语句（fail-closed）', (
     expect(cached![0]!.members).toBeUndefined()
     expect(cached![0]!.memberCount).toBe(5)
   })
+
+  it('e) 重复 accountId 的帧 → 保留首个（一人一面）；重复帧里混形状坏仍整体 undefined', () => {
+    // 审查修复 P3-9: the SAME account riding two rows (a backend hiccup or
+    // a hand-edited cache frame) must not paint the same face twice — the
+    // FIRST occurrence wins, order is stable.
+    expect(projectDirectoryMembersOf([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+      { accountId: 'acc-1', displayName: '重复的李明', avatarUrl: '/api/avatars/acc-1' },
+    ])).toEqual([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+    ])
+    // Dedup never weakens the fail-closed shape gate: a duplicate frame that
+    // ALSO carries a half-shaped row still answers undefined (no partial).
+    expect(projectDirectoryMembersOf([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-1', displayName: null, avatarUrl: null },
+      { accountId: 42, displayName: null, avatarUrl: null },
+    ])).toBeUndefined()
+  })
 })
 
 // ── Pure helpers ─────────────────────────────────────────────────────────────

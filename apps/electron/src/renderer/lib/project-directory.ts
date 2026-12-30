@@ -40,18 +40,23 @@ export interface ProjectDirectoryMember {
  * non-array payload or ANY element failing the shape (accountId must be a
  * non-empty string, displayName/avatarUrl string or null) answers
  * `undefined` — fail-closed, the row then simply carries no preview (an
- * r1/r3/r4 row, or a corrupted one). Pure — the caller validates at the
- * wire boundary, never trusting the union's shape alone.
+ * r1/r3/r4 row, or a corrupted one). Duplicate accountIds (a backend hiccup
+ * or a hand-edited cache frame) keep the FIRST occurrence — one account
+ * paints one face. Pure — the caller validates at the wire boundary, never
+ * trusting the union's shape alone.
  */
 export function projectDirectoryMembersOf(value: unknown): ProjectDirectoryMember[] | undefined {
   if (!Array.isArray(value)) return undefined
   const members: ProjectDirectoryMember[] = []
+  const seenAccountIds = new Set<string>()
   for (const item of value) {
     if (!item || typeof item !== 'object') return undefined
     const member = item as Record<string, unknown>
     if (typeof member.accountId !== 'string' || member.accountId.length === 0) return undefined
     if (member.displayName !== null && typeof member.displayName !== 'string') return undefined
     if (member.avatarUrl !== null && typeof member.avatarUrl !== 'string') return undefined
+    if (seenAccountIds.has(member.accountId)) continue
+    seenAccountIds.add(member.accountId)
     members.push({
       accountId: member.accountId,
       displayName: member.displayName,
