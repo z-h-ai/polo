@@ -35,10 +35,13 @@
  *   B1 挂起问句回数字  → 新会话第一条 user 消息 = 原话 + 出站送达
  *   B2 换话题新建      → 第二会话 + 原话入会话 + 出站送达
  *   B3 问句回项目名    → 落进该项目会话
- *   B4 双会话并行      → 各有原话与出站，投递路由互不串
+ *   B4 双会话并行      → 各有原话与出站，投递路由互不串；msg1 用 held 变体
+ *                      (holdTurnMs 1200) 断言路由在回复之前已注册
  *   C2 关窗取消        → pendingAsk 被清除、新消息正常路由、无残留
- *   C3 零目标引导句    → 固定引导句、每会话仅一次
- *   C1 总线换血        → kill -9 守护进程 → 10s 内新 consumer+守护进程 → 仍送达
+ *   C3 陈旧零目标 complete → 不再误发引导句（P1-2：聊天回合已结清即静默）
+ *   C1 总线换血        → kill -9 守护进程 → 夹具写 SDK 断连/重连两行 →
+ *                      watch 触发 bounce（client-log 断言）→ 10s 内新
+ *                      consumer+守护进程 → 仍送达
  */
 
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
@@ -125,6 +128,29 @@ function makeNoopLogger(): {
     info: () => {},
     warn: () => {},
     error: () => {},
+    child: () => self,
+  }
+  return self
+}
+
+/** P2-7: the orchestrator's logger — RECORDS every line into
+ * harnessState.orchestratorLog (the C1 bounce assertion greps it the way a
+ * real client's main.log is grepped) and forwards to electron-log so the
+ * lines land in the journey's own main.log too. Self-replicating child. */
+function makeRecordingLogger(): {
+  info: (message?: string, meta?: unknown) => void
+  warn: (message?: string, meta?: unknown) => void
+  error: (message?: string, meta?: unknown) => void
+  child: () => ReturnType<typeof makeRecordingLogger>
+} {
+  const push = (level: string, message: string, meta: unknown) => {
+    harnessState.orchestratorLog.push(`${level} ${message} ${JSON.stringify(meta ?? '')}`)
+    log.info(`[poo578-feishu] ${level} ${message}`)
+  }
+  const self = {
+    info: (message?: string, meta?: unknown) => push('INFO', String(message ?? ''), meta),
+    warn: (message?: string, meta?: unknown) => push('WARN', String(message ?? ''), meta),
+    error: (message?: string, meta?: unknown) => push('ERROR', String(message ?? ''), meta),
     child: () => self,
   }
   return self
@@ -397,6 +423,13 @@ const harnessState: {
   /** Scripted judge verdicts — consumed one per fake-complete call. */
   judgeScript: Array<Record<string, unknown>>
   openAuthWindows: Array<{ url: string; source: string }>
+  /** P2-7: ONE-SHOT hold for the NEXT fake turn (0 = the default latency) —
+   * the B4 variant holds the reply 1.2s past the decision return so the
+   * route-registration-before-reply ordering becomes assertable. */
+  holdTurnMs: number
+  /** P2-7: the orchestrator's recorded log lines (the C1 bounce assertion
+   * greps them the way a real client log is grepped). */
+  orchestratorLog: string[]
 } = {
   gateway: null,
   channelDeps: null,
@@ -409,6 +442,8 @@ const harnessState: {
   larkSends: [],
   judgeScript: [],
   openAuthWindows: [],
+  holdTurnMs: 0,
+  orchestratorLog: [],
 }
 
 function appendSessionLine(file: string, line: unknown): void {
@@ -452,6 +487,11 @@ const harnessSessionManager: Record<string, unknown> = {
     // BridgedAdapter → sendBotText → the fake CLI's im-send.
     harnessState.turnSeq += 1
     const reply = `PI-FIXTURE-REPLY#${harnessState.turnSeq}:${sessionId}`
+    // P2-7: a scenario-held variant (holdTurnMs, one-shot) delays the reply
+    // PAST the front desk's decision return — the route must already be
+    // registered when the late reply fans out.
+    const turnDelay = harnessState.holdTurnMs > 0 ? harnessState.holdTurnMs : FAKE_TURN_DELAY_MS
+    harnessState.holdTurnMs = 0
     setTimeout(() => {
       const live = harnessState.sessions.get(sessionId)
       const gateway = harnessState.gateway
@@ -465,7 +505,7 @@ const harnessSessionManager: Record<string, unknown> = {
       gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
         type: 'complete', sessionId, hasUnread: true,
       })
-    }, FAKE_TURN_DELAY_MS)
+    }, turnDelay)
   },
 }
 
@@ -721,7 +761,11 @@ async function main() {
     registry: makeRegistryDouble() as never,
     driver: getFeishuConnectorDriver(),
     enableMessaging: true,
-    logger: makeNoopLogger() as never,
+    logger: makeRecordingLogger() as never,
+    // P2-7 (审查修复): the C1 bounce must resolve INSIDE the 10s window —
+    // the watch polls the fixture's bus.log at 200ms instead of the 60s
+    // production cadence.
+    busReconnectWatchIntervalMs: 200,
   })
 
   // Boot parity: stale 'connecting' rows are zeroed at boot, live sessions
@@ -1032,9 +1076,17 @@ async function journeyMain() {
     if (!s3) throw new Error('B4: no focus session from B3')
 
     // msg1 — the 「继续刚才那个」 gesture: rules-layer focus direct route
-    // (zero model): the message lands IN the focus session.
+    // (zero model): the message lands IN the focus session. P2-7 (审查修复):
+    // the HELD variant — holdTurnMs 1200 puts the reply LONG after the
+    // decision returned, so the route registration must already be in place
+    // (onLanded 先于回合) for the late reply to deliver.
     const b3ReplyCount = harnessState.sessions.get(s3)?.replies.length ?? 0
+    harnessState.holdTurnMs = 1200
     injectInbound('om-b4-continue', '继续刚才那个')
+    await until(() => harnessState.gateway!.deliveryRoutesFor(s3).length >= 1, 5000)
+    check('B4', 'B4 msg1: the landing route registered BEFORE the held reply (决策先归，onLanded 先于回合)',
+      harnessState.gateway!.deliveryRoutesFor(s3).length >= 1,
+      { routes: harnessState.gateway!.deliveryRoutesFor(s3), holdTurnMs: 1200 })
     await until(() => (harnessState.sessions.get(s3)?.replies.length ?? 0) > b3ReplyCount, 20000)
     const b4Marker = harnessState.sessions.get(s3)!.replies.at(-1)!
     check('B4', 'B4 msg1: 「继续刚才那个」 routed INTO the focus session (gesture 原话 as its user message)',
@@ -1117,7 +1169,7 @@ async function journeyMain() {
     check('C2', 'C2: scenario ran to completion', false, { error: String(err) })
   }
 
-  /* ── C3: 零目标引导句 → 固定句子、每会话仅一次 ── */
+  /* ── C3: 陈旧零目标 complete 不再误发引导句（P1-2 语义）── */
   let guidanceSession = ''
   try {
     harnessState.judgeScript.push({ gesture: 'none', mode: 'new', projectId: 'proj-default', confidence: 0.93 })
@@ -1127,34 +1179,33 @@ async function journeyMain() {
     guidanceSession = harnessState.createdSessions.at(-1)!.sessionId
     const marker = await untilReplies(guidanceSession, 1)
     await untilLarkSend(marker)
-    // The turn SETTLED: its delivery route is cleared, but the gateway still
-    // knows where this session's chat lives (lastChatOrigins).
+    // The turn SETTLED: its delivery route is cleared — and with P1-2 the
+    // in-chat-turn marker died WITH the turn's own complete.
     await until(() => harnessState.gateway!.deliveryRoutesFor(guidanceSession).length === 0, 10000)
     check('C3', 'C3: a settled session has zero delivery routes but a known chat origin (清空 deliveryRoutes 后)',
       harnessState.gateway!.deliveryRoutesFor(guidanceSession).length === 0, null)
 
+    // P1-2 (审查修复): a STALE zero-target complete — the exact shape of the
+    // desktop-continuation turn (飞书发起→落地→complete 清路由→桌面回合
+    // complete 零目标) — must NOT fire the guidance line into the chat.
     const guidanceBefore = harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length
-    // A `complete` with ZERO targets (the route was cleared) → the fixed
-    // guidance line instead of silence (POO-578 ①A).
-    harnessState.gateway!.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
-      type: 'complete', sessionId: guidanceSession,
-    })
-    await until(() => harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length > guidanceBefore, 10000)
-    const guidanceSend = harnessState.larkSends.find(s => s.text === UNBOUND_GUIDANCE)!
-    check('C3', 'C3: the zero-target complete produced the FIXED guidance sentence (真实出站链)',
-      guidanceSend.channelId === OWNER_ID && guidanceSend.text === UNBOUND_GUIDANCE, { guidanceSend })
-    await until(() => readCliCalls().some(l => l.includes('im-send') && l.includes('这条回复还没落到具体会话')), 15000)
-    check('C3', 'C3: the fake CLI logged the guidance send (end-to-end evidence)',
-      readCliCalls().some(l => l.includes('im-send') && l.includes('这条回复还没落到具体会话')), null)
-
-    // 每会话仅一次: a REPEATED complete for the same session never re-guides.
     harnessState.gateway!.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
       type: 'complete', sessionId: guidanceSession,
     })
     await delay(1500)
-    const guidanceAfter = harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length
-    check('C3', 'C3: a second zero-target complete does NOT re-send the guidance (每会话仅一次)',
-      guidanceAfter === guidanceBefore + 1, { guidanceAfter, guidanceBefore })
+    check('C3', 'C3: a stale zero-target complete (桌面回合形态) does NOT send the guidance (P1-2 修复)',
+      harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length === guidanceBefore,
+      { after: harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length, before: guidanceBefore })
+
+    // A REPEATED stale complete stays silent too — no noise amplification.
+    harnessState.gateway!.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
+      type: 'complete', sessionId: guidanceSession,
+    })
+    await delay(800)
+    check('C3', 'C3: repeated stale completes stay silent (无噪声放大)',
+      harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length === guidanceBefore, null)
+    check('C3', 'C3: the fake CLI logged NO guidance send (end-to-end negative evidence)',
+      !readCliCalls().some(l => l.includes('im-send') && l.includes('这条回复还没落到具体会话')), null)
     await captureHost('C3', 'c3-00-guidance')
   } catch (err) {
     check('C3', 'C3: scenario ran to completion', false, { error: String(err) })
@@ -1193,6 +1244,15 @@ async function journeyMain() {
       busDaemonPgrepCount() >= 1 && !busDaemonStartLines().some(e => baselinePids.includes(e.pid) && pidAlive(e.pid)),
       { pgrep: busDaemonPgrepCount() })
     result.busDaemonLog = busDaemonStartLines().map(e => `pid=${e.pid} ts=${e.ts}`)
+    // P2-7 (审查修复): the bounce EVIDENCE — the reconnect watch detected the
+    // fixture's bus.log disconnect→connected sequence and the orchestrator
+    // ran the channel bounce (in a real client these lines land in main.log;
+    // the harness records the orchestrator logger instead).
+    const bounceEvidence = harnessState.orchestratorLog
+      .filter(l => l.includes('feishu_bus_reconnect_detected') || l.includes('feishu_channel_bounce'))
+    check('C1', 'C1: the bus-reconnect watch fired and the channel bounce RAN (client-log evidence)',
+      bounceEvidence.some(l => l.includes('feishu_channel_bounce_started')),
+      { matched: bounceEvidence.slice(-6) })
 
     // After the 换血 the channel still serves inbound → outbound.
     harnessState.judgeScript.push({ gesture: 'none', mode: 'continue', sessionId: target, projectId: 'proj-default', confidence: 0.9 })

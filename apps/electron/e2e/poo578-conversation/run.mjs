@@ -137,35 +137,47 @@ const mainResults = readPhaseResults('main')
 // Post-run sweep: the fake bus daemon is the CONSUMER's child — a hard
 // electron exit can orphan it. `event stop` (pidfile kill) handles the
 // managed paths; anything left here dies with the journey (build-scoped).
-let daemonSweep = 0
+// POO-578 审查修复 (P2-8): the field counts kill ATTEMPTS (one per leftover
+// pid, success or not) — named accordingly.
+let daemonSweepAttempts = 0
 try {
   const leftover = execSync(`pgrep -f "${build}/resources/bin/.*lark-cli __bus_daemon" 2>/dev/null`, { shell: '/bin/zsh' })
     .toString().split('\n').map(s => s.trim()).filter(Boolean)
   for (const pid of leftover) {
     try { spawnSync('kill', ['-9', pid]) } catch { /* gone */ }
-    daemonSweep += 1
+    daemonSweepAttempts += 1
   }
 } catch { /* pgrep found nothing */ }
+
+// POO-578 审查修复 (P2-4): a MISSING results-main.json (phase crash, harness
+// failure) used to degrade to checks=[] → a green exit over zero checks (the
+// false-✅ hole again). No results file or a truncated check set is a FAILED
+// run — record a failed marker and exit 1.
+const mainChecks = mainResults?.checks ?? []
+const mainResultsMissing = !mainResults || mainChecks.length < 50
+const checks = mainResultsMissing
+  ? [...mainChecks, { name: 'main_results_missing_or_truncated', ok: false }]
+  : mainChecks
 
 const results = {
   sourceRef,
   startedAt: new Date().toISOString(),
   finishedAt: new Date().toISOString(),
   exitCode: mainResult.code,
-  daemonSweep,
+  daemonSweepAttempts,
   ...(mainResults ?? {}),
   phases: {
     main: {
       exitCode: mainResult.code,
-      checks: summarize(mainResults),
+      checks: summarize({ checks }),
     },
   },
-  checks: mainResults?.checks ?? [],
+  checks,
 }
 writeFileSync(join(evidence, 'results.json'), JSON.stringify(results, null, 2))
 
-const failed = results.checks.filter(c => !c.ok)
-console.log(`[poo578-conversation] total: ${results.checks.length - failed.length} passed, ${failed.length} failed (main=${mainResult.code}, daemonSweep=${daemonSweep}) → ${join(evidence, 'results.json')}`)
+const failed = checks.filter(c => !c.ok)
+console.log(`[poo578-conversation] total: ${checks.length - failed.length} passed, ${failed.length} failed (main=${mainResult.code}, daemonSweepAttempts=${daemonSweepAttempts}${mainResultsMissing ? ', results-main missing/truncated' : ''}) → ${join(evidence, 'results.json')}`)
 // The exit code must reflect the CHECK results — a green electron exit with
 // red checks must not answer exit 0 (the false-✅ hole, poo486 P1-11).
 process.exit(failed.length === 0 && mainResult.code === 0 ? 0 : 1)

@@ -142,6 +142,15 @@ case "$1 $2" in
       fi
       # C1: the bus daemon died → this consumer is deaf → exit transient.
       if ! kill -0 "$bus_pid" 2>/dev/null; then
+        # P2-7 (审查修复): simulate the REAL SDK's websocket-reconnect
+        # evidence in the daemon's bus.log — the disconnect→connected
+        # sequence with the real `YYYY/MM/DD HH:MM:SS [SDK] …` line format.
+        # The orchestrator's bus-reconnect watch greps exactly this sequence
+        # past its baseline and fires the channel bounce (the C1 assertion).
+        sdk_bus_log="${HOME}/.lark-cli/events/cli_poo578fixture/bus.log"
+        mkdir -p "${HOME}/.lark-cli/events/cli_poo578fixture" 2>/dev/null
+        echo "$(date '+%Y/%m/%d %H:%M:%S') [SDK] disconnected to wss://msg-frontier.feishu.cn/ws/v2?fixture" >> "$sdk_bus_log" 2>/dev/null
+        echo "$(date '+%Y/%m/%d %H:%M:%S') [SDK] connected to wss://msg-frontier.feishu.cn/ws/v2?fixture" >> "$sdk_bus_log" 2>/dev/null
         if [ -n "${POO578_CLI_LOG:-}" ]; then
           echo "lark-cli consume-exit: bus daemon pid=${bus_pid} gone" >> "$POO578_CLI_LOG" 2>/dev/null
         fi
