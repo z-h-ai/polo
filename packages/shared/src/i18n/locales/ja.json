@@ -4217,7 +4217,7 @@
   "settings.profile.notes": "AI に知っておいてほしいこと",
   "settings.profile.notesDesc": "例：仕事の内容、文章の好み、よく使う表現など",
   "settings.profile.personalNameHint": "企業スペースにいないとき、AI とホームはこの名前であなたを呼びます",
-  "settings.profile.personalNameLabel": "個人スペースの名前",
+  "settings.profile.personalNameLabel": "個人スペースでの名前",
   "settings.profile.spaceNameDesc": "このスペースのメンバーからの呼び方",
   "settings.profile.spaceNamePlaceholder": "未設定",
   "settings.profile.spaceNotes.add": "追加",

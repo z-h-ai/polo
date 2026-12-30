@@ -451,7 +451,9 @@ export default function ProfileSettingsPage() {
   const displayName = profile?.displayName ?? user?.displayName ?? ''
   const maskedPhone = profile?.phoneMasked ?? null
   const accountNumber = (user?.username ?? '').trim()
-  const spaces = profile?.spaces ?? []
+  // Stable identity: a fresh `[]` per render would churn the saveSpaceName
+  // deps (and re-bind the callback) on every keystroke elsewhere on the page.
+  const spaces = useMemo(() => profile?.spaces ?? [], [profile?.spaces])
 
   // POO-625: the name field edits the CURRENT space's name. personal 判定走
   // 契约判别字段 kind；无 provider 挂载（spaceCtx === null）时整块姓名区不渲染
@@ -773,7 +775,9 @@ export default function ProfileSettingsPage() {
                       </Button>
                     )}
                     <div className="min-w-0 flex-1">
-                      <div data-testid="profile-account-meta" className={cn(settingsUI.descriptionSmall, 'mt-1.5 truncate')}>
+                      {/* First row of the column now (the name edit used to
+                          sit above it and justify the mt-1.5). */}
+                      <div data-testid="profile-account-meta" className={cn(settingsUI.descriptionSmall, 'truncate')}>
                         {maskedPhone
                           ? t('settings.profile.accountPhoneLine', { phone: maskedPhone })
                           : ''}

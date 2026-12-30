@@ -1103,6 +1103,25 @@ async function readActiveNameInput(ctx: RunContext): Promise<string> {
 }
 
 /**
+ * 读统一姓名格且读数稳定后才返回：连续两次读到相同值（staging 慢时页面
+ * 挂载/回填可能晚于 openSettingsPage 的固定窗口，立即读会拿到半空基线，
+ * restore-profile-fields 据此还原就会丢原姓名）。超时上限 10 秒，超时抛错。
+ */
+async function readStableActiveNameInput(ctx: RunContext, timeoutMs = 10_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs
+  let prev = await readActiveNameInput(ctx)
+  for (;;) {
+    if (Date.now() >= deadline) {
+      throw new LiveAdminError('NAME_BASELINE_UNSTABLE', `姓名基线读数不稳定（${timeoutMs / 1000} 秒内连续两次读数不同）`, 1)
+    }
+    await sleep(300)
+    const next = await readActiveNameInput(ctx)
+    if (next === prev) return next
+    prev = next
+  }
+}
+
+/**
  * 把当前空间的姓名改成指定值（ProfileSettingsPage 的统一姓名格
  * profile-name-input，服务器权威保存）：填输入框后点「保存」钮
  * （profile-name-save，草稿≠已存值时才渲染），保存成功 = 草稿清掉、保存钮
@@ -1169,7 +1188,7 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
     ctx.summary.project_tab_id = projectTabId
     // 已在目标空间语境：设置页的姓名格＝该空间的成员姓名（统一 testid）。
     await openSettingsPage(ctx, 'profile')
-    activeNameBaseline = await readActiveNameInput(ctx)
+    activeNameBaseline = await readStableActiveNameInput(ctx)
     await setActiveNameThroughUi(ctx, '王工')
     await shot(ctx, 'enter-project', 'name-set')
     // 写完姓名点回项目页签再开新会话（设置是独立页签，composer 在项目页签里）。
@@ -1184,6 +1203,7 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
       throw new LiveAdminError('PROJECT_TAB_NOT_FOUND', `项目页签不可点（写完姓名回不去会话）：data-tab-id=${projectTabId ?? 'null'}`, 1)
     }
     await clickAt(ctx.main, backRect.x, backRect.y)
+    await waitForVisible(ctx.main, SELECTORS.composer, 20_000)
     await startNewSession(ctx.main, 30_000)
     await shot(ctx, 'enter-project', 'new-session')
     return {
@@ -1266,7 +1286,7 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
       const wrapper = document.querySelector('[data-radix-popper-content-wrapper]')
       if (!wrapper) return null
       const prefix = ${JSON.stringify(followPrefix)}
-      const norm = (el) => ((el.textContent) || '').replace(/\\s+/g, ' ').trim()
+      const norm = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
       const b = Array.from(wrapper.querySelectorAll('button')).find((el) => norm(el).startsWith(prefix))
       if (!b) return null
       const r = b.getBoundingClientRect()
