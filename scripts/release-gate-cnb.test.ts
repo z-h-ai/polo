@@ -16,6 +16,7 @@ import {
   buildPollArgs,
   buildPushArgs,
   cnbCliFromArgv,
+  cnbYmlGuardVerdict,
   CNB_GIT_URL,
   CNB_REPO,
   CLAIM_BUDGET_SECS,
@@ -591,6 +592,8 @@ function j(cmd: string[]): string {
 const isRevParseHead = (c: string[]) => j(c) === 'git rev-parse HEAD'
 const isRevParseAbbrev = (c: string[]) => j(c) === 'git rev-parse --abbrev-ref HEAD'
 const isRevParseTree = (c: string[]) => c[1] === 'rev-parse' && (c[2] ?? '').endsWith('^{tree}')
+// POO-628 机器守卫：被推提交与 origin/dev 的 .cnb.yml blob 核对（两处 rev-parse）。
+const isRevParseCnbYml = (c: string[]) => c[1] === 'rev-parse' && (c[2] ?? '').endsWith(':.cnb.yml')
 const isRemoteV = (c: string[]) => j(c) === 'git remote -v'
 const isPush = (c: string[]) => c[0] === 'git' && c.includes('push')
 const isCatFile = (c: string[]) => c[1] === 'cat-file' && c[2] === 'commit'
@@ -649,6 +652,8 @@ describe('run() dry-run contract', () => {
     const { deps, calls, lines } = routerDeps([
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
     ])
     const code = await run(['--dry-run', '--branch', 'gate/poo623-smoke'], deps)
@@ -674,6 +679,8 @@ describe('run() dry-run contract', () => {
     const { deps, lines } = routerDeps([
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isRemoteV, handler: () => ok('origin\thttps://github.com/z-h-ai/polo.git (fetch)') },
     ])
     const code = await run(['--dry-run', '--branch', 'dev'], deps)
@@ -752,6 +759,8 @@ describe('run() real path: enablement failures exit 2 with the guide', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => ok('未登录，请先 cnb login') }, // 实测行为：退出码 0
     ])
     const code = await run([], deps)
@@ -767,6 +776,8 @@ describe('run() real path: enablement failures exit 2 with the guide', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => ({ code: 127, stdout: '', stderr: 'spawn 失败' }) },
     ])
     const code = await run([], deps)
@@ -780,6 +791,8 @@ describe('run() real path: enablement failures exit 2 with the guide', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => LOGIN_OK },
       { match: isGetById, handler: () => ({ code: 1, stdout: '{"status":401,"data":null}', stderr: '' }) },
     ])
@@ -793,6 +806,8 @@ describe('run() real path: enablement failures exit 2 with the guide', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => LOGIN_OK },
       { match: isGetById, handler: () => ({ code: 1, stdout: '', stderr: '{"status":404}' }) },
     ])
@@ -806,6 +821,8 @@ describe('run() real path: enablement failures exit 2 with the guide', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => LOGIN_OK },
       { match: isGetById, handler: () => REPO_OK },
       { match: isRemoteV, handler: () => ok('origin\thttps://github.com/z-h-ai/polo.git (fetch)') },
@@ -822,6 +839,8 @@ describe('run() real path: enablement failures exit 2 with the guide', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => LOGIN_OK },
       { match: isGetById, handler: () => REPO_OK },
       { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
@@ -844,6 +863,8 @@ describe('run() real path: branch validation', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
     ])
     const code = await run(['--branch', 'main'], deps)
     expect(code).toBe(2)
@@ -874,6 +895,8 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseAbbrev, handler: () => ok('dev\n') },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫比对：被推提交与 dev 的 .cnb.yml blob 相等（夹具同值＝放行）。
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
       { match: isCnbStatus, handler: () => LOGIN_OK },
       { match: isGetById, handler: () => REPO_OK },
       { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
@@ -1088,5 +1111,62 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     const out = lines.join('\n')
     expect(out).toContain('总结论=失联')
     expect(out).toContain('等待超时（1 分钟）')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-628（r3.2 第 2 条）机器守卫：拒推 .cnb.yml blob ≠ origin/dev 的分支。
+// ---------------------------------------------------------------------------
+describe('cnbYmlGuardVerdict (POO-628 push guard)', () => {
+  const blobA = 'a'.repeat(40)
+  const blobB = 'b'.repeat(40)
+
+  it('一致＝放行', () => {
+    expect(cnbYmlGuardVerdict({ headBlob: blobA, devBlob: blobA })).toEqual({ ok: true })
+  })
+  it('不一致＝拒推，说明伪造面与「先改 dev」出路，并注明补轮被拒属设计内', () => {
+    const verdict = cnbYmlGuardVerdict({ headBlob: blobA, devBlob: blobB })
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) {
+      expect(verdict.message).toContain('.cnb.yml 与 origin/dev 不一致')
+      expect(verdict.message).toContain('显性可审计伪造')
+      expect(verdict.message).toContain('先改 dev')
+      expect(verdict.message).toContain('属设计内')
+    }
+  })
+  it('读不到 origin/dev＝拒推（守卫需要比对基准）；被推提交缺 .cnb.yml＝拒推', () => {
+    const noDev = cnbYmlGuardVerdict({ headBlob: blobA, devBlob: null })
+    expect(noDev.ok).toBe(false)
+    if (!noDev.ok) expect(noDev.message).toContain('origin/dev')
+    const noHead = cnbYmlGuardVerdict({ headBlob: null, devBlob: blobA })
+    expect(noHead.ok).toBe(false)
+    if (!noHead.ok) expect(noHead.message).toContain('没有流水线定义')
+  })
+})
+
+describe('run() real path: .cnb.yml push guard (POO-628)', () => {
+  it('refuses the push with exit 2 when the pushed commit .cnb.yml blob differs from origin/dev', async () => {
+    // 夹具 sha/tree 只能用十六进制字符（assertFullSha 拒非 hex）。
+    const sha = 'c'.repeat(40)
+    const tree = 'd'.repeat(40)
+    const sn = 'cnb-x-sn1'
+    const builtSha = 'e'.repeat(40)
+    const routes: Route[] = [
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      // 守卫夹具：被推提交与 dev 的 blob 不同 → 拒推。
+      { match: (c) => c[1] === 'rev-parse' && c[2] === `${sha}:.cnb.yml`, handler: () => ok(`${'a'.repeat(40)}\n`) },
+      { match: (c) => c[1] === 'rev-parse' && c[2] === 'origin/dev:.cnb.yml', handler: () => ok(`${'b'.repeat(40)}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => REPO_OK },
+      { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
+    ]
+    const { deps, lines } = routerDeps(routes)
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('拒推（POO-628 守卫）')
+    expect(out).toContain('.cnb.yml 与 origin/dev 不一致')
   })
 })

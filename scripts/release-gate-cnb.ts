@@ -143,6 +143,43 @@ export function buildLogsBySnArgs(opts: { cnbCli: string; repo: string; sn: stri
   return [opts.cnbCli, 'build', 'get-build-logs', '-v', '--repo', opts.repo, '--sn', opts.sn]
 }
 
+// ── POO-628（r3.2 第 2 条）机器守卫：拒推 .cnb.yml blob ≠ origin/dev 的分支 ──
+// 残余伪造面（与 GHA「推改过 workflow 的分支」同款同级）：推一个自带流水线
+// 定义的分支到 CNB 造 success 构建＝显性可审计伪造。守卫把「顺手抄近路」拦在
+// 机器上：被推提交的 .cnb.yml 必须与 origin/dev 的逐字节一致（blob 相等），
+// 要改流水线先改 dev。手推绕过脚本属显性（push 留痕可审计）。设计内代价：
+// .cnb.yml 变更后比它旧的提交（如「最近发布提交」补轮）被拒——先合 .cnb.yml
+// 变更进 dev 再补轮。
+export interface CnbYmlGuardBlobs {
+  /** 被推提交的 .cnb.yml blob（git rev-parse <sha>:.cnb.yml；读不到＝null）。 */
+  headBlob: string | null
+  /** origin/dev 的 .cnb.yml blob（git rev-parse origin/dev:.cnb.yml；读不到＝null）。 */
+  devBlob: string | null
+}
+
+export function cnbYmlGuardVerdict(blobs: CnbYmlGuardBlobs): { ok: true } | { ok: false; message: string } {
+  if (blobs.devBlob === null) {
+    return {
+      ok: false,
+      message:
+        '读不到 origin/dev 的 .cnb.yml（git rev-parse origin/dev:.cnb.yml 失败）——守卫需要与 dev 比对，先 git fetch origin dev 后重跑',
+    }
+  }
+  if (blobs.headBlob === null) {
+    return {
+      ok: false,
+      message: '读不到被推提交的 .cnb.yml（git rev-parse <sha>:.cnb.yml 失败）——被推提交里没有流水线定义，拒推',
+    }
+  }
+  if (blobs.headBlob !== blobs.devBlob) {
+    return {
+      ok: false,
+      message: `.cnb.yml 与 origin/dev 不一致（被推提交 ${blobs.headBlob.slice(0, 12)} ≠ dev ${blobs.devBlob.slice(0, 12)}）——自带流水线的分支造绿属显性可审计伪造，守卫拒推；要改流水线先改 dev。注：.cnb.yml 变更后比它旧的提交（如「最近发布提交」补轮）被拒属设计内`,
+    }
+  }
+  return { ok: true }
+}
+
 export function buildPollArgs(opts: { cnbCli: string; repo: string; sn: string }): string[] {
   return [opts.cnbCli, 'build', 'get-build-status', '-v', '--repo', opts.repo, '--sn', opts.sn]
 }
@@ -724,6 +761,27 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     return 2
   }
   const pushArgsRemote = buildPushArgs({ cnbCli, remote: remote.name, branch, sha, force: opts.force })
+
+  // POO-628 机器守卫（真实路径前置）：被推提交的 .cnb.yml 必须与 origin/dev
+  // 的 blob 一致（标准路径里被推提交＝分支头＝HEAD）。读不到 dev＝拒推；比对
+  // 对象是被推提交本身（CNB checkout 取的就是它），比 HEAD 更贴语义。
+  let headBlob: string | null = null
+  let devBlob: string | null = null
+  try {
+    headBlob = (await git(deps, ['rev-parse', `${sha}:.cnb.yml`])).trim()
+  } catch {
+    headBlob = null
+  }
+  try {
+    devBlob = (await git(deps, ['rev-parse', 'origin/dev:.cnb.yml'])).trim()
+  } catch {
+    devBlob = null
+  }
+  const ymlGuard = cnbYmlGuardVerdict({ headBlob, devBlob })
+  if (!ymlGuard.ok) {
+    deps.log(`拒推（POO-628 守卫）：${ymlGuard.message}`)
+    return 2
+  }
 
   // 首推是全量历史（本仓 pack 约 880MB），给足 60 分钟；后续为增量。
   const push = await deps.exec(pushArgsRemote, { timeoutMs: 3_600_000 })
