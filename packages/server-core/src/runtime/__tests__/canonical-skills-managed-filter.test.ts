@@ -108,6 +108,9 @@ describe('loadProductSpaceSkills managed-enablement filter', () => {
     utimesSync(filePath, pinnedMs / 1000, pinnedMs / 1000)
     const repeated = statSync(filePath)
     expect(repeated.mtimeMs).toBe(pinnedMs)
+    // size 相等是「mtime+size 碰撞」复现的前提——不钉住它，memo key 变化
+    // 可能被归因到 size 差异而非碰撞（审查 P2-5）。
+    expect(repeated.size).toBe(staleStats.size)
     const after = slugs(await loadProductSpaceSkills(workspaceRoot, SCOPE))
     expect(after).toContain('review-skill')
     expect(after).not.toContain('rival-skillx')

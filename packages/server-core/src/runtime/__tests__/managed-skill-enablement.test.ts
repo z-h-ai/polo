@@ -124,6 +124,9 @@ describe('managed skill enablement store', () => {
     utimesSync(filePath, pinnedMs / 1000, pinnedMs / 1000)
     const repeated = statSync(filePath)
     expect(repeated.mtimeMs).toBe(pinnedMs)
+    // size 相等是「mtime+size 碰撞」复现的前提——不钉住它，指纹变化可能被
+    // 归因到 size 差异而非碰撞（审查 P2-5）。
+    expect(repeated.size).toBe(staleStats.size)
     expect(managedSkillEnablementFingerprint(ACCOUNT, WORKSPACE_A)).not.toBe(stale)
     expect(readDisabledManagedSkillSlugs(ACCOUNT, WORKSPACE_A)).toEqual(new Set(['rival-skillx']))
   })
