@@ -840,6 +840,8 @@ export const CHANNEL_MAP = {
   // POO-265 U7: area shortcut nudges (find bar / address bar).
   'browserArea.onFindRequested': listener(RPC_CHANNELS.browserArea.FIND_REQUESTED),
   'browserArea.onFocusAddressRequested': listener(RPC_CHANNELS.browserArea.FOCUS_ADDRESS),
+  // POO-585 (plan §2.4): the viewer zoom nudge (built-in-viewer file tabs).
+  'browserArea.onZoomRequested': listener(RPC_CHANNELS.browserArea.ZOOM_REQUESTED),
   'browserArea.onStateChanged': listener(RPC_CHANNELS.browserArea.STATE_CHANGED),
   'browserArea.onRemoved': listener(RPC_CHANNELS.browserArea.REMOVED),
   'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),

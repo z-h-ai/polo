@@ -4,15 +4,81 @@
  * the sidebar pane (U4b) and the standalone window (U6) render the SAME
  * chrome through the `host` prop — nothing here assumes it lives in the
  * sidebar.
+ *
+ * POO-585 (plan §1-①/②) — the tabbed-host side of the viewer chrome: the
+ * carrier creates ONE context-scoped registry per area and hands it in as
+ * `viewerChrome`. Chrome only MEASURES here: the row container's width is
+ * published into the registry (`setWidth`) and re-fed through the pure layout
+ * ladder (`computeViewerChromeLayout`) every time the width or the mounted
+ * viewers' caps change — viewers publish caps themselves
+ * (`useViewerChromeCapabilities`), the carriers never touch them. The
+ * registry is undefined for hosts without a second-row contract… which in
+ * practice is nobody: both carriers pass one, and the nav row degrades to the
+ * legacy row when it is absent (the Provider around the content slot stays
+ * the carriers' job — the outlet must live in the SAME registry the provider
+ * publishes, without a module-level global).
  */
 
-import { useCallback, useMemo, type Ref } from 'react'
+import { useCallback, useEffect, useMemo, useRef, type Ref } from 'react'
+import { type ViewerChromeRegistry } from '@polo-ai/ui'
 import { BrowserAreaTabStrip, type BrowserAreaTabStripHost } from './BrowserAreaTabStrip'
 import { BrowserAreaNavRow, type BrowserAreaNavRowHandle, type BrowserAreaNavRowHost } from './BrowserAreaNavRow'
+import { computeViewerChromeLayout } from './viewer-chrome-layout'
 import { agentControlOperating, type BrowserAreaAgentControl } from '@/atoms/browser-area'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 export type BrowserAreaChromeHost = BrowserAreaTabStripHost | BrowserAreaNavRowHost
+
+/**
+ * POO-585 (plan §2.3) — the host side of the layout ladder: measure the chrome
+ * (the rows' shared container width, §2.2's W before the px-1.5 insets) into
+ * the registry and publish `computeViewerChromeLayout(width, caps)`. Width
+ * changes arrive through the ResizeObserver; caps changes arrive through the
+ * registry's own notifications (viewers publish via
+ * `useViewerChromeCapabilities`), so the subscription re-walks the ladder on
+ * every emission with the latest measured width. `setWidth` alone never
+ * notifies (the host already knows), which is why both paths converge on one
+ * explicit republish.
+ *
+ * B1 integration (review P3-b: setWidth has ONE writer): the HOST is the
+ * single width source — the viewers' old supplementary setWidth feeds are
+ * GONE (they duplicated this measurement with the wrong container). The
+ * layout is always computed from THIS module's widthRef; any registry
+ * emission (caps / layout / outlet / zoom / menu) and any resize re-asserts
+ * host geometry before a layout is published. `registry.setWidth` stays part
+ * of the API (the host is its only caller).
+ */
+function useViewerChromeRowLayout(registry: ViewerChromeRegistry | null | undefined): (node: HTMLDivElement | null) => void {
+  const widthRef = useRef(0)
+  const observerRef = useRef<ResizeObserver | null>(null)
+  const republish = useCallback(() => {
+    if (!registry) return
+    registry.setWidth(widthRef.current)
+    registry.setLayout(computeViewerChromeLayout(widthRef.current, registry.getCaps()))
+  }, [registry])
+  useEffect(() => {
+    if (!registry) return
+    return registry.subscribe(republish)
+  }, [registry, republish])
+  useEffect(() => () => {
+    observerRef.current?.disconnect()
+    observerRef.current = null
+  }, [])
+  return useCallback((node: HTMLDivElement | null) => {
+    observerRef.current?.disconnect()
+    observerRef.current = null
+    if (!registry || !node) return
+    widthRef.current = node.getBoundingClientRect().width || node.clientWidth || 0
+    republish()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      widthRef.current = node.getBoundingClientRect().width || node.clientWidth || 0
+      republish()
+    })
+    observer.observe(node)
+    observerRef.current = observer
+  }, [registry, republish])
+}
 
 export interface BrowserAreaChromeProps {
   /** 'sidebar' (right pane) | 'popout' (U6 standalone window). */
@@ -21,6 +87,13 @@ export interface BrowserAreaChromeProps {
   sessionId: string
   /** Compound `(workspaceId, sessionId)` key scoping the optimistic drag atoms. */
   areaKey: string
+  /**
+   * POO-585 (plan §1-②): the area's context-scoped viewer chrome registry —
+   * created by the carrier per area key, shared by the nav row's outlet and
+   * the Provider around `BrowserAreaContent`. Absent → the rows render the
+   * legacy (pre-two-row) shapes.
+   */
+  viewerChrome?: ViewerChromeRegistry | null
   tabs: BrowserAreaTabInfo[]
   /** ACTIVE TAB truth: U2's `BrowserAreaInfo.activeTabId` (never the pane stream). */
   activeTabId: string | null
@@ -87,6 +160,7 @@ export function BrowserAreaChrome({
   host,
   sessionId,
   areaKey,
+  viewerChrome,
   tabs,
   activeTabId,
   activeTab,
@@ -118,6 +192,8 @@ export function BrowserAreaChrome({
   onSaveCanvasToSpace,
 }: BrowserAreaChromeProps) {
   const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
+  // POO-585: the row-width → registry measurement (no-op without a registry).
+  const attachChrome = useViewerChromeRowLayout(viewerChrome)
   // Spec D8 graying (U4a r1 M3): the nav row grays only while the assistant is
   // OPERATING and the ACTIVE tab is the assistant's own tab — a user's web /
   // file tab in the same conversation is never grayed.
@@ -144,7 +220,7 @@ export function BrowserAreaChrome({
   const handleBackToChat = useCallback((tab: BrowserAreaTabInfo) => onCloseTab(tab.id), [onCloseTab])
 
   return (
-    <div data-testid="browser-area-chrome" data-host={host}>
+    <div ref={attachChrome} data-testid="browser-area-chrome" data-host={host}>
       <BrowserAreaTabStrip
         tabs={tabs}
         activeTabId={activeTabId}
@@ -170,6 +246,7 @@ export function BrowserAreaChrome({
         ref={navRowHandleRef}
         tab={activeTabResolved}
         sessionId={sessionId}
+        viewerChrome={viewerChrome}
         loading={loading}
         canGoBack={canGoBack}
         canGoForward={canGoForward}

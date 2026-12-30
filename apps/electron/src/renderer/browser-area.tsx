@@ -27,20 +27,21 @@
  * BrowserView view moves in (and back out on 「收回」/close).
  */
 
-import React, { useCallback } from 'react'
+import React, { useCallback, useMemo } from 'react'
 import ReactDOM from 'react-dom/client'
 import { Provider, useAtomValue, useStore } from 'jotai'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { initReactI18next, useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Toaster } from 'sonner'
-import { PlatformProvider, TooltipProvider, type PlatformActions } from '@polo-ai/ui'
+import { createViewerChromeRegistry, PlatformProvider, TooltipProvider, ViewerChromeProvider, type PlatformActions, type ViewerChromeRegistry } from '@polo-ai/ui'
 import { getFileManagerName } from './lib/platform'
 import { BrowserAreaChrome } from './components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from './components/browser/BrowserAreaContent'
 import { BrowserFindBar } from './components/browser/BrowserFindBar'
 import { CanvasPaneCard } from './components/app-shell/CanvasPane'
 import { useBrowserAreaSync } from './hooks/use-browser-area-sync'
+import { useAreaViewViewerZoom } from './hooks/use-area-viewer-zoom'
 import { useBrowserPaneEvents } from './hooks/use-browser-pane-events'
 import { useBrowserAreaFocusReporting } from './hooks/use-browser-area-focus'
 import { useNativePaneOcclusion } from './hooks/use-native-pane-occlusion'
@@ -158,12 +159,26 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   // every other kind ignores the nudge.
   const findBar = useAreaFindBar(activeTab)
   const { findOpen, findQuery, setFindQuery, findResult, closeFindBar, findNext } = findBar
+  // POO-585 (plan §1-①/②): the carrier is the SECOND tabbed host — one
+  // context-scoped registry per area, shared by the nav row's outlet (via the
+  // chrome prop) and the Provider around the content slot; the same hook
+  // resolves the zoom nudge against the active tab into it.
+  const carrierAreaKey = mirror ? areaKey(mirror.info.workspaceId, mirror.info.sessionId) : `carrier:${payload.sessionId}`
+  const viewerChromeRegistry: ViewerChromeRegistry = useMemo(() => {
+    // The area key is the RESET TRIGGER (the carrier binds to one conversation,
+    // but the guard keeps the same shape as the pane) — a dependency the
+    // factory's zero-arg signature hides from the linter.
+    void carrierAreaKey
+    return createViewerChromeRegistry()
+  }, [carrierAreaKey])
+  const handleZoomRequested = useAreaViewViewerZoom(viewerChromeRegistry, activeTab)
   const sync = useBrowserAreaSync({
     currentSessionId: payload.sessionId,
     activeWorkspaceId: payload.workspaceId,
     remoteWorkspaceId: null,
     onFindRequested: findBar.handleFindRequested,
     onFocusAddressRequested: () => { navRowHandleRef.current?.focusAddress() },
+    onZoomRequested: handleZoomRequested,
   })
   // The instance mirror (nav-row loading / history flags) + the surviving
   // browserPane event surface. The carrier never switches conversations, so
@@ -224,6 +239,9 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         host="popout"
         sessionId={sessionId}
         areaKey={areaKey(mirror.info.workspaceId, mirror.info.sessionId)}
+        // POO-585 (plan §1-②): the carrier's registry — same wiring as the
+        // right pane (chrome measures the row, the nav row renders the outlet).
+        viewerChrome={viewerChromeRegistry}
         tabs={tabs}
         activeTabId={mirror.info.activeTabId}
         activeTab={activeTab}
@@ -262,33 +280,39 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
           onPrevious={() => findNext(false)}
           onClose={closeFindBar}
         />
-        <BrowserAreaContent
-          tab={activeTab}
-          sessionId={sessionId}
-          // POO-304 (U3): the pc* channels for the reference tab contents —
-          // the carrier's own `?workspaceId=` param.
-          workspaceId={mirror.info.workspaceId ?? payload.workspaceId}
-          agentControl={mirror.agentControl}
-          host="popout"
-          // POO-341: the ACTIVE APP TAB's carrier slot — the same persistent
-          // BrowserView carrier the sidebar renders (canvasPane.embed), keyed
-          // by TAB id: each app mounts its OWN host element, so a switch
-          // between two app tabs only unembeds the outgoing carrier (its
-          // cleanup names its own appId) and the guest keeps its page state
-          // for the next activation. Main's `assertOwner` accepts the
-          // registered area popout window and `mountToHost` re-points the
-          // entry's host at THIS window, so the bounds report below moves the
-          // existing native view in here; 「收回」/close goes back through
-          // `carrierWentAway` + the pane's own re-embed. No 「刷新」 nonce —
-          // the popout ⋯ menu carries no refresh item.
-          canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
-            <CanvasPaneCard
-              key={activeTab.id}
-              sessionId={sessionId}
-              app={activeTab.app}
-            />
-          ) : null}
-        />
+        {/* POO-585 (plan §1-②): the Provider wraps ONLY the content slot — the
+            carrier's chrome above is out of scope (its outlet takes the
+            registry by prop), so outlet and portals provably share ONE
+            instance without any module-level global. */}
+        <ViewerChromeProvider registry={viewerChromeRegistry}>
+          <BrowserAreaContent
+            tab={activeTab}
+            sessionId={sessionId}
+            // POO-304 (U3): the pc* channels for the reference tab contents —
+            // the carrier's own `?workspaceId=` param.
+            workspaceId={mirror.info.workspaceId ?? payload.workspaceId}
+            agentControl={mirror.agentControl}
+            host="popout"
+            // POO-341: the ACTIVE APP TAB's carrier slot — the same persistent
+            // BrowserView carrier the sidebar renders (canvasPane.embed), keyed
+            // by TAB id: each app mounts its OWN host element, so a switch
+            // between two app tabs only unembeds the outgoing carrier (its
+            // cleanup names its own appId) and the guest keeps its page state
+            // for the next activation. Main's `assertOwner` accepts the
+            // registered area popout window and `mountToHost` re-points the
+            // entry's host at THIS window, so the bounds report below moves the
+            // existing native view in here; 「收回」/close goes back through
+            // `carrierWentAway` + the pane's own re-embed. No 「刷新」 nonce —
+            // the popout ⋯ menu carries no refresh item.
+            canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
+              <CanvasPaneCard
+                key={activeTab.id}
+                sessionId={sessionId}
+                app={activeTab.app}
+              />
+            ) : null}
+          />
+        </ViewerChromeProvider>
       </div>
     </div>
   )

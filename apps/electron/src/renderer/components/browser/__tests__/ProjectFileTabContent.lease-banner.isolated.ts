@@ -43,7 +43,12 @@ mock.module('@/context/ThemeContext', () => ({
 }))
 mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
+  // POO-585 U10: the REAL viewer-chrome infra (pure react/react-dom) by file
+  // path — the editor faces' graph name-imports its hooks; outside a tabbed
+  // host they resolve null (the provider-null path this suite pins).
+  const viewerChrome = require('../../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx')
   return {
+    ...viewerChrome,
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     // F1: FilePreviewPane lazily mounts the editing faces behind a

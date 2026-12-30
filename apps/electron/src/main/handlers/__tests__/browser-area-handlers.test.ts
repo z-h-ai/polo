@@ -154,6 +154,7 @@ function makeManagerStub(overrides: Record<string, any> = {}): Record<string, an
     onFlashTab: mock((_cb: any) => {}),
     onFindRequested: mock((_cb: any) => {}),
     onFocusAddressRequested: mock((_cb: any) => {}),
+    onZoomRequested: mock((_cb: any) => {}),
     onFileFallback: mock((_cb: any) => {}),
     presentInstance: mock(() => {}),
     ...overrides,
@@ -587,6 +588,7 @@ describe('browserArea handlers — broadcasts', () => {
       onFlashTab: mock((cb: any) => { flashCb = cb }),
       onFindRequested: mock((_cb: any) => {}),
       onFocusAddressRequested: mock((_cb: any) => {}),
+      onZoomRequested: mock((_cb: any) => {}),
     })
     const { registerBrowserAreaHandlers } = await import('../browser-area')
     registerBrowserAreaHandlers(recorder.server, makeDeps(manager))

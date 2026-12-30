@@ -204,11 +204,26 @@ const eventMethods = [
   'onSourcesChanged', 'onStatusesChanged', 'onLabelsChanged', 'onAutomationsChanged',
   'onMenuNewChat', 'onMenuOpenSettings', 'onMenuToggleSidebar', 'onMenuToggleFocusMode',
   'onMenuKeyboardShortcuts', 'onMenuNewWindow', 'onMenuNewWindowFailed',
+  // POO-392 fix2 moved the native-menu Close Tab relay INTO TabShell: the
+  // production shell subscribes on hydration and the host page mounts
+  // TabShell — without this stub the fixture TypeError'd the whole host page
+  // before any scenario could run (crash predates POO-585; both files are
+  // byte-identical to origin/main).
+  'onMenuCloseTab',
   'onCloseRequested', 'onNotificationNavigate', 'onBadgeDraw', 'onBadgeDrawWindows',
   'onTransferProgress', 'onCreatorSkillProgress', 'onCopilotDeviceCode',
   'onMessagingBindingChanged', 'onMessagingPendingChanged', 'onMessagingPlatformStatus',
   'onSessionFilesChanged', 'onAdminReauthRequired', 'onWhatsAppEvent',
   'onAuditRecorded',
+  // Subscriber-surface sweep (suite unblock, pre-POO-585 drift): mounted
+  // production components subscribe these; the fixture's hand list had fallen
+  // behind the shared/types ElectronAPI face and each missing one TypeError'd
+  // the whole host page at mount. Never fire; real unsubscribe — same contract
+  // as the list above.
+  'onCircleReturnCandidate', 'onConnectorsChanged', 'onInputSettingsChange',
+  'onInsightProgress', 'onMenuToggleSessionList', 'onNotificationCenterChanged',
+  'onNotificationNudge', 'onPcUploadProgress', 'onProjectPromptDraftProposed',
+  'onProjectSkillDraftProposed', 'onUiZoomChange', 'onWechatEvent',
 ]
 
 const api: Record<string, unknown> = {

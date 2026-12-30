@@ -27,7 +27,11 @@
  *   find request (`findNonce`, the host routes `viewerFindRequestAtomFamily`)
  *   opens the search panel and focuses its input;
  * - the whole tab column order (tab strip → address row → version notice →
- *   THIS header → body) is decided by the tab host outside this component.
+ *   THIS header → body) is decided by the tab host outside this component;
+ * - POO-585 (plan §1-②): inside a tabbed host (a ViewerChromeProvider above)
+ *   the header is NOT rendered — the same controls portal into the host's
+ *   second chrome row instead (spec rule 3 order: marker → toggles → page
+ *   nav → zoom); a null registry keeps everything as before.
  */
 
 import {
@@ -36,15 +40,27 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MutableRefObject,
   type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ChevronLeft, ChevronRight, GalleryVertical, Loader2, MoveHorizontal, Search } from 'lucide-react'
+import { ChevronLeft, ChevronRight, GalleryVertical, Loader2, Search } from 'lucide-react'
 import { FullscreenOverlayBaseHeader } from '../overlay/FullscreenOverlayBaseHeader'
 import { ZoomControl } from '../overlay/ZoomControl'
+// POO-585 (plan §1-②): the tabbed host's second chrome row — null registry
+// keeps this viewer's own header, a registry portals the controls into the row.
+import {
+  ViewerChromePortal,
+  useViewerChrome,
+  useViewerChromeCapabilities,
+  useViewerChromeLayout,
+  useViewerChromeZoom,
+  type ViewerChromeCapabilities,
+  type ViewerChromeZoomRequest,
+} from '../overlay/viewer-chrome'
 import { useViewerViewState, useUpdateViewerViewState } from '../../context/viewer-state'
 import { PptxSearchPanel } from './PptxSearchPanel'
 import { PptxThumbnailRail } from './PptxThumbnailRail'
@@ -279,6 +295,42 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   }, [])
   const headerNarrow = rootWidth !== null && rootWidth > 0 && rootWidth < HEADER_NARROW_WIDTH
 
+  // ── POO-585 (U6): the tabbed host's second-row chrome ──────────────────
+  // null registry (overlay/standalone hosts) → the self header below renders
+  // exactly as before; a registry → no header, the controls portal into the
+  // host's second row instead. Row-width bookkeeping is the HOST's job alone
+  // (review P3-b: the viewer-side setWidth feed was a dead second writer).
+  // Caps (review P1-3): the toggles are ICON-ONLY (w-7) in every form, so the
+  // cap publishes toggleLabeled FALSE unconditionally — advertising a labeled
+  // budget the control never fills made the ladder non-monotonic (controls
+  // hidden at the default 430, visible at 358–379).
+  const viewerChrome = useViewerChrome()
+  const chromeLayout = useViewerChromeLayout()
+
+  // POO-585 复查 fix (caps ping-pong): depend on the marker's PRESENCE, never
+  // the `headerExtra` element — callers render `<AiQuietMarker />` inline, a
+  // fresh element identity per parent render, and the parent is a layout
+  // subscriber, so an element dep re-ran this caps effect every render
+  // (cleanup ZERO → emit → re-render → setup republish → emit …) up to
+  // React's nested-update limit (#185). See PdfPagedViewer's matching fix.
+  const markerPresent = headerExtra != null
+  const chromeCaps = useMemo<ViewerChromeCapabilities>(() => ({
+    marker: markerPresent,
+    toggleCount: isPptx ? 2 : 0,
+    toggleLabeled: false,
+    pageNav: isPptx,
+    zoom: true,
+    editChips: false,
+    editToggle: false,
+  }), [markerPresent, isPptx])
+  useViewerChromeCapabilities(chromeCaps)
+
+  // The host's layout ladder decides the row's forms; the self threshold
+  // (headerNarrow) stays for the null-registry path ONLY (plan §1-⑦).
+  const chromeShowToggles = chromeLayout?.showToggles ?? true
+  const chromeShowPageTotal = chromeLayout?.showPageTotal ?? true
+  const chromeZoomForm = chromeLayout?.zoomForm ?? 'full'
+
   // Persistence writes (no provider → dropped).
   useEffect(() => {
     updateViewerState({ zoomMode: 'manual', zoomScale: scale })
@@ -322,6 +374,16 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   }, [])
 
   const reset = useCallback(() => setScale(1), [])
+
+  // POO-585 (U6): Main's zoom nudges ride the SAME step functions as the
+  // pointer paths (plan §1-③; ×1.2 steps, 复原 = scale 1); the hook never
+  // replays pre-mount requests.
+  const handleChromeZoom = useCallback((request: ViewerChromeZoomRequest) => {
+    if (request.action === 'zoomIn') stepZoom(1)
+    else if (request.action === 'zoomOut') stepZoom(-1)
+    else reset()
+  }, [stepZoom, reset])
+  useViewerChromeZoom(handleChromeZoom)
 
   // POO-449 U6b: pptx 适合整页 — scale the zoom so the WHOLE slide fits the
   // visible pane (width AND height). Reads the first frame's LOCAL box (the
@@ -377,22 +439,28 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   // kinds (the old ZoomControls + 适合宽度 text button is gone; docx/xlsx get
   // no 适合整页 entry, pptx does). 100% preset = reset. Review P1-2: compact
   // under the narrow threshold — the middle button shrinks to the bare N%.
+  // POO-585 (U6): inside a tabbed host the HOST's ladder decides the forms
+  // (§2.3 stages 3/5) instead of the self threshold.
+  const zoomControl = (
+    <ZoomControl
+      scale={scale}
+      fit={null}
+      compact={viewerChrome ? chromeZoomForm !== 'full' : headerNarrow}
+      mini={viewerChrome ? chromeZoomForm === 'mini' : false}
+      onZoomIn={() => stepZoom(1)}
+      onZoomOut={() => stepZoom(-1)}
+      onFitWidth={fitWidth}
+      onFitPage={isPptx ? fitPptxPage : undefined}
+      onPreset={(percent) => setScale(percent / 100)}
+      presets={ZOOM_PRESETS}
+      minScale={MIN_SCALE}
+      maxScale={MAX_SCALE}
+    />
+  )
   const headerActions = (
     <span className="flex shrink-0 items-center gap-2">
       {headerExtra}
-      <ZoomControl
-        scale={scale}
-        fit={null}
-        compact={headerNarrow}
-        onZoomIn={() => stepZoom(1)}
-        onZoomOut={() => stepZoom(-1)}
-        onFitWidth={fitWidth}
-        onFitPage={isPptx ? fitPptxPage : undefined}
-        onPreset={(percent) => setScale(percent / 100)}
-        presets={ZOOM_PRESETS}
-        minScale={MIN_SCALE}
-        maxScale={MAX_SCALE}
-      />
+      {zoomControl}
     </span>
   )
 
@@ -413,21 +481,6 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
     >
       <button
         type="button"
-        data-testid="office-preview-fit-width"
-        aria-label={t('overlay.fitWidth')}
-        title={t('overlay.fitWidth')}
-        onClick={fitWidth}
-        className={cn(
-          'flex h-7 items-center gap-1.5 rounded-md bg-background px-2 text-[12px] shadow-minimal cursor-pointer',
-          'opacity-70 hover:opacity-100 transition-opacity',
-          'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-        )}
-      >
-        <MoveHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-        {t('overlay.fitWidth')}
-      </button>
-      <button
-        type="button"
         data-testid="office-prev-slide"
         aria-label={t('viewer.prevSlide')}
         title={t('viewer.prevSlide')}
@@ -437,9 +490,15 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
-      <span className="min-w-0 truncate select-none px-0.5 text-[12px] tabular-nums text-foreground/80">
-        {slideTotal > 0 ? `${currentSlide + 1} / ${slideTotal}` : '– / –'}
-      </span>
+      {/* POO-585 (U6): inside a tabbed host the HOST's ladder decides the
+          total's fate (§2.3 stage 2); the self header keeps it (flex
+          truncation is its narrow-tier answer). The aria-label above always
+          carries the full 「N / M」. */}
+      {(viewerChrome ? chromeShowPageTotal : true) && (
+        <span className="min-w-0 truncate select-none px-0.5 text-[12px] tabular-nums text-foreground/80">
+          {slideTotal > 0 ? `${currentSlide + 1} / ${slideTotal}` : '– / –'}
+        </span>
+      )}
       <button
         type="button"
         data-testid="office-next-slide"
@@ -503,12 +562,27 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
       {/* 定案 Q5-A 备注: no typeBadge / filePath / title — docx/xlsx keep the
           left side empty; the pptx chrome rides the header's children slot.
           Review P1-2: `embedded` (sidebar host) drops the traffic-light
-          spacer and lets the right actions keep their content width. */}
-      <FullscreenOverlayBaseHeader onClose={onClose} headerActions={headerActions} embedded={embedded}>
-        {isPptx && pageNav}
-        {isPptx && !headerNarrow && thumbsToggle}
-        {isPptx && !headerNarrow && searchToggle}
-      </FullscreenOverlayBaseHeader>
+          spacer and lets the right actions keep their content width.
+          POO-585 (plan §1-②): a tabbed host carries the chrome — the header
+          is NOT rendered; the controls teleport into the second row's outlet
+          (the outlet owns the gap). The quiet marker stays INSIDE the row, in
+          the spec rule 3 order (review P2: marker → toggles → page nav →
+          zoom). */}
+      {viewerChrome ? (
+        <ViewerChromePortal>
+          {headerExtra}
+          {isPptx && chromeShowToggles ? thumbsToggle : null}
+          {isPptx && chromeShowToggles ? searchToggle : null}
+          {isPptx ? pageNav : null}
+          {zoomControl}
+        </ViewerChromePortal>
+      ) : (
+        <FullscreenOverlayBaseHeader onClose={onClose} headerActions={headerActions} embedded={embedded}>
+          {isPptx && pageNav}
+          {isPptx && !headerNarrow && thumbsToggle}
+          {isPptx && !headerNarrow && searchToggle}
+        </FullscreenOverlayBaseHeader>
+      )}
       {/* POO-449 U6b: the search panel docks INLINE under the header — NOT a
           portal, NOT a body layer (it unmounts with the viewer chrome). */}
       {isPptx && searchOpen && (

@@ -88,6 +88,10 @@ mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  // POO-585 U10: the nav row (rendered through this file's NavRow/Chrome
+  // cases) consumes the viewer chrome infra — the REAL registry/portal module
+  // by file path (pure react/react-dom).
+  const viewerChrome = require(`${new URL('../../../../../../../packages/ui/src/components/overlay/', import.meta.url).pathname}viewer-chrome.tsx`)
   const { createElement } = require('react')
   // U1 review P1-1: the pick button's armed/idle copy is asserted through the
   // REAL radix tooltip (role="tooltip") — load the trio by path like
@@ -159,7 +163,7 @@ mock.module('@polo-ai/ui', () => {
   const isPreviewableFileName = () => true
   // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
   const legacyOfficeKind = () => null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, Spinner, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange, loadChunkWithFreshUrl, pickChunkExport }
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, ...viewerChrome, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, Spinner, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange, loadChunkWithFreshUrl, pickChunkExport }
 })
 
 const toastCalls: Record<string, string | undefined> = {}
@@ -1529,23 +1533,20 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     ;(globalThis as any).__navigateReject = undefined
   })
 
-  it('file tabs get the decoded path + copy + the single 「⋯」 menu (U8b); canvas gets a read-only title', async () => {
+  it('file tabs get the folder-NAME source label (§2.2) + the single 「⋯」 menu (U8b); the standalone copy button is gone; canvas keeps its read-only title', async () => {
     render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/tmp/my%20dir/report.html', title: 'report.html' }) }) as any))
-    // the address shows the DECODED path, not the `polo-file://` URL shape
-    expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('/tmp/my dir/report.html')
+    // the source label shows the folder NAME of the DECODED path (not the
+    // `polo-file://` URL shape, not the file name); the hover title keeps the
+    // full decoded path.
+    const address = screen.getByTestId('browser-area-address-readonly')
+    expect(address.textContent).toBe('my dir')
+    expect(address.getAttribute('title')).toBe('/tmp/my dir/report.html')
     expect(screen.queryByTestId('browser-area-pick-element')).toBeNull()
     expect(screen.queryByTestId('browser-area-file-menu-placeholder')).toBeNull()
+    // POO-585: one of the plan's three planned testid disappearances —
+    expect(document.querySelectorAll('[data-testid="browser-area-file-copy"]').length).toBe(0)
     // exactly ONE 「⋯」 (U4a review m12) — the real menu trigger
     expect(document.querySelectorAll('[data-testid="browser-area-file-menu"]').length).toBe(1)
-
-    // copy path → the clipboard carries the decoded PATH + toast
-    let copied = ''
-    const writeText = async (text: string) => { copied = text }
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
-    fireEvent.click(screen.getByRole('button', { name: 'browserArea.file.copyPath' }))
-    await Promise.resolve()
-    expect(copied).toBe('/tmp/my dir/report.html')
-    expect(toastCalls.success).toBe('browserArea.file.copied')
 
     // the menu items come from the pure module; a rendered document gets view
     // source, and open-default-app goes through electronAPI.openFile with the
@@ -1741,5 +1742,137 @@ describe('FileTabContent (POO-265 U8b)', () => {
     render(createElement(FileTabContent, { tab: makeTab('f4', { kind: 'file-html', url: '/tmp/pic.png' }) } as any))
     await act(async () => {})
     expect(screen.getByTestId('browser-area-file-viewer').textContent).toContain('IMAGE PREVIEW')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-585 U10 — the tab strip's second-wave contracts: the ＋/「弹出」 row-end
+// icons, the file pill's two-line hover title (filename + location; the
+// project cache path never leaks), the renderer context menu (复制路径 · 用
+// 默认应用打开 → 关闭 {{title}}), and the flexing titles (no max-width cap).
+// ---------------------------------------------------------------------------
+
+describe('POO-585 U10: tab strip — popout icon, hover titles, context menu, flexing titles', () => {
+  it('the sidebar 「弹出」 icon is the picture-in-picture glyph (tooltip/aria keys unchanged)', () => {
+    mountStrip(createStore(), {}, [makeTab('t1')])
+    const popout = screen.getByRole('button', { name: 'browserArea.tabStrip.popOut' })
+    expect(popout.querySelector('svg')?.getAttribute('class')).toContain('lucide-picture-in-picture-2')
+    // the ＋ keeps its aria VALUE SOURCE key (U11 owns the locale values)
+    expect(screen.getByRole('button', { name: 'browserArea.tabStrip.newTab' }).getAttribute('aria-label')).toBe('browserArea.tabStrip.newTab')
+  })
+
+  it('file tabs ALWAYS carry the two-line hover title: filename + parent dir (local) — labeled mode included', () => {
+    const store = mountStrip(createStore(), {}, [
+      makeTab('f1', { kind: 'file-html', title: 'notes.txt', url: '/tmp/sess/notes.txt' }),
+    ])
+    injectMeasurements(store, 400, { f1: 120 })
+    const pill = screen.getByTestId('browser-area-tab-f1')
+    expect(pill.getAttribute('title')).toBe('notes.txt\n/tmp/sess')
+    // the title span has NO max-width cap anymore (§1-⑥: titles flex)
+    const titleSpan = pill.querySelector('span.truncate') as HTMLElement | null
+    expect(titleSpan).toBeTruthy()
+    expect(titleSpan!.className).not.toContain('max-w-[120px]')
+  })
+
+  it('a project file tab\'s hover title is 项目资料库 · vN — NEVER the bound cache path', () => {
+    mountStrip(createStore(), {}, [
+      makeTab('p1', {
+        kind: 'file-html',
+        title: '需求说明.md',
+        url: '/Users/me/Polo/cache/space/需求说明.md',
+        file: { state: 'project', assetId: 'as-1', version: 3, refVersion: 1 },
+      }),
+    ])
+    const pill = screen.getByTestId('browser-area-tab-p1')
+    // the key-stub t() resolves the projectAddress key verbatim (the zh VALUE
+    // 「项目资料库 · vN」 is the locale's business, not this test's)
+    expect(pill.getAttribute('title')).toBe('需求说明.md\nbrowserArea.file.projectAddress')
+    expect(pill.getAttribute('title')).not.toContain('/Users/me/Polo')
+  })
+
+  it('an entry / unbound-reference tab\'s hover title is the NAME only; web tabs keep the truncation-only behavior', () => {
+    mountStrip(createStore(), {}, [
+      makeTab('e1', { kind: 'file-html', title: '排期约定', url: 'polo-ref://entry/en-1', file: { state: 'entry', entryId: 'en-1', version: 2 } }),
+      // POO-585 复查 (SBH-16/24): an unbound PROJECT reference carries
+      // state='project' in the mirror — the marker still wins: name only, no
+      // NoVersion 「项目资料库」 line.
+      makeTab('u1', { kind: 'file-html', title: '需求说明.md', url: 'polo-ref://project/as-1', file: { state: 'project', assetId: 'as-1', version: null, refVersion: null } }),
+      makeTab('w1', { kind: 'web', title: 'Docs', url: 'https://example.com/docs' }),
+    ])
+    expect(screen.getByTestId('browser-area-tab-e1').getAttribute('title')).toBe('排期约定')
+    expect(screen.getByTestId('browser-area-tab-u1').getAttribute('title')).toBe('需求说明.md')
+    // web tab: no title in labeled mode (truncation-only, unchanged)
+    expect(screen.getByTestId('browser-area-tab-w1').getAttribute('title')).toBeNull()
+  })
+
+  it('the file pill\'s context menu: 复制路径 · 用默认应用打开 → divider → 关闭 {{title}}; close rides onCloseTab', async () => {
+    const closeCalls: string[] = []
+    mountStrip(createStore(), { onCloseTab: (id) => closeCalls.push(id) }, [
+      makeTab('f1', { kind: 'file-html', title: 'notes.txt', url: '/tmp/sess/notes.txt' }),
+      makeTab('w1'),
+    ])
+    const written: string[] = []
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { written.push(text) } } })
+
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-f1'))
+    expect(screen.getByTestId('browser-area-tab-menu-copy-path').textContent).toBe('browserArea.file.copyPath')
+    expect(screen.getByTestId('browser-area-tab-menu-open-default-app')).toBeTruthy()
+    expect(screen.getByTestId('browser-area-tab-menu-close').textContent).toBe('Close notes.txt')
+    // ONE divider between the OS pair and the close (role="separator")
+    expect(document.querySelectorAll('[role="separator"]').length).toBe(1)
+
+    act(() => { fireEvent.click(screen.getByTestId('browser-area-tab-menu-copy-path')) })
+    expect(written).toEqual(['/tmp/sess/notes.txt'])
+    // the toast rides the clipboard promise — one microtask later
+    await Promise.resolve()
+    expect(toastCalls.success).toBe('browserArea.file.copied')
+
+    // open-external rides the platform actions with the decoded path
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-f1'))
+    act(() => { fireEvent.click(screen.getByTestId('browser-area-tab-menu-open-default-app')) })
+    expect(platformActionCalls.some((c) => c.action === 'openFileExternal' && c.path === '/tmp/sess/notes.txt')).toBe(true)
+
+    // close = the same onCloseTab the ✕ rides (Main's confirm chain)
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-f1'))
+    act(() => { fireEvent.click(screen.getByTestId('browser-area-tab-menu-close')) })
+    expect(closeCalls).toEqual(['f1'])
+
+    // a WEB tab has NO context menu at all
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-w1'))
+    expect(screen.queryByTestId('browser-area-tab-menu-close')).toBeNull()
+    expect(screen.queryByTestId('browser-area-tab-menu-copy-path')).toBeNull()
+  })
+
+  it('the context menu withholds BOTH path items from an UNBOUND reference — 关闭 only, no divider (review P1-1: no polo-ref:// marker copies)', () => {
+    mountStrip(createStore(), {}, [
+      makeTab('u1', { kind: 'file-html', title: '需求说明.md', url: 'polo-ref://project/as-1', file: { state: 'project', assetId: 'as-1', version: null, refVersion: null } }),
+    ])
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-u1'))
+    expect(screen.queryByTestId('browser-area-tab-menu-copy-path')).toBeNull()
+    expect(screen.queryByTestId('browser-area-tab-menu-open-default-app')).toBeNull()
+    expect(screen.getByTestId('browser-area-tab-menu-close')).toBeTruthy()
+    expect(document.querySelectorAll('[role="separator"]').length).toBe(0)
+  })
+
+  it('the context menu withholds BOTH path items from a FACT ENTRY — 关闭 only, no divider (review P1-1)', () => {
+    mountStrip(createStore(), {}, [
+      makeTab('e1', { kind: 'file-html', title: '排期约定', url: 'polo-ref://entry/en-1', file: { state: 'entry', entryId: 'en-1', version: 2 } }),
+    ])
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-e1'))
+    expect(screen.queryByTestId('browser-area-tab-menu-copy-path')).toBeNull()
+    expect(screen.queryByTestId('browser-area-tab-menu-open-default-app')).toBeNull()
+    expect(screen.getByTestId('browser-area-tab-menu-close')).toBeTruthy()
+    expect(document.querySelectorAll('[role="separator"]').length).toBe(0)
+  })
+
+  it('a MISSING tab keeps 复制路径 (the clicked path exists, plan §1.7) but loses 用默认应用打开 (review P3-d)', () => {
+    mountStrip(createStore(), {}, [
+      makeTab('m1', { kind: 'file-html', title: 'gone.md', url: '/tmp/sess/gone.md', file: { state: 'missing', requestedPath: '/tmp/sess/gone.md', candidates: [], sessionDir: '/tmp/sess' } }),
+    ])
+    fireEvent.contextMenu(screen.getByTestId('browser-area-tab-m1'))
+    expect(screen.getByTestId('browser-area-tab-menu-copy-path')).toBeTruthy()
+    expect(screen.queryByTestId('browser-area-tab-menu-open-default-app')).toBeNull()
+    expect(screen.getByTestId('browser-area-tab-menu-close')).toBeTruthy()
+    expect(document.querySelectorAll('[role="separator"]').length).toBe(1)
   })
 })

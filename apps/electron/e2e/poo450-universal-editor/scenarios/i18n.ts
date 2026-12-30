@@ -91,10 +91,16 @@ export const EDITOR_I18N_LANGS: Scenario = {
       ],
     })
     await ctx.until(async () => (await domCount(ctx, '[data-testid="file-editor-quiet-marker"]')) > 0)
-    const quietLabel = await domText(ctx, '[data-testid="file-editor-quiet-marker-label"]')
+    // POO-585 (plan §2.3): in the tabbed host the marker may render COMPACT
+    // (badge + bare count); the full localized copy then rides the accessible
+    // name. Sample BOTH: the aria name must equal t(key) with no CJK, the
+    // visible span must be the full copy OR the compact bare count.
+    const quietAria = await ctx.js<string | null>(`document.querySelector('[data-testid="file-editor-quiet-marker"]')?.getAttribute('aria-label') ?? null`)
     const wantQuiet = await translate(ctx, 'fileEditor.quiet.label', { count: 2 })
-    ctx.check('en: quiet label = t(fileEditor.quiet.label)', quietLabel === wantQuiet, { quietLabel, wantQuiet })
-    ctx.check('en: quiet label carries no CJK', !CJK_RE.test(quietLabel ?? ''), quietLabel)
+    const quietLabel = await domText(ctx, '[data-testid="file-editor-quiet-marker-label"]')
+    const quietVisibleIsFullOrCount = quietLabel === wantQuiet || quietLabel === '2'
+    ctx.check('en: quiet label = t(fileEditor.quiet.label) (aria; visible full 文案或紧凑计数)', quietAria === wantQuiet && quietVisibleIsFullOrCount, { quietAria, wantQuiet, quietLabel })
+    ctx.check('en: quiet accessible name carries no CJK', !CJK_RE.test(quietAria ?? ''), quietAria)
 
     await ctx.until(async () => (await domCount(ctx, '[data-testid="file-editor-ai-review-panel"]')) > 0 || (await domCount(ctx, '[data-testid="file-editor-ai-result-card"]')) > 0)
     // 点开即清单 — open the review panel for the sampled copy.
@@ -140,14 +146,17 @@ export const EDITOR_I18N_LANGS: Scenario = {
     await settle(ctx, 800)
     // 首跑修正（韧性）: the language flip re-renders the face and wipes the
     // caret — click the paragraph back into focus before selecting, retrying
-    // until the card is up (same as the en lane).
+    // until the card is up (same as the en lane). Batch-order 首跑: after a
+    // prior scenario's editor traffic the first selection can keep being
+    // wiped — mirror the en lane's bounded catch (the placeholder checks
+    // below still enforce the card really opened with the ja copy).
     await ctx.until(async () => {
       await clickVisibleSelectorReal(ctx, '[data-testid="markdown-file-editor"] p').catch(() => false)
       await settle(ctx, 300)
       await selectViaKeyboard(ctx, { down: 1 })
       await settle(ctx, 300)
       return ctx.js<boolean>(`Boolean(document.querySelector('[data-testid="file-editor-mini-input"]'))`)
-    }, 15000)
+    }, 15000).catch(() => {})
     const jaPlaceholder = await ctx.js<string | null>(`document.querySelector('[data-file-editor-mini-input] textarea')?.getAttribute('placeholder') ?? null`)
     const wantJaPlaceholder = await translate(ctx, 'fileEditor.input.placeholder')
     ctx.check('ja: card placeholder = t(key) (zh-Hans residue would differ)', jaPlaceholder === wantJaPlaceholder, { jaPlaceholder, wantJaPlaceholder })

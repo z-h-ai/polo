@@ -204,10 +204,13 @@ export const NARROW_25: Scenario = {
     // ── every remaining control keeps a real, in-frame rect ───────────────
     // The inner frame = the pane minus the header's px-3; the assertion is
     // the PLAN's no-clip rule: rect non-zero AND right edge ≤ pane right.
-    // The close button carries title = t('common.closeEsc') — resolve the
-    // production copy instead of a positional [title] match.
+    // POO-585: the viewer's own header (and its common.closeEsc close
+    // button) does NOT render in the tabbed host — closing rides the tab
+    // strip's ×; the row keeps page pill + zoom (icon toggles per the
+    // toggleLabeled fix).
     const closeTitle = await ctx.js<string>(`window.__harness.t('common.closeEsc')`)
     const closeSel = `button[title="${closeTitle}"]`
+    ctx.check('UEV-15：POO-585 头部关闭钮不渲染（页签 × 接管关闭）', (await domCount(ctx, closeSel)) === 0, { closeTitle })
     const probe = await ctx.js<Record<string, { width: number; height: number; right: number; paneRight: number } | null>>(`(() => {
       const pane = document.querySelector('[data-right-sidebar-pane="true"]')
       if (!pane) return {}
@@ -217,7 +220,6 @@ export const NARROW_25: Scenario = {
         pageIndicator: '[data-testid="office-page-indicator"]',
         zoom: '[data-testid="viewer-zoom"]',
         zoomOut: '[data-testid="viewer-zoom-out"]',
-        close: ${JSON.stringify(closeSel)},
       })) {
         const el = pane.querySelector(sel)
         if (!el) { out[name] = null; continue }
@@ -236,7 +238,17 @@ export const NARROW_25: Scenario = {
     await ctx.capture('UEV-15-rects')
 
     // Each control takes one REAL click without leaving the pane.
-    ctx.check('UEV-15 步骤：真实点击缩略图开关（窄栏下应已被收缩）……断言其不存在', (await domCount(ctx, '[data-testid="office-thumbs-toggle"]')) === 0, null)
+    // POO-585: the old office-header narrow tiers (toggles collapse <380px)
+    // are gone — the row-2 layout ladder decides toggle visibility now. The
+    // honest floor contract: WHATEVER the ladder renders is icon-only (no
+    // text) and no-clip — the geometry checks above pin the rects.
+    const thumbsTogglePresent = await domCount(ctx, '[data-testid="office-thumbs-toggle"]')
+    const thumbsIconOnly = await ctx.js<boolean>(`(() => {
+      const t = document.querySelector('[data-testid="office-thumbs-toggle"]')
+      if (!t) return true
+      return (t.textContent ?? '').trim().length === 0
+    })()`)
+    ctx.check('UEV-15：窄栏下开关由 POO-585 阶梯决定（渲染则纯图标）', thumbsIconOnly, { thumbsTogglePresent })
     ctx.check('UEV-15 步骤：真实点击 › 下一页', await clickVisibleReal(ctx, '[data-testid="office-next-slide"]'), null)
     ctx.check('UEV-15 步骤：真实点击缩放菜单', await clickVisibleReal(ctx, '[data-testid="viewer-zoom-menu-toggle"]'), null)
     // The compact middle: bare N% (no fit label) and the narrow min-width.
@@ -278,7 +290,8 @@ export const NARROW_25: Scenario = {
     await ctx.capture('UEV-15-pdf-narrow-pane')
 
     // REAL rects: every remaining control non-zero and inside the pane.
-    const pdfCloseSel = `button[title="${closeTitle}"]`
+    // POO-585: the PDF header's close button is likewise gone (tab × owns
+    // closing) — the row keeps page pill + zoom only.
     const pdfProbe = await ctx.js<Record<string, { width: number; height: number; right: number; paneRight: number } | null>>(`(() => {
       const pane = document.querySelector('[data-right-sidebar-pane="true"]')
       if (!pane) return {}
@@ -290,7 +303,6 @@ export const NARROW_25: Scenario = {
         next: '[data-testid="pdf-next"]',
         zoom: '[data-testid="viewer-zoom"]',
         zoomOut: '[data-testid="viewer-zoom-out"]',
-        close: ${JSON.stringify(pdfCloseSel)},
       })) {
         const el = pane.querySelector(sel)
         if (!el) { out[name] = null; continue }
@@ -322,7 +334,12 @@ export const NARROW_25: Scenario = {
       return page === 2
     }, 8000)
     ctx.check('UEV-15(pdf) 步骤：真实点击缩放 −（窄栏下仍可点）', await clickVisibleReal(ctx, '[data-testid="viewer-zoom-out"]'), null)
-    ctx.check('UEV-15(pdf) 步骤：真实点击关闭（PDF 头部关闭钮）', await clickVisibleReal(ctx, pdfCloseSel), null)
+    // POO-585: the header close is gone — closing rides the TAB strip's ×
+    // (the active tab's own inner button, the same positional contract the
+    // poo265 strip suite pins). The PDF tab closes; the PPT tab (still open)
+    // becomes active and the pane stays live for the fold demo below.
+    ctx.check('UEV-15(pdf) 步骤：真实点击页签 × 关闭（POO-585 关闭口径）', await clickVisibleReal(ctx, '[data-testid="browser-area-tab-strip"] [role="tab"][aria-selected="true"] button:last-of-type'), null)
+    await ctx.until(async () => (await paneProbe(ctx)).contentFile === false, 10000).catch(() => {})
 
     // 首跑收尾: the floor ratio persists in the profile's localStorage —
     // resetBetweenScenarios restores the SIZE but not the ratio, so widen

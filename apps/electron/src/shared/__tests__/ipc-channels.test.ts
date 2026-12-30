@@ -128,6 +128,7 @@ const EXPECTED_CHANNELS: string[] = [
   "browser-area:set-collapsed",
   "browser-area:set-control-supported",
   "browser-area:state-changed",
+  "browser-area:zoom-requested",
   "browser-empty-state:launch",
   "browser-pane:click",
   "browser-pane:create",

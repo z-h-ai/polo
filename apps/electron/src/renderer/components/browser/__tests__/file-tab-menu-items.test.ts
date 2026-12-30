@@ -12,6 +12,7 @@ const {
   fileTabPathFromUrl,
   isFileTabRenderedDocument,
   fileTabActionMenuItems,
+  groupFileTabMenuItems,
   fileTabContextMenuItems,
   fileTabRevealRef,
 } = await import('../file-tab-menu-items')
@@ -54,25 +55,25 @@ describe('fileTabPathFromUrl — the renderer-side mirror of the Main URL shape'
 })
 
 describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review m12)', () => {
-  it('a rendered document gets upload-to-project first, the OS trio, view source, then POO-450 历史版本 LAST', () => {
-    // POO-367 Q3-B: 「上传到项目文件」 FIRST on local file tabs (顶栏零新增图标);
-    // POO-304 (D11): the local-file trio, view source AFTER them (FP-22);
-    // POO-450 (U11): 「历史版本」 at the very end (local/session files only).
+  it('a rendered document gets the OS trio (①), 保存到资料库 (②), then 历史版本 + view source (③, POO-585 grouped order)', () => {
+    // POO-585 (plan §1-⑩): ① open/OS → ② project/entry → ③ history/source —
+    // the OS trio FIRST, the upload item moves into the project group, and
+    // 历史版本 precedes 查看源码 inside group ③.
     const items = fileTabActionMenuItems({ url: 'polo-file://local/tmp/a.html' })
-    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path', 'view-source', 'history-versions'])
+    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path', 'upload-to-project-files', 'history-versions', 'view-source'])
     expect(items.map(i => i.i18nKey)).toEqual([
-      'projectContext.saveToProject.entryMenu',
       'browserArea.file.openWithDefaultApp',
       'browserArea.file.revealInFolder',
       'browserArea.file.copyPath',
-      'browserPane.sidebar.viewSource',
+      'projectContext.saveToProject.entryMenu',
       'fileEditor.history.title',
+      'browserPane.sidebar.viewSource',
     ])
   })
 
-  it('a viewer tab gets the upload item first, has no view source (its content IS the source), and ends with 历史版本', () => {
+  it('a viewer tab gets the OS trio, the upload item, and ends with 历史版本 (no view source — its content IS the source)', () => {
     const items = fileTabActionMenuItems({ url: '/tmp/notes.txt' })
-    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path', 'history-versions'])
+    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path', 'upload-to-project-files', 'history-versions'])
   })
 
   it('the reveal item is marked for fileManager interpolation', () => {
@@ -80,9 +81,9 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
     expect(items.find(i => i.id === 'reveal-in-folder')?.fileManagerInterpolated).toBe(true)
   })
 
-  it('a BOUND project file offers the files-page jump first, then the OS trio (FP-22 order) — no 历史版本 (裁决 3: project tabs never show local history)', () => {
+  it('a BOUND project file offers the OS trio first (①), then the files-page jump (②) — no 历史版本 (裁决 3: project tabs never show local history)', () => {
     const items = fileTabActionMenuItems({ url: '/tmp/cache/需求说明.md', file: { state: 'project', assetId: 'as-1', version: 2, refVersion: 1 } })
-    expect(items.map(i => i.id)).toEqual(['show-in-files-page', 'open-default-app', 'reveal-in-folder', 'copy-path'])
+    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path', 'show-in-files-page'])
     expect(items.find(i => i.id === 'history-versions')).toBeUndefined()
   })
 
@@ -106,6 +107,48 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
     expect(fileTabRevealRef({ file: { state: 'project', assetId: 'as-9', version: null, refVersion: null } })).toEqual({ type: 'project-file', id: 'as-9' })
     expect(fileTabRevealRef({ file: { state: 'entry', entryId: 'en-9', version: null } })).toEqual({ type: 'fact-entry', id: 'en-9' })
     expect(fileTabRevealRef({ file: undefined })).toBe(null)
+  })
+})
+
+describe('groupFileTabMenuItems — POO-585 plan §1-⑩ grouped action menu', () => {
+  it('a local-file menu splits into the three canonical groups in order ① open/OS → ② project → ③ history/source', () => {
+    const items = fileTabActionMenuItems({ url: 'polo-file://local/tmp/a.html' })
+    const groups = groupFileTabMenuItems(items)
+    expect(groups.map(group => group.map(i => i.id))).toEqual([
+      ['open-default-app', 'reveal-in-folder', 'copy-path'],
+      ['upload-to-project-files'],
+      ['history-versions', 'view-source'],
+    ])
+  })
+
+  it('a single-item menu yields one group (empty groups are omitted — one separator between consecutive groups)', () => {
+    expect(groupFileTabMenuItems(fileTabActionMenuItems({ url: '/tmp/gone.md', file: { state: 'missing', requestedPath: '/tmp/gone.md', candidates: [], sessionDir: '/tmp/s' } })))
+      .toEqual([fileTabActionMenuItems({ url: '/tmp/gone.md', file: { state: 'missing', requestedPath: '/tmp/gone.md', candidates: [], sessionDir: '/tmp/s' } })])
+    expect(groupFileTabMenuItems([])).toEqual([])
+  })
+
+  it('a bound project menu puts the OS trio before the files-page jump across the ①/② boundary', () => {
+    const groups = groupFileTabMenuItems(fileTabActionMenuItems({ url: '/tmp/cache/需求说明.md', file: { state: 'project', assetId: 'as-1', version: 2, refVersion: 1 } }))
+    expect(groups.map(group => group.map(i => i.id))).toEqual([
+      ['open-default-app', 'reveal-in-folder', 'copy-path'],
+      ['show-in-files-page'],
+    ])
+  })
+
+  it('unnamed items keep their production place as a trailing extra group, stable within groups', () => {
+    const unnamed: import('../file-tab-menu-items').FileTabMenuItem[] = [
+      { id: 'open-in-system-browser', i18nKey: 'browserArea.file.openInSystemBrowser' },
+    ]
+    const groups = groupFileTabMenuItems([
+      { id: 'history-versions', i18nKey: 'fileEditor.history.title' },
+      ...unnamed,
+      { id: 'open-default-app', i18nKey: 'browserArea.file.openWithDefaultApp' },
+    ])
+    expect(groups.map(group => group.map(i => i.id))).toEqual([
+      ['open-default-app'],
+      ['history-versions'],
+      ['open-in-system-browser'],
+    ])
   })
 })
 

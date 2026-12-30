@@ -26,8 +26,8 @@ import { TiptapMarkdownEditor } from '@polo-ai/ui/tiptap'
 import type { TiptapMarkdownEditorHandle } from '@polo-ai/ui/tiptap'
 import { truncateFileSelectionText } from '@polo-ai/ui/file-editor'
 import type { FileSelectionAnchorHint } from '@polo-ai/ui/file-editor'
+import { ViewerChromePortal, useViewerChrome, useViewerChromeLayout } from '@polo-ai/ui'
 import { useFileEditorContext } from './FileEditorContext'
-import { FormatStrip } from './FormatStrip'
 import { SaveStatusChip } from './SaveStatusChip'
 import { SyncStatusChip } from './ProjectFileSyncCards'
 import * as fileEditorRegistry from './fileEditorRegistry'
@@ -38,7 +38,7 @@ import {
   markdownRoundTrip,
   markMarkdownDowngraded,
   runMarkdownGuard,
-  scanMarkdownConstructs,
+  scanPasteConstructs,
 } from './markdown-editability'
 import { cn } from '@/lib/utils'
 
@@ -49,9 +49,9 @@ type GuardNotice = 'downgraded' | 'paste' | null
 
 export interface MarkdownFileEditorProps {
   /**
-   * Optional observer for the mounted editor handle (FormatStrip uses the
-   * internal ref; this lets a host surface — and the isolated tests — drive
-   * real editor transactions). Called with null on unmount/mode swap.
+   * Optional observer for the mounted editor handle (this lets a host surface
+   * — and the isolated tests — drive real editor transactions). Called with
+   * null on unmount/mode swap.
    */
   onEditorHandle?: (handle: TiptapMarkdownEditorHandle | null) => void
 }
@@ -126,9 +126,15 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
   const [notice, setNotice] = useState<GuardNotice>(null)
   const handleRef = useRef<TiptapMarkdownEditorHandle | null>(null)
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const getHandle = useCallback(() => handleRef.current, [])
   const onEditorHandleRef = useRef(onEditorHandle)
   onEditorHandleRef.current = onEditorHandle
+
+  // POO-585 (U9): inside a tabbed host the status row (save/sync chips +
+  // WYSIWYG/source toggle) portals into the host's second row instead of
+  // rendering inline; the layout ladder drives its compact forms. Outside a
+  // host (null) the inline row stays byte-identical.
+  const viewerChrome = useViewerChrome()
+  const viewerChromeLayout = useViewerChromeLayout()
 
   // Refs mirroring state for the (non-reactive) paste/update handlers.
   const phaseRef = useRef(phase)
@@ -307,7 +313,7 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
     if (!clipboard || clipboard.files.length > 0) return
     const text = clipboard.getData('text/plain')
     if (!text) return
-    if (scanMarkdownConstructs(text).length === 0) return
+    if (scanPasteConstructs(text).length === 0) return
     // The editor must never canonicalize a construct it cannot store:
     // intercept, downgrade, insert verbatim in the source face. P2: at the
     // CARET, not the file end — the WYSIWYG face cannot map its caret onto
@@ -345,6 +351,14 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
 
   const toggleToWysiwyg = useCallback(() => {
     if (sourceOnly) return
+    // POO-585 复查 (SBH-13 首跑实录): `sourceDraft` is only the editor truth
+    // while the SOURCE face owns it — outside source phase it holds the stale
+    // initial '' (the load seed never populates it), and re-seeding from it
+    // passed the guard (empty is trivially stable) to remount the face as an
+    // EMPTY document. The WYSIWYG button is aria-pressed in WYSIWYG: the
+    // click is an idempotent no-op there; only the source→WYSIWYG direction
+    // consumes `sourceDraft`.
+    if (phaseRef.current !== 'source') return
     seedWysiwygFrom(sourceDraft, 'toggle')
   }, [seedWysiwygFrom, sourceDraft, sourceOnly])
 
@@ -425,6 +439,52 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
       ? (sourceOnly ? t('fileEditor.md.sourceOnlySize') : t('fileEditor.md.guardDowngraded'))
       : null
 
+  // POO-585 (plan §1-⑪): the WYSIWYG/source toggle — full (labeled) form
+  // inline and at roomy row widths, icon-only at the ladder's narrow stages.
+  const editToggleIconForm = viewerChromeLayout?.editToggleForm === 'icon'
+  const modeToggle = canToggle && (
+    <div className="flex items-center overflow-hidden rounded-[6px] border border-border" role="group" aria-label={t('fileEditor.md.modeToggle')}>
+      <button
+        type="button"
+        data-testid="markdown-mode-wysiwyg"
+        aria-label={t('fileEditor.md.modeWysiwyg')}
+        aria-pressed={phase === 'wysiwyg'}
+        disabled={!editableNow}
+        title={t('fileEditor.md.modeWysiwyg')}
+        onClick={toggleToWysiwyg}
+        className={cn(
+          'flex h-6 items-center gap-1 px-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground',
+          phase === 'wysiwyg' && 'bg-muted text-foreground',
+        )}
+      >
+        <Eye className="h-3 w-3" />
+        {!editToggleIconForm && t('fileEditor.md.modeWysiwyg')}
+      </button>
+      <button
+        type="button"
+        data-testid="markdown-mode-source"
+        aria-label={t('fileEditor.md.modeSource')}
+        aria-pressed={phase === 'source'}
+        disabled={!editableNow}
+        title={t('fileEditor.md.modeSource')}
+        onClick={toggleToSource}
+        className={cn(
+          'flex h-6 items-center gap-1 border-l border-border px-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground',
+          phase === 'source' && 'bg-muted text-foreground',
+        )}
+      >
+        <FileCode2 className="h-3 w-3" />
+        {!editToggleIconForm && t('fileEditor.md.modeSource')}
+      </button>
+    </div>
+  )
+  const statusChips = (
+    <>
+      {(viewerChromeLayout?.showSaveStatus ?? true) && <SaveStatusChip realPath={realPath} />}
+      <SyncStatusChip realPath={realPath} />
+    </>
+  )
+
   if (phase === 'loading') {
     return (
       <div
@@ -446,51 +506,26 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
       onPasteCapture={handlePasteCapture}
       onFocusCapture={handleFocusCapture}
     >
-      <div className="flex min-h-[32px] flex-wrap items-center justify-between gap-2 pb-1.5">
-        {phase === 'wysiwyg' ? (
-          <FormatStrip getHandle={getHandle} disabled={!editableNow} />
-        ) : (
-          <span className="text-[11px] text-muted-foreground">{t('fileEditor.md.modeSource')}</span>
-        )}
-        <div className="flex items-center gap-1.5">
-          <SaveStatusChip realPath={realPath} />
-          <SyncStatusChip realPath={realPath} />
-          {canToggle && (
-            <div className="flex items-center overflow-hidden rounded-[6px] border border-border" role="group" aria-label={t('fileEditor.md.modeToggle')}>
-              <button
-                type="button"
-                data-testid="markdown-mode-wysiwyg"
-                aria-pressed={phase === 'wysiwyg'}
-                disabled={!editableNow}
-                title={t('fileEditor.md.modeWysiwyg')}
-                onClick={toggleToWysiwyg}
-                className={cn(
-                  'flex h-6 items-center gap-1 px-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground',
-                  phase === 'wysiwyg' && 'bg-muted text-foreground',
-                )}
-              >
-                <Eye className="h-3 w-3" />
-                {t('fileEditor.md.modeWysiwyg')}
-              </button>
-              <button
-                type="button"
-                data-testid="markdown-mode-source"
-                aria-pressed={phase === 'source'}
-                disabled={!editableNow}
-                title={t('fileEditor.md.modeSource')}
-                onClick={toggleToSource}
-                className={cn(
-                  'flex h-6 items-center gap-1 border-l border-border px-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground',
-                  phase === 'source' && 'bg-muted text-foreground',
-                )}
-              >
-                <FileCode2 className="h-3 w-3" />
-                {t('fileEditor.md.modeSource')}
-              </button>
-            </div>
-          )}
+      {viewerChrome ? (
+        // POO-585 (U9): the row-2 cluster — chips + edit toggle; caps are the
+        // HOSTING PANE's publication (it also carries the outline toggle and
+        // the quiet marker, so it owns the single-slot registry caps).
+        // Review P3-f: the cluster rides the outlet's own gap-1 rhythm.
+        <ViewerChromePortal>
+          <div className="flex items-center gap-1">
+            {statusChips}
+            {modeToggle}
+          </div>
+        </ViewerChromePortal>
+      ) : (
+        // POO-450 (U10) row minus the POO-585 format strip (计划 §1-⑪: the
+        // selection bubble covers bold/headings) and the redundant「源码」
+        // text beside the toggle.
+        <div className="flex min-h-[32px] flex-wrap items-center justify-end gap-2 pb-1.5">
+          {statusChips}
+          {modeToggle}
         </div>
-      </div>
+      )}
       {noticeText && (
         <div role="status" data-testid="markdown-guard-notice" className="pb-1.5 text-[11px] text-amber-600 dark:text-amber-400">
           {noticeText}

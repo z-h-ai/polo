@@ -366,6 +366,54 @@ describe('POO-450 U9 the quiet marker and the review checklist', () => {
     expect(document.querySelector('[data-testid="file-editor-quiet-marker"]')!.textContent).toContain('fileEditor.quiet.label{count:1}')
   })
 
+  it('POO-585 U9: the tabbed host compact layout shows badge + bare count, still clickable', async () => {
+    const { createViewerChromeRegistry, ViewerChromeProvider } = await import('@polo-ai/ui')
+    const registryHandle = createViewerChromeRegistry()
+    await act(async () => {
+      registryHandle.setLayout({
+        showSource: false,
+        showToggles: true,
+        showPageTotal: false,
+        zoomForm: 'full',
+        markerForm: 'compact',
+        editToggleForm: 'full',
+        showSaveStatus: true,
+        syncChipCompact: false,
+      })
+    })
+    await act(async () => {
+      render(createElement(FileEditorMount, {
+        options: { realPath: PATH, fileName: 'deck.pptx', format: 'pptx' },
+        sessionId: 'session-1',
+        children: [
+          createElement(Probe, { key: 'probe' }),
+          createElement(
+            ViewerChromeProvider,
+            {
+              key: 'marker-chrome',
+              registry: registryHandle,
+              children: createElement('div', { 'data-testid': 'marker-holder' }, createElement(AiQuietMarker)),
+            },
+          ),
+        ],
+      }))
+    })
+    await settle()
+    await act(async () => {
+      dispatchFileEditorSessionEvent(appliedEvent([record('r1'), record('r2')]))
+    })
+
+    const marker = document.querySelector('[data-testid="file-editor-quiet-marker"]')!
+    expect(marker).not.toBeNull()
+    // Compact: the label span shows the BARE count — no label text.
+    const label = marker.querySelector('[data-testid="file-editor-quiet-marker-label"]')!
+    expect(label.textContent).toBe('2')
+    // The accessible name stays the full localized label; still clickable.
+    expect(marker.getAttribute('aria-label')).toBe('fileEditor.quiet.label{count:2}')
+    await act(async () => { fireEvent.click(marker) })
+    expect(document.querySelector('[data-testid="file-editor-ai-review-panel"]')).not.toBeNull()
+  })
+
   it('30 places: the count reads 30 and the rows scroll inside the panel', async () => {
     await renderMount()
     await settle()

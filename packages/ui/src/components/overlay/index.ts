@@ -4,6 +4,25 @@ export { FullscreenOverlayBaseHeader, type FullscreenOverlayBaseHeaderProps, typ
 export { PreviewOverlay, type PreviewOverlayProps, type BadgeVariant } from './PreviewOverlay'
 export { ContentFrame, type ContentFrameProps } from './ContentFrame'
 
+// POO-585 (plan §2.1): the context-scoped viewer-chrome registry + portal
+// pair — viewers' header controls teleport into a tabbed host's second row.
+export {
+  ViewerChromeProvider,
+  ViewerChromeOutlet,
+  ViewerChromePortal,
+  useViewerChrome,
+  useViewerChromeLayout,
+  useViewerChromeCapabilities,
+  useViewerChromeMenuActions,
+  useViewerChromeZoom,
+  createViewerChromeRegistry,
+  type ViewerChromeRegistry,
+  type ViewerChromeLayout,
+  type ViewerChromeCapabilities,
+  type ViewerChromeMenuAction,
+  type ViewerChromeZoomRequest,
+} from './viewer-chrome'
+
 // Helper components
 export { CopyButton, type CopyButtonProps } from './CopyButton'
 export { ItemNavigator, type ItemNavigatorProps } from './ItemNavigator'

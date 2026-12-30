@@ -44,15 +44,28 @@
  *
  * Closing an assistant tab confirms in MAIN (U2) — this component just calls
  * `closeTab`.
+ *
+ * POO-585 (plan §1-⑤/⑥): titles flex (the `max-w-[120px]` cap is gone —
+ * `computeStripLayout` is untouched: fits = natural width, cramped = the
+ * equal per-tab budget); a FILE tab's hover title is the two-line
+ * filename + location face (the project cache path never leaks — plan §1-⑥);
+ * the sidebar's 「弹出」 icon is the picture-in-picture glyph; and file tabs
+ * carry a RENDERER context menu — 复制路径 / 用默认应用打开 (real local files
+ * only) → 关闭 {{title}} (the same closeTab path as the tab's ✕, Main's
+ * confirm chain included). Web/app tabs keep their truncation-only titles and
+ * no context menu.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import { useSetAtom } from 'jotai'
 import { useTranslation } from 'react-i18next'
-import { Bookmark, ChevronDown, ExternalLink, FileText, Globe, Layout, PanelLeftClose, PanelRightClose, Plus, X } from 'lucide-react'
-import { SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
+import { toast } from 'sonner'
+import { Bookmark, ChevronDown, FileText, Globe, Layout, PanelLeftClose, PanelRightClose, PictureInPicture2, Plus, X } from 'lucide-react'
+import { SimpleDropdown, SimpleDropdownItem, usePlatform } from '@polo-ai/ui'
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from '@/components/ui/context-menu'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
-import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } from './browser-area-row-geometry'
+import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME, fileTabHoverTitle } from './browser-area-row-geometry'
+import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
 import { useRovingTabIndex } from '@/hooks/keyboard/useRovingTabIndex'
 import {
   agentControlEngaged,
@@ -254,6 +267,75 @@ function tabIcon(tab: Pick<BrowserAreaTabInfo, 'kind' | 'file'>): typeof Globe {
   }
   if (tab.kind === 'canvas') return Layout
   return Globe
+}
+
+/**
+ * POO-585 (plan §1-⑤) — the FILE tab pill's renderer CONTEXT MENU (Radix, the
+ * app's context-menu family; the Main-side native template
+ * `fileTabContextMenuItems` is a separate, untouched surface): 复制路径 ·
+ * 用默认应用打开 → separator → 关闭 {{title}}, the same `onCloseTab(tab.id)`
+ * the ✕ rides (assistant tabs confirm in Main). The copy mirrors the ⋯ menu's
+ * path-copy (decoded path + `copied` toast).
+ *
+ * The path items share the `canActOnLocalFile` guard (review P1-1): NO
+ * unbound reference (`polo-ref://…` would be copied verbatim) and NO fact
+ * entry — a tab with neither path item renders 关闭 ONLY, without the
+ * divider. A MISSING tab keeps 复制路径 (its clicked path still exists, plan
+ * §1.7 menu table) but loses 用默认应用打开 (review P3-d: nothing to open).
+ * Web / canvas tabs get no context menu (plan §1-⑤: 不加).
+ */
+function FileTabContextMenu({ tab, onCloseTab, children }: {
+  tab: BrowserAreaTabInfo
+  onCloseTab: (tabId: string) => void
+  children: ReactElement
+}) {
+  const { t } = useTranslation()
+  const platform = usePlatform()
+  const path = fileTabPathFromUrl(tab.url)
+  const canActOnLocalFile = !isFileTabUnboundReference(tab.url) && tab.file?.state !== 'entry'
+  const canOpenWithDefaultApp = canActOnLocalFile && tab.file?.state !== 'missing'
+  const copyPath = useCallback(() => {
+    void navigator.clipboard?.writeText?.(path).then(() => {
+      toast.success(t('browserArea.file.copied'))
+    }).catch(() => {})
+  }, [path, t])
+  const openWithDefaultApp = useCallback(() => {
+    platform.onOpenFileExternal?.(path)
+  }, [platform, path])
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuContent>
+        {canActOnLocalFile && (
+          <ContextMenuItem
+            data-testid="browser-area-tab-menu-copy-path"
+            onClick={copyPath}
+          >
+            {t('browserArea.file.copyPath')}
+          </ContextMenuItem>
+        )}
+        {canOpenWithDefaultApp && (
+          <ContextMenuItem
+            data-testid="browser-area-tab-menu-open-default-app"
+            onClick={openWithDefaultApp}
+          >
+            {t('browserArea.file.openWithDefaultApp')}
+          </ContextMenuItem>
+        )}
+        {canActOnLocalFile && <ContextMenuSeparator />}
+        <ContextMenuItem
+          data-testid="browser-area-tab-menu-close"
+          onClick={() => onCloseTab(tab.id)}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            {/* POO-585 review P3-e (design d12): the close item carries the ✕. */}
+            <X className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t('browserArea.tabStrip.closeTab', { title: tab.title })}</span>
+          </span>
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  )
 }
 
 export function BrowserAreaTabStrip({
@@ -580,7 +662,7 @@ export function BrowserAreaTabStrip({
             if (el) tabRefs.current.set(tab.id, el)
             else tabRefs.current.delete(tab.id)
           }
-          return (
+          const pill = (
             <div
               key={tab.id}
               {...rovingProps}
@@ -624,7 +706,12 @@ export function BrowserAreaTabStrip({
                 // misroute the first arrow key.
                 rovingProps.onKeyDown(event)
               }}
-              title={layout && layout.mode !== 'labeled' ? tab.title : undefined}
+              title={tab.kind === 'file-html'
+                ? // POO-585 (plan §1-⑥): file tabs ALWAYS carry the two-line
+                  // filename + location face (the project cache path never
+                  // leaks; entry/unbound = name only).
+                  fileTabHoverTitle(tab, t)
+                : (layout && layout.mode !== 'labeled' ? tab.title : undefined)}
             >
               <Icon
                 className={cn(
@@ -639,7 +726,7 @@ export function BrowserAreaTabStrip({
                     if (el) titleRefs.current.set(tab.id, el)
                     else titleRefs.current.delete(tab.id)
                   }}
-                  className="truncate max-w-[120px]"
+                  className="truncate"
                 >
                   {tab.title}
                 </span>
@@ -682,6 +769,13 @@ export function BrowserAreaTabStrip({
               )}
             </div>
           )
+          // POO-585 (plan §1-⑤): file pills carry the renderer context menu
+          // (复制路径 / 用默认应用打开 / 关闭); web / canvas pills render bare.
+          return tab.kind === 'file-html' ? (
+            <FileTabContextMenu key={tab.id} tab={tab} onCloseTab={onCloseTab}>
+              {pill}
+            </FileTabContextMenu>
+          ) : pill
         })}
       </div>
 
@@ -722,7 +816,7 @@ export function BrowserAreaTabStrip({
         <>
           {onPopOut && (
             <HeaderIconButton
-              icon={<ExternalLink className="size-3.5" aria-hidden="true" />}
+              icon={<PictureInPicture2 className="size-3.5" aria-hidden="true" />}
               tooltip={t('browserArea.tabStrip.popOut')}
               aria-label={t('browserArea.tabStrip.popOut')}
               onClick={onPopOut}

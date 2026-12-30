@@ -3,6 +3,12 @@
  *
  * Uses @uiw/react-json-view for expand/collapse tree navigation.
  * Wraps PreviewOverlay for consistent presentation with other overlays.
+ *
+ * POO-585 (plan §1-⑩): inside a tabbed host (`useViewerChrome()` non-null,
+ * embedded) the header is suppressed by PreviewOverlay and a 「全部复制」
+ * entry (the whole document, 2-space stringify — the same shape the tree's
+ * per-node copy writes) is PUBLISHED into the host's merged 「⋯」 menu.
+ * Outside a host the hook pair no-ops.
  */
 
 import * as React from 'react'
@@ -10,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import JsonView from '@uiw/react-json-view'
 import { ContentFrame } from './ContentFrame'
+import { useViewerChromeCapabilities, useViewerChromeMenuActions, type ViewerChromeCapabilities, type ViewerChromeMenuAction } from './viewer-chrome'
 import { copyTextWithFeedback } from '../../lib/clipboard'
 
 /**
@@ -82,6 +89,17 @@ export interface JSONPreviewOverlayProps {
   embedded?: boolean
 }
 
+/** POO-585: the read-only embedded JSON viewer offers the row no controls. */
+const JSON_EMBEDDED_CHROME_CAPS: ViewerChromeCapabilities = {
+  marker: false,
+  toggleCount: 0,
+  toggleLabeled: false,
+  pageNav: false,
+  zoom: false,
+  editChips: false,
+  editToggle: false,
+}
+
 /**
  * Custom theme that adapts to our app's CSS variables.
  * Falls back to VS Code dark theme colors for JSON-specific styling.
@@ -152,6 +170,32 @@ export function JSONPreviewOverlay({
   embedded,
 }: JSONPreviewOverlayProps) {
   const { t } = useTranslation()
+  // POO-585 复查 fix (P0 ping-pong): parents like FilePreviewPane parse the
+  // file text INLINE every render, so `data` gets a fresh identity per render.
+  // The action memo keyed on [data] then republished every render and, with
+  // the id-only cleanup ownership check, ping-ponged the host to React's
+  // #185 nested-update limit within seconds on ANY read-only json tab. The
+  // action is now built ONCE per mount and its `run` reads the latest parsed
+  // document through the ref (updated by an effect, so a menu click always
+  // copies what the tree currently shows).
+  const dataRef = useRef(data)
+  useEffect(() => {
+    dataRef.current = data
+  })
+  // POO-585 (plan §1-⑩): the whole-document copy rides the merged 「⋯」 menu
+  // inside a tabbed host (no-op outside one) — 2-space stringify, matching
+  // the tree's per-node copy shape. Review P2-3: the publishing requires
+  // `embedded` — a MODAL overlay mounted inside a tabbed host's provider
+  // (embedded=false) must leave the tab's registry (caps + published menu)
+  // exactly as the tab's own viewer wrote it.
+  const copyAllActions = useMemo<ViewerChromeMenuAction[]>(() => [{
+    id: 'copy-all',
+    i18nKey: 'common.copyAll',
+    icon: 'copy',
+    run: () => { void copyTextWithFeedback(JSON.stringify(dataRef.current ?? null, null, 2)) },
+  }], [])
+  useViewerChromeCapabilities(JSON_EMBEDDED_CHROME_CAPS, embedded === true)
+  useViewerChromeMenuActions(copyAllActions, embedded === true)
   // Select theme based on mode
   const jsonTheme = useMemo(() => {
     return theme === 'dark' ? poloAiDarkTheme : poloAiLightTheme

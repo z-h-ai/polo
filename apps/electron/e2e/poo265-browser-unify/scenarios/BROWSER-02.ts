@@ -107,13 +107,18 @@ export const browser02: Scenario = {
         const list = await hostJs('window.__harness.fileFallbacks()') as Array<Record<string, unknown>>
         return list.some(f => f.reason === 'outside-scope') ? list : null
       })
+      // POO-304 D2/FP-18 (superseded the POO-265-era viewer-opening face):
+      // outside-scope opens NOTHING — the consumer raises ONE localized toast
+      // and never mounts the sandbox viewer. The wait keys on the toast only
+      // (the old wait also required `present`, a shape that can no longer
+      // occur), and the no-viewer side is asserted explicitly.
       const outsideViewer = await untilValue(async () => {
         const probe = await hostJs('window.__harness.sandboxViewer()') as { present: boolean; outsideScopeToast: boolean; toasts: string[] }
-        return probe.present && probe.outsideScopeToast ? probe : null
+        return probe.outsideScopeToast ? probe : null
       })
       ctx.check('file link OUTSIDE the open scope resolves preview (sandbox viewer fallback)', fallbackOutcome === 'preview', { fallbackOutcome })
       ctx.check('FILE_FALLBACK broadcast reached the renderer (production channel)', fallbacks.some(f => f.reason === 'outside-scope'), fallbacks)
-      ctx.check('the PRODUCT fallback consumer opened the sandbox viewer in the host page', outsideViewer.present === true, outsideViewer)
+      ctx.check('outside-scope opens NOTHING (POO-304 D2: no sandbox viewer, one line instead)', outsideViewer.present === false, outsideViewer)
       ctx.check('the PRODUCT fallback consumer raised the outside-scope toast', outsideViewer.outsideScopeToast === true, outsideViewer.toasts)
 
       // missing：工作区内不存在的路径 → 沙箱查看器（自带错误面），无 toast。
@@ -148,8 +153,12 @@ export const browser02: Scenario = {
       })
       ctx.check('file tab in the mirror: kind file-html, role user, ACTIVE', mirrorTab.kind === 'file-html' && mirrorTab.role === 'user' && (await state()).activeTabId === indexTab.tabId, mirrorTab)
 
+      // POO-585 (plan §2.2): the nav row's second line for a local file tab is
+      // the 来源灰字 — the clicked path's folder NAME (second-to-last segment
+      // over / and \), not the full path. The path copy moved to the ⋯ menu
+      // and the tab's context menu (browser-area-file-copy is gone).
       const address = await hostJs(`document.querySelector('[data-testid="browser-area-address-readonly"]')?.textContent ?? ''`) as string
-      ctx.check('address bar shows the file PATH (decoded)', address.includes('/fixtures/local-html/index.html'), { address })
+      ctx.check('row-2 source label shows the file folder NAME (POO-585 来源灰字)', address === 'local-html', { address })
 
       // U8 r2 (B-M1)：这个标签页是右栏 0%→N% 弹簧动画期间挂载的——挂载瞬间
       // FileDocSlot 量到零尺寸。修过后槽位无条件 embed、量到尺寸后补 bounds，
