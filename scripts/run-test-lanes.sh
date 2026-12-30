@@ -31,6 +31,14 @@
 # 回传四字段汇总（总结论 / 泳道绿数 / 失败清单 / 日志路径），全文日志不进上下文。
 # .gate-cache 只保留最近 $GATE_CACHE_KEEP 份指纹桶。POO_LANE_TEST_BIN 仅供测试
 # 替换泳道 `bun test` 解释器（必须绝对路径），正常使用不要设置。
+#
+# POO-628 平台守卫（POO-621 r3/r3.1）：CNB 升测试主力后，非 darwin 平台（Linux）
+# 从 LANE3_FILES 与 heavy 清单剔除 scripts/test-lane-darwin-only.txt 清单内的
+# darwin-only 文件（逐文件归因见清单头注），剔除时打印可见标记行（含清单 blob，
+# 轮次记录与构建日志互证）；darwin 平台零变化（守卫路径整个不生效）。
+# journeys 泳道不进守卫（首跑绿；日后红了在测试层加平台 skip）。
+# 过滤逻辑本体＝scripts/test-lane-platform-guard.sh（纯函数面，钉测见
+# scripts/__tests__/test-lane-platform-guard.test.ts）。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -38,6 +46,23 @@ cd "$ROOT"
 
 HEAVY_MANIFEST="scripts/test-lane-heavy.txt"
 INTEGRATION_MANIFEST="scripts/test-lane-integration.txt"
+DARWIN_ONLY_MANIFEST="scripts/test-lane-darwin-only.txt"
+GUARD_SCRIPT="scripts/test-lane-platform-guard.sh"
+
+# 平台判定（仓内先例＝release-gate.sh 的 `uname -s`＝Darwin）：只有 darwin 不过滤。
+IS_DARWIN=0
+[ "$(uname -s)" = "Darwin" ] && IS_DARWIN=1
+# 清单 blob（POO-621 r3.2）：被测树内清单对象哈希，进标记行与双轨轮次记录；
+# --verify 防回显（清单未提交进 HEAD 时拿不到＝空串，与守卫脚本同口径）。
+GUARD_BLOB=""
+if git rev-parse --verify "HEAD:${DARWIN_ONLY_MANIFEST}" >/dev/null 2>&1; then
+  GUARD_BLOB="$(git rev-parse --verify "HEAD:${DARWIN_ONLY_MANIFEST}")"
+fi
+# 非 darwin 平台解析一次守卫清单条目（heavy 两处循环与 LANE3 过滤共用；darwin 平台不解析）。
+DARWIN_ENTRIES=""
+if [ "$IS_DARWIN" -ne 1 ] && [ -f "$DARWIN_ONLY_MANIFEST" ]; then
+  DARWIN_ENTRIES="$(bash "$GUARD_SCRIPT" entries "$DARWIN_ONLY_MANIFEST" 2>/dev/null || true)"
+fi
 
 # POO-494 指纹缓存层：缓存目录按被测树内容指纹隔离（同内容同指纹，见
 # scripts/gate-cache.ts）。指纹不可用（git 失败/空/非法格式）或缓存目录不可写时，
@@ -128,6 +153,10 @@ if [ -f "$HEAVY_MANIFEST" ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     case "$f" in \#*) continue ;; esac
+    # POO-628 平台守卫：非 darwin 平台剔除清单内文件（darwin 零变化——整段不进）。
+    if [ -n "$DARWIN_ENTRIES" ] && printf '%s\n' "$DARWIN_ENTRIES" | grep -qxF "$f"; then
+      continue
+    fi
     HEAVY_BASENAMES+=("$(basename "$f")*")
     [ -f "$f" ] || echo "  note: heavy file not on disk: $f"
   done < "$HEAVY_MANIFEST"
@@ -144,6 +173,22 @@ LANE3_FILES="$(git ls-files '*.test.ts' '*.test.tsx' \
       $(grep -v '^#' "$HEAVY_MANIFEST") \
       $(grep -v '^#' "$INTEGRATION_MANIFEST")) \
   | grep -v '^packages/sdk/')"
+
+# POO-628 平台守卫（sweep 面）：非 darwin 平台从 LANE3_FILES 剔除 darwin-only
+# 清单内文件，剔除 N>0 时打印可见标记行（含清单 blob，与双轨轮次记录互证）；
+# darwin 平台零变化。过滤用守卫脚本的纯函数面（-F -x 精确整行，无通配语义）。
+if [ -n "$DARWIN_ENTRIES" ]; then
+  lane3_before="$(printf '%s\n' "$LANE3_FILES" | awk 'NF { n++ } END { print n + 0 }')"
+  # 守卫脚本的标记行走 stderr——本脚本顶层 stderr 由调用方（release-gate /
+  # GHA step 的 `2>&1 | tee`）捕获进泳道日志，stdout 捕获进 LANE3_FILES 互不污染。
+  LANE3_FILES="$(printf '%s\n' "$LANE3_FILES" \
+    | bash "$GUARD_SCRIPT" filter "$(uname -s)" "$DARWIN_ONLY_MANIFEST" || true)"
+  lane3_after="$(printf '%s\n' "$LANE3_FILES" | awk 'NF { n++ } END { print n + 0 }')"
+  lane3_skipped=$((lane3_before - lane3_after))
+  if [ "$lane3_skipped" -gt 0 ]; then
+    echo "── 已按平台守卫跳过 ${lane3_skipped} 个 darwin-only 文件（清单 blob ${GUARD_BLOB}）"
+  fi
+fi
 
 run_lane() {
   local name="$1" watchdog="$2"
@@ -202,12 +247,22 @@ if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
     {
       echo "── lane: heavy integration (sequential, 60s per test; ${#HEAVY_BASENAMES[@]} files)"
       heavy_failed=0
+      heavy_skipped=0
       while IFS= read -r f; do
         [ -n "$f" ] || continue
         case "$f" in \#*) continue ;; esac
         [ -f "$f" ] || continue
+        # POO-628 平台守卫（heavy 面）：非 darwin 平台剔除清单内文件并计数。
+        if [ -n "$DARWIN_ENTRIES" ] && printf '%s\n' "$DARWIN_ENTRIES" | grep -qxF "$f"; then
+          heavy_skipped=$((heavy_skipped + 1))
+          echo "── heavy: 已按平台守卫跳过（darwin-only）: $f"
+          continue
+        fi
         run_lane "  $f" 300 "${LANE_BUN[@]}" test --timeout=60000 "$f" || heavy_failed=1
       done < "$HEAVY_MANIFEST"
+      if [ "$heavy_skipped" -gt 0 ]; then
+        echo "── 已按平台守卫跳过 ${heavy_skipped} 个 darwin-only 文件（heavy 清单；清单 blob ${GUARD_BLOB}）"
+      fi
     } > >(tee "$CACHE_DIR/lane-heavy.log") 2>&1
     if [ "${heavy_failed:-0}" -eq 0 ]; then
       gate_record heavy green "$CACHE_DIR/lane-heavy.log"

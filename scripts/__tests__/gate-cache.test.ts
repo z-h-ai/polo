@@ -73,7 +73,7 @@ function makeSandbox(label: string): {
   const scripts = join(root, 'scripts')
   mkdirSync(scripts, { recursive: true })
   const repoScripts = join(import.meta.dir, '..')
-  for (const file of ['run-test-lanes.sh', 'run-tests-per-file.sh', 'gate-cache.ts', 'gate-summary.ts']) {
+  for (const file of ['run-test-lanes.sh', 'run-tests-per-file.sh', 'gate-cache.ts', 'gate-summary.ts', 'test-lane-platform-guard.sh']) {
     copyFileSync(join(repoScripts, file), join(scripts, file))
   }
   mkdirSync(join(root, 'apps', 'electron', 'e2e', 'live-admin', 'journeys'), { recursive: true })
@@ -100,6 +100,10 @@ function makeSandbox(label: string): {
   )
   writeFileSync(join(scripts, 'test-lane-heavy.txt'), '# sandbox heavy\napps/cli/secret.test.ts\n')
   writeFileSync(join(scripts, 'test-lane-integration.txt'), '# sandbox integration\napps/cli/none.integration.test.ts\n')
+  // POO-628 平台守卫清单夹具：真实 run-test-lanes.sh 引用它（非 darwin 平台过滤；
+  // 沙箱测试跑在开发机 darwin 上时守卫整段不生效＝零变化）。条目指向沙箱真实
+  // 文件（apps/cli/secret.test.ts），linux 下若有人本机跑沙箱测试可看到过滤生效。
+  writeFileSync(join(scripts, 'test-lane-darwin-only.txt'), '# sandbox darwin-only（POO-628 夹具）\napps/cli/secret.test.ts # 夹具条目：验证清单路径在沙箱内可解析\n')
   git(root, ['init', '-b', 'main'])
   git(root, ['add', '-A'])
   git(root, ['-c', 'user.name=poogate', '-c', 'user.email=poogate@example.com', 'commit', '--no-gpg-sign', '-m', 'init'])

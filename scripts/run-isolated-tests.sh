@@ -25,6 +25,15 @@
 #
 # The bun process and the watchdog are each made their own process-group
 # leader via perl setpgrp so the group kills are possible.
+#
+# POO-628 平台守卫（POO-621 r3.1 第 4 条）：非 darwin 平台从 find 循环剔除
+# scripts/test-lane-darwin-only.txt 清单内的 darwin-only 文件（过滤本体＝
+# scripts/test-lane-platform-guard.sh 纯函数面，与 run-test-lanes.sh 同一份清单
+# 同款标记行），否则 CNB 首轮隔离段一红即整轮红；darwin 平台零变化。
+# 双轨口径（GCD-02）：isolated 段首次 Linux 实跑归因完成前，该段轮次不计入
+# 切云判据的连续 3 轮（与 gate-dual-track.ts judge 的清单口径过滤互补——
+# 归因以 CNB 首轮 isolated 段实跑清单为准，在那之前 isolate 段证据不闭环）。
+# Windows 的 PowerShell MINGW 守卫保持不动（darwin/Linux 均不执行该分支）。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -123,11 +132,16 @@ run_one() {
   return 1
 }
 
-while IFS= read -r -d '' test_file; do
+while IFS= read -r test_file; do
   total=$((total + 1))
   echo "── [$total] bun test --isolate $test_file"
   run_one "$test_file" || true
 done < <(
+  # POO-628 平台守卫：find 结果经守卫脚本按平台过滤（非 darwin 剔除清单内
+  # 文件＋同款标记行；darwin 原样零变化）。改用 -print 行分隔（原 -print0）：
+  # 过滤面是行式的（清单条目＝仓库相对路径，grep/awk 面语义一致）；仓内
+  # 文件名合法性由 CI「Reject Windows-illegal filenames」把守，换行符进不了
+  # 文件名，行式无歧义。
   find . \
     \( \
       -path './.git' \
@@ -140,7 +154,8 @@ done < <(
     -o -type f \( \
       -name '*.isolated.ts' \
       -o -name '*.isolated.tsx' \
-    \) -print0
+    \) -print \
+    | bash "$ROOT/scripts/test-lane-platform-guard.sh" filter "$(uname -s)" "scripts/test-lane-darwin-only.txt"
 )
 
 # An empty sweep is a broken gate, not a green one — fail loudly instead of
@@ -175,11 +190,15 @@ for f in "${failed_files[@]:-}"; do
   [ -n "$f" ] && echo "  FAILED:  $f"
 done
 [ "$ps_fail" -ne 0 ] && echo "  FAILED:  windows powershell steps (see output above)"
+# POO-628（GCD-02）：双轨口径写进输出行——isolated 段在首次 Linux 实跑归因前
+# 不计入切云判据的连续 3 轮（口径细则见文件头注与发版技能门禁节）。
+guard_note=""
+[ "$(uname -s)" != "Darwin" ] && guard_note="（isolated 段首次 Linux 实跑归因前，本段轮次不计入双轨 3 轮）"
 if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps_fail" -eq 0 ]; then
-  echo "isolated tests: all green"
+  echo "isolated tests: all green ${guard_note}"
   exit 0
 fi
 ps_suffix=""
 [ "$ps_fail" -ne 0 ] && ps_suffix=", windows powershell step failed"
-echo "isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix)"
+echo "isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix) ${guard_note}"
 exit 1
