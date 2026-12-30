@@ -34,6 +34,7 @@ import {
   evaluateValidation,
   executePublishPlan,
   githubDraftStepsAfterSelect,
+  guardHitDetail,
   isDraftNotFound,
   LANE_DIR,
   mergeLaneEnv,
@@ -172,6 +173,28 @@ describe('self-check verdicts', () => {
     // 没跑成≠命中：指引必须区分「守卫脚本不可执行」类原因
     expect(notRan.remediation).toContain('没跑成≠守卫命中')
     expect(notRan.remediation).not.toContain('按输出修完再自检')
+  })
+
+  // POO-593 U7 review（建议5）：守卫命中 detail 从首条命中行截起 120 字符。
+  // 守卫人读输出的前两行是标题与阶段行，直接切头部操作者看不到命中内容——
+  // 这里喂 renderHuman 的真实形态输出（标题两行＋命中行＋结果行）钉住截取。
+  it('slices the guard-hit detail from the first hit line, not the output head', () => {
+    const realisticGuardOutput = [
+      '发布终检（POO-593）｜模式：index｜树：索引（git ls-files + cat-file / git grep --cached）',
+      '阶段：静态（GIT_FLOW_RELEASE_BRANCH 未设置；check 模式只做：冲突标记、JSON 重复键、验证档、出口表静态条）',
+      '检查一 冲突标记：1 处',
+      '  检查一 冲突标记｜packages/shared/src/agent.ts:12｜发现冲突标记 <<<<<<<｜解决合并冲突后重跑',
+      '结果：1 处命中 → 红灯（exit 1）',
+    ].join('\n')
+    const detail = guardHitDetail(realisticGuardOutput)
+    // 头部两行不得占位：detail 必须直接从命中行开始
+    expect(detail.startsWith('检查一 冲突标记｜packages/shared/src/agent.ts:12')).toBe(true)
+    expect(detail).not.toContain('发布终检')
+    expect(detail).not.toContain('阶段：')
+    expect(detail.length).toBeLessThanOrEqual(120)
+    // 找不到命中行（守卫内部错误等异常输出）退回整段头部截断
+    const fallback = guardHitDetail('守卫内部错误（fail-closed，按红处理）：boom\n')
+    expect(fallback).toBe('守卫内部错误（fail-closed，按红处理）：boom')
   })
 
   it('includes content-guard in SELF_CHECK_IDS and blocks the self-check when it is red', () => {

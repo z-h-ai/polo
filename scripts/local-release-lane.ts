@@ -85,8 +85,13 @@ export const MIN_FREE_DISK_BYTES = 40 * 1024 * 1024 * 1024
 export const SSH_PROBE_TIMEOUT_MS = 20_000
 export const GH_AUTH_TIMEOUT_MS = 10_000
 export const GITHUB_REACHABILITY_TIMEOUT_MS = 5_000
-/** 发号前终检静态四查上限（守卫预算：干净树静态部分秒级，30s 是富余）。 */
-export const CONTENT_GUARD_TIMEOUT_MS = 30_000
+/**
+ * 发号前终检静态四查上限。余量前提（POO-593 U7 review 建议6）：守卫静态部
+ * 分在干净树上秒级，但门禁并行高负载下实测可达 25s——60s 只留出约一倍余
+ * 量，是超时保护不是预算；超时＝守卫没跑成（红，evaluateContentGuardRun
+ * 会把它与「守卫命中」区分开）。
+ */
+export const CONTENT_GUARD_TIMEOUT_MS = 60_000
 export const GITHUB_REACHABILITY_URL = 'https://github.com'
 export const MIRROR_ENV_KEYS = ['ELECTRON_MIRROR', 'ELECTRON_BUILDER_BINARIES_MIRROR'] as const
 /**
@@ -401,6 +406,20 @@ export function evaluateGhAuth(authenticated: boolean, ghMissing: boolean): Chec
       ? undefined
       : 'gh 缺失则安装 gh；未认证则 gh auth login。GitHub 完全不可达（走模式乙）时本项预期为红，不影响模式乙',
   }
+}
+
+/**
+ * 守卫命中 detail 从首条命中行截起 120 字符（POO-593 U7 review 建议5）：守
+ * 卫人读输出的前两行是标题（发布终检…）与阶段行（阶段：…），直接从头截
+ * 120 只会把头部给操作者看，命中内容全被吞掉。命中行是 renderHuman 的
+ * findingLine 形态「检查X …｜位置｜问题｜修法」（前导空白可有）；找不到命中
+ * 行（守卫内部错误等异常输出）时退回整段头部截断。
+ */
+export function guardHitDetail(output: string): string {
+  const lines = output.split('\n')
+  const firstHit = lines.findIndex((line) => /^\s*检查.+｜/.test(line))
+  const from = firstHit === -1 ? output : lines.slice(firstHit).join('\n')
+  return from.trim().slice(0, 120)
 }
 
 /**
@@ -1459,7 +1478,9 @@ async function collectContentGuardItem(root: string): Promise<CheckItem> {
     return evaluateContentGuardRun({
       ran: true,
       exitCode: result.exitCode,
-      error: result.exitCode === 0 ? undefined : `${result.stdout}\n${result.stderr}`.trim().slice(0, 120),
+      // 命中 detail 从首条命中行截起（建议5）：直接切头部只给操作者看标题与
+      // 阶段行，看不到命中内容。
+      error: result.exitCode === 0 ? undefined : guardHitDetail(`${result.stdout}\n${result.stderr}`),
     })
   } catch (err) {
     return evaluateContentGuardRun({ ran: false, exitCode: null, error: String(err instanceof Error ? err.message : err).slice(0, 120) })

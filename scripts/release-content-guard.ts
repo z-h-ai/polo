@@ -1287,7 +1287,7 @@ export function runNotesReconciliation(opts: {
       logPath: writeLog(logPath, logLines),
     }
   }
-  note('发布说明对账：未执行：对账脚本未升级（不认识 POO-593 旗标，输出非 JSON，不拦；U6 会把它变实）')
+  note('发布说明对账：未执行：对账脚本未升级（不认识 POO-593 旗标，输出非 JSON，不拦；对账脚本缺失或异常退出）')
   return { notes, logPath: writeLog(logPath, logLines) }
 }
 

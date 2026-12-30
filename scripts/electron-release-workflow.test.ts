@@ -32,35 +32,68 @@ describe("Electron release workflow boundaries", () => {
   // 接进终检」): preflight may only contain steps that either ARE the
   // pre-tag content guard or are registered below as「非只看树即可判」with a
   // reason. A brand-new step fails here with the way out spelled out.
+  // POO-593 U4 review（建议8）: each entry carries a one-line reason stating
+  // the「非只看树即可判」registration semantics; `uses` is compared AFTER
+  // stripping the `@version` suffix, so a routine action bump (@v4→@v5) no
+  // longer trips the wire — a completely unfamiliar action name or step name
+  // still does.
   it("keeps every preflight step on the tree-only whitelist (POO-593 U4 tripwire)", () => {
     const doc = load(release) as {
       jobs?: { preflight?: { steps?: Array<Record<string, unknown>> } };
     };
     const steps = doc.jobs?.preflight?.steps ?? [];
     expect(steps.length).toBeGreaterThan(0);
-    const whitelist = [
-      "actions/checkout@v4",
-      "oven-sh/setup-bun@v2",
-      "Verify the tag was issued by the release lane issuer",
-      "Re-run the pre-tag content guard against the tagged tree",
-      "Validate tag, versions, commit, and online predecessor",
-      "Reconcile release notes card references against the release diff",
-      "Upload predecessor contract",
+    const whitelist: Array<{ label: string; reason: string }> = [
+      {
+        label: "actions/checkout",
+        reason: "基础设施步骤：为后续检查检出仓库（fetch-depth: 0 供 lane 指针与基线解析），本身不做内容检查",
+      },
+      {
+        label: "oven-sh/setup-bun",
+        reason: "基础设施步骤：安装 bun 让守卫与对账脚本可执行，本身不做内容检查",
+      },
+      {
+        label: "Verify the tag was issued by the release lane issuer",
+        reason: "非只看树即可判：要读远端 refs/release/lane 指针与本 tag 提交的绑定，树内没有该信息",
+      },
+      {
+        label: "Re-run the pre-tag content guard against the tagged tree",
+        reason: "守卫本体：这就是「只看树即可判」检查的云端落点，无需登记理由也必须存在",
+      },
+      {
+        label: "Validate tag, versions, commit, and online predecessor",
+        reason: "非只看树即可判：契约预检要读线上前序版本与已发 release 资产（online_version 指向线上），树内查不到",
+      },
+      {
+        label: "Reconcile release notes card references against the release diff",
+        reason: "非只看树即可判：对账基线取线上前序 tag（previous_tag），legacy 路径还要解析远端发布分支并写 step output",
+      },
+      {
+        label: "Upload predecessor contract",
+        reason: "非只看树即可判：把预检产物上传给 build job 复核，属跨 job 产物传递，树内无对应检查",
+      },
     ];
+    // 剥掉 uses 的 @版本（@v4→@v5 的例行升级不再绊线；action 名变更才拦）。
+    const stripVersion = (ref: string): string => ref.replace(/@[^@]+$/, "");
     const offenders: string[] = [];
     for (const step of steps) {
-      // 只有 uses: 没有 name 的步骤按 uses 核对（与 Plan 的白名单口径一致）。
+      // 有 name 的步骤按 name 核对；只有 uses: 没有 name 的步骤按剥版本后的
+      // uses 核对（与 Plan 的白名单口径一致）。
       const label =
         typeof step.name === "string" && step.name !== ""
           ? step.name
-          : String(step.uses ?? "");
-      if (!whitelist.includes(label)) offenders.push(label);
+          : typeof step.uses === "string" && step.uses !== ""
+            ? stripVersion(step.uses)
+            : String(step.uses ?? "");
+      if (!whitelist.some((entry) => entry.label === label)) offenders.push(label);
     }
     if (offenders.length > 0) {
       throw new Error(
         `preflight 出现白名单外的步骤「${offenders.join("、")}」：`
           + "把该检查并进发号前守卫（scripts/release-content-guard.ts 的 check 子命令），"
-          + "或在本测试的白名单里登记为「非只看树即可判」并写明理由",
+          + "或在本测试的白名单里登记为「非只看树即可判」并写明理由；"
+          + "uses 比对已剥 @版本（版本升级请同步白名单核对理由仍成立），"
+          + "只有 action 名或步骤名完全陌生才会落到这里",
       );
     }
     expect(offenders).toEqual([]);

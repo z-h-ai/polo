@@ -671,15 +671,37 @@ describe('Electron final artifact validation pipeline', () => {
     const illegalModes = [...illegalCheckLines[0]!.matchAll(/\$MODE" != "([a-z]+)"/g)].map((m) => m[1]!)
     expect([...illegalModes].sort()).toEqual([...LEGAL_MODES].sort())
 
-    // 审计段落条件行集（三模式 OR 链）：凡出现的行必须恰好列
-    // AUDIT_PRODUCING_MODES 三个字面量（各一次、无 smoke）。
-    const auditChain = '[ "$MODE" = "full" ] || [ "$MODE" = "bootstrap" ] || [ "$MODE" = "signing" ]'
-    const auditLines = lines.filter((line) => line.includes(auditChain))
-    expect(auditLines.length).toBeGreaterThan(0)
-    for (const line of auditLines) {
+    // 审计 OR 链精确钉（POO-593 U4 review 应修2）：含 ≥3 个 `[ "$MODE" =
+    // "<模式>" ]` 相等比较的条件行必须恰好 3 行（46/64/83），每行恰好列
+    // AUDIT_PRODUCING_MODES 三个模式各一次（由导入的能力表推导）。旧钉
+    // 「>0 行含三链子串」会漏掉创建审计文件那一行自身丢模式的漂移：丢模式的
+    // 行不再含完整三链子串，被 filter 滤掉后其余行照旧绿。
+    const auditOrLines = lines.filter(
+      (line) => (line.match(/\[ "\$MODE" = "([a-z]+)" \]/g) ?? []).length >= 3,
+    )
+    expect(auditOrLines).toHaveLength(3)
+    for (const line of auditOrLines) {
       const modes = [...line.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
       expect([...modes].sort()).toEqual([...AUDIT_PRODUCING_MODES].sort())
     }
+    // 创建审计文件的重定向行恰好一处，且它的宿主条件行（向上最近一条含
+    // MODE 相等比较的行）也必须恰好列 AUDIT_PRODUCING_MODES——审计文件只能
+    // 由三模式链创建，不能漂成两模式或单模式（删 signing／只留 full 都在此
+    // 直接红，不靠行数兜底）。
+    const auditRedirectLines = lines.filter((line) => line.includes(': > "$SIGNING_AUDIT_FILE"'))
+    expect(auditRedirectLines).toHaveLength(1)
+    const redirectIndex = lines.indexOf(auditRedirectLines[0]!)
+    expect(redirectIndex).toBeGreaterThan(-1)
+    let auditHostIndex = -1
+    for (let index = redirectIndex - 1; index >= 0; index -= 1) {
+      if (lines[index]!.includes('[ "$MODE"')) {
+        auditHostIndex = index
+        break
+      }
+    }
+    expect(auditHostIndex).toBeGreaterThan(-1)
+    const auditHostModes = [...lines[auditHostIndex]!.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
+    expect([...auditHostModes].sort()).toEqual([...AUDIT_PRODUCING_MODES].sort())
     // smoke 是唯一不产审计的模式：任何 = 条件行都不得把 smoke 与产审计模式并列。
     for (const line of lines) {
       if (!line.includes('[ "$MODE" = "')) continue

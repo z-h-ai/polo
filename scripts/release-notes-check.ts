@@ -60,12 +60,17 @@
 //
 // Pre-issuance mode (POO-593 U6): the content guard's post-merge phase calls
 // this script with `--release-branch <发布分支>` and `--diff-tree <树对象>`
-// BEFORE the tag exists. The diff end becomes the tree object (`git
-// write-tree` on the caller side — git accepts a tree object just fine), card
-// attribution still runs over `base..<release-branch>` commit subjects, and
-// the `--commit` flag is accepted but never read: there is no release commit
-// yet, so no commit-message notes fallback and NO time filter (发号前没有 tag
-// 时刻可言). An explicit branch that does not resolve is a SKIP (the release
+// BEFORE the tag exists. The two flags DEFINE the mode and must appear
+// TOGETHER (U6 review 应修7: the guard always passes both; passing only one
+// is a parameter error that exits 2 through the Usage path, it can never
+// silently degrade to the legacy path). The diff end becomes the tree object
+// (`git write-tree` on the caller side — git accepts a tree object just
+// fine), card attribution still runs over `base..<release-branch>` commit
+// subjects, and the `--commit` flag is accepted but never read: there is no
+// release commit yet, so no commit-message notes fallback and NO time filter
+// (发号前没有 tag 时刻可言；the switch is pinned at the reconcileRange call
+// site below — see the source pin in release-notes-check.test.ts). An
+// explicit branch that does not resolve is a SKIP (the release
 // tool named it authoritatively — undeterminable, not a hint), while the
 // legacy tag-derived lookup keeps its hint ladder. `--json` turns the whole
 // verdict into one machine-readable line
@@ -450,6 +455,20 @@ function refuse(message: string, nextStep: string): never {
   process.exit(1)
 }
 
+/**
+ * Parameter-shape error (POO-593 U6 review 应修7): thrown for argv that
+ * cannot name a mode at all (e.g. --release-branch without --diff-tree).
+ * Routed through the Usage path with exit 2 — distinct from a reconciliation
+ * refusal (exit 1) so wrappers can tell "called wrong" from "found red".
+ */
+class UsageError extends Error {}
+
+const USAGE =
+  'Usage: bun scripts/release-notes-check.ts check --tag vX.Y.Z --commit <sha> --base <前序版本 tag> [--remote origin] [--notes-file path] [--config .release-lane.json]\n'
+  + '       bun scripts/release-notes-check.ts check --tag vX.Y.Z --release-branch <发布分支> --diff-tree <树对象> --base <线上前序 tag> --json\n'
+  + '           （POO-593 发号前模式：--release-branch 与 --diff-tree 必须成对出现；输出 {"status":"pass|hint|skip|fail","reason":...}，fail 退出 1，其余退出 0）\n'
+  + '       bun scripts/release-notes-check.ts replay [--limit 15] [--remote origin] [--config .release-lane.json]'
+
 /** POO-593 U6: the machine verdict the guard's runNotesReconciliation consumes. */
 type NotesCheckStatus = 'pass' | 'hint' | 'skip' | 'fail'
 
@@ -544,8 +563,9 @@ async function runCheck(argv: string[]): Promise<void> {
       'notes-file': { type: 'string' },
       config: { type: 'string', default: LANE_CONFIG_PATH },
       // POO-593 U6 pre-issuance mode: explicit release branch + index-tree
-      // diff end + machine verdict. All three are optional; without them the
-      // legacy behavior below is byte-for-byte unchanged.
+      // diff end + machine verdict. The first two must appear TOGETHER (U6
+      // review 应修7); without either the legacy behavior below is
+      // byte-for-byte unchanged.
       'release-branch': { type: 'string' },
       'diff-tree': { type: 'string' },
       json: { type: 'boolean', default: false },
@@ -555,13 +575,20 @@ async function runCheck(argv: string[]): Promise<void> {
   const json = values.json === true
   const explicitBranch = values['release-branch']?.trim() || undefined
   const diffTree = values['diff-tree']?.trim() || undefined
-  const preIssuance = explicitBranch !== undefined || diffTree !== undefined
-  for (const required of (preIssuance ? ['tag'] : ['tag', 'commit']) as const) {
-    if (!values[required]) throw new Error(`Missing --${required}`)
+  // POO-593 U6 review（应修7）：发号前模式由 --release-branch 与 --diff-tree
+  // 成对定义（守卫总是同传）。只出现其一是参数错误——既不算发号前、也不许
+  // 静默当旧路径跑——走 Usage 路径退出 2（与对账拒绝的 exit 1 区分开）。
+  if ((explicitBranch === undefined) !== (diffTree === undefined)) {
+    throw new UsageError(
+      'POO-593 发号前模式的 --release-branch 与 --diff-tree 必须同时出现（守卫总是同传）；只传其一是参数错误',
+    )
   }
-  if (preIssuance && diffTree === undefined && !values.commit) {
-    throw new Error('发号前模式需要 --diff-tree <树对象>（或 --commit <发布分支 tip>）来定随车差异')
-  }
+  const preIssuance = explicitBranch !== undefined
+  // U6 review（应修1）：显式判断替代「三元＋as const」（TS1355/TS7053）。
+  // 必填规则与改写前一致：--tag 总是必填；--commit 只在旧路径必填（发号前
+  // 模式差异终点是 --diff-tree，--commit 收下但从不读——守卫子进程总是传）。
+  if (!values.tag) throw new Error('Missing --tag')
+  if (!preIssuance && !values.commit) throw new Error('Missing --commit')
   if (!isLaneEnabled(values.config)) {
     if (json) {
       jsonVerdict('skip', `${values.config} 的 enabled 不是 true，发号器已关闭——对账不可判`)
@@ -755,14 +782,15 @@ if (import.meta.main) {
     } else if (command === 'check') {
       await runCheck(argv)
     } else {
-      throw new Error(
-        'Usage: bun scripts/release-notes-check.ts check --tag vX.Y.Z --commit <sha> --base <前序版本 tag> [--remote origin] [--notes-file path] [--config .release-lane.json]\n'
-          + '       bun scripts/release-notes-check.ts check --tag vX.Y.Z --release-branch <发布分支> --diff-tree <树对象> --base <线上前序 tag> --json\n'
-          + '           （POO-593 发号前模式：输出 {"status":"pass|hint|skip|fail","reason":...}，fail 退出 1，其余退出 0）\n'
-          + '       bun scripts/release-notes-check.ts replay [--limit 15] [--remote origin] [--config .release-lane.json]',
-      )
+      throw new Error(USAGE)
     }
   } catch (error) {
+    // POO-593 U6 review（应修7）：参数形状错误走 Usage 文案退出 2——不是对账
+    // 拒绝（exit 1），包装层可按退出码区分「调用方式错」与「对账红」。
+    if (error instanceof UsageError) {
+      process.stderr.write(`${error.message}\n\n${USAGE}\n`)
+      process.exit(2)
+    }
     if (process.env.GITHUB_ACTIONS === 'true' && error instanceof Error && error.stack) {
       process.stdout.write(`::debug::${annotationText(error.stack)}\n`)
     }

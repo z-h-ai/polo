@@ -948,7 +948,7 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
  * ⚠ 提示≠通过 这条三态。卡号必须是 POO- 形态（extractCardRefs 只认
  * POO-/POL- 前缀，FIX-1 一类不会被当作卡）。
  */
-function buildReconE2eRepo(opts: { historicGhostCard?: string } = {}): { repo: string; branch: string; okNotes: string; ghostNotes: string } {
+function buildReconE2eRepo(opts: { historicGhostCard?: string } = {}): { repo: string; branch: string; okNotes: string; ghostNotes: string; indexTree: string; headTree: string } {
   const repo = makeTempDir('release-guard-recon-e2e-')
   const PAST = { GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z' }
   const git = (args: string[], extraEnv: Record<string, string> = {}): void => {
@@ -988,7 +988,9 @@ function buildReconE2eRepo(opts: { historicGhostCard?: string } = {}): { repo: s
     'feat-2.ts',
     opts.historicGhostCard === undefined ? undefined : `release: 1.0.2 - train（POO-8002、${opts.historicGhostCard}）`,
   )
-  // 当前班：squash 完、未打 tag（HEAD＝合并结果，索引干净）
+  // 当前班：squash 完、不提交（POO-593 U6 review 建议9）——与发号器真实时
+  // 点同构：`git merge --squash` 不动 HEAD、不记 MERGE_HEAD，合并结果只在
+  // 索引里，守卫的 write-tree 从索引取差异终点。
   writeFileSync(join(repo, 'package.json'), '{"name":"fixture","version":"1.0.3"}\n')
   commitAll('bump to 1.0.3')
   git(['checkout', '-qb', 'release/pre-v1.0.3'])
@@ -996,12 +998,19 @@ function buildReconE2eRepo(opts: { historicGhostCard?: string } = {}): { repo: s
   commitAll('POO-8003: feat-3 落地', PAST)
   git(['checkout', '-q', 'main'])
   git(['merge', '--squash', 'release/pre-v1.0.3'])
-  commitAll('release: 1.0.3 - train（POO-8003）')
+  // 不 commitAll。夹具自证：HEAD^{tree} ≠ 索引树（write-tree 从索引取合并
+  // 结果）——下方的 pass 断言因此证明对账差异终点确实来自索引而非 HEAD
+  // （若取 HEAD 树，feat-3.ts 不在差异里，POO-8003 必然 missing）。
+  const indexTree = spawnSync('git', ['write-tree'], { cwd: repo, encoding: 'utf8', env: process.env })
+  const headTree = spawnSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: repo, encoding: 'utf8', env: process.env })
+  if (indexTree.status !== 0 || headTree.status !== 0) throw new Error('fixture: write-tree/rev-parse failed')
   return {
     repo,
     branch: 'release/pre-v1.0.3',
     okNotes: 'release: 1.0.3 - train（POO-8003）',
     ghostNotes: 'release: 1.0.3 - train（POO-8099）',
+    indexTree: indexTree.stdout.trim(),
+    headTree: headTree.stdout.trim(),
   }
 }
 
@@ -1018,6 +1027,10 @@ function runGuardCliMerged(repo: string, env: Record<string, string>): { status:
 describe('U6 集成：合并后阶段走真实对账子进程（临时 git 仓，POO-593）', () => {
   it('对账 pass：说明里的卡都在发布分支上 → 守卫绿，notes 打「通过」而非「未执行」', () => {
     const fx = buildReconE2eRepo()
+    // 夹具自证（建议9）：squash 未提交，索引树 ≠ HEAD 树——下面的绿因此证
+    // 明 write-tree 从索引取合并结果（取 HEAD 树则 feat-3.ts 不在差异里，
+    // POO-8003 必然 missing，不可能 pass）。
+    expect(fx.indexTree).not.toBe(fx.headTree)
     const r = runGuardCliMerged(fx.repo, { GIT_FLOW_RELEASE_BRANCH: fx.branch, RELEASE_NOTES: fx.okNotes })
     expect(r.status).toBe(0)
     const report = JSON.parse(r.stdout) as { red: boolean; notes: { check: string; message: string }[] }
