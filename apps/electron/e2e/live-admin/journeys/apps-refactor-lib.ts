@@ -33,10 +33,12 @@ import {
 } from '../cdp.ts'
 import {
   buildChildEnv,
+  buildInstanceLedger,
   LiveAdminError,
   processesWithMarker,
   resolveInstanceDir,
   type SessionInfo,
+  writeInstanceLedger,
 } from '../launch.ts'
 
 // ------------------------------------------------------------------ 常量与标签
@@ -3104,7 +3106,7 @@ export async function restartPreserve(
       'RESTART_INSTANCE_NOT_RUNNING',
       `重启预检：session.json 指向的实例不在跑（pid=${session.pid}，带本实例 marker 的客户端形态进程=${ownership.client_shaped_rows} 个，pid 命中=${ownership.pid_matches_client_shaped}，pid 活着且带 marker=${ownership.session_pid_alive_with_marker}）。为避免退出别人的客户端，本次重启不做任何动作`,
       1,
-      '先确认实例状态（launch.ts status / ps），或重新 launch 生成新 session.json。',
+      '先确认实例状态（launch.ts stop --all --dry-run 只读看清单，见 journeys/README.md「收尾核对（POO-596）」；或 ps），或重新 launch 生成新 session.json。',
     )
   }
   // ② Electron 二进制预检：退出之前确认拉得起来，别把实例停了却无法原地拉起。
@@ -3201,6 +3203,18 @@ export async function restartPreserve(
     })
     child.unref()
     try {
+      // POO-596 D1：实例台账（run/instance.json）——spawn 拿到 pid 之后写一次；写失败即失败
+      // （LEDGER_WRITE_FAILED 走下面 catch 的失败清理：SIGTERM/SIGKILL 自己拉起的进程），
+      // 绝不静默留一个 stop 收不到的实例。
+      writeInstanceLedger(buildInstanceLedger({
+        startedBy: 'apps-refactor.restart-preserve',
+        instanceDir,
+        marker: session.marker,
+        pid: child.pid as number,
+        debugPort: newPort,
+        repoRoot,
+        instance,
+      }))
       // ④ 归属确认：约 200 秒内，本次 spawn 之后的 stderr 增量里必须出现本端口的监听行。
       const devtoolsMarker = `DevTools listening on ws://127.0.0.1:${newPort}/`
       let confirmed = false

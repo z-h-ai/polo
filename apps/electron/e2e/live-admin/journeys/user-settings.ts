@@ -106,7 +106,9 @@ export const NAV_LOCALE_KEYS: Record<PoloNavId, { labelKey: string; descKey: str
 
 /** 每个分类页在懒加载完成后的锚点选择器（等它出现即页面就绪；shortcuts 用文字锚点单独等）。 */
 export const PAGE_ANCHOR_SELECTOR: Record<string, string> = {
-  profile: '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"]',
+  // POL-401 后 profile 页的「称呼」输入行退役：账户姓名在 profile-name-input，
+  // 每空间姓名行在 profile-space-name-row——任一出现即页面就绪。
+  profile: '[data-testid="settings-tab-surface"] [data-testid="profile-name-input"], [data-testid="settings-tab-surface"] [data-testid="profile-space-name-row"]',
   'account-security': '[data-testid="account-security-settings-page"]',
   notifications: '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"]',
   appearance: '[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size"]',
@@ -867,8 +869,10 @@ async function runNav(ctx: RunContext): Promise<void> {
       await shot(ctx, 'open-settings', 'not-landed')
       return { verdict: 'failed', code: 'SETTINGS_TAB_NOT_ON_PROFILE' }
     }
-    // 懒加载页就绪。
-    await waitForVisible(ctx.main, PAGE_ANCHOR_SELECTOR.profile ?? '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"]', 30_000)
+    // 懒加载页就绪（锚点常量表 profile 必有；旧的 profile-field-name 回退已随改版删除）。
+    const profileAnchor = PAGE_ANCHOR_SELECTOR.profile
+    if (!profileAnchor) throw new Error('PAGE_ANCHOR_SELECTOR.profile 缺失')
+    await waitForVisible(ctx.main, profileAnchor, 30_000)
     await shot(ctx, 'open-settings', 'landed-profile')
     return { verdict: 'passed', note: '头像菜单 →「设置」→ 设置页签打开并落在「个人信息」' }
   })
@@ -1086,6 +1090,71 @@ export function askNameMessage(language: string): string {
     : 'What do you usually call me? Reply with the appellation only.'
 }
 
+/**
+ * real-profile 段进入设置页前读到的姓名基线（POL-401 后称呼=每空间一个姓名）：
+ * enter-project 写入并随步骤结果落盘，restore-profile-fields 据此对称还原。
+ */
+let spaceRowsBaseline: Array<{ enterprise_id: string; name: string }> = []
+let accountNameBaseline: string | null = null
+
+/** 读设置 profile 页的企业空间姓名行：每行的 enterprise-id 与当前输入框值。 */
+async function readSpaceNameRows(ctx: RunContext): Promise<Array<{ eid: string; value: string }>> {
+  return evaluate<Array<{ eid: string; value: string }>>(ctx.main, `(() => {
+    return Array.from(document.querySelectorAll('[data-testid="settings-tab-surface"] [data-testid="profile-space-name-row"]')).map((row) => ({
+      eid: row.getAttribute('data-enterprise-id') || '',
+      value: (row.querySelector('input') ? row.querySelector('input').value : '') || '',
+    }))
+  })()`)
+}
+
+/**
+ * 把某企业空间的姓名改成指定值（ProfileSettingsPage 的 profile-space-name-row，
+ * 服务器权威保存）：填输入框后点「保存」钮（草稿≠已存值时才渲染），
+ * 保存成功 = 草稿清掉、保存钮消失。填入值与已存值相同则保存钮不出现，直接返回（幂等）；
+ * 保存被拒（profile-space-name-error 出现）或 10 秒未完成则抛错。
+ */
+async function setSpaceNameThroughUi(ctx: RunContext, enterpriseId: string, value: string): Promise<void> {
+  if (!/^[A-Za-z0-9_-]+$/.test(enterpriseId)) {
+    throw new LiveAdminError('INPUT_NOT_FOUND', `空间行 data-enterprise-id 非法：${JSON.stringify(enterpriseId)}`, 1)
+  }
+  const surface = US_SELECTORS.surface
+  const saveSelector = `${surface} [data-testid="profile-space-name-save-${enterpriseId}"]`
+  const errSelector = `${surface} [data-testid="profile-space-name-error-${enterpriseId}"]`
+  const inputSelector = `${surface} [data-testid="profile-space-name-input-${enterpriseId}"]`
+  await scrollIntoViewSelector(ctx, inputSelector)
+  await replaceInputValue(ctx, inputSelector, value)
+  if (!(await evaluate<boolean>(ctx.main, visibleExpression(saveSelector)).catch(() => false))) return
+  await clickSelector(ctx.main, saveSelector, 10_000)
+  const deadline = Date.now() + 10_000
+  for (;;) {
+    if (await evaluate<boolean>(ctx.main, visibleExpression(errSelector)).catch(() => false)) {
+      throw new LiveAdminError('INPUT_VALUE_MISMATCH', `空间姓名保存被拒（profile-space-name-error 出现）：enterprise-id=${enterpriseId}`, 1)
+    }
+    if (!(await evaluate<boolean>(ctx.main, visibleExpression(saveSelector)).catch(() => false))) return
+    if (Date.now() >= deadline) {
+      throw new LiveAdminError('INPUT_VALUE_MISMATCH', `空间姓名保存未完成（保存钮 10 秒未消失）：enterprise-id=${enterpriseId}`, 1)
+    }
+    await sleep(400)
+  }
+}
+
+/** 账户姓名（profile-name-input）没有独立保存钮：Enter 提交（onKeyDown Enter → saveDisplayName）。 */
+async function commitAccountNameInput(ctx: RunContext): Promise<void> {
+  const enterKey = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }
+  await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enterKey }, ctx.main.sessionId)
+  await ctx.main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enterKey }, ctx.main.sessionId)
+  await sleep(1_500)
+  if (await evaluate<boolean>(ctx.main, visibleExpression('[data-testid="settings-tab-surface"] [data-testid="profile-name-error"]')).catch(() => false)) {
+    throw new LiveAdminError('INPUT_VALUE_MISMATCH', '账户姓名保存被拒（profile-name-error 出现）', 1)
+  }
+}
+
+/** 把元素滚进视口中心（POO-487 改版后 profile 页变长，城市/备注在折叠线下，clickSelector 不滚动）。 */
+async function scrollIntoViewSelector(ctx: RunContext, selector: string): Promise<void> {
+  await evaluate(ctx.main, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); return true })()`).catch(() => undefined)
+  await sleep(400)
+}
+
 async function runRealProfile(ctx: RunContext): Promise<void> {
   if (!ctx.projectId) {
     await runStep(ctx, 'enter-project', 'USET-04', async () => ({
@@ -1095,18 +1164,41 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
   }
   await runStep(ctx, 'enter-project', 'USET-04', async (stepDir) => {
     // 前置：称呼必须是「王工」（USET-04 的设置面前提；profile 段留过，单独跑本段时补上）。
-    const prefs = readPreferencesFile(ctx.instanceDir)
-    if (prefs['name'] !== '王工') {
-      await openSettingsPage(ctx, 'profile')
-      await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"] input', '王工')
-      await sleep(1_500)
+    // POL-401 后称呼=「每空间一个姓名」（prefs.name 已退役）：优先在企业空间姓名行设置；
+    // 没有任何空间行才回退用账户姓名。进入前先读原值记进基线（也随本步结果落盘），
+    // restore-profile-fields 据此对称还原。
+    await openSettingsPage(ctx, 'profile')
+    const rowsBefore = await readSpaceNameRows(ctx)
+    spaceRowsBaseline = rowsBefore.map((row) => ({ enterprise_id: row.eid, name: row.value }))
+    const target = rowsBefore[0]
+    if (target) {
+      // 本例只有一个验收企业空间行；多行时取第一行（还原基线记录全部行）。
+      await setSpaceNameThroughUi(ctx, target.eid, '王工')
+    } else {
+      accountNameBaseline = await evaluate<string>(ctx.main, `((document.querySelector('[data-testid="settings-tab-surface"] [data-testid="profile-name-input"]') || {}).value) || ''`)
+      await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-name-input"]', '王工')
+      await commitAccountNameInput(ctx)
     }
     await goHome(ctx.main)
+    // 首页项目网格固定只渲染前 9 张卡（HomePage 的 HOME_PROJECTS_MAX，POO-537）：
+    // 验收目录 54 个项目时目标卡可能不在首页 DOM，先经「全部 N 个」目录页把卡带进 DOM
+    // （目录页卡片同用 home-project-card testid），再走 enterProject 的可点判定。
+    const projectCardSelector = `[data-testid="home-project-card"][data-product-space-id="${ctx.projectId ?? ''}"]`
+    const cardOnHome = await evaluate<boolean>(ctx.main, `Boolean(document.querySelector(${JSON.stringify(projectCardSelector)}))`).catch(() => false)
+    if (!cardOnHome) {
+      await clickSelector(ctx.main, '[data-testid="home-project-all-link"]', 15_000)
+      await waitFor(ctx.main, '全部项目目录出现目标项目卡', 30_000, `Boolean(document.querySelector(${JSON.stringify(projectCardSelector)}))`, 400)
+    }
     await enterProject(ctx.main, ctx.projectId ?? '', 60_000)
     await startNewSession(ctx.main, 30_000)
     await shot(ctx, 'enter-project', 'new-session')
-    const prefsAfter = readPreferencesFile(ctx.instanceDir)
-    return { verdict: 'passed', project_id: ctx.projectId, appellation_in_prefs: prefsAfter['name'] ?? null }
+    return {
+      verdict: 'passed',
+      project_id: ctx.projectId,
+      space_rows_before: spaceRowsBaseline,
+      appellation_set_on: target ? 'space-name-row' : 'account-name-input',
+      account_name_before: accountNameBaseline,
+    }
   })
 
   await runStep(ctx, 'ask-name', 'USET-04', async (stepDir) => {
@@ -1153,14 +1245,40 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
   })
 
   await runStep(ctx, 'restore-profile-fields', 'USET-03', async () => {
-    // 收尾还原：清空称呼/城市/备注、时区回跟随系统（profile 段留下的「王工」不再需要）。
+    // 收尾还原：空间姓名改回进入前原值（enter-project 记录的基线）、城市/备注清空、
+    // 时区回跟随系统（示例输入留下的验收痕迹清掉）。称呼行已退役（POL-401），
+    // 旧的 profile-field-name 清空随之删除。
     // 全选走 el.select()（cmd+A 键击在 mac 上无效，见 focusAndSelect 注释）。
     await openSettingsPage(ctx, 'profile')
-    await clearInput(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-name"] input')
+    const skipped: Array<{ enterprise_id: string; reason: string }> = []
+    for (const row of spaceRowsBaseline) {
+      if (!row.name) {
+        skipped.push({ enterprise_id: row.enterprise_id, reason: '进入前原值为空，姓名校验不允许存空串，无法对称还原，跳过' })
+        continue
+      }
+      const rowPresent = await evaluate<boolean>(ctx.main, visibleExpression(`[data-testid="settings-tab-surface"] [data-testid="profile-space-name-row"][data-enterprise-id="${row.enterprise_id}"]`)).catch(() => false)
+      if (!rowPresent) {
+        skipped.push({ enterprise_id: row.enterprise_id, reason: '空间行已不在页面上，跳过' })
+        continue
+      }
+      await setSpaceNameThroughUi(ctx, row.enterprise_id, row.name)
+    }
+    // 回退路径的对称还原：没有空间行时账户姓名改回进入前原值（同样不能存空串）。
+    let accountRestoreNote: string | null = null
+    if (spaceRowsBaseline.length === 0 && accountNameBaseline) {
+      await replaceInputValue(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-name-input"]', accountNameBaseline)
+      await commitAccountNameInput(ctx)
+      accountRestoreNote = '账户姓名已还原为进入前原值'
+    } else if (spaceRowsBaseline.length === 0) {
+      accountRestoreNote = '无进入前账户姓名基线（空值或缺失），账户姓名不做改动'
+    }
+    await scrollIntoViewSelector(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-city"] input')
     await clearInput(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-city"] input')
+    await scrollIntoViewSelector(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-notes"] textarea')
     await clearInput(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-field-notes"] textarea')
     await sleep(1_200)
     await openSettingsPage(ctx, 'profile')
+    await scrollIntoViewSelector(ctx, '[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button')
     await clickSelector(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="profile-timezone-trigger"] button', 15_000).catch(() => undefined)
     await sleep(400)
     const followTemplate = requireKey(ctx.bundle, 'settings.profile.timezoneFollowSystem')
@@ -1178,11 +1296,16 @@ async function runRealProfile(ctx: RunContext): Promise<void> {
     })()`)
     if (rect) await clickAt(ctx.main, rect.x, rect.y)
     await sleep(1_200)
+    const rowsAfter = await readSpaceNameRows(ctx)
     const prefs = readPreferencesFile(ctx.instanceDir)
     return {
       verdict: 'passed',
-      restoration: '称呼/城市/备注清空、时区回跟随系统（示例输入留下的验收痕迹清掉）',
-      prefs_after: { name: prefs['name'] ?? null, timezone: prefs['timezone'] ?? null },
+      restoration: '空间姓名还原为进入前原值、城市/备注清空、时区回跟随系统（示例输入留下的验收痕迹清掉）',
+      space_rows_restored: spaceRowsBaseline.filter((row) => row.name && !skipped.some((s) => s.enterprise_id === row.enterprise_id)).map((row) => row.enterprise_id),
+      space_rows_skipped: skipped,
+      account_restore_note: accountRestoreNote,
+      space_rows_after: rowsAfter.map((row) => ({ enterprise_id: row.eid, name: row.value })),
+      prefs_after: { timezone: prefs['timezone'] ?? null },
     }
   })
 }
