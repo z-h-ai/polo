@@ -123,6 +123,12 @@ describe('judgeRounds (连续 3 轮算数 → 可切)', () => {
     expect(judgeRounds(sandwich).streak).toBe(3)
     // 不同内容但 sha 相同也按树区分：同 sha 不同树＝两轮。
     expect(judgeRounds([round({ sha: 'f'.repeat(40), tree: '1'.repeat(40) }), round({ sha: 'f'.repeat(40), tree: '2'.repeat(40) })]).streak).toBe(2)
+    // 复核 P3e：非相邻重复 [A,B,A] 也去重（Set 记全部已算数键）→ 2 轮，不是 3。
+    const aba = [round({ tree: sameTree }), round({ tree: 'd'.repeat(40) }), round({ tree: sameTree })]
+    expect(judgeRounds(aba).streak).toBe(2)
+    // 更极端：[A,B,A,B,A] → 2 轮。
+    const ababa = [round({ tree: sameTree }), round({ tree: 'd'.repeat(40) }), round({ tree: sameTree }), round({ tree: 'd'.repeat(40) }), round({ tree: sameTree })]
+    expect(judgeRounds(ababa).streak).toBe(2)
   })
 
   it('a duplicate round that does not count still breaks the chain', () => {

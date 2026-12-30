@@ -124,15 +124,16 @@ export function judgeRounds(rounds: DualTrackRound[]): JudgeReport {
     const judgement = judgeRound(round)
     return { index, sha: round.sha, counts: judgement.counts, reason: judgement.reason }
   })
-  // 连续轮次按 sha＋树哈希去重（复核修订）：同一次内容重复记录的轮（同一轮记
-  // 三次）只算一轮——去重跳过不断链，凑不满 3 就不可切。
+  // 连续轮次按 sha＋树哈希去重（复核修订 + 复审 P3e，Set 记全部已算数键）：
+  // 同一次内容重复记录的轮只算一轮，且不限于相邻——[A,B,A] 也只算 2 轮；
+  // 去重跳过不断链，凑不满 3 就不可切。
   let streak = 0
-  let lastCountedKey: string | null = null
+  const countedKeys = new Set<string>()
   for (let i = perRound.length - 1; i >= 0; i--) {
     if (!perRound[i]!.counts) break
     const key = `${rounds[i]!.sha}#${rounds[i]!.tree}`
-    if (key === lastCountedKey) continue
-    lastCountedKey = key
+    if (countedKeys.has(key)) continue
+    countedKeys.add(key)
     streak++
   }
   return {
