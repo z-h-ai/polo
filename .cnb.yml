@@ -45,17 +45,25 @@
 # 6. 证据口径（沿 admin 线教训）：测试证据必须在任务结束前全量打印进构建
 #    日志——容器销毁后工作区文件不可恢复。三个 gate 段命令后台跑＋每 60 秒
 #    心跳（照 polo-admin 先例：段零输出 10 分钟可能被 CNB 杀掉且零证据），
-#    结束后倾倒全量日志；rc 文件先写后 cat（日志倾渡中被超时杀掉时退出码
-#    已落盘）。末步四字段汇总（总结论/绿段数/失败清单/日志指引）＋树哈希
-#    （git rev-parse HEAD^{tree}，与 POO-622 树绑定口径一致）放在官方
-#    endStages（成败都执行，证据倾倒与汇总保底）。
+#    trap INT TERM 收尾杀子进程；rc 文件先写后 cat（日志倾倒中被超时杀掉时
+#    退出码已落盘），cat 完成后再写 gate-dumped-<段>.txt 哨兵。
+# 7. 判定与保底分置（P0 复核定案）：红绿判定段（stages 末尾 summary：四字段
+#    ＋树哈希＋`[ "$GREEN" -eq 3 ]` 非零退出）承担判定——绝不挪进 endStages：
+#    官方语法手册明文 endStages 失败不影响流水线状态，三段测试全红时只要
+#    toolchain/install-deps 成功，构建状态就是 success，判定放 endStages 会
+#    假绿。endStages 只做保底证据倾倒（按 rc／dumped 哨兵缺失补 cat 段内
+#    没倾倒成的日志）与信息性汇总（段完成清单），不承担判定。脚本侧另有
+#    阶段级闸：stages 明细里任一阶段非 success/skipped 就不放行 GREEN
+#    （release-gate-cnb.ts 终态裁决）。
 #
-# 段间协议：三个 gate 段无论红绿都写 gate-rc-<段>.txt 后 exit 0（保证后续
-# 段与 endStages 汇总一定执行）；整体红绿由 endStages 汇总段判定并给出非零
-# 退出码。rc 文件缺失＝该段未跑完（CNB 超时杀段），汇总按红计。
+# 段间协议：三个 gate 段无论红绿都写 gate-rc-<段>.txt 后 exit 0（保证判定
+# 段一定执行）；整体红绿由 stages 末尾判定段给出非零退出码；toolchain/
+# install-deps 失败会中断 stages（判定段不跑，构建红由 CNB 标 error），
+# endStages 保底倾倒证据并如实说明段未完成。rc 文件缺失＝该段未跑完
+# （CNB 超时杀段或在其前中断），判定段按红计。
 #
-# 预算：段预算合计 330 分钟（20+30+30+150+90+10），锁过期取 360 分钟
-# （21600 秒）≥ 合计；脚本轮询预算同为 360 分钟（DEFAULT_TIMEOUT_MINS）。
+# 预算：段预算合计 330 分钟（20+30+30+150+90+10），锁过期取
+# 360 分钟（21600 秒）≥ 合计；脚本轮询预算同为 360 分钟（DEFAULT_TIMEOUT_MINS）。
 
 "dev":
   push:
@@ -93,8 +101,9 @@
               -i https://mirrors.aliyun.com/pypi/simple/ uv
             # bun 与 npm 同源 npmmirror（bun 读全局 npmrc；NPM_CONFIG_REGISTRY 只管 npm）
             echo "registry=https://registry.npmmirror.com" > /root/.npmrc
-            # 首跑取证：远端形状与 origin/dev 读取面（updates-static-deploy.test.ts 读 origin/dev）
-            git remote -v || true
+            # 首跑取证：远端形状与 origin/dev 读取面（updates-static-deploy.test.ts 读 origin/dev）；
+            # remote URL 对内嵌令牌 userinfo 脱敏（不把凭据打进构建日志）
+            git remote -v | sed -E 's#(https?|git|ssh)://[^/@ ]+@#\1://[redacted]@#g' || true
             git branch -r || true
             bun --version && rg --version | head -n 1 && uv --version && python3 --version
         - name: install-deps
@@ -114,6 +123,7 @@
             START=$(date +%s)
             bun run validate:ci > gate-validate.log 2>&1 &
             CHILD=$!
+            trap 'kill "$CHILD" 2>/dev/null' INT TERM
             while kill -0 "$CHILD" 2>/dev/null; do
               sleep 60
               if kill -0 "$CHILD" 2>/dev/null; then
@@ -125,6 +135,7 @@
             echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat：日志倾倒被超时杀掉时退出码已落盘
             cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
+            echo done > gate-dumped-validate.txt  # 倾倒完成哨兵（endStages 保底段据此判断要不要补 cat）
             exit 0
         - name: gate-test-lanes
           timeout: 150m
@@ -133,6 +144,7 @@
             START=$(date +%s)
             bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
             CHILD=$!
+            trap 'kill "$CHILD" 2>/dev/null' INT TERM
             while kill -0 "$CHILD" 2>/dev/null; do
               sleep 60
               if kill -0 "$CHILD" 2>/dev/null; then
@@ -144,6 +156,7 @@
             echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
             cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
+            echo done > gate-dumped-lanes.txt     # 倾倒完成哨兵
             exit 0
         - name: gate-isolated
           timeout: 90m
@@ -152,6 +165,7 @@
             START=$(date +%s)
             bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
             CHILD=$!
+            trap 'kill "$CHILD" 2>/dev/null' INT TERM
             while kill -0 "$CHILD" 2>/dev/null; do
               sleep 60
               if kill -0 "$CHILD" 2>/dev/null; then
@@ -163,11 +177,11 @@
             echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
             cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
+            echo done > gate-dumped-isolated.txt  # 倾倒完成哨兵
             exit 0
-      endStages:                  # 官方键：成败都执行——证据倾倒与四字段汇总保底
-        - name: summary
-          timeout: 10m
-          script: |
+        - name: summary                  # 判定段（P0 复核定案）：红绿判定只在这里，
+          timeout: 10m                   # 绝不挪进 endStages——endStages 失败不影响
+          script: |                      # 流水线状态，判定放那里会把三段全红判成假绿。
             set -eu
             GREEN=0; FAIL=""
             verdict() {
@@ -192,11 +206,38 @@
             echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
             echo "绿段数: ${GREEN}/3（validate:ci、三泳道、逐文件隔离）"
             echo "失败清单: ${FAIL:-无}"
-            echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段）；构建详情见 CNB 构建页"
+            echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段；缺失时见 endStages 保底倾倒）；构建详情见 CNB 构建页"
             echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
             echo "标注: 不含 macOS 段，mac 结论未覆盖（CNB 无 mac 机器）"
             echo "=============================================="
             [ "$GREEN" -eq 3 ]
+      endStages:                  # 官方键：成败都执行；只做保底证据倾倒与信息性汇总，
+        - name: end-evidence      # 不承担判定——endStages 失败不影响流水线状态（官方语法
+          timeout: 10m            # 手册），判定放这里会把三段全红判成假绿（见头注第 7 项）。
+          script: |
+            set +e
+            echo "== endStages 保底证据倾倒（红绿判定见上方 stages 末尾 summary 段）"
+            dump() {
+              LOG="$1"; RC="$2"; DUMPED="$3"
+              if [ ! -f "$RC" ] || [ ! -f "$DUMPED" ]; then
+                echo "== [保底] $LOG 段内未完整倾倒（rc: $([ -f "$RC" ] && echo 已写 || echo 缺失)；dumped: $([ -f "$DUMPED" ] && echo 已写 || echo 缺失)），此处补齐："
+                cat "$LOG" 2>/dev/null || echo "(日志文件不存在)"
+              fi
+            }
+            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt
+            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt
+            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt
+            echo "== [保底] 段完成情况（信息性，不判定）："
+            for pair in "gate-rc-validate.txt validate:ci" "gate-rc-lanes.txt test-lanes" "gate-rc-isolated.txt isolated"; do
+              set -- $pair
+              if [ -f "$1" ]; then
+                echo "  $2：已完成（退出码 $(cat "$1")）"
+              else
+                echo "  $2：未完成（rc 缺失＝段被超时杀掉或 stages 在其前中断）"
+              fi
+            done
+            echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
+            exit 0
 
 "gate/*":                     # 冒烟/补轮分支（POO-623 真跑取证走 gate/poo623-smoke）
   push:
@@ -230,7 +271,7 @@
             pip3 install --break-system-packages --no-cache-dir \
               -i https://mirrors.aliyun.com/pypi/simple/ uv
             echo "registry=https://registry.npmmirror.com" > /root/.npmrc
-            git remote -v || true
+            git remote -v | sed -E 's#(https?|git|ssh)://[^/@ ]+@#\1://[redacted]@#g' || true
             git branch -r || true
             bun --version && rg --version | head -n 1 && uv --version && python3 --version
         - name: install-deps
@@ -247,6 +288,7 @@
             START=$(date +%s)
             bun run validate:ci > gate-validate.log 2>&1 &
             CHILD=$!
+            trap 'kill "$CHILD" 2>/dev/null' INT TERM
             while kill -0 "$CHILD" 2>/dev/null; do
               sleep 60
               if kill -0 "$CHILD" 2>/dev/null; then
@@ -258,6 +300,7 @@
             echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat
             cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
+            echo done > gate-dumped-validate.txt  # 倾倒完成哨兵
             exit 0
         - name: gate-test-lanes
           timeout: 150m
@@ -266,6 +309,7 @@
             START=$(date +%s)
             bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
             CHILD=$!
+            trap 'kill "$CHILD" 2>/dev/null' INT TERM
             while kill -0 "$CHILD" 2>/dev/null; do
               sleep 60
               if kill -0 "$CHILD" 2>/dev/null; then
@@ -277,6 +321,7 @@
             echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
             cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
+            echo done > gate-dumped-lanes.txt     # 倾倒完成哨兵
             exit 0
         - name: gate-isolated
           timeout: 90m
@@ -285,6 +330,7 @@
             START=$(date +%s)
             bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
             CHILD=$!
+            trap 'kill "$CHILD" 2>/dev/null' INT TERM
             while kill -0 "$CHILD" 2>/dev/null; do
               sleep 60
               if kill -0 "$CHILD" 2>/dev/null; then
@@ -296,9 +342,9 @@
             echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
             cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
+            echo done > gate-dumped-isolated.txt  # 倾倒完成哨兵
             exit 0
-      endStages:                  # 官方键：成败都执行——证据倾倒与四字段汇总保底
-        - name: summary
+        - name: summary                  # 判定段：红绿判定只在这里（不进 endStages）。
           timeout: 10m
           script: |
             set -eu
@@ -325,8 +371,35 @@
             echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
             echo "绿段数: ${GREEN}/3（validate:ci、三泳道、逐文件隔离）"
             echo "失败清单: ${FAIL:-无}"
-            echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段）；构建详情见 CNB 构建页"
+            echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段；缺失时见 endStages 保底倾倒）；构建详情见 CNB 构建页"
             echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
             echo "标注: 不含 macOS 段，mac 结论未覆盖（CNB 无 mac 机器）"
             echo "=============================================="
             [ "$GREEN" -eq 3 ]
+      endStages:                  # 官方键：成败都执行；只做保底证据倾倒与信息性汇总，不承担判定。
+        - name: end-evidence
+          timeout: 10m
+          script: |
+            set +e
+            echo "== endStages 保底证据倾倒（红绿判定见上方 stages 末尾 summary 段）"
+            dump() {
+              LOG="$1"; RC="$2"; DUMPED="$3"
+              if [ ! -f "$RC" ] || [ ! -f "$DUMPED" ]; then
+                echo "== [保底] $LOG 段内未完整倾倒（rc: $([ -f "$RC" ] && echo 已写 || echo 缺失)；dumped: $([ -f "$DUMPED" ] && echo 已写 || echo 缺失)），此处补齐："
+                cat "$LOG" 2>/dev/null || echo "(日志文件不存在)"
+              fi
+            }
+            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt
+            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt
+            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt
+            echo "== [保底] 段完成情况（信息性，不判定）："
+            for pair in "gate-rc-validate.txt validate:ci" "gate-rc-lanes.txt test-lanes" "gate-rc-isolated.txt isolated"; do
+              set -- $pair
+              if [ -f "$1" ]; then
+                echo "  $2：已完成（退出码 $(cat "$1")）"
+              else
+                echo "  $2：未完成（rc 缺失＝段被超时杀掉或 stages 在其前中断）"
+              fi
+            done
+            echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
+            exit 0
