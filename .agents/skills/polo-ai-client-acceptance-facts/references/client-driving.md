@@ -87,3 +87,15 @@
 - 收：`bun apps/electron/e2e/live-admin/acceptance-browser.ts stop <record_path>`（只收 tmpdir 直下的本入口记录文件）——先核对归属记录与进程身份（pid 正整数、命令行以记录 binary 开头且带本次 --user-data-dir、调试端口监听者恰为该 pid）才发 CDP `Browser.close`（地址取自 /json/version）等 20 秒（159 实测约 10.3 秒退出，留足余量）→ SIGTERM 等 5 秒 → 仍不退才 SIGKILL；退出后删一次性身份目录与归属记录，回执 JSON 带 `via`（browser-close/sigterm/sigkill/already-exited；pid-reused/invalid=身份核对不过，只处理记录、绝不动进程与目录；unverifiable=取不到进程命令行（ps 一时失败/僵尸），无法核对身份、未处理——保留归属记录不发信号，退出码 1，不是需要手动清理的失败，下次巡检会再核对）与 `elapsed_ms`。
 - 解析与缓存：`… resolve` 打印二进制与版本（缺则从官方最新稳定版清单下载装进 `~/Library/Caches/polo-acceptance/chrome-for-testing/<版本>/`，清单结果在缓存目录 latest-stable.json 记 24 小时）；`… resolve --refresh` 跳过 24 小时有效期强制重查清单（人工排查用）；`POLO_ACCEPTANCE_CHROME` 可显式指定 Chrome for Testing 可执行文件，bundle id 不是 `com.google.chrome.for.testing` 就拒绝（不回退到任何别的浏览器）。
 - 巡检遗留：`… sweep` 只动带本入口归属记录（tmpdir 下 `polo-acceptance-browser-*.json`）的浏览器——记录非法（pid 非正整数等）只报不动；进程已不在的删现场（身份目录不在 tmpdir 直下则不删）；进程还在但身份核对不过（pid 被复用/记录被伪造）只删记录、进程与目录不动；取不到进程命令行（unverifiable，无法核对身份）保留记录只报不动、不发信号；存活、身份核对过、记录带 owner_pid 且启动方已退出且调试端口无已建立连接的立刻按关闭流程收掉（进程内调用请传 `ownerPid`（`process.pid`，browser-login-real 已带），启动方退出后浏览器会在下一次巡检被收掉；命令行启动的没有 owner_pid，按 24 小时宽限处理）；其余存活、身份核对过、调试端口无已建立连接且启动超过 24 小时的按关闭流程收掉；其余不动。`… list-unmanaged` 只报不动，列两类：非入口启动的正式版 Chrome 主进程且带 `--remote-debugging-port=`（排除 for Testing 与 Helper），以及失联的入口浏览器（进程命令行是本入口布局的 Chrome for Testing 主进程、`--user-data-dir` 基名带 `polo-acceptance-browser-` 前缀，但临时目录下没有任何归属记录引用它——只报 pid/身份目录/调试端口/启动时间，不关闭）。
+
+## 8. 收尾核对（POO-596）
+
+实例台账与发现式收尾后，「收干净了」按三步核对，不凭单次 stop 的回执下结论：
+
+1. **先只读看清单**：`bun apps/electron/e2e/live-admin/launch.ts stop --all --dry-run --evidence-dir <E>`——列出全机发现项（类别 / 归属 / 完整命令行 / 台账读数），不发任何信号。正式 Polo 以 `packaged`、开发态实例以 `dev` 在列且只报不收；无台账的疑似实例以 `ledger.found:false` 点名。
+2. **再单实例收尾**：`bun apps/electron/e2e/live-admin/launch.ts stop --instance <N> --instance-root <根> --purge --evidence-dir <E>`——判据看结果里的 `clean`（不是 `ok`）；`residual_processes` 非空会退出 1 并逐项列出 pid＋命令行＋归属。
+3. **再跑一次第 1 步的 dry-run**：本工作树的 `launch-wrapper` 清空、正式 Polo 的 pid 与收尾前相同，才算收干净。
+
+ST-04/ST-05 证据清单：`E/stop-discovery-before.json`（收尾前 dry-run）、`E/stop-result.json`（单实例收尾）、`E/stop-discovery.json`（收尾后 dry-run）、以及 `ps -axo pid,command | grep -F "<实例目录>"` 无输出的截图或落盘文本。台账核对：`cat <实例目录>/run/instance.json` 的 `pid` 与 `ps` 里的主进程 pid 一致、`repo_root` 是起它的工作树。
+
+注意：`--all` 不接受 `--purge`（只收进程不删目录）；其他工作树归属的实例默认只报，放行需 `--include-other-worktrees`；`--kill-pid` 对 `dev` / `packaged` 一律 `refused`（带 `--dry-run` 也一样），没有整类放行的旗标。
