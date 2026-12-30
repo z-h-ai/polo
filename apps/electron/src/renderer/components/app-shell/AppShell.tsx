@@ -76,7 +76,7 @@ import { MainContentPanel } from "./MainContentPanel"
 import { PanelStackContainer } from "./PanelStackContainer"
 import { CompactSessionListFilter } from "./CompactSessionListFilter"
 import type { ChatDisplayHandle } from "./ChatDisplay"
-import { flattenVisibleSidebarItems, LeftSidebar, type SidebarItem as SidebarEntry } from "./LeftSidebar"
+import { flattenVisibleSidebarItems, resolveSidebarNavKey, LeftSidebar, type SidebarItem as SidebarEntry } from "./LeftSidebar"
 import { useSession } from "@/hooks/useSession"
 import { ensureSessionMessagesLoadedAtom } from "@/atoms/sessions"
 import { AppShellProvider, type AppShellContextType } from "@/context/AppShellContext"
@@ -4891,6 +4891,9 @@ function AppShellContent({
     },
   ], projectSkillReviewsItem ?? undefined)
   const visibleSidebarItems = flattenVisibleSidebarItems(sidebarLinks)
+  // Raw first-row id — the focus effect below keys off this primitive instead
+  // of the derived array so unrelated re-renders don't re-run the effect.
+  const firstVisibleSidebarItemId = visibleSidebarItems[0]?.id
 
   // Unified sidebar keyboard navigation — walks the DERIVED visible list, so
   // collapsed children can never take focus and Enter can never fire an
@@ -4907,76 +4910,69 @@ function AppShellContent({
       sidebarItemRefs.current.get(item.id)?.focus()
     }
 
-    switch (e.key) {
-      case 'ArrowDown': {
+    // Key semantics live in the pure resolver (LeftSidebar.tsx, pinned by the
+    // sidebar-flatten.isolated tests); this callback only does index math and
+    // DOM effects.
+    const action = resolveSidebarNavKey(currentItem, e.key)
+    switch (action.kind) {
+      case 'focus': {
         e.preventDefault()
-        const nextIndex = currentIndex < 0
-          ? 0
-          : (currentIndex < visibleSidebarItems.length - 1 ? currentIndex + 1 : 0)
-        focusItem(visibleSidebarItems[nextIndex])
-        break
-      }
-      case 'ArrowUp': {
-        e.preventDefault()
-        const prevIndex = currentIndex <= 0 ? visibleSidebarItems.length - 1 : currentIndex - 1
-        focusItem(visibleSidebarItems[prevIndex])
-        break
-      }
-      case 'ArrowLeft': {
-        // An expanded group row collapses in place; otherwise Left stays a
-        // no-op on the sidebar (unchanged).
-        if (currentItem?.expandable && currentItem.expanded) {
-          e.preventDefault()
-          currentItem.onToggle?.()
-        }
-        break
-      }
-      case 'ArrowRight': {
-        // A collapsed group row expands in place instead of jumping zones;
-        // every other Right still moves to the navigator zone. Same overlay
-        // awareness as ⌃2 (FX3 P2-7): a closed overlay would swallow focus.
-        if (currentItem?.expandable && !currentItem.expanded) {
-          e.preventDefault()
-          currentItem.onToggle?.()
+        let target: { id: string } | undefined
+        if (action.dir === 'first') {
+          target = visibleSidebarItems[0]
+        } else if (action.dir === 'last') {
+          target = visibleSidebarItems[visibleSidebarItems.length - 1]
+        } else if (action.dir === 'next') {
+          target = visibleSidebarItems[currentIndex < visibleSidebarItems.length - 1 ? currentIndex + 1 : 0]
         } else {
-          e.preventDefault()
-          focusNavigatorZone()
+          target = visibleSidebarItems[currentIndex <= 0 ? visibleSidebarItems.length - 1 : currentIndex - 1]
         }
+        if (target) focusItem(target)
         break
       }
-      case 'Enter':
-      case ' ': {
+      case 'toggle': {
+        // A group row expands/collapses in place; the resolver only returns
+        // this when an onToggle actually exists (F3).
+        e.preventDefault()
+        currentItem?.onToggle?.()
+        break
+      }
+      case 'zone': {
+        // Move to the navigator zone. Same overlay awareness as ⌃2
+        // (FX3 P2-7): a closed overlay would swallow focus.
+        e.preventDefault()
+        focusNavigatorZone()
+        break
+      }
+      case 'activate': {
         e.preventDefault()
         if (currentItem?.action) currentItem.action()
         break
       }
-      case 'Home': {
-        e.preventDefault()
-        focusItem(visibleSidebarItems[0])
+      case 'none':
         break
-      }
-      case 'End': {
-        e.preventDefault()
-        focusItem(visibleSidebarItems[visibleSidebarItems.length - 1])
-        break
-      }
     }
   }, [sidebarFocused, visibleSidebarItems, focusedSidebarItemId, focusNavigatorZone])
 
-  // Focus sidebar item when the sidebar zone gains focus (derived visible list)
+  // Focus sidebar item when the sidebar zone gains focus. Depends only on the
+  // sticky partition state and the raw first-row id — NOT the derived
+  // `visibleSidebarItems` array (a fresh identity every render), which made
+  // any re-render (session metadata updates, etc.) yank DOM focus back into
+  // the sidebar rows once ⌃1 had entered the zone.
   React.useEffect(() => {
-    if (sidebarFocused && visibleSidebarItems.length > 0) {
-      // Set focused item if not already set
-      const itemId = focusedSidebarItemId || visibleSidebarItems[0].id
-      if (!focusedSidebarItemId) {
-        setFocusedSidebarItemId(itemId)
-      }
-      // Actually focus the DOM element
-      requestAnimationFrame(() => {
-        sidebarItemRefs.current.get(itemId)?.focus()
-      })
+    if (!sidebarFocused) return
+    const itemId = focusedSidebarItemId || firstVisibleSidebarItemId
+    if (!itemId) return
+    // Set focused item if not already set
+    if (!focusedSidebarItemId) {
+      setFocusedSidebarItemId(itemId)
     }
-  }, [sidebarFocused, focusedSidebarItemId, visibleSidebarItems])
+    // Actually focus the DOM element
+    const rafId = requestAnimationFrame(() => {
+      sidebarItemRefs.current.get(itemId)?.focus()
+    })
+    return () => cancelAnimationFrame(rafId)
+  }, [sidebarFocused, focusedSidebarItemId, firstVisibleSidebarItemId])
 
   return (
     <AppShellProvider value={appShellContextValue}>
