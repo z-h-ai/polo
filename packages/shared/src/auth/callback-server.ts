@@ -27,11 +27,19 @@ export interface CallbackServer {
 function tryBind(server: Server, port: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    // Bind 127.0.0.1 explicitly (RFC 8252 §8.3: native apps SHOULD use
-    // 127.0.0.1/[::1] rather than "localhost" — "localhost" resolution order
-    // differs per platform (IPv6-first containers left the loopback server
-    // unreachable, POO-628 CNB run cnb-76e ECONNREFUSED) while the URL
-    // callers construct stays deterministic on the same literal address.
+    // Bind 127.0.0.1 explicitly (RFC 8252 §8.3: native apps SHOULD use the
+    // loopback IP literals 127.0.0.1/[::1] rather than "localhost": a hostname
+    // is not guaranteed to resolve to a loopback address at all, and WHICH
+    // address it resolves to — in what order — is host resolution config the
+    // app must not depend on; binding the name silently picks one interface
+    // and can leave the other loopback family unreachable — POO-628 CNB run
+    // cnb-76e ECONNREFUSED 实录). Binding the literal also keeps the URL
+    // callers construct deterministic on the same address.
+    // Known trade-off (POO-628 fix4): on an IPv6-only loopback host this bind
+    // fails fast with EADDRNOTAVAIL — accepted over a dual-stack bind, whose
+    // success would again depend on host resolution/config; chatgpt-oauth-
+    // config.ts still redirects via the "localhost" spelling and leans on the
+    // OS dual-stack fallback (unfixed here, follow-up registered).
     server.listen(port, '127.0.0.1', () => {
       server.removeListener('error', reject);
       resolve();

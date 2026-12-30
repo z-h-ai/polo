@@ -24,6 +24,10 @@ describe('callback server connection lifecycle', () => {
       appType: 'electron',
       callbackPaths: ['/phone-auth/callback'],
     })
+    // 绑定地址钉（POO-628 fix4 P2-8）：产品 listen 显式绑 127.0.0.1（RFC 8252
+    // §8.3 原生应用回环重定向）后，返回的回调 URL 必须是回环字面量——防回归
+    // 到 localhost（解析顺序随平台/主机配置漂移，CNB host 网络曾 ECONNREFUSED）。
+    expect(first.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
     // Fetch may hide the hop-by-hop Connection response header depending on
     // the concurrent Bun HTTP client implementation. Assert the wire header
     // through node:http instead, which is the behavior this lifecycle needs.
