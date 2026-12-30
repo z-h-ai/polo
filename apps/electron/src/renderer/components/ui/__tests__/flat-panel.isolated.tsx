@@ -4,7 +4,7 @@
  * title carries the 「名称 — 描述」 full text, the height math reserves the
  * footer and clamps to 440/120, and the footer shows the three hint labels.
  * Real i18n (zh-Hans). No class-string assertions — behavior only. */
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
@@ -296,5 +296,93 @@ describe('useFlatPanelKeyboard — Shift+Enter 换行（POO-619 COR-03）', () =
     fireEvent.keyDown(document, { key: ' ' })
     fireEvent.keyDown(document, { key: ' ', shiftKey: true })
     expect(runs).toEqual([])
+  })
+})
+
+// ============================================================================
+// POO-620 PSH-02 — 悬停不抢键盘高亮：↑↓/Enter 之后的短窗口内，行上的鼠标移动
+// 不回写 onHoverIndex（键盘导航期间高亮不被悬停位置抢走）；窗口过期后，同一行
+// 上的下一次鼠标移动恢复正常悬停。纯鼠标移动（无前置键盘）永远照常回写。
+// ============================================================================
+describe('FlatPanel — 悬停不抢键盘高亮（POO-620 PSH-02）', () => {
+  const twoRows = [itemRow('row-0', '第一行'), itemRow('row-1', '第二行')]
+
+  function renderHoverPanel(onHoverIndex: (index: number) => void) {
+    render(createElement(I18nextProvider, { i18n },
+      createElement(flat.FlatPanel, {
+        sections: [{ id: 'skills', title: '技能', rows: twoRows }],
+        selectedIndex: 0,
+        onHoverIndex,
+      } as never),
+    ))
+  }
+
+  it('pure mouse movement (no recent keyboard) still writes the hover back', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.mouseMove(screen.getByTestId('row-0'))
+    expect(hovered).toEqual([0])
+  })
+
+  it('a mouse move inside the post-ArrowDown window does NOT write the hover back', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    // The keyboard walk marks the window; the mouse moves onto row-1.
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    fireEvent.mouseMove(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+    // A second move during the window is still deferred.
+    fireEvent.mouseMove(screen.getByTestId('row-0'))
+    expect(hovered).toEqual([])
+  })
+
+  it('Enter also marks the keyboard window (the pick beat must not be stolen)', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.keyDown(document, { key: 'Enter' })
+    fireEvent.mouseMove(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+  })
+
+  it('ArrowUp marks the window too; IME-composing keys do not', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.keyDown(document, { key: 'ArrowUp' })
+    fireEvent.mouseMove(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+
+    cleanup()
+    const hoveredB: number[] = []
+    renderHoverPanel((index) => hoveredB.push(index))
+    // IME composition keys belong to the input method — never a nav beat.
+    fireEvent.keyDown(document, { key: 'ArrowDown', isComposing: true })
+    fireEvent.mouseMove(screen.getByTestId('row-1'))
+    expect(hoveredB).toEqual([1])
+  })
+
+  // POO-620 审查 P2 — the acceptance path's second half: the mouse starts
+  // moving within the window and STOPS on a row. The entering move was
+  // swallowed by the window; when the window expires the pointer is still on
+  // that row (no fresh mouseenter ever fires again), so only a MOVE on the
+  // row can restore the hover highlight.
+  it('hover restores after the window expires WITHOUT the pointer leaving the row (fake timers)', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    jest.useFakeTimers()
+    try {
+      // The keyboard walk marks the window; the mouse moves onto row-1 and
+      // stops — that move is swallowed (no write-back).
+      fireEvent.keyDown(document, { key: 'ArrowDown' })
+      fireEvent.mouseMove(screen.getByTestId('row-1'))
+      expect(hovered).toEqual([])
+      // Advance past FLAT_KEYBOARD_HOVER_SUPPRESS_MS with the pointer still
+      // parked on row-1 (faked clock — no real 0.6s wait), then the user's
+      // next small move ON that row must restore the hover.
+      jest.advanceTimersByTime(flat.FLAT_KEYBOARD_HOVER_SUPPRESS_MS + 50)
+      fireEvent.mouseMove(screen.getByTestId('row-1'))
+      expect(hovered).toEqual([1])
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })

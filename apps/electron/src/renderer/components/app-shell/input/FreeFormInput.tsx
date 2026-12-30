@@ -904,6 +904,52 @@ export function FreeFormInput({
   // Track last caret position for focus restoration (e.g., after permission mode popover closes)
   const lastCaretPositionRef = React.useRef<number | null>(null)
 
+  // POO-620 PSH-01 — the open composer float reports its highlighted row
+  // (listbox id + option id) here; the editor div points at both through
+  // aria-controls / aria-activedescendant so screen readers follow the
+  // highlight while the caret stays in the input. Null whenever no float is
+  // open (each float reports null on close) → no attributes on the editor.
+  // POO-620 审查 P3-3: while a float is OPEN its listId is always reported —
+  // only optionId may be null (the zero-row faces keep aria-controls alive).
+  const [composerAriaActive, setComposerAriaActive] = React.useState<{ listId: string; optionId: string | null } | null>(null)
+  // POO-620 审查 P3-1 — per-instance list ids: two same-screen composers (a
+  // second docked input) must not render duplicate listbox ids. React.useId()
+  // supplies the instance suffix; the stable prefix stays the anchor for
+  // tests and readers.
+  const mentionListId = `composer-mention-list-${React.useId()}`
+  const assetListId = `composer-asset-list-${React.useId()}`
+  const labelListId = `composer-label-list-${React.useId()}`
+  const handleComposerActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null, listId: string) => {
+      setComposerAriaActive(prev => {
+        // POO-620 审查 P3-4 — an identical report keeps the previous object
+        // identity, so React bails out of the needless re-render.
+        if (active && prev && prev.listId === active.listId && prev.optionId === active.optionId) return prev
+        // POO-620 审查 P3-2 — a live report always wins; a close (null) clears
+        // only when the CLOSING list owns the current report. Otherwise the
+        // later-in-JSX float's stale null landed after an earlier float's
+        // fresh report in the same commit and wiped the live aria wiring
+        // (last-writer-wins: # → @ left the editor without aria-controls
+        // while the @ menu was open).
+        if (active) return active
+        return prev?.listId === listId ? null : prev
+      })
+    },
+    [],
+  )
+  const handleMentionActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, mentionListId),
+    [handleComposerActiveOptionChange, mentionListId],
+  )
+  const handleAssetActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, assetListId),
+    [handleComposerActiveOptionChange, assetListId],
+  )
+  const handleLabelActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, labelListId),
+    [handleComposerActiveOptionChange, labelListId],
+  )
+
   // Listen for craft:insert-text events (generic mechanism for inserting text into input)
   // Used by components that want to pre-fill the input with text.
   // POO-567 review P1-4: `mode: 'if-empty'` — the plan card's revise prefill.
@@ -2509,6 +2555,8 @@ export function FreeFormInput({
           composerWidth={composerWidth}
           basePath={workingDirectory}
           onOpenWorkingDirectory={onWorkingDirectoryChange ? openWorkingDirectoryFromMentionMenu : undefined}
+          listId={mentionListId}
+          onActiveOptionChange={handleMentionActiveOptionChange}
         />
 
         {/* POO-196: @ project-asset mention popover (project sessions only) —
@@ -2521,6 +2569,8 @@ export function FreeFormInput({
           onOpenLibrary={onOpenProjectFilesView}
           composerRef={containerRef}
           composerWidth={composerWidth}
+          listId={assetListId}
+          onActiveOptionChange={handleAssetActiveOptionChange}
         />
 
         {/* POO-402 U3: the inline `$` skill panel (project composer only —
@@ -2622,6 +2672,8 @@ export function FreeFormInput({
           onSelectState={handleInlineStateSelect}
           composerRef={containerRef}
           composerWidth={composerWidth}
+          listId={labelListId}
+          onActiveOptionChange={handleLabelActiveOptionChange}
         />
 
         {/* Controlled EditPopover for "Add New Label" — opens when user selects
@@ -2841,6 +2893,12 @@ export function FreeFormInput({
           style={{ maxHeight: inputMaxHeight }}
           data-tutorial="chat-input"
           spellCheck={spellCheck}
+          // POO-620 PSH-01 — the editor stays the single focus point; the open
+          // float's highlighted row rides aria-activedescendant (and the list
+          // via aria-controls) so screen readers announce highlight moves.
+          // optionId is null on the zero-row faces — the attribute goes away.
+          aria-controls={composerAriaActive?.listId}
+          aria-activedescendant={composerAriaActive?.optionId ?? undefined}
         />
         )}
 

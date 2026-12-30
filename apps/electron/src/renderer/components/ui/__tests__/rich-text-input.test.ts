@@ -1,4 +1,4 @@
-import { afterEach, describe, it, expect } from 'bun:test'
+import { afterEach, describe, it, expect, jest } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, createRef } from 'react'
 import { initReactI18next } from 'react-i18next'
@@ -7,7 +7,7 @@ import { RichTextInput, isEscapeDuringComposition, type RichTextInputHandle } fr
 
 if (typeof document === 'undefined') GlobalRegistrator.register()
 setupI18n([initReactI18next])
-const { render, fireEvent, cleanup } = await import('@testing-library/react')
+const { render, fireEvent, cleanup, act } = await import('@testing-library/react')
 afterEach(cleanup)
 
 describe('isEscapeDuringComposition', () => {
@@ -230,5 +230,85 @@ describe('RichTextInput onInput forwards inputType (POO-619)', () => {
     expect(inputs[0]).toEqual({ value: 'h', caret: 1, inputType: 'insertText' })
     expect(inputs[1]).toEqual({ value: 'hi ', caret: 3, inputType: 'historyUndo' })
     view.unmount()
+  })
+})
+
+// ============================================================================
+// POO-620 — 打磨项回归：defaultParagraphSeparator 每文档一次（不再随 focus 重
+// 放）；占位符可见时照常轮换（PSH-03 可见行为零变化的守护面）。
+// ============================================================================
+describe('RichTextInput defaultParagraphSeparator — one application per document (POO-620)', () => {
+  it('focuses fire the global command once, not once per focus', () => {
+    const calls: string[][] = []
+    const owner = document as unknown as { execCommand?: (command: string, ui?: boolean, value?: string) => boolean }
+    const original = owner.execCommand
+    owner.execCommand = (command, ui, value) => { calls.push([command, String(ui), String(value)]); return true }
+    try {
+      const view = render(createElement(RichTextInput, { value: '', onChange: () => {} }))
+      const editor = view.getByRole('textbox')
+      fireEvent.focus(editor)
+      fireEvent.blur(editor)
+      fireEvent.focus(editor)
+      expect(calls).toEqual([['defaultParagraphSeparator', 'false', 'br']])
+      view.unmount()
+    } finally {
+      if (original === undefined) delete owner.execCommand
+      else owner.execCommand = original
+    }
+  })
+})
+
+describe('RichTextInput placeholder rotation — visible placeholder still rotates (POO-620 PSH-03)', () => {
+  it('swaps to the next placeholder after the interval while the input is empty (fake timers)', () => {
+    jest.useFakeTimers()
+    try {
+      const view = render(createElement(RichTextInput, {
+        value: '', onChange: () => {},
+        placeholder: ['轮播甲', '轮播乙'],
+      }))
+      // The first placeholder shows immediately.
+      expect(view.getByText('轮播甲')).toBeTruthy()
+      // One rotation period + the 300ms fade — the second placeholder shows.
+      // Faked clock: the interval and swap-timer state updates ride act().
+      act(() => { jest.advanceTimersByTime(5000 + 300) })
+      expect(view.getByText('轮播乙')).toBeTruthy()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  // POO-620 审查 P3-7 — unmount must clear BOTH timers: the rotation interval
+  // AND the in-flight 300ms swap timer (a leaked swap timer fires setState
+  // into an unmounted component). The clears are spied directly so the
+  // cleanup is observable, not inferred from "no crash".
+  it('unmount clears the rotation interval AND the pending swap timer', () => {
+    jest.useFakeTimers()
+    const clearedTimeouts: unknown[] = []
+    const clearedIntervals: unknown[] = []
+    const owner = globalThis as unknown as {
+      clearTimeout: (id?: unknown) => void
+      clearInterval: (id?: unknown) => void
+    }
+    const originalClearTimeout = owner.clearTimeout
+    const originalClearInterval = owner.clearInterval
+    owner.clearTimeout = (id?: unknown) => { clearedTimeouts.push(id); originalClearTimeout(id as never) }
+    owner.clearInterval = (id?: unknown) => { clearedIntervals.push(id); originalClearInterval(id as never) }
+    try {
+      const view = render(createElement(RichTextInput, {
+        value: '', onChange: () => {},
+        placeholder: ['轮播甲', '轮播乙'],
+      }))
+      // One rotation beat — the swap timer is armed and pending mid-fade.
+      act(() => { jest.advanceTimersByTime(5000) })
+      expect(clearedIntervals).toHaveLength(0)
+      view.unmount()
+      // The cleanup reached the interval and the pending swap timer.
+      expect(clearedIntervals).toHaveLength(1)
+      expect(clearedTimeouts).toHaveLength(1)
+    } finally {
+      owner.clearTimeout = originalClearTimeout
+      owner.clearInterval = originalClearInterval
+      jest.useRealTimers()
+    }
   })
 })

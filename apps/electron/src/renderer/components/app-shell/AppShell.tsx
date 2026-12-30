@@ -1572,7 +1572,9 @@ function AppShellContent({
     cycleFocusZone(1)
   }, { enabled: () => !document.querySelector('[role="dialog"]') && isWorkbenchSurfaceActive })
 
-  // Shift+Tab cycles permission mode through enabled modes (textarea handles its own, this handles when focus is elsewhere)
+  // Shift+Tab runs the app-level chat.cyclePermissionMode action wherever
+  // focus sits (POO-565 D5: toggles the session's plan overlay — the composer
+  // does not handle its own Shift+Tab since POO-619 released the key).
   // In multi-panel, targets the focused panel's session
   const effectiveSessionId = focusedSessionId ?? session.selected
 

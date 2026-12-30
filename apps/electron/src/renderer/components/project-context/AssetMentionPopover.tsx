@@ -525,7 +525,7 @@ export function useAssetMention({
   }
 }
 
-export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, onOpenLibrary, composerRef, composerWidth, className }: {
+export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, onOpenLibrary, composerRef, composerWidth, className, listId, onActiveOptionChange }: {
   state: UseAssetMentionResult
   onChoose: (hit: AssetMentionHit) => void
   /** Fired for a picked skill/source row (extra sections). */
@@ -542,6 +542,22 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, o
   composerRef?: React.RefObject<HTMLElement | null>
   /** POO-397 规则 01 — the composer container's live width. */
   composerWidth?: number
+  /**
+   * POO-620 PSH-01 — DOM id for this popover's FlatPanel listbox; the
+   * composer input points at it through aria-controls and at the highlighted
+   * row through aria-activedescendant. Omit on non-composer surfaces.
+   */
+  listId?: string
+  /**
+   * POO-620 PSH-01 — reports the highlighted row's DOM id while the popover
+   * is open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``).
+   * While OPEN the list id is always reported (POO-620 审查 P3-3: the status
+   * faces keep the editor's aria-controls alive) — only optionId may be null
+   * there; null (whole report) means closed. The host feeds the list to
+   * aria-controls and the row to aria-activedescendant so screen readers
+   * follow.
+   */
+  onActiveOptionChange?: (active: { listId: string; optionId: string | null } | null) => void
   className?: string
 }) {
   const { t } = useTranslation()
@@ -579,6 +595,22 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, o
   // R-AT: viewport/layout changes invalidate the stored caret anchor — close
   // instead of drifting (registered unconditionally; self-gates on isOpen).
   useCloseOnViewportResize(isOpen, () => state.close())
+
+  // POO-620 PSH-01 — keep the composer's aria-activedescendant on the row the
+  // keyboard highlight sits on. While open the LIST id is always reported
+  // (POO-620 审查 P3-3: the status faces still own aria-controls) — only
+  // optionId drops when nothing is selectable. Closed → null. Only fires when
+  // the host wired `listId`.
+  React.useEffect(() => {
+    if (!isOpen || !listId) {
+      onActiveOptionChange?.(null)
+      return
+    }
+    onActiveOptionChange?.({
+      listId,
+      optionId: state.selectableCount > 0 ? `${listId}-opt-${state.selectedIndex}` : null,
+    })
+  }, [isOpen, listId, state.selectedIndex, state.selectableCount, onActiveOptionChange])
 
   // POO-618 规则 12 — card-following geometry, the same set as the slash/$
   // panels; without a card rect the caret anchor stays the fallback (with the
@@ -765,6 +797,7 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, o
           onHoverIndex={() => {}}
           footer={<FlatFooter />}
           listMaxHeight={panelPos.listMax}
+          listId={listId}
         />
       </div>
     </ViewportPortal>

@@ -40,7 +40,6 @@ setupI18n()
 
 mock.module('@/components/app-shell/input/FreeFormInput', () => ({
   FreeFormInput: () => createElement('div', { 'data-testid': 'freeform-stub' }),
-  useAutoGrow: () => ({}),
 }))
 
 const { cleanup, render, screen, waitFor, act } = await import('@testing-library/react')

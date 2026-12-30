@@ -34,6 +34,18 @@ const ROW = 'flex h-8 w-full cursor-pointer select-none items-center rounded-md 
 const ROW_SELECTED = 'bg-foreground/5'
 const STATUS_ROW = 'flex h-8 w-full items-center gap-2 px-3 text-left text-[13px] text-muted-foreground'
 
+/**
+ * POO-620 PSH-02 — how long after a keyboard navigation key (↑↓/Enter) a row
+ * hover is NOT written back to the host. While the window is live the mouse
+ * may sit still on a row the user is steering PAST with the keyboard; the
+ * hover must not steal the highlight. Rows report through onMouseMove: the
+ * mouse arriving inside the window is swallowed, and a real move after the
+ * window expires restores hover-following — including on the row the pointer
+ * never left (POO-620 审查 P2). Implementation detail of the hover contract —
+ * the duration was left open by the card.
+ */
+export const FLAT_KEYBOARD_HOVER_SUPPRESS_MS = 600
+
 /** Emoji 渲染为文本；http(s)/data URL 渲染为图片；其余回退 Zap（沿用
  *  POO-306 技能行的图标规则，随页签面板退役迁入本文件）。 */
 export function FlatSkillIcon({ icon }: { icon: string | null | undefined }) {
@@ -127,10 +139,14 @@ export function FlatNameDesc({
 function FlatRowView({
   row,
   selected,
+  optionId,
   onHover,
 }: {
   row: FlatRow
   selected: boolean
+  /** POO-620 PSH-01 — DOM id for aria-activedescendant pointing (only when
+   *  the host gave the panel a `listId`). */
+  optionId?: string
   onHover: () => void
 }) {
   if (row.kind === 'status') {
@@ -155,6 +171,7 @@ function FlatRowView({
   return (
     <div
       role="option"
+      id={optionId}
       aria-selected={selected}
       aria-disabled={disabled || undefined}
       data-selected={selected}
@@ -163,7 +180,12 @@ function FlatRowView({
       // Chromium focuses a div on pointer-down; keep focus where the host put it.
       onMouseDown={(e) => e.preventDefault()}
       onClick={() => row.run?.()}
-      onMouseEnter={() => {
+      // POO-620 审查 P2 — hover rides onMouseMove (not onMouseEnter): a pointer
+      // that entered during the keyboard window and STAYED on the row never
+      // fires enter again, so only a move can restore the highlight once the
+      // window expires. Repeats are cheap — a same-index write-back is a
+      // no-op setState in the host (React bails out).
+      onMouseMove={() => {
         if (!disabled) onHover()
       }}
       className={cn(ROW, selected && ROW_SELECTED, disabled && 'cursor-not-allowed opacity-50')}
@@ -194,6 +216,14 @@ export interface FlatPanelProps {
   className?: string
   style?: React.CSSProperties
   listMaxHeight?: number
+  /**
+   * POO-620 PSH-01 — the listbox's DOM id. Set by composer floats whose
+   * input points here through `aria-controls`/`aria-activedescendant`; also
+   * gives every selectable row the deterministic id
+   * `` `${listId}-opt-${rowIndex}` `` the descendant attribute points at.
+   * Absent (non-composer panels) → no ids, markup unchanged.
+   */
+  listId?: string
 }
 
 export function FlatPanel({
@@ -207,9 +237,26 @@ export function FlatPanel({
   className,
   style,
   listMaxHeight = FLAT_LIST_MAX_HEIGHT,
+  listId,
 }: FlatPanelProps) {
   // ZCode 规则：只有一个组时不显示组标题。
   const showHeaders = sections.length > 1
+  // POO-620 PSH-02 — hover write-back pauses inside the keyboard window (see
+  // FLAT_KEYBOARD_HOVER_SUPPRESS_MS). One document-level listener here covers
+  // every host family (mention / label / slash / $ / plus / drawer): the
+  // stamp refreshes on each ↑↓/Enter, so held keys keep the window open, and
+  // pure mouse movement (no recent key) never defers.
+  const hoverSuspendedUntilRef = React.useRef(0)
+  React.useEffect(() => {
+    const markKeyboardNavigation = (e: KeyboardEvent) => {
+      if (e.isComposing) return
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Enter') {
+        hoverSuspendedUntilRef.current = Date.now() + FLAT_KEYBOARD_HOVER_SUPPRESS_MS
+      }
+    }
+    document.addEventListener('keydown', markKeyboardNavigation)
+    return () => document.removeEventListener('keydown', markKeyboardNavigation)
+  }, [])
   let index = 0
   return (
     <div
@@ -231,6 +278,7 @@ export function FlatPanel({
       <div
         ref={listRef}
         role="listbox"
+        id={listId}
         className="min-h-0 overflow-y-auto px-1 py-1"
         style={{ maxHeight: listMaxHeight }}
       >
@@ -249,8 +297,11 @@ export function FlatPanel({
                   key={row.id}
                   row={row}
                   selected={selectable && rowIndex === selectedIndex}
+                  optionId={selectable && listId ? `${listId}-opt-${rowIndex}` : undefined}
                   onHover={() => {
-                    if (rowIndex >= 0) onHoverIndex(rowIndex)
+                    if (rowIndex >= 0 && Date.now() >= hoverSuspendedUntilRef.current) {
+                      onHoverIndex(rowIndex)
+                    }
                   }}
                 />
               )
