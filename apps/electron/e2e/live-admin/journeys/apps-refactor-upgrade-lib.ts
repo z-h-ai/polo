@@ -51,6 +51,7 @@ import {
 } from '../cdp.ts'
 import {
   buildChildEnv,
+  buildInstanceLedger,
   commandLineOf,
   extractDevToolsPort,
   LiveAdminError,
@@ -58,6 +59,7 @@ import {
   resolveInstanceDir,
   stderrTail,
   type SessionInfo,
+  writeInstanceLedger,
 } from '../launch.ts'
 import {
   ensureDir,
@@ -1662,6 +1664,18 @@ export async function spawnUpgradedClient(options: SpawnUpgradedOptions): Promis
   upgradeInfo(`已拉起 pid=${spawnedPid}（Electron ${basename(electronBin)}，端口 ${port}），等 DevTools 行…`)
 
   try {
+    // POO-596 D1：实例台账（run/instance.json），R6 指定写在本 try 内——写失败即失败
+    // （LEDGER_WRITE_FAILED 走下面 catch 的清理：收拾自己拉起的 pid），不静默。
+    // repo_root 记 newBuildRoot：实际起它的树（升级场景实例目录属原树、二进制取自新树）。
+    writeInstanceLedger(buildInstanceLedger({
+      startedBy: 'apps-refactor-upgrade.spawn-upgraded',
+      instanceDir,
+      marker: wrapperPath,
+      pid: spawnedPid,
+      debugPort: port,
+      repoRoot: newBuildRoot,
+      instance,
+    }))
     const deadline = Date.now() + timeoutMs
     let wsUrl = ''
     let observedPort: number | null = null

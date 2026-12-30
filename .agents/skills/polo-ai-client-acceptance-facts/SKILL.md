@@ -63,7 +63,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 生产账号档案走同一条浏览器授权链；但生产地址不作为验收目标（第 2 节），碰生产属红单，非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
 - staging 验收账号的在途名额可能被未结算 run 占用，表现为间歇 409（POLO_IN_FLIGHT_LIMIT）或 Service Error 假打断验收（POO-526/501 两次实证）；起跑前先查该账号的在途 run 与结算状态（配方见 `references/staging-admin-verification.md` §3）。
-- **起实例只走 `launch.ts`**（第 4 节的三项隔离、协议注册拦截、openExternal 录制都在它的 wrapper 里）。手写一行 `require(dist/main.cjs)` 的 wrapper 起实例，三道护栏全没有：Chromium 档案落到开发态共用的默认目录、协议处理器可能被改、登录确认页会真开进用户日常浏览器（2026-12-28 飞书线实证）。需要保留登录态重启实例：`launch.ts stop`（不带 `--purge`）保留实例目录，再用实例目录里现成的 `run/launch-wrapper.cjs` 原样重拉（`launch.ts launch` 会重建整个实例目录，不能当重启用）；不要自己另起。
+- **起实例只走 `launch.ts`**（第 4 节的三项隔离、协议注册拦截、openExternal 录制都在它的 wrapper 里）。手写一行 `require(dist/main.cjs)` 的 wrapper 起实例，三道护栏全没有：Chromium 档案落到开发态共用的默认目录、协议处理器可能被改、登录确认页会真开进用户日常浏览器（2026-12-28 飞书线实证）。需要保留登录态重启实例：`launch.ts stop`（不带 `--purge`）保留实例目录，再用实例目录里现成的 `run/launch-wrapper.cjs` 原样重拉（`launch.ts launch` 会重建整个实例目录，不能当重启用）；不要自己另起。仓内四个正当启动点（`launch.ts` 与三个 apps-refactor 旅程的重启/升级路径）都会向实例目录写 `run/instance.json` 台账（POO-596），`launch.ts stop` 凭它把扫到的进程归对主；不确定本机还有哪些验收实例时，用 `launch.ts stop --all --dry-run` 只读列出全机发现清单（含无台账的疑似实例，逐项点名类别与归属），再按归属收尾。
 
 ### 连接器身份夹具（连接器「已连接」状态免扫码）
 
