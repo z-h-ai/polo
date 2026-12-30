@@ -230,16 +230,17 @@ if [ "$gate_decision" = "skip" ]; then
 else
   {
     # POO-621 评审采纳项（POO-622 落地）：sweep 前置断言——清单非空＋bash≥4。
-    # readarray 在 bash 3.2（macOS 系统 bash）不存在：SWEEP_FILES 落空 → total=0
-    # → 分块循环零跑 → chunk_fail 保持 0 → 泳道被静默记绿。两断言任一失败＝
-    # 泳道红（fail loud），绝不静默记绿。
+    # bash 3.2（macOS 系统 bash）没有 readarray，且空数组展开 ${arr[@]} 在
+    # set -u 下是 unbound variable 错误、脚本直接退出 1（bash 3.2 实测）——
+    # 失败是 loud 的，但退出因（unbound variable）读不出是门禁坏了。前置断言
+    # 把它变成明确的错误信息行：泳道红（fail loud），绝不静默记绿。
     sweep_precondition=0
     if [ -z "$LANE3_FILES" ]; then
       echo "── fast unit sweep ERROR: 文件清单为空（git ls-files 零命中，门禁坏而非绿）"
       sweep_precondition=1
     fi
     if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
-      echo "── fast unit sweep ERROR: bash ${BASH_VERSINFO[0]:-未知} < 4，readarray 分块会静默零跑（要求 bash≥4）"
+      echo "── fast unit sweep ERROR: bash ${BASH_VERSINFO[0]:-未知} < 4，readarray/空数组分块不可用（bash 3.2 下是 unbound variable 退出 1，要求 bash≥4）"
       sweep_precondition=1
     fi
     if [ "$sweep_precondition" -ne 0 ]; then

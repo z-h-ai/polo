@@ -32,7 +32,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 
 `.release-lane.json` 的 `cloud_gate` 三态（`off|shadow|enforce`；缺失=off，非法值=拒绝）决定门禁在哪跑、谁挡车。云门主力＝GitHub `release-gate` workflow（三段命令与本地门禁逐字同源；macos job 挡车判据，ubuntu 只记录不判）；触发/等待脚本＝`scripts/release-gate-cloud.ts`；双轨记录与切云判据＝`scripts/gate-dual-track.ts`；键语义见 `.release-lane.json.keys.md`。
 
-- **触发与等待**：取号前（发车会话收尾前）对最终头触发并等绿——`bun scripts/release-gate-cloud.ts run --ref <发布分支> --expected-sha <40位头提交>`。等待预算 150 分钟；出口 0=绿（marker 已推 `refs/release/gate-green/<头提交>` 轻量引用）、1=红（真红，必须处理）、2=失联类（等待超时→用输出里的 `--attach` 命令续等同一 run；run 被新 run 取代→脚本自动改认最新；startup_failure→自动重派发一次；action_required→停下上报）。日志落盘＋四字段回报，结论行带 run 链接与树哈希。
+- **触发与等待**：取号前（发车会话收尾前）对最终头触发并等绿——`bun scripts/release-gate-cloud.ts run --ref <发布分支> --expected-sha <40位头提交>`。等待预算 210 分钟（workflow job 超时 150 分钟，留 60 分钟排队余量）；出口 0=绿（两个事实都成立才算：macos job 绿 **且** marker job success——此时 `refs/release/gate-green/<头提交>` 轻量引用才确定已推；macos 绿而 marker 未 success＝出口 2，按输出里的 `gh run rerun` 提示重跑标记 job）、1=红（真红，必须处理）、2=失联类（总结论=失联，不写 red；等待超时→用输出里的 `--attach` 命令续等同一 run；run 被新 run 取代→脚本自动改认最新；startup_failure→自动重派发一次（保留原 boot_probe 入参、不认回旧 run）；macos 绿但 marker 未 success→按提示重跑 marker；已到终态但没有可用结论→带真实结论原文停下上报；action_required→停下上报）。日志落盘＋四字段回报，结论行带 run 链接与树哈希。
 - **失联政策（POO-621 定案 Q8）**：停下等；用户明说放行才可带病发车，卡与发布记录如实记载。
 - **树预演（取号前，与 renumber 并列的重触发条件）**：收尾前跑 `git merge-tree --write-tree main <发布分支>`，树≠绿标记树（main 前移／热修回流进分支）→ 先并 main 进发布分支、重跑云门、再收尾。
 - **renumber 口径**：发号器停下改写版本文件后只在本地提交、不推送——流程是「先推发布分支，对最终头等云门绿，再 `--resume`」。机器闸在发布流水线 preflight（`release-lane-check.ts check` 核树等），主闸在取号前（含树预演）；两层分工：主闸省号，preflight 拦纪律违规。
@@ -42,6 +42,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 - **override**：`refs/release/gate-override/<tag>`，用户明说放行后会话推送；标注提交说明含 `approver:`/`reason:`/`expected-tree:` 三行并校验（期望树≠当前 tag 树仍拒绝）。renumber 班按正式号推 override。`--abandon` 作废时删该引用（防旧 override 静默放行重发号）。本机甲模式（`local-release-lane.ts` 的 check 调用面）同读该引用；乙模式不经云门、不把守（POO-589 定案），其测试证据＝用户选择的 CNB 轮次。
 - **伪造面**：本机直推 `refs/release/gate-green/*` 被 `.husky/pre-push` 拦截（CI 推送不经 husky）；`gate-override` 前缀放行。
 - **GitHub 不可用时**：测试段备援走 CNB（启用面、mac 段不覆盖的结论标注口径见 [references/cnb-fallback.md](references/cnb-fallback.md)，POO-623）。
+  <!-- 该链接由 POO-623 分支提供 references/cnb-fallback.md；本分支合并前文件暂不存在、链接不可解析，POO-623 合入后即解析，不在此分支内造占位文件。 -->
 
 ## 发号器的用法与规则
 
