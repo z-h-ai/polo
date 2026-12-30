@@ -1,6 +1,5 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.120.0",
   "version": "0.121.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
