@@ -182,6 +182,10 @@ RAW_DIR="$LOG_DIR/results.raw"
 FILES_DIR="$LOG_DIR/files"
 BUDGET_HIT="$LOG_DIR/budget.hit"
 mkdir -p "$PGID_DIR" "$MARK_DIR" "$RAW_DIR" "$FILES_DIR"
+# 同一 --log-dir 复用（指纹桶内固定路径）时清掉上一轮的逐文件结果：旧 raw/.retry
+# 残留会把本轮已转绿的文件按旧 retry 记录标回 failed（2026-12-29 GATE-13 实证）。
+# 每次调用都是一轮全新运行，没有断点续跑语义。
+rm -f "$RAW_DIR"/* "$LOG_DIR/results.tsv" "$LOG_DIR/results.tsv.partial" "$LOG_DIR/residual.txt" 2>/dev/null || true
 cd "$WORKTREE" || { echo "!! 无法进入 worktree：$WORKTREE" >&2; exit 2; }
 
 # 进程组看门狗正文——与 scripts/run-isolated-tests.sh 逐字一致（PFR-08 防漂移）。

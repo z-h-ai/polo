@@ -10,7 +10,8 @@
 #
 #   lane 1 — live-admin journeys, sequential isolate (they spawn subprocesses)
 #   lane 2 — integration-heavy files, sequential with a 60s per-test timeout
-#   lane 3 — fast unit sweep, sequential isolate (journeys + heavy files excluded)
+#   lane 3 — fast unit sweep, one process per file (POO-595; journeys + heavy
+#            files excluded)
 #
 # The heavy-file list lives in scripts/test-lane-heavy.txt (one repo path per
 # line); lane 3 excludes each entry via a SHORT glob (`**/<basename>*` — bun's
@@ -167,6 +168,7 @@ lane_state_heavy=notrun
 lane_state_sweep=notrun
 
 # ── lane 1: journeys ────────────────────────────────────────────────────────
+T_L1="$(date +%s)"
 gate_decide journeys
 if [ "$gate_decision" = "skip" ]; then
   echo "── lane: journeys (sequential isolate) → SKIPPED (cached green, log: $gate_cached_log)"
@@ -186,8 +188,10 @@ else
     fail=1
   fi
 fi
+JOURNEYS_SECS=$(( $(date +%s) - T_L1 ))
 
 # ── lane 2: heavy integration ──────────────────────────────────────────────
+T_L2="$(date +%s)"
 if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
   gate_decide heavy
   if [ "$gate_decision" = "skip" ]; then
@@ -217,11 +221,16 @@ if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
     fi
   fi
 fi
+HEAVY_SECS=$(( $(date +%s) - T_L2 ))
 
-# 分块 sweep + 每块重试（POO-344）：整包 sweep 在多租机器上随机 worker 崩溃
-# （bun 1.3.14 summary 只报「N error」不落文件名，且崩溃文件逐轮漂移）。切块后
-# 崩溃只影响单块；该块重试 2 次。确定性失败两轮重试后仍败照常红——断言语义零改动。
-chunk_fail=0
+# 每文件独立 sweep（POO-595）：50 文件同进程分块（POO-344）在负载下随机崩溃、块内
+# 互相污染（12-25~28 日志 33 次块级被杀；同块三连各 45 分钟被杀、同日 8 秒通过的
+# 实录）→ 每文件独立进程，配单文件计时（FAST_TEST_TIMEOUT_SECS，默认 180s）、固定
+# 并发 3 与串行重试一次；超时/失败清单如实落 results.tsv。解释器靠环境继承
+# POO_LANE_TEST_BIN（相对名由执行器拒绝；不得把 LANE_BUN 缺省值显式传下去）。
+# 空清单=红（失效显性，POO-595 R1）：git ls-files 失败不再是偶然的假绿。
+SWEEP_EXECUTOR_RC=0
+T_L3="$(date +%s)"
 gate_decide sweep
 if [ "$gate_decision" = "skip" ]; then
   echo "── lane: fast unit sweep → SKIPPED (cached green, log: $gate_cached_log)"
@@ -229,38 +238,34 @@ if [ "$gate_decision" = "skip" ]; then
   green_lanes=$((green_lanes+1))
 else
   {
-    readarray -t SWEEP_FILES <<< "$LANE3_FILES"
-    CHUNK=50
-    total=${#SWEEP_FILES[@]}
-    chunk_no=0
-    for ((start=0; start<total; start+=CHUNK)); do
-      chunk_no=$((chunk_no+1))
-      chunk=("${SWEEP_FILES[@]:start:CHUNK}")
-      ok=0
-      for attempt in 1 2 3; do
-        if run_lane "sweep chunk $chunk_no ($(( ${#chunk[@]} )) files, attempt $attempt)" 900 \
-            "${LANE_BUN[@]}" test --isolate --timeout=30000 "${chunk[@]}"; then
-          ok=1; break
-        fi
-        echo "  chunk $chunk_no attempt $attempt failed → retry"
-      done
-      [ "$ok" -eq 1 ] || { echo "── chunk $chunk_no FAILED after 3 attempts"; chunk_fail=1; }
-    done
-    if [ "$chunk_fail" -ne 0 ]; then
-      echo "── fast unit sweep FAILED (some chunks red after retries)"
-    fi
+    printf '%s\n' "$LANE3_FILES" \
+      | bash "$ROOT/scripts/run-tests-per-file.sh" --list - --log-dir "$CACHE_DIR/sweep"
   } > >(tee "$CACHE_DIR/lane-sweep.log") 2>&1
-  if [ "$chunk_fail" -ne 0 ]; then
+  SWEEP_EXECUTOR_RC=$?
+  if [ "$SWEEP_EXECUTOR_RC" -ne 0 ]; then
     gate_record sweep red "$CACHE_DIR/lane-sweep.log"
     lane_state_sweep=red
-    failed_lanes+=("sweep")
     fail=1
+    # 失败清单优先取 results.tsv（failed/timeout 前 10 条，分号分隔——不破坏
+    # gate-summary 的逗号切分）；tsv 缺失回落「执行器 exit rc」。
+    sweep_fail_entry="sweep[执行器 exit $SWEEP_EXECUTOR_RC]"
+    if [ -f "$CACHE_DIR/sweep/results.tsv" ]; then
+      sweep_detail="$(awk -F'\t' '$1 !~ /^#/ && ($3=="failed" || $3=="timeout") { printf "%s%s", sep, ($3=="timeout" ? $2 "(timeout)" : $2); sep="; " }' "$CACHE_DIR/sweep/results.tsv")"
+      if [ -n "$sweep_detail" ]; then
+        sweep_n="$(printf '%s' "$sweep_detail" | tr ';' '\n' | grep -c .)"
+        sweep_short="$(printf '%s' "$sweep_detail" | cut -d';' -f1-10)"
+        sweep_fail_entry="sweep[$sweep_short]"
+        [ "$sweep_n" -gt 10 ] && sweep_fail_entry="$sweep_fail_entry …等 $((sweep_n - 10)) 条未列"
+      fi
+    fi
+    failed_lanes+=("$sweep_fail_entry")
   else
     gate_record sweep green "$CACHE_DIR/lane-sweep.log"
     lane_state_sweep=green
     green_lanes=$((green_lanes+1))
   fi
 fi
+SWEEP_SECS=$(( $(date +%s) - T_L3 ))
 
 # ── POO-494：全量日志落盘 + 四字段汇总 ─────────────────────────────────────
 # tee 的管道尾部可能有极短延迟，落盘串接前稍作沉淀再读。
@@ -285,6 +290,11 @@ else
   echo "test lanes: all green (integration lane excluded; run it separately: bun run test:integration)"
   verdict=green
 fi
+# 耗时行（POO-595）：紧挨四字段行之前；空闲机器全量比旧分块慢超过 300s 时按
+# D4 口径回报用户（判据由编排者按两次运行的「耗时」行对比）。
+sweep_retry_ok=0
+[ -f "$CACHE_DIR/sweep/results.tsv" ] && sweep_retry_ok="$(awk -F'\t' '$1 !~ /^#/ && $3=="ok" && $4==2 { n++ } END { print n+0 }' "$CACHE_DIR/sweep/results.tsv")"
+echo "── 耗时: journeys=${JOURNEYS_SECS}s heavy=${HEAVY_SECS}s sweep=${SWEEP_SECS}s 合计=$((JOURNEYS_SECS + HEAVY_SECS + SWEEP_SECS))s | sweep 重试后通过=${sweep_retry_ok}"
 SUMMARY_LINE="$(bun "$ROOT/scripts/gate-summary.ts" --verdict "$verdict" \
   --counts "${green_lanes}/3 绿" --counts-key "泳道" \
   --failures "$(IFS=,; echo "${failed_lanes[*]:-}")" --failures-key "失败" \
