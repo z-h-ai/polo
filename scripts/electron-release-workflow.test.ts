@@ -155,6 +155,29 @@ describe("Electron release workflow boundaries", () => {
     expect(preflight).toContain("Reconcile release notes card references against the release diff");
   });
 
+  it("keeps the preflight gates on the git surface: read-only token, full-history checkout (POO-622)", () => {
+    // POO-622：云门树等核对（refs/release/gate-green/* 的 ls-remote/fetch/比对）
+    // 长在既有的 release-lane-check.ts check 步骤里，全部走 git 面——preflight
+    // 不新增 API 权限（评审实证：本 job 只有 contents: read），checkout 必须
+    // fetch-depth: 0（树等比对要 fetch 云门引用；updates-static-deploy 测试还
+    // 无条件读 origin/dev）。
+    const preflight = release.slice(
+      release.indexOf("  preflight:"),
+      release.indexOf("  build:"),
+    );
+    expect(preflight).toContain("permissions:\n      contents: read");
+    const checkout = preflight.indexOf("actions/checkout@v4");
+    expect(checkout).toBeGreaterThan(-1);
+    expect(preflight.slice(checkout)).toContain("fetch-depth: 0");
+    const laneCheck = preflight.indexOf("release-lane-check.ts check");
+    expect(laneCheck).toBeGreaterThan(checkout);
+    // 写权限与 API 面不得进 preflight：机器闸的执行不依赖它们（fail-closed 靠
+    // git 读不到就拒绝，不靠更多权限）。
+    expect(preflight).not.toContain("contents: write");
+    expect(preflight).not.toContain("gh api");
+    expect(preflight).not.toContain("GITHUB_TOKEN:");
+  });
+
   it("hints superseded release volumes after the headroom gate without gating the release (POO-492)", () => {
     const headroom = release.indexOf(
       "Check updates server disk headroom before pulling the release",

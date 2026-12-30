@@ -11,7 +11,7 @@
 #     （shadow 期只记录；切云后红只通报不自动挡车）；
 #   - marker job ＝ 独立 job、仅在 macos success 时推轻量引用
 #     refs/release/gate-green/<head_sha>（树哈希由读取方 fetch 后用 git 计算；
-#     不用 annotated 引用，避开 ls-remote 双行坑）。contents: write 只在这个 job。
+#     不用 annotated 引用，避开 ls-remote 双行坑）。仓库写权限只存在于这个 job。
 # 触发/等待与出口码：scripts/release-gate-cloud.ts（认领键＝事件＋
 # head_sha==expected_sha＋head 分支＋派发后时间窗；push 路认领同键）。
 # fetch-depth 必须 0：仓内 updates-static-deploy 测试无条件 `git rev-parse

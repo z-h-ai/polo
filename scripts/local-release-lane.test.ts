@@ -436,6 +436,35 @@ describe('tag binding guard (P1-5)', () => {
     expect(missingEvidence.issuerDetail).toContain('不存在')
     await rm(root, { recursive: true, force: true })
   })
+
+  it('mode 甲 reads the cloud gate (gate-green / gate-override) only through the check subprocess (POO-622)', async () => {
+    // 甲模式的云门读取路径＝release-lane-check.ts check（preflight 同一面）：
+    // gate-green 树等核对与 gate-override 放行都长在那个子进程里，本文件自身
+    // 不得直接 git 读 refs/release/gate-*（否则两端各有一套判定，会漂移）。
+    const root = await tempRoot()
+    const { exec, calls } = fakeExec(call => {
+      if (call.command === 'git' && call.args[0] === 'rev-list') return { ...ok, stdout: `${metadata.commit}\n` }
+      if (call.command === 'git' && call.args[0] === 'rev-parse') return { ...ok, stdout: `${metadata.commit}\n` }
+      if (call.command === 'git' && call.args[0] === 'show') return { ...ok, stdout: JSON.stringify({ version: '0.119.0' }) }
+      if (call.command === 'git' && call.args[0] === 'status') return { ...ok, stdout: '' }
+      return ok
+    })
+    const evidence = await collectTagBindingEvidence(root, metadata, exec, 'github-draft')
+    // 同一个 check 调用面带着 --tag/--commit（云门 override 的 tag 与树等核对的 commit 都来自它）。
+    expect(calls.some(call => call.command === 'bun'
+      && call.args.includes('scripts/release-lane-check.ts')
+      && call.args.includes('check')
+      && call.args.includes('--tag')
+      && call.args.includes(metadata.tag)
+      && call.args.includes('--commit')
+      && call.args.includes(metadata.commit))).toBe(true)
+    // 本文件（甲模式路径）没有绕过 check 直接读云门引用。
+    expect(calls.some(call => call.command === 'git'
+      && call.args.some(arg => String(arg).includes('refs/release/gate-')))).toBe(false)
+    expect(evidence.laneCheckExitCode).toBe(0)
+    expect(evaluateTagBinding(evidence, metadata).allowed).toBe(true)
+    await rm(root, { recursive: true, force: true })
+  })
 })
 
 describe('package and signing-audit validation', () => {

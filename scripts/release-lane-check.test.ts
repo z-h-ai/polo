@@ -4,9 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import {
+  evaluateCloudGate,
   evaluateReleaseLane,
   isLaneEnabled,
+  parseGateGreenRefs,
+  parseGateOverrideMessage,
   parseLaneSha,
+  readCloudGateMode,
   readRemoteLane,
   RELEASE_LANE_NEXT_STEP,
   RELEASE_LANE_REF,
@@ -265,6 +269,293 @@ describe('readRemoteLane timeouts', () => {
       expect(result.message).toContain('秒内没有返回')
       expect(result.message).not.toContain('undefined')
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-622 — 云门三态与树等闸：三态读取、绿标记列表解析、override 标注解析、
+// 纯判定（树等才放行），以及 check CLI 在真实 git 夹具上的完整核对路径。
+// ---------------------------------------------------------------------------
+
+describe('readCloudGateMode (the cloud-gate tri-state switch)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-cloud-gate-mode-'))
+  const config = join(dir, '.release-lane.json')
+  it('is off when the file or the key is missing, and parses the three legal values', () => {
+    // 缺失（无文件）＝ off。
+    expect(readCloudGateMode(config)).toBe('off')
+    writeFileSync(config, JSON.stringify({ version: 1, enabled: true }))
+    expect(readCloudGateMode(config)).toBe('off')
+    for (const mode of ['off', 'shadow', 'enforce'] as const) {
+      writeFileSync(config, JSON.stringify({ version: 1, enabled: true, cloud_gate: mode }))
+      expect(readCloudGateMode(config)).toBe(mode)
+    }
+  })
+  it('refuses illegal values and unreadable files (fail closed, never silent)', () => {
+    for (const bad of ['live', 'OFF', 'true', 1, null, ['enforce']]) {
+      writeFileSync(config, JSON.stringify({ version: 1, enabled: true, cloud_gate: bad }))
+      expect(() => readCloudGateMode(config)).toThrow(/非法值|非法值拒绝/)
+    }
+    writeFileSync(config, '{ "cloud_gate": ')
+    expect(() => readCloudGateMode(config)).toThrow(/读不了/)
+  })
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+})
+
+describe('parseGateGreenRefs', () => {
+  it('parses the lightweight-ref listing (one line per marker)', () => {
+    expect(parseGateGreenRefs('')).toEqual([])
+    expect(parseGateGreenRefs(`${commit}\trefs/release/gate-green/${commit}\n`)).toEqual([
+      { ref: `refs/release/gate-green/${commit}`, sha: commit },
+    ])
+    expect(
+      parseGateGreenRefs(`${commit} refs/release/gate-green/${commit}\n${otherCommit}\trefs/release/gate-green/${otherCommit}\n`),
+    ).toHaveLength(2)
+  })
+  it('throws on lines it cannot read (fail closed)', () => {
+    expect(() => parseGateGreenRefs('garbage\trefs/release/gate-green/x\n')).toThrow(/读不到/)
+    expect(() => parseGateGreenRefs(`${commit}\trefs/heads/main\n`)).toThrow(/读不到/)
+  })
+})
+
+describe('parseGateOverrideMessage', () => {
+  it('reads approver / reason / expected-tree, tolerating case and spacing', () => {
+    const parsed = parseGateOverrideMessage(
+      `gate-override v1.2.3\nApprover: 用户(会话代推)\nreason:  已人工核实负载假红，三条证据链见卡 POO-621\nExpected-Tree: ${'a'.repeat(40).toUpperCase()}\n`,
+    )
+    expect(parsed).toEqual({ approver: '用户(会话代推)', reason: '已人工核实负载假红，三条证据链见卡 POO-621', expectedTree: 'a'.repeat(40) })
+  })
+  it('is null when any field is missing or the tree is not a full sha', () => {
+    expect(parseGateOverrideMessage('approver: x\nreason: y\n')).toBeNull()
+    expect(parseGateOverrideMessage(`reason: y\nexpected-tree: ${commit}\n`)).toBeNull()
+    expect(parseGateOverrideMessage(`approver: x\nreason: y\nexpected-tree: abc\n`)).toBeNull()
+  })
+})
+
+describe('evaluateCloudGate (tree equality is the only machine proof)', () => {
+  const tag = 'v1.2.3'
+  it('passes when a marker tree equals the tag tree (squash/no-ff shape)', () => {
+    const verdict = evaluateCloudGate({
+      tag,
+      tagTree: commit,
+      markers: [
+        { ref: `refs/release/gate-green/${otherCommit}`, tree: otherCommit },
+        { ref: `refs/release/gate-green/${'c'.repeat(40)}`, tree: commit },
+      ],
+      override: null,
+    })
+    expect(verdict.ok).toBe(true)
+    if (verdict.ok) expect(verdict.via).toBe('gate-green')
+  })
+  it('refuses a tree mismatch naming both sides, ignoring unreadable markers', () => {
+    const verdict = evaluateCloudGate({
+      tag,
+      tagTree: commit,
+      markers: [
+        { ref: `refs/release/gate-green/${otherCommit}`, tree: otherCommit, note: '对象缺失标记' },
+        { ref: `refs/release/gate-green/${'c'.repeat(40)}`, tree: null, note: 'fetch 失败（对象可能已删）' },
+      ],
+      override: null,
+    })
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) {
+      expect(verdict.reason).toBe('tree-mismatch')
+      expect(verdict.message).toContain(commit)
+      expect(verdict.message).toContain(otherCommit)
+      expect(verdict.message).toContain('已忽略')
+    }
+  })
+  it('refuses when no marker exists at all', () => {
+    const verdict = evaluateCloudGate({ tag, tagTree: commit, markers: [], override: null })
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) expect(verdict.reason).toBe('no-marker')
+  })
+  it('passes via a well-formed override and echoes its annotation faithfully', () => {
+    const verdict = evaluateCloudGate({
+      tag,
+      tagTree: commit,
+      markers: [{ ref: `refs/release/gate-green/${otherCommit}`, tree: otherCommit }],
+      override: { ref: 'refs/release/gate-override/v1.2.3', approver: '用户', reason: '带病发车（明说）', expectedTree: commit },
+    })
+    expect(verdict.ok).toBe(true)
+    if (verdict.ok) {
+      expect(verdict.via).toBe('gate-override')
+      expect(verdict.message).toContain('用户')
+      expect(verdict.message).toContain('带病发车（明说）')
+    }
+  })
+  it('refuses an override whose expected tree does not match the tag tree', () => {
+    const verdict = evaluateCloudGate({
+      tag,
+      tagTree: commit,
+      markers: [],
+      override: { ref: 'refs/release/gate-override/v1.2.3', approver: '用户', reason: 'x', expectedTree: otherCommit },
+    })
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) {
+      expect(verdict.reason).toBe('override-tree-mismatch')
+      expect(verdict.message).toContain('不能挪用')
+    }
+  })
+})
+
+// The CLI against a real work repo + bare remote: lane gate passes first, then
+// the cloud gate rides the same git surface (ls-remote / fetch / rev-parse).
+describe('release-lane-check CLI cloud gate (POO-622)', () => {
+  const script = join(import.meta.dir, 'release-lane-check.ts')
+  let base = ''
+  let work = ''
+  let remote = ''
+  let config = ''
+  let tagCommit = ''
+  let tagTree = ''
+  let otherTree = ''
+
+  beforeAll(() => {
+    base = mkdtempSync(join(tmpdir(), 'polo-cloud-gate-cli-'))
+    work = join(base, 'work')
+    remote = join(base, 'remote.git')
+    config = join(base, 'config.json')
+    expect(spawnSync('git', ['init', '-q', '--bare', remote]).status).toBe(0)
+    expect(spawnSync('git', ['init', '-q', '-b', 'main', work]).status).toBe(0)
+    writeFileSync(join(work, 'release.txt'), 'v1\n')
+    git(work, ['add', '.'])
+    git(work, ['-c', 'user.email=gate@test', '-c', 'user.name=gate', 'commit', '-m', 'release content v1'])
+    tagCommit = git(work, ['rev-parse', 'HEAD']).trim()
+    tagTree = git(work, ['rev-parse', 'HEAD^{tree}']).trim()
+    // 另一棵树：tag 提交的子提交，内容不同（树哈希不同）。
+    writeFileSync(join(work, 'release.txt'), 'v2\n')
+    git(work, ['add', '.'])
+    git(work, ['-c', 'user.email=gate@test', '-c', 'user.name=gate', 'commit', '-m', 'unrelated forward work'])
+    otherTree = git(work, ['rev-parse', 'HEAD^{tree}']).trim()
+    // bare 侧没有对象，update-ref 写不了：从工作仓把 lane 引用推过去（对象＋引用一步到位）。
+    git(work, ['push', '-q', remote, `${tagCommit}:${RELEASE_LANE_REF}`])
+  })
+  afterAll(() => {
+    if (base !== '') rmSync(base, { recursive: true, force: true })
+  })
+
+  function git(cwd: string, args: string[]): string {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`)
+    return result.stdout
+  }
+  function setMode(mode: string | null): void {
+    const cfg: Record<string, unknown> = { version: 1, enabled: true }
+    if (mode !== null) cfg.cloud_gate = mode
+    writeFileSync(config, JSON.stringify(cfg))
+  }
+  function pushMarker(ref: string, sha: string): void {
+    git(work, ['push', '-q', remote, `${sha}:${ref}`])
+  }
+  // squash 形状的等价提交：同一棵树、不同提交号（发号器收尾的真实形状）。
+  function commitTreeAtTag(message: string): string {
+    return git(work, ['commit-tree', tagTree, '-m', message]).trim()
+  }
+  function runCli(env: Record<string, string> = {}) {
+    const result = spawnSync(
+      'bun',
+      [script, 'check', '--tag', 'v1.2.3', '--commit', tagCommit, '--remote', remote, '--config', config, '--cwd', work],
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env } },
+    )
+    return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
+  }
+
+  it('keeps cloud_gate missing = off: markers are not even read (zero behavior change)', () => {
+    setMode(null)
+    pushMarker(`refs/release/gate-green/${otherTree.slice(0, 20)}`, tagCommit)
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('发号道校验通过')
+    expect(result.stdout).not.toContain('云门')
+    git(remote, ['update-ref', '-d', `refs/release/gate-green/${otherTree.slice(0, 20)}`])
+  })
+
+  it('enforce passes on tree equality (squash-shaped commit, different sha same tree)', () => {
+    const squash = commitTreeAtTag('squash-merge equivalent of the release branch')
+    pushMarker(`refs/release/gate-green/${squash}`, squash)
+    setMode('enforce')
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('云门树校验通过')
+    expect(result.stdout).toContain(squash)
+    git(remote, ['update-ref', '-d', `refs/release/gate-green/${squash}`])
+  })
+
+  it('enforce refuses a tree mismatch and names both trees', () => {
+    setMode('enforce')
+    const forward = git(work, ['rev-parse', 'HEAD']).trim()
+    pushMarker(`refs/release/gate-green/${forward}`, forward)
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('云门树校验未通过')
+    expect(result.stderr).toContain(tagTree)
+    expect(result.stderr).toContain(otherTree)
+    git(remote, ['update-ref', '-d', `refs/release/gate-green/${forward}`])
+  })
+
+  it('enforce refuses when no marker exists remotely', () => {
+    setMode('enforce')
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('没有任何 refs/release/gate-green/')
+  })
+
+  it('shadow records a mismatch visibly but does not block (exit 0)', () => {
+    const forward = git(work, ['rev-parse', 'HEAD']).trim()
+    pushMarker(`refs/release/gate-green/${forward}`, forward)
+    setMode('shadow')
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('shadow 只记录')
+    expect(result.stdout).toContain(tagTree)
+    git(remote, ['update-ref', '-d', `refs/release/gate-green/${forward}`])
+  })
+
+  it('refuses an illegal cloud_gate value (fail closed, not silent)', () => {
+    setMode('live')
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('cloud_gate 非法值')
+  })
+
+  it('lets a well-formed override through and echoes its annotation faithfully', () => {
+    setMode('enforce')
+    const forward = git(work, ['rev-parse', 'HEAD']).trim()
+    pushMarker(`refs/release/gate-green/${forward}`, forward)
+    const override = commitTreeAtTag(
+      `gate-override v1.2.3\napprover: 用户（会话代推）\nreason: 云端失联，用户明说放行\nexpected-tree: ${tagTree}\n`,
+    )
+    pushMarker('refs/release/gate-override/v1.2.3', override)
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('按 gate-override 放行')
+    expect(result.stdout).toContain('用户（会话代推）')
+    expect(result.stdout).toContain('云端失联，用户明说放行')
+    expect(result.stdout).toContain(tagTree)
+    git(remote, ['update-ref', '-d', 'refs/release/gate-override/v1.2.3'])
+    git(remote, ['update-ref', '-d', `refs/release/gate-green/${forward}`])
+  })
+
+  it('refuses an override whose expected tree does not match the tag tree', () => {
+    setMode('enforce')
+    const override = commitTreeAtTag(
+      `gate-override v1.2.3\napprover: 用户\nreason: x\nexpected-tree: ${otherTree}\n`,
+    )
+    pushMarker('refs/release/gate-override/v1.2.3', override)
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('不能挪用')
+    git(remote, ['update-ref', '-d', 'refs/release/gate-override/v1.2.3'])
+  })
+
+  it('refuses an override annotation missing fields', () => {
+    setMode('enforce')
+    const override = commitTreeAtTag(`gate-override v1.2.3\napprover: 用户\nreason: 缺 expected-tree\n`)
+    pushMarker('refs/release/gate-override/v1.2.3', override)
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('缺 approver / reason / expected-tree')
+    git(remote, ['update-ref', '-d', 'refs/release/gate-override/v1.2.3'])
   })
 })
 

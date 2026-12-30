@@ -106,3 +106,121 @@ describe("release-gate.sh step list", () => {
     expect(result.stderr).toContain("usage:");
   });
 });
+
+// ---------------------------------------------------------------------------
+// POO-622 — 云门 workflow 同源钉：release-gate.yml 的三段命令必须与本地门禁
+// （release-gate.sh --list 的输出）逐字同源；关键结构钉沿 electron-release-
+// workflow.test.ts 的文本钉先例。只读文件与 --list，不跑任何门禁段。
+// ---------------------------------------------------------------------------
+describe("release-gate.yml (cloud gate) pins", () => {
+  const workflowPath = join(import.meta.dir, "..", ".github", "workflows", "release-gate.yml");
+  const workflow = readFileSync(workflowPath, "utf8");
+
+  function gateCommandsFromList(): Array<[string, string]> {
+    const result = runGate(["--list"]);
+    expect(result.status).toBe(0);
+    const pairs: Array<[string, string]> = [];
+    for (const line of result.stdout.split("\n")) {
+      const match = /^(\S+)\s{2,}(\S.*)$/.exec(line.trimEnd());
+      if (!match) continue;
+      if (!["validate-ci", "test-lanes", "isolated"].includes(match[1]!)) continue;
+      pairs.push([match[1]!, match[2]!]);
+    }
+    return pairs;
+  }
+
+  it("runs the exact three gate commands of the local gate, verbatim (same source)", () => {
+    const pairs = gateCommandsFromList();
+    expect(pairs.map(([step]) => step)).toEqual(["validate-ci", "test-lanes", "isolated"]);
+    for (const [, command] of pairs) {
+      // 逐字同源：workflow 里必须原样出现同一条命令（两份 job 都要）。
+      expect(workflow.match(new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))?.length).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it("gates release/** and hotfix/** on push, dispatch with the four inputs", () => {
+    expect(workflow).toContain('push:');
+    expect(workflow).toContain('- "release/**"');
+    expect(workflow).toContain('- "hotfix/**"');
+    for (const input of ["ref:", "expected_sha:", "round_label:", "with_boot_probe:"]) {
+      expect(workflow).toContain(input);
+    }
+    expect(workflow).toContain("type: string");
+    expect(workflow).toContain("type: boolean");
+  });
+
+  it("checks out full history everywhere (shallow clone breaks updates-static-deploy)", () => {
+    // r2.1 第 4 条：updates-static-deploy 测试无条件 `git rev-parse origin/dev`。
+    expect(workflow.match(/fetch-depth: 0/g)?.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("keeps ubuntu record-only (continue-on-error) and macos-15 as the blocking verdict", () => {
+    // r2.1 第 1 条：portable 只记录不判；挡车判据在 macos（钉 macos-15）。
+    expect(workflow).toContain("runs-on: ubuntu-latest");
+    expect(workflow).toContain("runs-on: macos-15");
+    const portable = workflow.slice(workflow.indexOf("  portable:"), workflow.indexOf("  macos:"));
+    expect(portable).toContain("continue-on-error: true");
+    const macos = workflow.slice(workflow.indexOf("  macos:"), workflow.indexOf("  marker:"));
+    expect(macos).not.toContain("continue-on-error");
+  });
+
+  it("times each gate job at the 150-minute waiting budget", () => {
+    expect(workflow.match(/timeout-minutes: 150/g)?.length).toBe(4);
+  });
+
+  it("queues per branch without cancelling in-flight runs", () => {
+    expect(workflow).toContain("group: release-gate-${{ github.workflow }}-${{ github.ref }}");
+    expect(workflow).toContain("cancel-in-progress: false");
+  });
+
+  it("pushes the lightweight gate-green marker from a write-scoped marker job only on macos success", () => {
+    const marker = workflow.slice(workflow.indexOf("  marker:"));
+    expect(marker).toContain("needs: [macos]");
+    expect(marker).toContain("if: needs.macos.result == 'success'");
+    expect(marker).toContain("permissions:\n      contents: write");
+    expect(marker).toContain("refs/release/gate-green/");
+    expect(marker).not.toContain("--ancestry-path");
+    // 轻量引用（无 annotated 对象）：推 HEAD 直接指提交。
+    expect(marker).toContain('git push origin "HEAD:refs/release/gate-green/${head_sha}"');
+    // 清理口径：保留最近 20；tag 校验所需的不删；对象缺失忽略并提示。
+    expect(marker).toContain("tail -n +21");
+    expect(marker).toContain("tree_needed_by_tag");
+    expect(marker).toContain("指向的对象已不存在");
+  });
+
+  it("keeps write permission scoped to the marker job alone", () => {
+    // 顶层 contents: read；marker job 之外没有任何 contents: write。
+    expect(workflow).toContain("permissions:\n  contents: read");
+    const beforeMarker = workflow.slice(0, workflow.indexOf("  marker:"));
+    expect(beforeMarker).not.toContain("contents: write");
+    expect(workflow.match(/contents: write/g)?.length).toBe(1);
+  });
+
+  it("skips the sandbox audit entirely (POO-621 Q4) while keeping log artifacts", () => {
+    expect(workflow).not.toContain("sandbox-exec");
+    expect(workflow).not.toContain("log show");
+    expect(workflow.match(/actions\/upload-artifact@v4/g)?.length).toBe(2);
+    expect(workflow).toContain("if: always()");
+    expect(workflow).toContain("tee \"$GATE_LOG_DIR/validate-ci.log\"");
+    expect(workflow).toContain("tee \"$GATE_LOG_DIR/test-lanes.log\"");
+    expect(workflow).toContain("tee \"$GATE_LOG_DIR/isolated.log\"");
+  });
+
+  it("prints the four-field summary plus tree hash and verdict authority per job", () => {
+    expect(workflow.match(/总结论=\$verdict \| 段=\$ok\/3 绿/g)?.length).toBe(2);
+    expect(workflow).toContain("树哈希=$tree");
+    expect(workflow).toContain("只记录不判；挡车判据在 macos job");
+    expect(workflow).toContain("挡车判据（绿由 marker job 推");
+  });
+
+  it("mounts the optional boot probe pilot on with_boot_probe only (mac pool note, bash>=4)", () => {
+    const probe = workflow.slice(workflow.indexOf("  boot-probe:"));
+    expect(workflow).toContain("if: github.event_name == 'workflow_dispatch' && inputs.with_boot_probe == true");
+    expect(probe).toContain("runs-on: macos-15");
+    expect(probe).toContain('BASH_VERSINFO[0]' );
+    expect(probe).toContain("bun run electron:dist:dev:mac");
+    expect(probe).toContain('bash scripts/polo-boot-gate.sh "$app" boot02');
+    expect(probe).toContain("共抢 macos-15 池");
+    expect(probe).toContain("boot probe duration:");
+  });
+});
