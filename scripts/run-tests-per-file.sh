@@ -35,9 +35,16 @@
 #   FAST_TEST_BUDGET_SECS  wall budget covering first attempts + retry,
 #                          default 5400; on breach partial results are written
 #                          and the run exits 1
+#   FAST_TEST_PER_TEST_TIMEOUT_MS  per-test assertion timeout handed to bun as
+#                          --timeout, default 30000 = the pre-POO-629 constant
+#                          verbatim (zero change when unset). Slow machines set
+#                          e.g. 90000 — wow2's gate-cache GATE-09 ran a single
+#                          test for 90 s (2026-12-30, POO-629 evidence), so the
+#                          old hard 30 s produced false reds there.
 #
-# Per-file command (unchanged, single variable = process boundary):
-#   <test-bin> test --isolate --timeout=30000 <path>
+# Per-file command (single variable = process boundary; with the knob unset
+# the line is byte-identical to the pre-POO-629 constant):
+#   <test-bin> test --isolate --timeout=${FAST_TEST_PER_TEST_TIMEOUT_MS:-30000} <path>
 #
 # Exit codes: 0 all green (after retry) | 1 some file still red / fewer files
 # executed than listed / empty manifest / budget breached | 2 usage or config
@@ -107,6 +114,12 @@ case "$BUDGET_SECS" in
   ''|*[!0-9]*|0)
     echo "── warning: FAST_TEST_BUDGET_SECS='$BUDGET_SECS' 不是正整数，回落 5400" >&2
     BUDGET_SECS=5400 ;;
+esac
+PER_TEST_TIMEOUT_MS="${FAST_TEST_PER_TEST_TIMEOUT_MS:-30000}"
+case "$PER_TEST_TIMEOUT_MS" in
+  ''|*[!0-9]*|0)
+    echo "── warning: FAST_TEST_PER_TEST_TIMEOUT_MS='$PER_TEST_TIMEOUT_MS' 不是正整数，回落 30000" >&2
+    PER_TEST_TIMEOUT_MS=30000 ;;
 esac
 
 # ── 路径解析：--worktree/--log-dir 相对路径按调用方 cwd 转绝对（R4）；必须在
@@ -387,7 +400,7 @@ run_one() {
   # 吃掉——被吃文件的循环静默跳过、整段「未执行」（2026-12-29 GT-RN-05 实证：
   # 1187 文件被啃走 393 个）。测试永不读真实 stdin。
   perl -e 'setpgrp(0, 0); exec @ARGV' -- \
-    "${TEST_BIN_CMD[@]}" test --isolate --timeout=30000 "$test_file" < /dev/null >> "$logf" 2>&1 &
+    "${TEST_BIN_CMD[@]}" test --isolate --timeout="$PER_TEST_TIMEOUT_MS" "$test_file" < /dev/null >> "$logf" 2>&1 &
   local pid=$!
   # 登记表：pgid 启动后立刻登记、结束后立刻注销（交接清单）。perl setpgrp 后
   # exec，pgid == pid。

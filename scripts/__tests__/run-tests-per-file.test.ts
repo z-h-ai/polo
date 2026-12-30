@@ -409,7 +409,10 @@ describe('POO-595 每文件独立进程执行器', () => {
       // 本用例的假 bun 在每次调用前先 slurp 干 stdin（最坏情形）。
       const sandbox = makeSandbox('stdin-starve')
       const files = Array.from({ length: 30 }, (_, i) => `zz-t${String(i + 1).padStart(2, '0')}.test.ts`)
-      const res = runExecutor(sandbox, files.join('\n') + '\n', { FAKE_SLURP_STDIN: '1' })
+      // POO-629：spawn/用例预算 120s → 300s（wow2 同款 30 文件夹具实测破 120s，
+      // 2026-12-30）。不选夹具瘦身（30→10）：30 文件保住 GT-RN-05 场景实际走到的
+      // 三个 10 文件 worker 分片形态；放宽预算不动任何断言，只放慢时钟包络。
+      const res = runExecutor(sandbox, files.join('\n') + '\n', { FAKE_SLURP_STDIN: '1' }, 300_000)
       expect(res.status).toBe(0)
       const rows = readResults(sandbox)
       expect(rows).toHaveLength(30)
@@ -419,6 +422,33 @@ describe('POO-595 每文件独立进程执行器', () => {
       }
       expect(pgrepResiduals(sandbox)).toBe('')
     },
-    { timeout: 120_000 },
+    { timeout: 300_000 },
+  )
+
+  it(
+    'SLOW-01: 单测试断言超时可配（POO-629）——缺省 30000 逐字同旧、旋钮生效、非法值回落',
+    () => {
+      // 缺省零变化钉：不设 FAST_TEST_PER_TEST_TIMEOUT_MS 时，spawn 出的命令与
+      // POO-629 之前的硬编码逐字相同（`test --isolate --timeout=30000 <path>`）。
+      const def = makeSandbox('per-test-timeout-default')
+      const defRes = runExecutor(def, 'ok1.test.ts\n')
+      expect(defRes.status).toBe(0)
+      expect(defRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+
+      // 旋钮生效：慢机场景设 90000（wow2 GATE-09 单测试 90 秒实证）。
+      const knob = makeSandbox('per-test-timeout-knob')
+      const knobRes = runExecutor(knob, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: '90000' })
+      expect(knobRes.status).toBe(0)
+      expect(knobRes.invocations).toEqual(['invoked: test --isolate --timeout=90000 ok1.test.ts'])
+
+      // 非法值回落 30000，warning 走 stderr（与 JOBS/TIMEOUT_SECS/BUDGET_SECS 同规）。
+      const bad = makeSandbox('per-test-timeout-bad')
+      const badRes = runExecutor(bad, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: 'abc' })
+      expect(badRes.status).toBe(0)
+      expect(badRes.stderr).toContain('FAST_TEST_PER_TEST_TIMEOUT_MS')
+      expect(badRes.stderr).toContain('回落 30000')
+      expect(badRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+    },
+    { timeout: 60_000 },
   )
 })
