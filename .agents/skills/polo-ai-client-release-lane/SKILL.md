@@ -40,7 +40,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 - **切云判据（定案 Q5，`gate-dual-track.ts judge`）**：云端红＝真红必须处理；本机多出的红须逐条拿到负载/环境假红证据（现行三条证据链）记进归因字段才不算分歧；两边绿或归因后等价＝该轮算数；连续 3 轮算数→「可切」。结论权注记＝macos 挡车、ubuntu 只记录与通报（切云后 ubuntu 红 likewise 只通报，是否照发由用户明说）。
 - **本机停跑时点（定案 Q7）**：切 `enforce` 后本地门禁完全停跑，只留触发与等结果（`release-gate-cloud.ts`）；mac 段若经双轨数据定型回本地，则只保留那一段。
 - **override**：`refs/release/gate-override/<tag>`，用户明说放行后会话推送；标注提交说明含 `approver:`/`reason:`/`expected-tree:` 三行并校验（期望树≠当前 tag 树仍拒绝）。renumber 班按正式号推 override。`--abandon` 作废时删该引用（防旧 override 静默放行重发号）。本机甲模式（`local-release-lane.ts` 的 check 调用面）同读该引用；乙模式不经云门、不把守（POO-589 定案），其测试证据＝用户选择的 CNB 轮次。
-- **伪造面**：本机直推 `refs/release/gate-green/*` 被 `.husky/pre-push` 拦截（CI 推送不经 husky）；`gate-override` 前缀放行。
+- **伪造面**：本机直推 `refs/release/gate-green/*` 被 `.husky/pre-push` 拦截（CI 推送不经 husky）；`gate-override` 前缀放行。删除（带外清理）同理：本机 `git push --delete` 会被拦，走 `gh api -X DELETE repos/z-h-ai/polo/git/refs/release/gate-green/<sha>`；删前先核对现存 v* tag 的树是否仍被该标记覆盖（对比 tag 提交树与标记指向提交树），被需要的永不删（命令见 `.release-lane.json.keys.md`）。
 - **GitHub 不可用时**：测试段备援走 CNB（启用面、mac 段不覆盖的结论标注口径见 [references/cnb-fallback.md](references/cnb-fallback.md)，POO-623）。
   <!-- 该链接由 POO-623 分支提供 references/cnb-fallback.md；本分支合并前文件暂不存在、链接不可解析，POO-623 合入后即解析，不在此分支内造占位文件。 -->
 
