@@ -365,6 +365,16 @@ export interface BrowserLoginRealOptions {
   clientStderrPath?: string
   /** open-external 录制文件（<实例目录>/run/open-external.jsonl）；必填——安全断言不允许静默跳过。 */
   openExternalLogPath: string
+  /**
+   * open-external 断言口径（POO-587 打包形态）：
+   * - 'require'（缺省，dev 链行为不变）：wrapper 必须把 openExternal 拦成「录制不真开」，
+   *   剪贴板取得 authorizeUrl 后 5 秒内录制文件必须出现同 URL 记录，等不到就终止 journey
+   *   （不让验收跑在泄漏路径上）。
+   * - 'system-side'（打包形态）：没有 wrapper，真开系统浏览器是产品正常路径——跳过
+   *   「必须录制」断言；录制文件由调用方（packaged-login.ts）以系统侧探测事件落盘，
+   *   本 journey 只负责计数展示。
+   */
+  openExternalRecordPolicy?: 'require' | 'system-side'
 }
 
 export async function runBrowserLoginReal(
@@ -445,21 +455,28 @@ export async function runBrowserLoginReal(
   // ---- openExternal 录制断言（POO-544，approve/deny 都走这道轮询）：客户端点开始触发的
   // openExternal 必须被 wrapper 拦成「录制不真开」，录制文件里出现本次 authorizeUrl。
   // 等不到 = 拦截未生效，用户日常浏览器可能已被真开，终止 journey 不让验收继续跑在泄漏路径上。
-  const guardDeadline = Date.now() + OPEN_EXTERNAL_RECORD_TIMEOUT_MS
-  let guardRecords = readOpenExternalRecords(options.openExternalLogPath)
-  while (!openExternalRecorded(guardRecords, authorizeUrl) && Date.now() < guardDeadline) {
-    await sleep(OPEN_EXTERNAL_RECORD_POLL_INTERVAL_MS)
-    guardRecords = readOpenExternalRecords(options.openExternalLogPath)
+  // POO-587 打包形态（openExternalRecordPolicy='system-side'）没有 wrapper，真开是产品
+  // 正常路径，断言换成调用方的系统侧探测记录，这里只跳过「必须录制」。
+  const requireWrapperRecord = options.openExternalRecordPolicy !== 'system-side'
+  if (requireWrapperRecord) {
+    const guardDeadline = Date.now() + OPEN_EXTERNAL_RECORD_TIMEOUT_MS
+    let guardRecords = readOpenExternalRecords(options.openExternalLogPath)
+    while (!openExternalRecorded(guardRecords, authorizeUrl) && Date.now() < guardDeadline) {
+      await sleep(OPEN_EXTERNAL_RECORD_POLL_INTERVAL_MS)
+      guardRecords = readOpenExternalRecords(options.openExternalLogPath)
+    }
+    if (!openExternalRecorded(guardRecords, authorizeUrl)) {
+      await shoot(main, evidenceDir, 'browser-login-real-open-external-not-recorded', shots)
+      return fail(
+        'OPEN_EXTERNAL_NOT_RECORDED',
+        `剪贴板取得 authorizeUrl 后 ${OPEN_EXTERNAL_RECORD_TIMEOUT_MS}ms 内录制文件（${options.openExternalLogPath}）没有出现同 URL 记录：wrapper 的 openExternal 拦截可能未生效`,
+        { hint: '核对实例是否由本仓 launch.ts 启动（wrapper 注入 open-external guard）；查看 run/wrapper-diag.json 的 open_external_guard 与 run/client-stderr.log。' },
+      )
+    }
+    console.error(`[live-admin] open-external 录制已确认（拦截生效，未真开系统浏览器）`)
+  } else {
+    console.error(`[live-admin] 打包形态（system-side 口径）：不要求 wrapper 录制记录，authorizeUrl 会真开系统浏览器`)
   }
-  if (!openExternalRecorded(guardRecords, authorizeUrl)) {
-    await shoot(main, evidenceDir, 'browser-login-real-open-external-not-recorded', shots)
-    return fail(
-      'OPEN_EXTERNAL_NOT_RECORDED',
-      `剪贴板取得 authorizeUrl 后 ${OPEN_EXTERNAL_RECORD_TIMEOUT_MS}ms 内录制文件（${options.openExternalLogPath}）没有出现同 URL 记录：wrapper 的 openExternal 拦截可能未生效`,
-      { hint: '核对实例是否由本仓 launch.ts 启动（wrapper 注入 open-external guard）；查看 run/wrapper-diag.json 的 open_external_guard 与 run/client-stderr.log。' },
-    )
-  }
-  console.error(`[live-admin] open-external 录制已确认（拦截生效，未真开系统浏览器）`)
 
   // ---- headless Chrome：首次打开 authorizeUrl（未登录态也允许打开，页面出登录表单/QR 不影响）。
   try {
@@ -591,10 +608,13 @@ export async function runBrowserLoginReal(
     // deny 收尾断言（POO-544）：本次 journey 期间必须恰新增 1 条与本次 authorizeUrl 一致的
     // 记录——点「开始」只应触发一次 openExternal，且被 wrapper 录下而非真开；增量口径
     // （基线在点开始前记录）让同一实例的重试 journey 不误报上一轮的记录。
-    const denyCheck = checkDenyOpenExternalRecord(readOpenExternalRecords(options.openExternalLogPath), authorizeUrl, openExternalBaseline)
-    if (!denyCheck.ok) {
-      await shoot(main, evidenceDir, 'browser-login-real-open-external-record-mismatch', shots)
-      return fail('OPEN_EXTERNAL_RECORD_MISMATCH', denyCheck.reason)
+    // POO-587 打包形态（system-side 口径）没有 wrapper，无此断言（真开由调用方系统侧记录）。
+    if (requireWrapperRecord) {
+      const denyCheck = checkDenyOpenExternalRecord(readOpenExternalRecords(options.openExternalLogPath), authorizeUrl, openExternalBaseline)
+      if (!denyCheck.ok) {
+        await shoot(main, evidenceDir, 'browser-login-real-open-external-record-mismatch', shots)
+        return fail('OPEN_EXTERNAL_RECORD_MISMATCH', denyCheck.reason)
+      }
     }
     return { ok: true, scenario, screen: 'login-card', screenshots: shots, account_profile: options.accountProfile, alertText: text, open_external_recorded: countRecords(), ...accountLabelNote }
   } catch {
@@ -621,17 +641,20 @@ export interface BrowserLoginRealJourneyOptions {
   clientStderrPath?: string
   /** 验收浏览器的固定调试端口；缺省 0（随机端口）。 */
   chromeDebugPort?: number
+  /** open-external 断言口径（POO-587 打包形态传 'system-side'；缺省 'require'，dev 行为不变）。 */
+  openExternalRecordPolicy?: 'require' | 'system-side'
 }
 
 /**
  * 连客户端主窗口 → 经验收浏览器入口起 Chrome for Testing → 跑 journey → 关浏览器。
  * browser.json（浏览器与版本、关闭方式与耗时；启动被拒时是拒绝回执）写进 evidenceDir；
  * 结果 JSON 的文件名由调用方定（本文件 CLI 写 browser-login-real-<scenario>-result.json，
- * login.ts 写 login-result.json）。调用方负责会话归属核对（marker/pid/命令行/调试端口）。
+ * login.ts 写 login-result.json）。调用方负责会话归属核对（marker/pid/命令行/调试端口），
+ * 所以这里只收真正用到的 cdp_ws_url（POO-587 打包入口没有 SessionInfo/session.json）。
  * 实例已登录时 journey 直接返回成功，浏览器照常起停（幂等入口）。
  */
 export async function runBrowserLoginRealJourney(
-  session: SessionInfo,
+  session: { cdp_ws_url: string },
   options: BrowserLoginRealJourneyOptions,
 ): Promise<BrowserLoginRealResult> {
   const { evidenceDir, chromeDebugPort = 0 } = options
@@ -677,6 +700,7 @@ export async function runBrowserLoginRealJourney(
       strictAccountLabel: options.strictAccountLabel === true,
       clientStderrPath: options.clientStderrPath,
       openExternalLogPath,
+      openExternalRecordPolicy: options.openExternalRecordPolicy,
     })
   } finally {
     chromeCdp?.close()
