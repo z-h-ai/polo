@@ -894,6 +894,25 @@ export async function attributeAdminUnreachable(
 }
 
 /**
+ * PRE_LOGIN_FAILED 的 hint 是 browser-login-real.ts 的固定文案，指向缺省档案
+ * `~/.polo-acceptance/accounts.json`；用了 `--accounts-file` 时指错文件，排查会往缺省档案
+ * 上找错密码（run-2 PKGL-04a 实测：错密码临时档案 + 固定 hint）。这里只在确实用了自定义
+ * 档案且失败码是凭据类时，把实际档案路径补进 hint。
+ */
+export function attributeAccountsFileHint(
+  journey: Extract<BrowserLoginRealResult, { ok: false }>,
+  accountsFile: string | undefined,
+): Extract<BrowserLoginRealResult, { ok: false }> {
+  const file = accountsFile?.trim()
+  if (!file || journey.code !== 'PRE_LOGIN_FAILED') return journey
+  if (journey.hint?.includes(file)) return journey
+  return {
+    ...journey,
+    hint: `核对 --accounts-file 指向的 ${file} 里该档案的密码与账号状态；429 是限流（等一分钟再试）。`,
+  }
+}
+
+/**
  * 复用路径把上一轮留在 run/ 的真开事件日志轮转出去再清空（M5）：不轮转会把上一轮的事件
  * 记进本轮证据——PKGL-02 幂等命中没有真开，却报 `open_external_real_opened: true`。
  * 归档名带上一轮的启动时间（归属记录里的 started_at），同一毫秒重跑加序号；轮转失败
@@ -1159,7 +1178,10 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
     // （2026-12-30 run-2 实测）。journey 失败后主动探一次 admin origin 补上这一环。
     const attributedFailure = journey.ok
       ? null
-      : await attributeAdminUnreachable(journey, adminOrigin)
+      : attributeAccountsFileHint(
+          await attributeAdminUnreachable(journey, adminOrigin),
+          options.accountsFile,
+        )
 
     // 事件与落点：真开事件复制进证据目录（实例 run/ 收尾会被清）。
     const openEvents = readSystemOpenEvents(systemOpenLogPath)

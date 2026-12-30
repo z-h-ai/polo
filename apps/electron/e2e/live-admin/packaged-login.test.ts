@@ -40,6 +40,7 @@ import {
   probeOwnerRecord,
   probeScreenWithRetry,
   attributeAdminUnreachable,
+  attributeAccountsFileHint,
   probeAdminReachable,
   resolveObservedHostIps,
   rebuildableCleanupTargets,
@@ -1133,5 +1134,23 @@ describe('attributeAdminUnreachable / probeAdminReachable（PKGL-04b 网络归�
     const journey = { ok: false as const, scenario: 'approve' as const, code: 'PRE_LOGIN_FAILED', message: '密码预登录失败：HTTP 401 invalid_credentials', screenshots: [] as string[], stderrTail: '', open_external_recorded: 0 }
     const attributed = await attributeAdminUnreachable(journey, 'https://staging-unreachable.poo587.invalid', unreachableFetch)
     expect(attributed).toEqual(journey)
+  })
+})
+
+describe('attributeAccountsFileHint（PKGL-04a：--accounts-file 时 hint 指向实际档案）', () => {
+  const journey = { ok: false as const, scenario: 'approve' as const, code: 'PRE_LOGIN_FAILED', message: '密码预登录失败：HTTP 401 invalid_credentials', screenshots: [] as string[], stderrTail: '', open_external_recorded: 0, hint: '核对 ~/.polo-acceptance/accounts.json 里该档案的密码与账号状态；429 是限流（等一分钟再试）。' }
+
+  it('用了 --accounts-file：hint 指向实际档案文件，不再误导去查缺省档案', () => {
+    const attributed = attributeAccountsFileHint(journey, '/Users/me/.polo-acceptance/accounts.wrong.json')
+    expect(attributed.code).toBe('PRE_LOGIN_FAILED')
+    expect(attributed.hint).toContain('/Users/me/.polo-acceptance/accounts.wrong.json')
+    expect(attributed.hint).not.toContain('~/.polo-acceptance/accounts.json')
+    expect(attributed.hint).toContain('429')
+  })
+
+  it('没用 --accounts-file / 非凭据类失败：journey 原样透传', () => {
+    expect(attributeAccountsFileHint(journey, undefined)).toEqual(journey)
+    const network = { ...journey, code: 'ADMIN_ORIGIN_UNREACHABLE' }
+    expect(attributeAccountsFileHint(network, '/tmp/x.json')).toEqual(network)
   })
 })
