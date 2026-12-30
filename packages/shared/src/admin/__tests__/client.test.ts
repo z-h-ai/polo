@@ -3622,10 +3622,14 @@ describe('AdminClient POO-624 poo205 r5 negotiation (organization projects list)
     const client = new AdminClient('https://admin.example.com');
     const response = await client.listProjects('access-token', 'org-1', 'r5');
     expect('contractVersion' in response && response.contractVersion).toBe('poo205-contract-r5');
-    expect(response.projects[0]?.archivedAt).toBeNull();
-    expect(response.projects[0]?.members).toHaveLength(2);
-    expect(response.projects[0]?.members?.[0]).toMatchObject({ accountId: 'acc-1', displayName: '李明' });
-    expect(response.projects[0]?.members?.[1]).toMatchObject({ accountId: 'acc-2', displayName: null });
+    // The parse landed on the R5 branch — the row carries the r4 archive
+    // stamp and the r5 members preview (the union's legacy branch rows type
+    // without those keys, hence the explicit r5 row view).
+    const r5Row = response.projects[0] as { archivedAt: unknown; members: Array<{ accountId: string; displayName: string | null }> };
+    expect(r5Row.archivedAt).toBeNull();
+    expect(r5Row.members).toHaveLength(2);
+    expect(r5Row.members[0]).toMatchObject({ accountId: 'acc-1', displayName: '李明' });
+    expect(r5Row.members[1]).toMatchObject({ accountId: 'acc-2', displayName: null });
     expect(fetchCalls[0]!.url).toContain('/api/client/organizations/org-1/projects?');
     expect(fetchCalls[0]!.url).toContain('clientProjectContract=poo205-contract-r5');
   });
