@@ -5,7 +5,7 @@ description: polo 客户端仓库「测试与门禁」这一步的规定——�
 
 # polo 测试与门禁
 
-规定「自检」这一步在本仓怎么做：跑多少、怎么跑、结果怎么复用、怎么回报。入口（`AGENTS.md`）只留一句指路，细则都在这里。发布门禁的唯一入口在发版技能（`../polo-ai-client-release-lane/SKILL.md`）。
+规定「自检」这一步在本仓怎么做：跑多少、怎么跑、结果怎么复用、怎么回报。入口（`AGENTS.md`）只留一句指路，细则都在这里。发布门禁的唯一入口在发版技能（`../polo-ai-client-release-lane/SKILL.md`）。门禁执行地（POO-621/622）：双轨期（`cloud_gate=off|shadow`）照旧——本地 `release-gate.sh` 是唯一挡车入口，云端 release-gate workflow 只记录；切云（`enforce`）后本地门禁停跑，本地只保留触发器（`scripts/release-gate-cloud.ts` 触发并等云端结论），三态语义见 `.release-lane.json.keys.md`。
 
 ## 何时用
 

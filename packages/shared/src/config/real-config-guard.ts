@@ -160,7 +160,7 @@ function canonicalPathDetail(path: string): CanonicalPathDetail {
  * dir 是否命中真实默认配置目录：与 realDir（默认本机真实默认目录）归一化后
  * 比较，命中目录本身或其内部都算（指到 `~/.polo-ai/x` 同样会碰真实档案）。
  *
- * 判定顺序刻意安排为「沙箱内零触碰」：发版门禁把三步跑在 deny 读写真实目录
+ * 判定顺序刻意安排为「沙箱内零触碰」：发版门禁把四步跑在 deny 读写真实目录
  * 的 sandbox-exec 里，而 log show 审计要求门禁窗口内零 deny 条目——守卫自身
  * 的判定绝不能为了比较去打开真实目录（否则每个测试进程都会留下一条 deny，
  * 审计永远红）。因此分四步：

@@ -63,6 +63,17 @@ jobs:
           bun scripts/release-lane-check.ts check \
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA"
+      # POO-593 (U4): cloud-side fallback for the pre-tag final content
+      # checks. The same guard runs on the release machine (release gate and
+      # the issuer's post-merge repository check) and in the backup lane's
+      # self-check; this step re-runs its read-only static phase against THIS
+      # checkout, so a content defect the guard exists for cannot ride past a
+      # machine whose local gate is older or was skipped. checkout above is
+      # fetch-depth: 0 and bun is already set up; the static phase needs no
+      # extra env and takes seconds.
+      - name: Re-run the pre-tag content guard against the tagged tree
+        shell: bash
+        run: bun scripts/release-content-guard.ts check
       # POO-492 (M2 second half): the reconciliation runs AFTER this preflight
       # because its baseline is the online predecessor tag (previous_tag):
       # legitimate release content can have landed on main through earlier

@@ -62,6 +62,19 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker
+    // 等经 '@polo-ai/ui' 引用 useViewerChromeLayout——惰性 stub（组件 null 安全）。
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker 等
+    // 经 '@polo-ai/ui' 引用以下符号——惰性 stub（layout/capabilities 均 null 安全）。
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    ViewerChromeOutlet: () => null,
+    ViewerChromePortal: () => null,
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => null,
+    useViewerChromeMenuActions: () => null,
+    useViewerChromeZoom: () => null,
+    createViewerChromeRegistry: () => null,
     // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
     // Suspense — stubbed here like the rest of the barrel.
     Spinner: ({ children }: { children?: unknown }) => children ?? null,
@@ -1064,7 +1077,10 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
     await screen.findByTestId('pc-list-progress-line', {}, { timeout: 3000 })
     await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 3000 })
     expect(harness.listCalls.at(-1)).toMatchObject({ q: 'spec' })
-  })
+    // 负载预算：listDelayMs 450 真实定时器 + 三段 3s 等待链，共享开发机高负载
+    // （load≥5.7）下会超过默认 5s 用例预算（isolated sweep 记录 75s 后红；
+    // 单文件与专项低负载 sweep 恒绿），放宽到 30s——断言与等待语义不变。
+  }, 30000)
 
   it('a cache miss borrows the previous rows DEGRADED (half-transparent, inert) until the truth lands', async () => {
     const harness = makeHarness({ listDelayMs: 450 })

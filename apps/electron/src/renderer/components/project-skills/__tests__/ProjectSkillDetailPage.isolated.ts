@@ -617,6 +617,8 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(onBackToListDesktop).not.toHaveBeenCalled()
   })
 
+  // 门禁负载下串联多个 waitFor 真实定时器会超默认 5s（gate 实测 5810ms 假红；
+  // 单文件复跑恒绿）——纯预算放宽到 20s，断言与等待语义不变（1e59f2e7d 同款）。
   it('R3-6/N5: Esc cannot close the submit dialog while the request is in flight; success closes; later Esc still closes', async () => {
     setupElectronApi()
     let resolveSubmit!: () => void
@@ -651,7 +653,7 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     await waitFor(() => expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy())
     fireEvent.keyDown(document, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByTestId('project-skill-submit-dialog')).toBeNull())
-  })
+  }, 20000)
 
   it('R1-6: space-skill copy slug conflict opens the rename dialog and retries with targetSlug; non-conflict errors stay generic', async () => {
     const harness = setupElectronApi()

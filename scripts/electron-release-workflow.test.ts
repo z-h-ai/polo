@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "bun:test";
+import { load } from "js-yaml";
 
 const reusable = readFileSync(
   ".github/workflows/electron-artifact-full.yml",
@@ -25,6 +26,99 @@ describe("Electron release workflow boundaries", () => {
     expect(reusable).not.toContain("release:\n    types:");
     expect(reusable).toContain("contents: read");
     expect(reusable).not.toContain("contents: write");
+  });
+
+  // POO-593 U4 step-whitelist tripwire (定案「云端新增只看树即可判的预检必须
+  // 接进终检」): preflight may only contain steps that either ARE the
+  // pre-tag content guard or are registered below as「非只看树即可判」with a
+  // reason. A brand-new step fails here with the way out spelled out.
+  // POO-593 U4 review（建议8）: each entry carries a one-line reason stating
+  // the「非只看树即可判」registration semantics; `uses` is compared AFTER
+  // stripping the `@version` suffix, so a routine action bump (@v4→@v5) no
+  // longer trips the wire — a completely unfamiliar action name or step name
+  // still does.
+  it("keeps every preflight step on the tree-only whitelist (POO-593 U4 tripwire)", () => {
+    const doc = load(release) as {
+      jobs?: { preflight?: { steps?: Array<Record<string, unknown>> } };
+    };
+    const steps = doc.jobs?.preflight?.steps ?? [];
+    expect(steps.length).toBeGreaterThan(0);
+    const whitelist: Array<{ label: string; reason: string }> = [
+      {
+        label: "actions/checkout",
+        reason: "基础设施步骤：为后续检查检出仓库（fetch-depth: 0 供 lane 指针与基线解析），本身不做内容检查",
+      },
+      {
+        label: "oven-sh/setup-bun",
+        reason: "基础设施步骤：安装 bun 让守卫与对账脚本可执行，本身不做内容检查",
+      },
+      {
+        label: "Verify the tag was issued by the release lane issuer",
+        reason: "非只看树即可判：要读远端 refs/release/lane 指针与本 tag 提交的绑定，树内没有该信息",
+      },
+      {
+        label: "Re-run the pre-tag content guard against the tagged tree",
+        reason: "守卫本体：这就是「只看树即可判」检查的云端落点，无需登记理由也必须存在",
+      },
+      {
+        label: "Validate tag, versions, commit, and online predecessor",
+        reason: "非只看树即可判：契约预检要读线上前序版本与已发 release 资产（online_version 指向线上），树内查不到",
+      },
+      {
+        label: "Reconcile release notes card references against the release diff",
+        reason: "非只看树即可判：对账基线取线上前序 tag（previous_tag），legacy 路径还要解析远端发布分支并写 step output",
+      },
+      {
+        label: "Upload predecessor contract",
+        reason: "非只看树即可判：把预检产物上传给 build job 复核，属跨 job 产物传递，树内无对应检查",
+      },
+    ];
+    // 剥掉 uses 的 @版本（@v4→@v5 的例行升级不再绊线；action 名变更才拦）。
+    const stripVersion = (ref: string): string => ref.replace(/@[^@]+$/, "");
+    const offenders: string[] = [];
+    for (const step of steps) {
+      // 有 name 的步骤按 name 核对；只有 uses: 没有 name 的步骤按剥版本后的
+      // uses 核对（与 Plan 的白名单口径一致）。
+      const label =
+        typeof step.name === "string" && step.name !== ""
+          ? step.name
+          : typeof step.uses === "string" && step.uses !== ""
+            ? stripVersion(step.uses)
+            : String(step.uses ?? "");
+      if (!whitelist.some((entry) => entry.label === label)) offenders.push(label);
+    }
+    if (offenders.length > 0) {
+      throw new Error(
+        `preflight 出现白名单外的步骤「${offenders.join("、")}」：`
+          + "把该检查并进发号前守卫（scripts/release-content-guard.ts 的 check 子命令），"
+          + "或在本测试的白名单里登记为「非只看树即可判」并写明理由；"
+          + "uses 比对已剥 @版本（版本升级请同步白名单核对理由仍成立），"
+          + "只有 action 名或步骤名完全陌生才会落到这里",
+      );
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("pins the pre-tag content guard step between the lane-issuer check and the contract preflight (POO-593 U4)", () => {
+    const doc = load(release) as {
+      jobs?: { preflight?: { steps?: Array<Record<string, unknown>> } };
+    };
+    const steps = doc.jobs?.preflight?.steps ?? [];
+    const laneStep = steps.findIndex(
+      (s) => s.name === "Verify the tag was issued by the release lane issuer",
+    );
+    const guardStep = steps.findIndex(
+      (s) =>
+        typeof s.run === "string" &&
+        (s.run as string).includes("release-content-guard.ts check"),
+    );
+    const contractStep = steps.findIndex((s) => s.id === "release");
+    expect(laneStep).toBeGreaterThan(-1);
+    expect(guardStep).toBeGreaterThan(-1);
+    expect(contractStep).toBeGreaterThan(-1);
+    // 兜底位置（定案已核）：发号道校验之后、发布契约预检之前。
+    expect(guardStep).toBeGreaterThan(laneStep);
+    expect(guardStep).toBeLessThan(contractStep);
   });
 
   it("blocks production on all platform builds and Draft Release assembly", () => {
@@ -153,6 +247,29 @@ describe("Electron release workflow boundaries", () => {
     expect(release).toContain("notes_check: ${{ steps.notes-check.outputs.result }}");
     // The repo switch turns the whole lane family off, this check included.
     expect(preflight).toContain("Reconcile release notes card references against the release diff");
+  });
+
+  it("keeps the preflight gates on the git surface: read-only token, full-history checkout (POO-622)", () => {
+    // POO-622：云门树等核对（refs/release/gate-green/* 的 ls-remote/fetch/比对）
+    // 长在既有的 release-lane-check.ts check 步骤里，全部走 git 面——preflight
+    // 不新增 API 权限（评审实证：本 job 只有 contents: read），checkout 必须
+    // fetch-depth: 0（树等比对要 fetch 云门引用；updates-static-deploy 测试还
+    // 无条件读 origin/dev）。
+    const preflight = release.slice(
+      release.indexOf("  preflight:"),
+      release.indexOf("  build:"),
+    );
+    expect(preflight).toContain("permissions:\n      contents: read");
+    const checkout = preflight.indexOf("actions/checkout@v4");
+    expect(checkout).toBeGreaterThan(-1);
+    expect(preflight.slice(checkout)).toContain("fetch-depth: 0");
+    const laneCheck = preflight.indexOf("release-lane-check.ts check");
+    expect(laneCheck).toBeGreaterThan(checkout);
+    // 写权限与 API 面不得进 preflight：机器闸的执行不依赖它们（fail-closed 靠
+    // git 读不到就拒绝，不靠更多权限）。
+    expect(preflight).not.toContain("contents: write");
+    expect(preflight).not.toContain("gh api");
+    expect(preflight).not.toContain("GITHUB_TOKEN:");
   });
 
   it("hints superseded release volumes after the headroom gate without gating the release (POO-492)", () => {

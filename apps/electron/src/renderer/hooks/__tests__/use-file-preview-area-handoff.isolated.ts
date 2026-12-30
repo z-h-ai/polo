@@ -105,17 +105,69 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
+  // chain names the viewer-chrome barrel exports (RightSidebarPane:
+  // createViewerChromeRegistry/ViewerChromeProvider; BrowserAreaNavRow:
+  // ViewerChromeOutlet; FilePreviewPane: ViewerChromePortal/useViewerChrome/
+  // useViewerChromeCapabilities/useViewerChromeLayout; AiQuietMarker:
+  // useViewerChromeLayout). This suite's composed case drives the REAL pane
+  // — BrowserAreaChrome's row layout calls setWidth/setOutlet/getLayout on
+  // the registry — so link the REAL pure-react module (bun loads it
+  // directly; a shallow stub breaks those calls).
+  const viewerChrome = require(new URL(
+    '../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx',
+    import.meta.url,
+  ).pathname) as Record<string, any>
   const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
   const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
   const classifyFile = () => ({ canPreview: true, type: 'text' })
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    // POO-585 ride-along: the real viewer-chrome exports (see note above).
+    createViewerChromeRegistry: viewerChrome.createViewerChromeRegistry,
+    ViewerChromeProvider: viewerChrome.ViewerChromeProvider,
+    ViewerChromeOutlet: viewerChrome.ViewerChromeOutlet,
+    ViewerChromePortal: viewerChrome.ViewerChromePortal,
+    useViewerChrome: viewerChrome.useViewerChrome,
+    useViewerChromeLayout: viewerChrome.useViewerChromeLayout,
+    useViewerChromeCapabilities: viewerChrome.useViewerChromeCapabilities,
+    useViewerChromeMenuActions: viewerChrome.useViewerChromeMenuActions,
+    useViewerChromeZoom: viewerChrome.useViewerChromeZoom,
     CodeBlock: passthrough('pre'),
     // POO-449 (U5) + POO-450 (U9): the real pane graph imports the paged PDF
     // viewer, the viewer-state provider and the change-highlight helpers from
     // '@polo-ai/ui' — inert stubs close the imports.
     PdfPagedViewer: passthrough('div'),
     ViewerStateKeyProvider: passthrough('div'),
+    // POO-585 barrel split: useViewerChromeLayout joined the barrel — null
+    // default keeps the optional consumers on their no-host path (these
+    // suites never assert viewer chrome layout).
+    // The rest of the POO-585 viewer-chrome barrel: null = non-hosted default
+    // path (viewer keeps its own header), passthrough keeps portal children
+    // visible, void hooks keep registration calls inert.
+    ViewerChromeProvider: ({ children }: { children?: any }) => createElement("div", null, children),
+    ViewerChromePortal: ({ children }: { children?: any }) => createElement("div", null, children),
+    ViewerChromeOutlet: () => null,
+    useViewerChrome: () => null,
+    useViewerChromeCapabilities: () => {},
+    useViewerChromeMenuActions: () => {},
+    useViewerChromeZoom: () => {},
+    // Inert registry: setters/no-ops, getters return the resting defaults so
+    // hosted viewers see the non-hosted-equivalent chrome.
+    createViewerChromeRegistry: () => ({
+      setOutlet: () => {},
+      setWidth: () => {},
+      setCaps: () => {},
+      setLayout: () => {},
+      requestZoom: () => {},
+      publishMenuActions: () => {},
+      subscribe: () => () => {},
+      getCaps: (caps => () => caps)({ marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }),
+      getLayout: (layout => () => layout)({ showSource: true, showToggles: true, showPageTotal: true, zoomForm: "full", markerForm: "full", editToggleForm: "full", showSaveStatus: true, syncChipCompact: false }),
+      getZoomRequest: () => null,
+      getMenuActions: (actions => () => actions)([]),
+    }),
+    useViewerChromeLayout: () => null,
     applyChangeHighlights: () => {},
     clearChangeHighlights: () => {},
     ensureFileEditorHighlightStyles: () => {},

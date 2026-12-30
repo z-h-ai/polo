@@ -15,6 +15,7 @@ import {
   collectTagBindingEvidence,
   detectMagic,
   evaluateBunAvailability,
+  evaluateContentGuardRun,
   evaluateDiskHeadroom,
   evaluateDiskSpace,
   evaluateGhAuth,
@@ -33,6 +34,7 @@ import {
   evaluateValidation,
   executePublishPlan,
   githubDraftStepsAfterSelect,
+  guardHitDetail,
   isDraftNotFound,
   LANE_DIR,
   mergeLaneEnv,
@@ -48,6 +50,7 @@ import {
   runBuild,
   runImportAssets,
   runValidationCore,
+  SELF_CHECK_IDS,
   shellQuote,
   type CheckItem,
   type ExecResult,
@@ -150,6 +153,67 @@ describe('self-check verdicts', () => {
     ])
     expect(blocked.verdict).toBe('blocked')
     expect(blocked.blockedBy).toEqual(['updates-server', 'mac-signing-identity'])
+  })
+
+  // POO-593 U7：发号前终检项（content-guard）三态。
+  it('grades the content guard green on exit 0, red on a hit, and red-with-distinct-guidance when it never ran', () => {
+    const green = evaluateContentGuardRun({ ran: true, exitCode: 0 })
+    expect(green.id).toBe('content-guard')
+    expect(green.status).toBe('green')
+    expect(green.remediation).toBeUndefined()
+
+    const hit = evaluateContentGuardRun({ ran: true, exitCode: 1, error: '冲突标记：1 处' })
+    expect(hit.status).toBe('red')
+    expect(hit.detail).toContain('守卫命中')
+    expect(hit.remediation).toContain('bun scripts/release-content-guard.ts check')
+
+    const notRan = evaluateContentGuardRun({ ran: false, exitCode: null, error: '找不到 scripts/release-content-guard.ts' })
+    expect(notRan.status).toBe('red')
+    expect(notRan.detail).toContain('守卫没跑成')
+    // 没跑成≠命中：指引必须区分「守卫脚本不可执行」类原因
+    expect(notRan.remediation).toContain('没跑成≠守卫命中')
+    expect(notRan.remediation).not.toContain('按输出修完再自检')
+  })
+
+  // POO-593 U7 review（建议5）：守卫命中 detail 从首条命中行截起 120 字符。
+  // 守卫人读输出的前两行是标题与阶段行，直接切头部操作者看不到命中内容——
+  // 这里喂 renderHuman 的真实形态输出（标题两行＋命中行＋结果行）钉住截取。
+  it('slices the guard-hit detail from the first hit line, not the output head', () => {
+    const realisticGuardOutput = [
+      '发布终检（POO-593）｜模式：index｜树：索引（git ls-files + cat-file / git grep --cached）',
+      '阶段：静态（GIT_FLOW_RELEASE_BRANCH 未设置；check 模式只做：冲突标记、JSON 重复键、验证档、出口表静态条）',
+      '检查一 冲突标记：1 处',
+      '  检查一 冲突标记｜packages/shared/src/agent.ts:12｜发现冲突标记 <<<<<<<｜解决合并冲突后重跑',
+      '结果：1 处命中 → 红灯（exit 1）',
+    ].join('\n')
+    const detail = guardHitDetail(realisticGuardOutput)
+    // 头部两行不得占位：detail 必须直接从命中行开始
+    expect(detail.startsWith('检查一 冲突标记｜packages/shared/src/agent.ts:12')).toBe(true)
+    expect(detail).not.toContain('发布终检')
+    expect(detail).not.toContain('阶段：')
+    expect(detail.length).toBeLessThanOrEqual(120)
+    // 找不到命中行（守卫内部错误等异常输出）退回整段头部截断
+    const fallback = guardHitDetail('守卫内部错误（fail-closed，按红处理）：boom\n')
+    expect(fallback).toBe('守卫内部错误（fail-closed，按红处理）：boom')
+  })
+
+  it('includes content-guard in SELF_CHECK_IDS and blocks the self-check when it is red', () => {
+    expect(SELF_CHECK_IDS).toContain('content-guard')
+    const ready = evaluateSelfCheck([
+      ...greenBase,
+      check('gh-auth', 'green'),
+      check('notarization-credentials', 'yellow'),
+      check('content-guard', 'green'),
+    ])
+    expect(ready.verdict).toBe('ready')
+    const blocked = evaluateSelfCheck([
+      ...greenBase,
+      check('gh-auth', 'green'),
+      check('notarization-credentials', 'yellow'),
+      check('content-guard', 'red'),
+    ])
+    expect(blocked.verdict).toBe('blocked')
+    expect(blocked.blockedBy).toContain('content-guard')
   })
 
   it('grades notarization credentials yellow (does not block builds) and gh red when unauthenticated', () => {
@@ -434,6 +498,52 @@ describe('tag binding guard (P1-5)', () => {
     const missingEvidence = await collectTagBindingEvidence(root, metadata, missing.exec, 'server-direct')
     expect(missingEvidence.laneCheckExitCode).toBe(1)
     expect(missingEvidence.issuerDetail).toContain('不存在')
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('mode 甲 reads the cloud gate (gate-green / gate-override) only through the check subprocess (POO-622)', async () => {
+    // 甲模式的云门读取路径＝release-lane-check.ts check（preflight 同一面）：
+    // gate-green 树等核对与 gate-override 放行都长在那个子进程里，本文件自身
+    // 不得直接 git 读 refs/release/gate-*（否则两端各有一套判定，会漂移）。
+    const root = await tempRoot()
+    const { exec, calls } = fakeExec(call => {
+      if (call.command === 'git' && call.args[0] === 'rev-list') return { ...ok, stdout: `${metadata.commit}\n` }
+      if (call.command === 'git' && call.args[0] === 'rev-parse') return { ...ok, stdout: `${metadata.commit}\n` }
+      if (call.command === 'git' && call.args[0] === 'show') return { ...ok, stdout: JSON.stringify({ version: '0.119.0' }) }
+      if (call.command === 'git' && call.args[0] === 'status') return { ...ok, stdout: '' }
+      return ok
+    })
+    const evidence = await collectTagBindingEvidence(root, metadata, exec, 'github-draft')
+    // 同一个 check 调用面带着 --tag/--commit（云门 override 的 tag 与树等核对的 commit 都来自它）。
+    expect(calls.some(call => call.command === 'bun'
+      && call.args.includes('scripts/release-lane-check.ts')
+      && call.args.includes('check')
+      && call.args.includes('--tag')
+      && call.args.includes(metadata.tag)
+      && call.args.includes('--commit')
+      && call.args.includes(metadata.commit))).toBe(true)
+    // 本文件（甲模式路径）没有绕过 check 直接读云门引用。
+    expect(calls.some(call => call.command === 'git'
+      && call.args.some(arg => String(arg).includes('refs/release/gate-')))).toBe(false)
+    expect(evidence.laneCheckExitCode).toBe(0)
+    expect(evaluateTagBinding(evidence, metadata).allowed).toBe(true)
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('mode 甲 check subprocess gets the 150s budget (cloud-gate ls-remote retry ≈93s, POO-622 复审 P2)', async () => {
+    // 60s 会把「读得到但慢」的云门核对（3×30s ls-remote 超时＋退避 sleep）错杀
+    // 成超时；钉住子进程预算＝150s（单数字，缘由见 collectTagBindingEvidence）。
+    const root = await tempRoot()
+    let checkTimeoutMs: number | undefined
+    const exec: LaneExec = async (command, args, options) => {
+      if (command === 'bun' && args.includes('scripts/release-lane-check.ts')) {
+        checkTimeoutMs = options?.timeoutMs
+      }
+      return ok
+    }
+    const evidence = await collectTagBindingEvidence(root, metadata, exec, 'github-draft')
+    expect(checkTimeoutMs).toBe(150_000)
+    expect(evidence.laneCheckExitCode).toBe(0)
     await rm(root, { recursive: true, force: true })
   })
 })

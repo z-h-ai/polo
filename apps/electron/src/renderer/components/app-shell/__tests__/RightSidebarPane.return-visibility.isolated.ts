@@ -117,9 +117,31 @@ mock.module('@polo-ai/ui', () => {
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   const passthrough = (tag: string) => ({ children, content }: any) => createElement(tag, null, children ?? content ?? null)
-  const NullStubComponent = () => null
+  // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
+  // chain names the viewer-chrome barrel exports (RightSidebarPane:
+  // createViewerChromeRegistry/ViewerChromeProvider; BrowserAreaNavRow:
+  // ViewerChromeOutlet; FilePreviewPane: ViewerChromePortal/useViewerChrome/
+  // useViewerChromeCapabilities/useViewerChromeLayout; AiQuietMarker:
+  // useViewerChromeLayout). This suite renders the REAL pane shell, whose
+  // BrowserAreaChrome calls setWidth/setOutlet/getLayout on the registry, so
+  // link the REAL pure-react module (bun loads it directly; a shallow stub
+  // breaks those calls).
+  const viewerChrome = require(new URL(
+    '../../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx',
+    import.meta.url,
+  ).pathname) as Record<string, any>
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    // POO-585 ride-along: the real viewer-chrome exports (see note above).
+    createViewerChromeRegistry: viewerChrome.createViewerChromeRegistry,
+    ViewerChromeProvider: viewerChrome.ViewerChromeProvider,
+    ViewerChromeOutlet: viewerChrome.ViewerChromeOutlet,
+    ViewerChromePortal: viewerChrome.ViewerChromePortal,
+    useViewerChrome: viewerChrome.useViewerChrome,
+    useViewerChromeLayout: viewerChrome.useViewerChromeLayout,
+    useViewerChromeCapabilities: viewerChrome.useViewerChromeCapabilities,
+    useViewerChromeMenuActions: viewerChrome.useViewerChromeMenuActions,
+    useViewerChromeZoom: viewerChrome.useViewerChromeZoom,
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
@@ -155,40 +177,35 @@ mock.module('@polo-ai/ui', () => {
     isPreviewableFileName: () => true,
     legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
-    // POO-585 (v0.124.0): the pane graph's viewer-chrome chain (FilePreviewPane /
-    // RightSidebarPane / BrowserAreaNavRow) names these barrel exports; this
-    // suite's POO-450-era stub predates them. Hooks resolve to the「outside a
-    // tabbed host」null path (the pre-POO-585 rendering); the host-side registry
-    // is a no-op object matching the real one's initial state (zero caps, full
-    // layout) so the nav row's layout ladder never reads undefined. Snapshot
-    // getters return STABLE references — useSyncExternalStore compares with
-    // Object.is, a fresh literal per call would loop forever.
+    // POO-585 barrel split: useViewerChromeLayout joined the barrel — null
+    // default keeps the optional consumers on their no-host path (these
+    // suites never assert viewer chrome layout).
+    // The rest of the POO-585 viewer-chrome barrel: null = non-hosted default
+    // path (viewer keeps its own header), passthrough keeps portal children
+    // visible, void hooks keep registration calls inert.
+    ViewerChromeProvider: ({ children }: { children?: any }) => createElement("div", null, children),
+    ViewerChromePortal: ({ children }: { children?: any }) => createElement("div", null, children),
+    ViewerChromeOutlet: () => null,
     useViewerChrome: () => null,
-    useViewerChromeLayout: () => null,
     useViewerChromeCapabilities: () => {},
     useViewerChromeMenuActions: () => {},
     useViewerChromeZoom: () => {},
-    ViewerChromePortal: NullStubComponent,
-    ViewerChromeOutlet: NullStubComponent,
-    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
-    createViewerChromeRegistry: () => {
-      const zeroCaps = { marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }
-      const fullLayout = { showSource: true, showToggles: true, showPageTotal: true, zoomForm: 'full', markerForm: 'full', editToggleForm: 'full', showSaveStatus: true, syncChipCompact: false }
-      const noMenuActions: unknown[] = []
-      return {
-        setOutlet: () => {},
-        setWidth: () => {},
-        setCaps: () => {},
-        setLayout: () => {},
-        requestZoom: () => {},
-        publishMenuActions: () => {},
-        subscribe: () => () => {},
-        getCaps: () => zeroCaps,
-        getLayout: () => fullLayout,
-        getZoomRequest: () => null,
-        getMenuActions: () => noMenuActions,
-      }
-    },
+    // Inert registry: setters/no-ops, getters return the resting defaults so
+    // hosted viewers see the non-hosted-equivalent chrome.
+    createViewerChromeRegistry: () => ({
+      setOutlet: () => {},
+      setWidth: () => {},
+      setCaps: () => {},
+      setLayout: () => {},
+      requestZoom: () => {},
+      publishMenuActions: () => {},
+      subscribe: () => () => {},
+      getCaps: (caps => () => caps)({ marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }),
+      getLayout: (layout => () => layout)({ showSource: true, showToggles: true, showPageTotal: true, zoomForm: "full", markerForm: "full", editToggleForm: "full", showSaveStatus: true, syncChipCompact: false }),
+      getZoomRequest: () => null,
+      getMenuActions: (actions => () => actions)([]),
+    }),
+    useViewerChromeLayout: () => null,
   }
 })
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({

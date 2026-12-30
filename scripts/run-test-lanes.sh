@@ -238,8 +238,25 @@ if [ "$gate_decision" = "skip" ]; then
   green_lanes=$((green_lanes+1))
 else
   {
-    printf '%s\n' "$LANE3_FILES" \
-      | bash "$ROOT/scripts/run-tests-per-file.sh" --list - --log-dir "$CACHE_DIR/sweep"
+    # POO-621 评审采纳项（POO-622 落地）：sweep 前置断言——清单非空＋bash≥4。
+    # 空清单（git ls-files 零命中）是门禁坏而非绿：per-file 执行器对空输入零跑静默绿。
+    # bash≥4：执行器 run-tests-per-file.sh 用 declare -A，bash 3.2（macOS 系统 bash）
+    # 不支持——显式前置拒绝，错误信息行可读，泳道红 fail loud，绝不静默记绿。
+    sweep_precondition=0
+    if [ -z "$LANE3_FILES" ]; then
+      echo "── fast unit sweep ERROR: 文件清单为空（git ls-files 零命中，门禁坏而非绿）"
+      sweep_precondition=1
+    fi
+    if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+      echo "── fast unit sweep ERROR: bash ${BASH_VERSINFO[0]:-未知} < 4，per-file 执行器的 declare -A 不可用（要求 bash≥4）"
+      sweep_precondition=1
+    fi
+    if [ "$sweep_precondition" -ne 0 ]; then
+      false  # 块 rc 非 0 → SWEEP_EXECUTOR_RC 非 0 → 泳道红（走 results.tsv 缺失回落）
+    else
+      printf '%s\n' "$LANE3_FILES" \
+        | bash "$ROOT/scripts/run-tests-per-file.sh" --list - --log-dir "$CACHE_DIR/sweep"
+    fi
   } > >(tee "$CACHE_DIR/lane-sweep.log") 2>&1
   SWEEP_EXECUTOR_RC=$?
   if [ "$SWEEP_EXECUTOR_RC" -ne 0 ]; then
