@@ -1928,7 +1928,13 @@ export interface ElectronAPI {
   // POO-269 U7a: the three lifecycle channels take the R2 union — an
   // organization scope (r1) or a committed personal scope (r2, POL-309) —
   // and answer the matching response shape.
-  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse | import('@polo-ai/shared/protocol').ListProjectsResponseR4 | import('@polo-ai/shared/protocol').ListPersonalProjectsResponseR4>
+  // POO-624 (POL-422 members-summary slice): the enterprise branch may now
+  // answer the r5 shape — the r4 rows plus the per-project `members` preview.
+  // An older backend — including an r4-aware one — answers the unknown r5
+  // literal with the FROZEN r1 body (absent key; 缺 fileEditPolicy/
+  // archivedAt/members), and the trusted service re-reads with 'r4' so an
+  // r4-aware backend still serves its rows (客户端不依赖后台发布顺序).
+  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse | import('@polo-ai/shared/protocol').ListProjectsResponseR4 | import('@polo-ai/shared/protocol').ListProjectsResponseR5 | import('@polo-ai/shared/protocol').ListPersonalProjectsResponseR4>
   // POO-537 (POL-397 archive slice): archive/restore write commands and the
   // archived-list read. The archived answer's `contractVersion` literal is
   // the C-02 capability verdict (`poo205-contract-r4` = served; a frozen

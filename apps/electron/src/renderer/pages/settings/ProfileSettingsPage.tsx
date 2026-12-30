@@ -1,16 +1,23 @@
 /**
- * ProfileSettingsPage (POO-391; POO-487 redesign) — 「个人信息」.
+ * ProfileSettingsPage (POO-391; POO-487 redesign; POO-625 name follows the
+ * active space) — 「个人信息」.
  *
- * Structure (POO-487 settled layout):
+ * Structure:
  * 1. Account card — 56px round avatar (click to replace via the system file
- *    dialog / 恢复默认), inline-editable personal-space name (trim 1–64,
- *    server-authoritative), masked phone meta and the 「账号编号」 small line
- *    (the ONLY surface still allowed to show the account number — 乱码退场).
- * 2. 「在企业空间中的姓名」 — one row per enterprise space from
- *    GET /api/me/profile's `spaces`, each edited and saved independently.
+ *    dialog / 恢复默认; one avatar across all spaces), masked phone meta and
+ *    the 「账号编号」 small line (the ONLY surface still allowed to show the
+ *    account number — 乱码退场). No name input here anymore: POO-625 retired
+ *    the always-personal card editor because the name is per-space data.
+ * 2. ONE name field (POO-625) — it edits the name of the CURRENT product
+ *    space: personal context → the personal-space name (adminUpdateMyProfile),
+ *    enterprise context → that space's membership name
+ *    (adminUpdateMyEnterpriseMembershipName). The POO-487 per-space row list
+ *    and its empty card are retired. Both forms share one set of testids and
+ *    the same explicit save interaction (save button when dirty / Enter) —
+ *    the old blur auto-save died with the card editor.
  * 3. The local machine preferences (timezone/city/country/notes) untouched —
- *    the 「称呼」 row is retired (prefs.name is no longer read; a one-shot
- *    migration lifts it to the server, see App.tsx).
+ *    prefs.name is neither read nor written (a one-shot migration lifted it
+ *    to the server, see App.tsx).
  *
  * The local preferences still auto-save with a 500ms debounce and flush on
  * unmount — same contract as before. The timezone control follows the system
@@ -42,7 +49,7 @@ import { useOptionalAppShellContext } from '@/context/AppShellContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { cn } from '@/lib/utils'
 import { getSystemTimezone, getTimezoneOptions, isValidTimezoneInput } from '@/lib/timezone'
-import { validateSelfDisplayName, resolveAvatarMimeType, AVATAR_MAX_BYTES, type MeProfileSpace } from '@polo-ai/shared/admin/me-profile'
+import { validateSelfDisplayName, resolveAvatarMimeType, AVATAR_MAX_BYTES } from '@polo-ai/shared/admin/me-profile'
 import type { UserNoteEntry } from '@polo-ai/shared/config/first-run'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 
@@ -444,21 +451,31 @@ export default function ProfileSettingsPage() {
   const displayName = profile?.displayName ?? user?.displayName ?? ''
   const maskedPhone = profile?.phoneMasked ?? null
   const accountNumber = (user?.username ?? '').trim()
-  const spaces = profile?.spaces ?? []
+  // Stable identity: a fresh `[]` per render would churn the saveSpaceName
+  // deps (and re-bind the callback) on every keystroke elsewhere on the page.
+  const spaces = useMemo(() => profile?.spaces ?? [], [profile?.spaces])
 
-  // Personal name inline edit (one editor; save on blur / Enter / 保存 click)
+  // POO-625: the name field edits the CURRENT space's name. personal 判定走
+  // 契约判别字段 kind；无 provider 挂载（spaceCtx === null）时整块姓名区不渲染
+  // ——不把测试便利变成「缺省即个人形态」的产品行为。
+  const spaceCtx = useOptionalProductSpaceContext()
+  const active = spaceCtx?.activeProductSpace ?? null
+  const isPersonal = active?.kind !== 'enterprise'
+  const activeEnterpriseId = active?.kind === 'enterprise' ? active.enterpriseId : null
+  // active=enterprise 但 spaces 无匹配行（目录缓存领先 profile 读/已退出空间）时
+  // activeSpace 为 null：仍渲染企业形态，基线按 ''，保存按 activeEnterpriseId。
+  const activeSpace = activeEnterpriseId !== null
+    ? spaces.find(space => space.enterpriseId === activeEnterpriseId) ?? null
+    : null
+
+  // Personal name draft (one editor; explicit save only — Enter / 保存 click)
   const [nameDraft, setNameDraft] = useState<string | null>(null)
   const [nameSaving, setNameSaving] = useState(false)
   const [nameError, setNameError] = useState<string | null>(null)
   const effectiveNameDraft = nameDraft ?? displayName
   const nameDirty = nameDraft !== null && nameDraft !== displayName
 
-  // POO-487 review D3: after an EXPLICIT save failure the blur handler must
-  // NOT auto-resend the same failing value — retrying is the user's explicit
-  // act (Enter / save). Typing anew re-arms blur-save (a fresh intent).
-  const nameSaveFailedRef = useRef(false)
   const saveDisplayName = useCallback(async (value: string) => {
-    nameSaveFailedRef.current = false
     const check = validateSelfDisplayName(value)
     if (!check.ok) {
       setNameError(nameValidationError(check.reason, t))
@@ -480,11 +497,9 @@ export default function ProfileSettingsPage() {
         // typing past the saved value — a newer edit survives the save.
         setNameDraft(prev => (prev === value ? null : prev))
       } else {
-        nameSaveFailedRef.current = true
         setNameError(t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')))
       }
     } catch {
-      nameSaveFailedRef.current = true
       setNameError(t('settings.profile.nameSaveFailed'))
     } finally {
       setNameSaving(false)
@@ -592,57 +607,95 @@ export default function ProfileSettingsPage() {
   }, [appShell, avatarBusy, profile, t])
 
   // ------------------------------------------------------------------
-  // Enterprise-space names: one editor per row, independent save.
+  // Enterprise-space name (POO-625): one editor for the ACTIVE space,
+  // keyed by enterpriseId so save/dirty/baseline stay coherent even when
+  // profile.spaces has no matching row for the active space yet.
   // ------------------------------------------------------------------
   const [spaceDrafts, setSpaceDrafts] = useState<Record<string, string>>({})
   const [spaceSaving, setSpaceSaving] = useState<Record<string, boolean>>({})
   const [spaceErrors, setSpaceErrors] = useState<Record<string, string | null>>({})
-  const spaceNameOf = useCallback((space: MeProfileSpace) => spaceDrafts[space.enterpriseId] ?? space.name ?? '', [spaceDrafts])
-  const spaceDirtyOf = useCallback((space: MeProfileSpace) => {
-    const draft = spaceDrafts[space.enterpriseId]
-    return draft !== undefined && draft !== (space.name ?? '')
-  }, [spaceDrafts])
 
-  const saveSpaceName = useCallback(async (space: MeProfileSpace) => {
-    const draftAtSave = spaceNameOf(space)
-    const check = validateSelfDisplayName(draftAtSave)
+  const saveSpaceName = useCallback(async ({ enterpriseId, value }: { enterpriseId: string; value: string }) => {
+    const check = validateSelfDisplayName(value)
     if (!check.ok) {
-      setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: nameValidationError(check.reason, t) }))
+      setSpaceErrors(prev => ({ ...prev, [enterpriseId]: nameValidationError(check.reason, t) }))
       return
     }
-    if (check.name === (space.name ?? '')) {
+    // 基线=profile.spaces 的现值；无匹配行按 ''（见 activeSpace 注释）。
+    const baseline = spaces.find(space => space.enterpriseId === enterpriseId)?.name ?? ''
+    if (check.name === baseline) {
       setSpaceDrafts(prev => {
         const next = { ...prev }
-        delete next[space.enterpriseId]
+        delete next[enterpriseId]
         return next
       })
-      setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: null }))
+      setSpaceErrors(prev => ({ ...prev, [enterpriseId]: null }))
       return
     }
-    setSpaceSaving(prev => ({ ...prev, [space.enterpriseId]: true }))
-    setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: null }))
+    setSpaceSaving(prev => ({ ...prev, [enterpriseId]: true }))
+    setSpaceErrors(prev => ({ ...prev, [enterpriseId]: null }))
     try {
-      const result = await window.electronAPI.adminUpdateMyEnterpriseMembershipName(space.enterpriseId, check.name)
+      const result = await window.electronAPI.adminUpdateMyEnterpriseMembershipName(enterpriseId, check.name)
       if (result.success) {
         setProfile(result.profile)
         appShell?.onMyProfileEdited?.(result.profile)
-        // Draft version check: the row's draft clears ONLY if the user has
-        // not kept typing past the saved value.
+        // Draft version check: the draft clears ONLY if the user has not
+        // kept typing past the saved value.
         setSpaceDrafts(prev => {
-          if (prev[space.enterpriseId] !== draftAtSave) return prev
+          if (prev[enterpriseId] !== value) return prev
           const next = { ...prev }
-          delete next[space.enterpriseId]
+          delete next[enterpriseId]
           return next
         })
       } else {
-        setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')) }))
+        setSpaceErrors(prev => ({ ...prev, [enterpriseId]: t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')) }))
       }
     } catch {
-      setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: t('settings.profile.nameSaveFailed') }))
+      setSpaceErrors(prev => ({ ...prev, [enterpriseId]: t('settings.profile.nameSaveFailed') }))
     } finally {
-      setSpaceSaving(prev => ({ ...prev, [space.enterpriseId]: false }))
+      setSpaceSaving(prev => ({ ...prev, [enterpriseId]: false }))
     }
-  }, [appShell, spaceNameOf, t])
+  }, [appShell, spaces, t])
+
+  // The ONE name field (POO-625): which state family it binds is decided by
+  // the active space's kind — the JSX below is shared by both forms.
+  const spaceBaseline = activeSpace?.name ?? ''
+  const activeSpaceDraft = activeEnterpriseId !== null ? spaceDrafts[activeEnterpriseId] : undefined
+  const effectiveSpaceDraft = activeSpaceDraft ?? spaceBaseline
+  const spaceDirty = activeSpaceDraft !== undefined && activeSpaceDraft !== spaceBaseline
+
+  const nameInputValue = isPersonal ? effectiveNameDraft : effectiveSpaceDraft
+  const nameInputDirty = isPersonal ? nameDirty : spaceDirty
+  const nameInputSaving = isPersonal ? nameSaving : activeEnterpriseId !== null && spaceSaving[activeEnterpriseId] === true
+  const nameInputError = isPersonal ? nameError : activeEnterpriseId !== null ? spaceErrors[activeEnterpriseId] ?? null : null
+
+  const nameLabel = isPersonal
+    ? t('settings.profile.personalNameLabel')
+    : t('settings.profile.enterpriseNameLabel', { name: active?.name ?? activeSpace?.enterpriseName ?? '' })
+  const nameHint = isPersonal ? t('settings.profile.personalNameHint') : t('settings.profile.spaceNameDesc')
+  const namePlaceholder = isPersonal ? t('settings.profile.namePlaceholder') : t('settings.profile.spaceNamePlaceholder')
+
+  const commitNameInput = () => {
+    if (isPersonal) {
+      void saveDisplayName(effectiveNameDraft)
+      return
+    }
+    if (activeEnterpriseId !== null) {
+      void saveSpaceName({ enterpriseId: activeEnterpriseId, value: effectiveSpaceDraft })
+    }
+  }
+
+  const changeNameInput = (value: string) => {
+    if (isPersonal) {
+      setNameDraft(value)
+      setNameError(null)
+      return
+    }
+    if (activeEnterpriseId !== null) {
+      setSpaceDrafts(prev => ({ ...prev, [activeEnterpriseId]: value }))
+      setSpaceErrors(prev => ({ ...prev, [activeEnterpriseId]: null }))
+    }
+  }
 
   // "Follow system" display: a stored timezone the platform no longer
   // resolves shows as the follow-system option; saving then drops it.
@@ -722,42 +775,9 @@ export default function ProfileSettingsPage() {
                       </Button>
                     )}
                     <div className="min-w-0 flex-1">
-                      <div data-testid="profile-account-name-edit" className="flex items-center gap-2">
-                        <input
-                          data-testid="profile-name-input"
-                          value={effectiveNameDraft}
-                          onChange={event => {
-                            setNameDraft(event.target.value)
-                            setNameError(null)
-                            // A fresh keystroke re-arms blur-save (new intent).
-                            nameSaveFailedRef.current = false
-                          }}
-                          onBlur={() => {
-                            // Review D3: an explicitly failed save does NOT
-                            // auto-resend on blur — retry is explicit (Enter).
-                            if (nameDirty && !nameSaving && !nameSaveFailedRef.current) {
-                              void saveDisplayName(effectiveNameDraft)
-                            }
-                          }}
-                          onKeyDown={event => {
-                            if (event.key === 'Enter' && nameDirty && !nameSaving) {
-                              event.preventDefault()
-                              void saveDisplayName(effectiveNameDraft)
-                            }
-                          }}
-                          placeholder={t('settings.profile.namePlaceholder')}
-                          maxLength={128}
-                          className={cn(
-                            'h-8 w-full max-w-[280px] rounded-md border border-border bg-background px-2.5 text-sm font-medium text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-accent',
-                            nameError && 'border-destructive',
-                          )}
-                        />
-                        {nameSaving && <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />}
-                      </div>
-                      {nameError && (
-                        <p data-testid="profile-name-error" className="mt-1 text-xs text-destructive">{nameError}</p>
-                      )}
-                      <div data-testid="profile-account-meta" className={cn(settingsUI.descriptionSmall, 'mt-1.5 truncate')}>
+                      {/* First row of the column now (the name edit used to
+                          sit above it and justify the mt-1.5). */}
+                      <div data-testid="profile-account-meta" className={cn(settingsUI.descriptionSmall, 'truncate')}>
                         {maskedPhone
                           ? t('settings.profile.accountPhoneLine', { phone: maskedPhone })
                           : ''}
@@ -768,81 +788,73 @@ export default function ProfileSettingsPage() {
                           {t('settings.profile.accountNumberLine', { number: accountNumber })}
                         </div>
                       )}
+                      {/* POO-625: the name is per-space (the field below);
+                          the avatar is the one account-wide face — said here
+                          so the card's remaining contents are not mistaken
+                          for per-space data. */}
+                      <div data-testid="profile-avatar-global-note" className={cn(settingsUI.descriptionSmall, 'truncate')}>
+                        {t('settings.profile.avatarGlobalNote')}
+                      </div>
                     </div>
                   </div>
                 </SettingsCard>
               </div>
             )}
 
-            {/* Enterprise-space names — one row per space, edited and saved
-                independently (IDNC-03/04). Data: GET /api/me/profile spaces. */}
-            {user && (
-              <SettingsSection
-                title={t('settings.profile.spacesSection')}
-                description={t('settings.profile.spacesSectionDesc')}
-              >
-                {spaces.length === 0 ? (
-                  <SettingsCard divided={false}>
-                    <p className="px-4 py-3.5 text-sm text-muted-foreground" data-testid="profile-spaces-empty">
-                      {t('settings.profile.spacesEmpty')}
-                    </p>
-                  </SettingsCard>
-                ) : (
-                  <SettingsCard divided>
-                    {spaces.map(space => (
-                      <div key={space.enterpriseId} data-testid="profile-space-name-row" data-enterprise-id={space.enterpriseId} className="px-4 py-3.5">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className={settingsUI.label}>{space.enterpriseName}</div>
-                            <p className={cn(settingsUI.description, settingsUI.labelDescriptionGap)}>
-                              {t('settings.profile.spaceNameDesc')}
-                            </p>
-                          </div>
-                          <div className="ml-4 flex shrink-0 items-center gap-2">
-                            <input
-                              data-testid={`profile-space-name-input-${space.enterpriseId}`}
-                              value={spaceNameOf(space)}
-                              onChange={event => {
-                                setSpaceDrafts(prev => ({ ...prev, [space.enterpriseId]: event.target.value }))
-                                setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: null }))
-                              }}
-                              onKeyDown={event => {
-                                if (event.key === 'Enter' && spaceDirtyOf(space) && !spaceSaving[space.enterpriseId]) {
-                                  event.preventDefault()
-                                  void saveSpaceName(space)
-                                }
-                              }}
-                              placeholder={t('settings.profile.spaceNamePlaceholder')}
-                              maxLength={128}
-                              className={cn(
-                                'h-8 w-[180px] rounded-md border border-border bg-background px-2.5 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-accent',
-                                spaceErrors[space.enterpriseId] && 'border-destructive',
-                              )}
-                            />
-                            {spaceDirtyOf(space) && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                data-testid={`profile-space-name-save-${space.enterpriseId}`}
-                                onClick={() => { void saveSpaceName(space) }}
-                                disabled={spaceSaving[space.enterpriseId]}
-                              >
-                                {spaceSaving[space.enterpriseId]
-                                  ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                                  : t('common.save')}
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                        {spaceErrors[space.enterpriseId] && (
-                          <p className="mt-1 text-xs text-destructive" data-testid={`profile-space-name-error-${space.enterpriseId}`}>
-                            {spaceErrors[space.enterpriseId]}
-                          </p>
+            {/* POO-625: the ONE name field — it edits the ACTIVE space's
+                name (personal vs enterprise form). No provider mounted means
+                no space context to speak for: the whole section stays off
+                (the account card above still renders). Explicit save only
+                (button when dirty / Enter) — blur auto-save is retired. */}
+            {user && spaceCtx && (
+              <SettingsSection title={t('settings.profile.nameSection')}>
+                <SettingsCard divided={false}>
+                  <div className="px-4 py-3.5" data-testid="profile-name-section">
+                    <div data-layout="settings-row" className="flex items-center justify-between gap-3">
+                      <div className="flex-1 min-w-0">
+                        <div className={settingsUI.label} data-testid="profile-name-label">{nameLabel}</div>
+                        <p className={cn(settingsUI.description, settingsUI.labelDescriptionGap)}>
+                          {nameHint}
+                        </p>
+                      </div>
+                      <div className="ml-4 flex shrink-0 items-center gap-2">
+                        <input
+                          data-testid="profile-name-input"
+                          value={nameInputValue}
+                          onChange={event => { changeNameInput(event.target.value) }}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter' && nameInputDirty && !nameInputSaving) {
+                              event.preventDefault()
+                              commitNameInput()
+                            }
+                          }}
+                          placeholder={namePlaceholder}
+                          maxLength={128}
+                          className={cn(
+                            'h-8 w-[180px] rounded-md border border-border bg-background px-2.5 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-accent',
+                            nameInputError && 'border-destructive',
+                          )}
+                        />
+                        {nameInputDirty && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid="profile-name-save"
+                            onClick={() => { commitNameInput() }}
+                            disabled={nameInputSaving}
+                          >
+                            {nameInputSaving
+                              ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                              : t('common.save')}
+                          </Button>
                         )}
                       </div>
-                    ))}
-                  </SettingsCard>
-                )}
+                    </div>
+                    {nameInputError && (
+                      <p data-testid="profile-name-error" className="mt-1 text-xs text-destructive">{nameInputError}</p>
+                    )}
+                  </div>
+                </SettingsCard>
               </SettingsSection>
             )}
 

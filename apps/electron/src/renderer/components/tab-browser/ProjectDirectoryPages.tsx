@@ -32,6 +32,7 @@ import { useTranslation } from 'react-i18next'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
+import { ProjectMemberAvatarStack } from '@/components/tab-browser/ProjectMemberAvatarStack'
 import type { ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
 import {
   parseArchivedMonthDay,
@@ -268,7 +269,21 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           {t('home.card.chatsCount', { count: facts.chatsCount })}
         </span>
         <div className="flex min-w-0 items-center gap-[6px]">
-          {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
+          {spaceKind !== 'personal' && entry.members?.length ? (
+            // POO-624 (POL-422 r5): the members preview paints the avatar
+            // stack through the SHARED ProjectMemberAvatarStack (3 round
+            // faces + the capsule +N badge; N counts from memberCount when
+            // the row carries it). An absent/empty preview (or an unnamed
+            // member) degrades to the existing semantics — the 文字门 below
+            // and the UserAvatar initials block stay byte-identical.
+            <ProjectMemberAvatarStack
+              testId="home-project-members"
+              members={entry.members}
+              memberCount={entry.memberCount}
+              sizeClass="size-[20px]"
+              badgeClassName="h-[20px] w-auto min-w-[20px] px-[3px] text-[11px]"
+            />
+          ) : spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
             <span className="whitespace-nowrap">
               {t('home.projects.memberCount', { count: entry.memberCount })}
             </span>
