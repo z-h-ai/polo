@@ -1097,6 +1097,9 @@ export function evaluatePublishGuard(input: PublishGuardInput): PublishGuardVerd
 export const RECORD_SCHEMA = 'polo-local-release-lane-record/1' as const
 export const WIN_LINUX_VERIFICATION_NOTE = '未真机验证：本链只做包内容检查（列举/魔数/体积），未在真实 Windows/Linux 环境安装验证' as const
 export const CROSS_BUILD_NOTE_PREFIX = '交叉构建、未真机验证' as const
+// POO-597（裁决 2：老款、新款一并标注——备用链两架构都只做签名审计，只标老款会误导
+// 读者以为新款做过演练）。
+export const MAC_LAUNCH_REHEARSAL_NOTE = '未做启动与升级演练：本链只做签名身份审计（signing 层级，不启动桌面应用、不装上一版）；x64 与 arm64 mac 包均为本机 arm 宿主交叉构建＋交叉签名，主链自 POO-597 起在 Intel 机器做完整演练，与本链不同级' as const
 
 export interface ImportedAsset {
   name: string
@@ -1147,6 +1150,9 @@ export interface ReleaseRecord {
   }
   winLinuxVerified: false
   winLinuxNote: string
+  /** POO-597：备用链 mac 包不做启动与升级演练，两架构同标，如实进记录。 */
+  macLaunchUpgradeRehearsed: false
+  macLaunchNote: string
   bookkeepingDebt: string[]
   crossBuiltTargets?: string[]
   importedAssets?: ImportedAsset[]
@@ -1202,6 +1208,8 @@ export function buildReleaseRecord(input: {
     },
     winLinuxVerified: false,
     winLinuxNote: WIN_LINUX_VERIFICATION_NOTE,
+    macLaunchUpgradeRehearsed: false,
+    macLaunchNote: MAC_LAUNCH_REHEARSAL_NOTE,
     bookkeepingDebt: buildBookkeepingDebt(input.mode, input.extraDebts),
     ...(input.crossBuiltTargets !== undefined ? { crossBuiltTargets: input.crossBuiltTargets } : {}),
     ...(input.importedAssets !== undefined ? { importedAssets: input.importedAssets } : {}),

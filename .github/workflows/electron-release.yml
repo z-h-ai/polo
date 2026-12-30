@@ -36,6 +36,11 @@ jobs:
       previous_commit_sha: ${{ steps.release.outputs.previous_commit_sha }}
       previous_macos_name: ${{ steps.release.outputs.previous_macos_name }}
       previous_macos_sha256: ${{ steps.release.outputs.previous_macos_sha256 }}
+      # POO-597: schema-3 online predecessors carry the arm64 updater ZIP;
+      # these two outputs are absent on a schema <=2 predecessor (the arm64
+      # leg's build input then stays empty and fails closed).
+      previous_macos_arm64_name: ${{ steps.release.outputs.previous_macos_arm64_name }}
+      previous_macos_arm64_sha256: ${{ steps.release.outputs.previous_macos_arm64_sha256 }}
       previous_linux_name: ${{ steps.release.outputs.previous_linux_name }}
       previous_linux_sha256: ${{ steps.release.outputs.previous_linux_sha256 }}
       previous_installer_sha256: ${{ steps.release.outputs.previous_installer_sha256 }}
@@ -114,6 +119,8 @@ jobs:
       previous_release_commit_sha: ${{ needs.preflight.outputs.previous_commit_sha }}
       previous_macos_name: ${{ needs.preflight.outputs.previous_macos_name }}
       previous_macos_sha256: ${{ needs.preflight.outputs.previous_macos_sha256 }}
+      previous_macos_arm64_name: ${{ needs.preflight.outputs.previous_macos_arm64_name }}
+      previous_macos_arm64_sha256: ${{ needs.preflight.outputs.previous_macos_arm64_sha256 }}
       previous_linux_name: ${{ needs.preflight.outputs.previous_linux_name }}
       previous_linux_sha256: ${{ needs.preflight.outputs.previous_linux_sha256 }}
       previous_installer_sha256: ${{ needs.preflight.outputs.previous_installer_sha256 }}
