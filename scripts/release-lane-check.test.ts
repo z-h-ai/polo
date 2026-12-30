@@ -14,6 +14,7 @@ import {
   markerTreeForRef,
   parseGateGreenRefs,
   parseGateOverrideMessage,
+  cloudGateCnbCheck,
   parseLaneSha,
   readCloudGateBackend,
   readCloudGateMode,
@@ -21,7 +22,9 @@ import {
   RELEASE_LANE_NEXT_STEP,
   RELEASE_LANE_REF,
   type CnbBuildRecord,
+  type CnbCheckIo,
   type CnbFetchLike,
+  type OverrideRead,
   type ReleaseLaneVerdict,
 } from './release-lane-check'
 
@@ -921,12 +924,11 @@ describe('cnbRecordCredible（event=push 承重件，POO-628 第二批）', () =
 
 describe('extractCnbBuildRecords（响应形状容忍）', () => {
   const record = { sn: 's1', sha: commit, status: 'success', event: 'push' }
-  it('认得 data 数组 / data.list / 裸数组；形状不明＝空列表（fail-closed）', () => {
-    expect(extractCnbBuildRecords(JSON.stringify({ data: [record] }))).toHaveLength(1)
-    expect(extractCnbBuildRecords(JSON.stringify({ data: { list: [record] } }))).toHaveLength(1)
-    expect(extractCnbBuildRecords(JSON.stringify([record]))).toHaveLength(1)
-    expect(extractCnbBuildRecords(JSON.stringify({ data: { items: [record] } })).length).toBe(1)
-    // 形状认不出／非法 JSON → 空列表 → 查不到 → 拒绝（绝不误判绿）。
+  it('收敛到真网实测单一形状（顶层 {hasMore, data:[记录], timestamp}，评审修6）；形状不明＝空列表（fail-closed）', () => {
+    expect(extractCnbBuildRecords(JSON.stringify({ hasMore: false, data: [record], timestamp: 1798650651242 }))).toHaveLength(1)
+    // 旧多形状兜底（data.list／裸数组）退役：认不出＝空列表 → 查不到 → 拒绝（绝不误判绿）。
+    expect(extractCnbBuildRecords(JSON.stringify({ data: { list: [record] } }))).toEqual([])
+    expect(extractCnbBuildRecords(JSON.stringify([record]))).toEqual([])
     expect(extractCnbBuildRecords(JSON.stringify({ foo: 'bar' }))).toEqual([])
     expect(extractCnbBuildRecords('<html>502</html>')).toEqual([])
   })
@@ -979,33 +981,40 @@ describe('evaluateCnbGate（树等放行；对象缺失不作证）', () => {
   })
 })
 
-describe('fetchCnbBuildRecords（翻页封顶与不可达，fetcher 注入）', () => {
-  function fakeFetch(pages: Array<Array<unknown> | 'http-error'>, opts: { fullPages?: boolean } = {}): { impl: CnbFetchLike; seenUrls: string[] } {
+describe('fetchCnbBuildRecords（hasMore 终止，评审修6；fetcher 注入）', () => {
+  /** 实测信封形状的一页：{hasMore, data, timestamp}。 */
+  function envelope(hasMore: boolean, records: Array<Record<string, unknown>>): string {
+    return JSON.stringify({ hasMore, data: records, timestamp: 1798650651242 })
+  }
+  const rec = () => ({ sn: 'cnb-olc-x', sha: 'a'.repeat(40), status: 'success', event: 'push' })
+
+  function fakeFetch(pages: Array<{ body: string } | { httpStatus: number } | { throwBody: boolean }>): {
+    impl: CnbFetchLike
+    seenUrls: string[]
+  } {
     const seenUrls: string[] = []
+    let call = 0
     const impl: CnbFetchLike = async (url) => {
       seenUrls.push(url)
-      const page = Number(new URL(url).searchParams.get('page') ?? '1')
-      const body = pages[page - 1]
-      if (body === undefined || body === 'http-error') {
-        return body === 'http-error'
-          ? { ok: false, status: 502, text: async () => 'bad gateway' }
-          : { ok: false, status: 599, text: async () => '' }
-      }
-      // fullPages：每页都满 100 条（模拟 API 忽略 pageSize 参数的历史很长）。
-      const list = opts.fullPages && body.length > 0 ? Array.from({ length: 100 }, () => body[0]) : body
-      return { ok: true, status: 200, text: async () => JSON.stringify({ data: list }) }
+      const page = pages[Math.min(call, pages.length - 1)]
+      call += 1
+      if ('httpStatus' in page) return { ok: false, status: page.httpStatus, text: async () => 'gateway error' }
+      if ('throwBody' in page) return { ok: true, status: 200, text: async () => { throw new Error('body stream broke') } }
+      return { ok: true, status: 200, text: async () => (page as { body: string }).body }
     }
     return { impl, seenUrls }
   }
 
-  it('翻页到空页收工；查询带 event=push 且逐页递增', async () => {
-    const page1 = Array.from({ length: 100 }, (_, i) => ({ sn: `s${i}`, sha: commit, status: 'success', event: 'push' }))
-    const { impl, seenUrls } = fakeFetch([page1, []])
+  it('hasMore=false 终止（评审修6：页数启发式退役）；查询带 event=push 且逐页递增', async () => {
+    const { impl, seenUrls } = fakeFetch([
+      { body: envelope(true, [rec(), rec()]) },
+      { body: envelope(false, [rec()]) },
+    ])
     const result = await fetchCnbBuildRecords(impl, 'tok')
     expect(result.ok).toBe(true)
     if (result.ok) {
-      expect(result.records).toHaveLength(100)
-      expect(result.truncated).toBe(false)
+      expect(result.records).toHaveLength(3)
+      expect(result.pages).toBe(2)
     }
     expect(seenUrls.length).toBe(2)
     expect(seenUrls[0]).toContain('event=push')
@@ -1013,25 +1022,225 @@ describe('fetchCnbBuildRecords（翻页封顶与不可达，fetcher 注入）', 
     expect(seenUrls[1]).toContain('page=2')
   })
 
-  it('末页不足一整页即停，不再多翻', async () => {
-    const { impl, seenUrls } = fakeFetch([[{ sn: 'only', sha: commit, status: 'success', event: 'push' }]])
+  it('服务端忽略 pageSize 也无妨：hasMore=true 就继续翻（10 页也不误判截断）', async () => {
+    const many = Array.from({ length: 12 }, () => ({ body: envelope(true, [rec()]) }))
+    many.push({ body: envelope(false, []) })
+    const { impl } = fakeFetch(many)
     const result = await fetchCnbBuildRecords(impl, 'tok')
     expect(result.ok).toBe(true)
-    expect(seenUrls.length).toBe(1)
+    if (result.ok) expect(result.pages).toBe(13)
   })
 
-  it('封顶截断＝不可达（10 页×100 条仍未穷尽，fail-closed 不判绿）', async () => {
-    const full = [{ sn: 's', sha: commit, status: 'success', event: 'push' }]
-    const { impl } = fakeFetch([full, full, full, full, full, full, full, full, full, full], { fullPages: true })
+  it('hasMore 恒真＝预算兜底不可达（fail-closed，不拿半份历史判绿）', async () => {
+    const endless = Array.from({ length: 50 }, () => ({ body: envelope(true, [rec()]) }))
+    const { impl } = fakeFetch(endless)
+    const result = await fetchCnbBuildRecords(impl, 'tok', { budgetMs: 0 })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toContain('超出总预算')
+  })
+
+  it('HTTP 200 非 JSON 体＝不可达（不是查不到，评审修6 方向翻正）', async () => {
+    const { impl } = fakeFetch([{ body: '<html>502 upstream</html>' }])
     const result = await fetchCnbBuildRecords(impl, 'tok')
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.message).toContain('封顶')
+    if (!result.ok) expect(result.message).toContain('不是可解析的 JSON')
+  })
+
+  it('响应体读取抛错＝不可达（评审 P2：体读取在 try 内）', async () => {
+    const { impl } = fakeFetch([{ throwBody: true }])
+    const result = await fetchCnbBuildRecords(impl, 'tok')
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toContain('响应体')
   })
 
   it('HTTP 错误＝不可达（读不到就停，不静默当查不到）', async () => {
-    const { impl } = fakeFetch(['http-error'])
+    const { impl } = fakeFetch([{ httpStatus: 502 }])
     const result = await fetchCnbBuildRecords(impl, 'tok')
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.message).toContain('HTTP 502')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 评审 P2-5 — 模式分派钉（cloudGateCnbCheck IO 注入，零真网）：enforce 三态
+// 拒绝/放行与 shadow 三态只记录；评审 P1-3 — CNB 无绿证仍读 override（机制
+// 沿用：有效且树等→放行回显、无效/树不等→拒绝、读不到→不可达口径）。
+// ---------------------------------------------------------------------------
+describe('cloudGateCnbCheck 模式分派（IO 注入，评审 P2-5/P1-3）', () => {
+  const tag = 'v1.2.3'
+  const commitSha = 'a'.repeat(40)
+  const tagTree = 'c'.repeat(40)
+  const otherTree = 'd'.repeat(40)
+
+  interface CapturedIo {
+    io: CnbCheckIo
+    logs: Array<{ kind: 'error' | 'notice'; title: string; text: string; nextStep?: string }>
+    exits: number[]
+  }
+  function makeIo(opts: {
+    pages: Array<{ body?: string; httpStatus?: number; throwBody?: boolean }>
+    treeOfSha?: (sha: string) => string | null
+    override?: OverrideRead
+    token?: string
+    gitFails?: boolean
+  }): CapturedIo {
+    const logs: CapturedIo['logs'] = []
+    const exits: number[] = []
+    const rec = { sn: 'cnb-olc-pin', sha: commitSha, status: 'success', event: 'push' }
+    const bodies = opts.pages.map((p) => ('body' in p ? p.body : ''))
+    let call = 0
+    const io: CnbCheckIo = {
+      log: (kind, title, text, nextStep) => logs.push({ kind, title, text, nextStep }),
+      exit: (code) => {
+        exits.push(code)
+        throw new Error(`EXIT_${code}`)
+      },
+      fetchImpl: async () => {
+        const page = opts.pages[Math.min(call, opts.pages.length - 1)]
+        call += 1
+        if (page.httpStatus !== undefined) return { ok: false, status: page.httpStatus, text: async () => '' }
+        if (page.throwBody) return { ok: true, status: 200, text: async () => { throw new Error('body broke') } }
+        return { ok: true, status: 200, text: async () => page.body! }
+      },
+      gitRun: (args) => {
+        if (opts.gitFails) return { exitCode: 128, stdout: '', stderr: 'fatal: bad object' }
+        const target = args[2] ?? ''
+        if (target.endsWith('^{tree}')) {
+          const sha = target.slice(0, 40)
+          // 默认解析：tag 提交→tagTree，其余 sha→另一棵树（no-green 夹具的语义基础）。
+          const resolved = opts.treeOfSha ? opts.treeOfSha(sha) : sha === commitSha ? tagTree : otherTree
+          return resolved === null
+            ? { exitCode: 128, stdout: '', stderr: 'fatal: missing object' }
+            : { exitCode: 0, stdout: `${resolved}\n`, stderr: '' }
+        }
+        return { exitCode: 0, stdout: '', stderr: '' }
+      },
+      readOverride: () => opts.override ?? { kind: 'none' },
+    }
+    return { io, logs, exits }
+  }
+
+  async function run(input: {
+    mode: 'shadow' | 'enforce'
+    pages: Array<{ body?: string; httpStatus?: number; throwBody?: boolean }>
+    treeOfSha?: (sha: string) => string | null
+    override?: OverrideRead
+    token?: string
+    gitFails?: boolean
+  }): Promise<{ exits: number[]; logs: CapturedIo['logs'] }> {
+    const captured = makeIo(input)
+    try {
+      await cloudGateCnbCheck({
+        mode: input.mode,
+        tag,
+        commit: commitSha,
+        cwd: '/unused',
+        token: input.token ?? 'tok',
+        remote: 'origin',
+        io: captured.io,
+      })
+    } catch (error) {
+      // exit 注入以抛错模拟 process.exit——分派钉只关心 exits 记录。
+      if (!(error instanceof Error) || !error.message.startsWith('EXIT_')) throw error
+    }
+    return { exits: captured.exits, logs: captured.logs }
+  }
+
+  const greenPage = { body: JSON.stringify({ hasMore: false, data: [{ sn: 'cnb-olc-pin', sha: commitSha, status: 'success', event: 'push' }], timestamp: 1 }) }
+  const noGreenPage = { body: JSON.stringify({ hasMore: false, data: [{ sn: 'cnb-olc-pin', sha: otherCommit, status: 'success', event: 'push' }], timestamp: 1 }) }
+  const apiTriggerPage = { body: JSON.stringify({ hasMore: false, data: [{ sn: 'cnb-olc-pin', sha: commitSha, status: 'success', event: 'api_trigger' }], timestamp: 1 }) }
+
+  it('enforce×树等＝exit 0，标题放行＋结论行带翻页数与记录数（评审修6）', async () => {
+    const { exits, logs } = await run({ mode: 'enforce', pages: [greenPage] })
+    expect(exits).toEqual([])
+    expect(logs[0]!.kind).toBe('notice')
+    expect(logs[0]!.title).toBe('云门 CNB 树校验通过')
+    expect(logs[0]!.text).toContain('翻页 1、记录 1')
+  })
+
+  it('enforce×无绿证＝exit 1＋「换提交重跑轮次」指引；api_trigger 造绿不作证', async () => {
+    for (const pages of [[noGreenPage], [apiTriggerPage]]) {
+      const { exits, logs } = await run({ mode: 'enforce', pages })
+      expect(exits).toEqual([1])
+      expect(logs[0]!.kind).toBe('error')
+      expect(logs[0]!.nextStep).toContain('换提交重跑 CNB 轮次')
+    }
+  })
+
+  it('enforce×不可达（HTTP 502）＝exit 1＋「重跑本 job」指引', async () => {
+    const { exits, logs } = await run({ mode: 'enforce', pages: [{ httpStatus: 502 }] })
+    expect(exits).toEqual([1])
+    expect(logs[0]!.nextStep).toBe('这是「读不到」不是「没绿」：多半是网络抖动，重跑本 job（Re-run failed jobs），不要改任何东西。')
+  })
+
+  it('enforce×体读取抛错＝exit 1（不可达口径，评审 P2-4 上半）', async () => {
+    const { exits } = await run({ mode: 'enforce', pages: [{ throwBody: true }] })
+    expect(exits).toEqual([1])
+  })
+
+  it('enforce×未配 token＝exit 1＋配 token 单独指引', async () => {
+    const { exits, logs } = await run({ mode: 'enforce', pages: [greenPage], token: '' })
+    expect(exits).toEqual([1])
+    expect(logs[0]!.nextStep).toContain('repo-cnb-history:r')
+  })
+
+  it('enforce×对象缺失（不作证）无其余绿证＝exit 1', async () => {
+    const { exits } = await run({ mode: 'enforce', pages: [greenPage], treeOfSha: () => null })
+    expect(exits).toEqual([1])
+  })
+
+  for (const mode of ['shadow'] as const) {
+    it(`${mode}×树等＝exit 0（notice 只记录）`, async () => {
+      const { exits, logs } = await run({ mode, pages: [greenPage] })
+      expect(exits).toEqual([])
+      expect(logs[0]!.kind).toBe('notice')
+      expect(logs[0]!.title).toContain('shadow 只记录')
+    })
+    it(`${mode}×无绿证＝exit 0（notice 只记录＋换提交指引）`, async () => {
+      const { exits, logs } = await run({ mode, pages: [noGreenPage] })
+      expect(exits).toEqual([])
+      expect(logs[0]!.kind).toBe('notice')
+      expect(logs[0]!.nextStep).toContain('换提交重跑 CNB 轮次')
+    })
+    it(`${mode}×不可达＝exit 0（notice 只记录）`, async () => {
+      const { exits, logs } = await run({ mode, pages: [{ httpStatus: 502 }] })
+      expect(exits).toEqual([])
+      expect(logs[0]!.kind).toBe('notice')
+      expect(logs[0]!.title).toContain('shadow 只记录')
+    })
+  }
+
+  it('评审 P1-3：CNB 无绿证＋有效 override（期望树等）→ 放行并回显标注', async () => {
+    const override: OverrideRead = {
+      kind: 'ok',
+      override: { ref: 'refs/release/gate-override/v1.2.3', approver: '用户（会话代推）', reason: '云端失联，用户明说放行', expectedTree: tagTree },
+    }
+    const { exits, logs } = await run({ mode: 'enforce', pages: [noGreenPage], override })
+    expect(exits).toEqual([])
+    const text = logs.map((l) => l.text).join('\n')
+    expect(text).toContain('按 gate-override 放行')
+    expect(text).toContain('用户（会话代推）')
+    expect(text).toContain('云端失联，用户明说放行')
+  })
+
+  it('评审 P1-3：override 期望树≠tag 树＝拒绝（enforce exit 1）', async () => {
+    const override: OverrideRead = {
+      kind: 'ok',
+      override: { ref: 'refs/release/gate-override/v1.2.3', approver: '用户', reason: 'x', expectedTree: otherTree },
+    }
+    const { exits, logs } = await run({ mode: 'enforce', pages: [noGreenPage], override })
+    expect(exits).toEqual([1])
+    expect(logs[0]!.text).toContain('不能挪用')
+  })
+
+  it('评审 P1-3：override 标注无效＝拒绝（enforce exit 1）', async () => {
+    const { exits } = await run({ mode: 'enforce', pages: [noGreenPage], override: { kind: 'invalid', message: '缺 approver 字段' } })
+    expect(exits).toEqual([1])
+  })
+
+  it('评审 P1-3：shadow×无绿证＋override 读不到＝exit 0（notice）', async () => {
+    const { exits, logs } = await run({ mode: 'shadow', pages: [noGreenPage], override: { kind: 'unreadable', message: 'fetch 失败' } })
+    expect(exits).toEqual([])
+    expect(logs[0]!.kind).toBe('notice')
   })
 })

@@ -145,6 +145,13 @@ export function readCloudGateMode(configPath: string = LANE_CONFIG_PATH): CloudG
 // cloudGateCnbForRun／fetchCnbBuildRecords／evaluateCnbGate）。
 export type CloudGateBackend = 'github' | 'cnb'
 
+/**
+ * 评审 P2-4：发号道校验通过后置值（shadow|enforce）。顶层 catch 据此分流——
+ * 已过发号道且 shadow 时，核对阶段的任何抛错都只 notice＋exit 0（不拦），
+ * 不会被误判成「校验拒绝」；enforce 仍按拒绝走。
+ */
+let laneGatePassedMode: 'shadow' | 'enforce' | null = null
+
 export function readCloudGateBackend(configPath: string = LANE_CONFIG_PATH): CloudGateBackend {
   if (!existsSync(configPath)) return 'github'
   let config: { cloud_gate_backend?: unknown } | null
@@ -181,11 +188,14 @@ export const CNB_BUILD_LOGS_URL = 'https://api.cnb.cool/z-h-ai/polo/-/build/logs
  * 记录一律不作证（查询参数与客户端复滤双保险，钉测防日后放宽）。
  */
 export const CNB_EVENT_PUSH = 'push'
-/** 翻页封顶（r3.2）：10 页×100 条；封顶截断＝不可达处理（fail-closed）。 */
-export const CNB_MAX_PAGES = 10
+/**
+ * 请求 pageSize（r3.2 参数）。实测（2026-12-30 真网）：服务端按自身默认页大小
+ * 返回并在响应顶层带 hasMore——翻页终止判定用 hasMore（见 fetchCnbBuildRecords），
+ * pageSize 被忽略的问题随 hasMore 自然消解，页数启发式退役。
+ */
 export const CNB_PAGE_SIZE = 100
 export const CNB_REQUEST_TIMEOUT_MS = 15_000
-/** 总预算 60s（落在 local-release-lane 子进程 150s 预算内，r3.2 第 4 条）。 */
+/** 总预算 60s（落在 local-release-lane 子进程 150s 预算内，r3.2 第 4 条）——也是翻页失控的兜底闸。 */
 export const CNB_TOTAL_BUDGET_MS = 60_000
 /** enforce+cnb 全部不中（查不到绿证）的下一步：换提交重跑轮次。 */
 export const CNB_RERUN_ROUND_NEXT_STEP =
@@ -198,46 +208,44 @@ export interface CnbBuildRecord {
   event?: string
 }
 
+export interface CnbLogsEnvelope {
+  records: CnbBuildRecord[]
+  hasMore: boolean
+}
+
 /**
- * 从构建历史响应抽取记录（容忍各形状：data 数组／data.list／data.items／
- * data.logs／data.builds——与 release-gate-cnb.ts 的 CLI 实测形状同族，
- * 2026-12-30 实测；形状整体认不出＝空列表→「查不到」→拒绝，fail-closed）。
+ * build/logs 响应体 → {records, hasMore}（2026-12-30 真网实测形状，单一大形状：
+ * 顶层 {hasMore: boolean, data: [记录], timestamp}，记录字段 sn/sha/status/event/
+ * sourceRef/buildLogUrl/createTime）。形状认不出＝null——HTTP 200 的非 JSON 体
+ * 按「不可达」处理（不是「查不到」，评审修6），fail-closed。
  */
-export function extractCnbBuildRecords(text: string): CnbBuildRecord[] {
+export function parseCnbLogsEnvelope(text: string): CnbLogsEnvelope | null {
   let parsed: unknown
   try {
-    parsed = JSON.parse(text)
+    parsed = JSON.parse(text.trim())
   } catch {
-    return []
+    return null
   }
-  const isRecord = (value: unknown): value is Record<string, unknown> =>
+  const isRec = (value: unknown): value is Record<string, unknown> =>
     value != null && typeof value === 'object' && !Array.isArray(value)
-  const seen = new Set<unknown>()
-  const queue: unknown[] = [parsed]
-  const records: CnbBuildRecord[] = []
+  if (!isRec(parsed) || !Array.isArray(parsed.data)) return null
   const str = (value: unknown): string | undefined => (typeof value === 'string' || typeof value === 'number' ? String(value) : undefined)
-  while (queue.length > 0 && records.length === 0) {
-    const cur = queue.shift()
-    if (cur == null || typeof cur !== 'object' || seen.has(cur)) continue
-    seen.add(cur)
-    if (Array.isArray(cur)) {
-      for (const item of cur) {
-        if (!isRecord(item)) continue
-        records.push({
-          sn: str(item.sn) ?? str(item.buildSn) ?? str(item.buildNumber) ?? str(item.id),
-          sha: str(item.sha) ?? str(item.commitSha) ?? str(item.commitId),
-          status: str(item.status) ?? str(item.conclusion),
-          event: str(item.event) ?? str(item.triggerEvent) ?? str(item.eventType),
-        })
-      }
-      continue
-    }
-    for (const key of ['data', 'list', 'items', 'logs', 'builds', 'records']) {
-      const inner = (cur as Record<string, unknown>)[key]
-      if (inner != null && typeof inner === 'object') queue.push(inner)
-    }
+  const records: CnbBuildRecord[] = []
+  for (const item of parsed.data) {
+    if (!isRec(item)) continue
+    records.push({
+      sn: str(item.sn) ?? str(item.buildSn),
+      sha: str(item.sha) ?? str(item.commitSha) ?? str(item.commitId),
+      status: str(item.status) ?? str(item.conclusion),
+      event: str(item.event) ?? str(item.triggerEvent) ?? str(item.eventType),
+    })
   }
-  return records
+  return { records, hasMore: parsed.hasMore === true }
+}
+
+/** 响应体 → 记录数组（信封形状认不出＝空列表→「查不到」→拒绝，fail-closed）。 */
+export function extractCnbBuildRecords(text: string): CnbBuildRecord[] {
+  return parseCnbLogsEnvelope(text)?.records ?? []
 }
 
 const SHA40_PATTERN = /^[0-9a-f]{40}$/
@@ -310,30 +318,35 @@ export interface CnbFetchLike {
 }
 
 export type CnbFetchResult =
-  | { ok: true; records: CnbBuildRecord[]; truncated: boolean }
+  | { ok: true; records: CnbBuildRecord[]; pages: number }
   | { ok: false; message: string }
 
 /**
- * 翻页拉取构建历史（r3.2 参数）：不传 createTime/endTime（用接口默认最近 30
- * 天，避开按天与时区边界）；翻到空页收工，封顶 10 页×100 条——封顶截断＝不可达
- * 处理（fail-closed，绝不拿半份历史判绿）；单请求 15s、总预算 60s（超时/超预算
- * ＝不可达）。查询参数 event=push 与客户端复滤双保险（承重件，参数名若与平台
- * 实际不符，客户端复滤仍保住信任链）。
+ * 翻页拉取构建历史（r3.2 参数，评审修6 翻正）：不传 createTime/endTime（用接口
+ * 默认最近 30 天，避开按天与时区边界）；**终止条件＝响应顶层 hasMore 字段**
+ * （2026-12-30 真网实测形状）——pageSize 被服务端忽略的问题随 hasMore 自然消解，
+ * 页数启发式退役；60s 总预算是翻页失控的兜底闸（超出＝不可达）。HTTP 200 但
+ * 非 JSON 体／响应体读取失败＝不可达（不是「查不到」，fail-closed）。查询参数
+ * event=push 与客户端复滤双保险（承重件，参数名若与平台实际不符，客户端复滤
+ * 仍保住信任链）。
  */
 export async function fetchCnbBuildRecords(
   fetchImpl: CnbFetchLike,
   token: string,
+  opts?: { budgetMs?: number },
 ): Promise<CnbFetchResult> {
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/vnd.cnb.api+json',
   }
-  const deadline = Date.now() + CNB_TOTAL_BUDGET_MS
+  const deadline = Date.now() + (opts?.budgetMs ?? CNB_TOTAL_BUDGET_MS)
   const records: CnbBuildRecord[] = []
-  let truncated = false
-  for (let page = 1; page <= CNB_MAX_PAGES; page += 1) {
+  let page = 0
+  // 终止：hasMore=false（实测形状）；预算兜底（hasMore 恒真时 60s 内必然退出＝不可达）。
+  while (true) {
+    page += 1
     if (Date.now() > deadline) {
-      return { ok: false, message: `CNB 构建历史查询超出总预算 ${CNB_TOTAL_BUDGET_MS / 1000}s（已翻 ${page - 1} 页）：按不可达处理` }
+      return { ok: false, message: `CNB 构建历史查询超出总预算 ${CNB_TOTAL_BUDGET_MS / 1000}s（已翻 ${page - 1} 页、已收 ${records.length} 条，响应仍 hasMore=true）：按不可达处理（重跑本 job）` }
     }
     const url = `${CNB_BUILD_LOGS_URL}?event=${CNB_EVENT_PUSH}&page=${page}&pageSize=${CNB_PAGE_SIZE}`
     let response: Awaited<ReturnType<CnbFetchLike>>
@@ -345,17 +358,22 @@ export async function fetchCnbBuildRecords(
     if (!response.ok) {
       return { ok: false, message: `读不到 CNB 构建历史（HTTP ${response.status}，${url}）：凭据或权限问题按不可达处理` }
     }
-    const pageRecords = extractCnbBuildRecords(await response.text())
-    if (pageRecords.length === 0) break // 空页＝历史翻完
-    records.push(...pageRecords)
-    if (pageRecords.length < CNB_PAGE_SIZE) break // 末页（不足一整页＝没有下一页）
+    // 体读取包 try/catch（评审 P2：此前在 try 外，抛错落顶层 catch 被误判成
+    // 校验拒绝；这里读不到体＝传输异常＝不可达）。
+    let body: string
+    try {
+      body = await response.text()
+    } catch (error) {
+      return { ok: false, message: `读不到 CNB 构建历史响应体（HTTP ${response.status}，${url}）：${error instanceof Error ? error.message : String(error)}——按不可达处理` }
+    }
+    const envelope = parseCnbLogsEnvelope(body)
+    if (envelope === null) {
+      return { ok: false, message: `CNB 构建历史响应不是可解析的 JSON（HTTP 200，${url}）：按不可达处理（重跑本 job）` }
+    }
+    records.push(...envelope.records)
+    if (envelope.hasMore !== true) break
   }
-  if (records.length >= CNB_MAX_PAGES * CNB_PAGE_SIZE) {
-    // 封顶截断：拿到的不是完整历史，不能据此下「没有绿证」的结论。
-    truncated = true
-    return { ok: false, message: `CNB 构建历史翻页到达封顶（${CNB_MAX_PAGES} 页×${CNB_PAGE_SIZE} 条）仍未穷尽：按不可达处理（重跑本 job）` }
-  }
-  return { ok: true, records, truncated }
+  return { ok: true, records, pages: page }
 }
 
 /** Parse `git ls-remote <remote> 'refs/release/gate-green/*'` output（多行）。 */
@@ -714,9 +732,35 @@ function cloudGateVerdictForRun(
     return { outcome: 'pass', verdict: greenOnly, message: greenOnly.message }
   }
 
-  // 绿未中才读 override：单引用 ls-remote（轻量引用单行，parseLaneSha 的既有
-  // 实现适用）；提交本地常不在，缺对象才 fetch 进同一款一次性私有命名空间。
+  // 绿未中才读 override（POO-628：读取逻辑抽成 readGateOverride，backend=cnb
+  // 路径同样复用——override 机制沿用，Plan r3 §2／评审 P1）。
+  const overrideRead = readGateOverride(remote, tag, cwd)
   let override: CloudGateOverride | null = null
+  if (overrideRead.kind === 'ok') {
+    override = overrideRead.override
+  } else if (overrideRead.kind === 'unreadable') {
+    return { outcome: 'unreadable', verdict: null, message: overrideRead.message }
+  } else if (overrideRead.kind === 'invalid') {
+    return { outcome: 'fail', verdict: { ok: false, reason: 'override-invalid', message: overrideRead.message }, message: overrideRead.message }
+  }
+
+  const verdict = evaluateCloudGate({ tag, tagTree, markers: markerTrees, override })
+  return { outcome: verdict.ok ? 'pass' : 'fail', verdict, message: verdict.message }
+}
+
+export type OverrideRead =
+  | { kind: 'ok'; override: CloudGateOverride }
+  | { kind: 'none' }
+  | { kind: 'unreadable'; message: string }
+  | { kind: 'invalid'; message: string }
+
+/**
+ * 读 gate-override/<tag>（用户明说放行的载体）：单引用 ls-remote（轻量引用单行，
+ * parseLaneSha 的既有实现适用）；提交本地常不在，缺对象才 fetch 进一次性私有
+ * 命名空间。标注缺字段＝invalid（fail-closed）；引用不存在＝none（override 只
+ * 兜底，不预读的调用方在绿标记命中时不会走到这里）；传输失败＝unreadable。
+ */
+export function readGateOverride(remote: string, tag: string, cwd: string): OverrideRead {
   const overrideRef = `${GATE_OVERRIDE_REF_PREFIX}${tag}`
   const overrideRead = readRemoteLane(remote, overrideRef, 1)
   if (overrideRead.ok && overrideRead.sha !== '') {
@@ -740,86 +784,129 @@ function cloudGateVerdictForRun(
     }
     if (messageResult === null || messageResult.exitCode !== 0) {
       const reason = messageResult === null ? fetchErr : messageResult.stderr.trim()
-      return { outcome: 'unreadable', verdict: null, message: `读不到 gate-override 标注提交的内容（${overrideRef}）：${reason}` }
+      return { kind: 'unreadable', message: `读不到 gate-override 标注提交的内容（${overrideRef}）：${reason}` }
     }
     const parsed = parseGateOverrideMessage(messageResult.stdout)
     if (parsed === null) {
-      const invalidMessage = `gate-override 标注提交（${overrideRef}）缺 approver / reason / expected-tree 字段，视为无效`
-      return { outcome: 'fail', verdict: { ok: false, reason: 'override-invalid', message: invalidMessage }, message: invalidMessage }
+      return { kind: 'invalid', message: `gate-override 标注提交（${overrideRef}）缺 approver / reason / expected-tree 字段，视为无效` }
     }
-    override = { ref: overrideRef, ...parsed }
-  } else if (!overrideRead.ok) {
-    return { outcome: 'unreadable', verdict: null, message: overrideRead.message }
+    return { kind: 'ok', override: { ref: overrideRef, ...parsed } }
   }
-
-  const verdict = evaluateCloudGate({ tag, tagTree, markers: markerTrees, override })
-  return { outcome: verdict.ok ? 'pass' : 'fail', verdict, message: verdict.message }
+  if (!overrideRead.ok) {
+    return { kind: 'unreadable', message: overrideRead.message }
+  }
+  return { kind: 'none' }
 }
 
 /**
- * POO-628 backend=cnb 的云门核对（r3.2 判据核对体，第二批落地）。读取顺序＝
- * 总闸 → cloud_gate 三态 → backend → 核对；走到这里时 mode 一定非 off。
- * 流程：本地算 tag 树 → CNB API 翻页列构建历史（event=push 承重件；封顶/超时
- * ＝不可达）→ 对每条 success 记录在被测检出里 rev-parse sha^{tree}（对象缺失
- * 不作证）→ 树等即放行；全部不中＝拒绝＋换提交重跑轮次指引。
- * 三态分语义（r3.2 第 3 条）：未配 CNB_TOKEN / 查不到绿证 / 接口不可达——
- * shadow 下一律 notice 不拦（双轨期正是 secret 未配时段）；enforce 下拒绝且
- * 三态指引各不同（配 token / 重跑轮次 / 重跑本 job）。
+ * POO-628 backend=cnb 的云门核对（r3.2 判据核对体；评审 P2-5：导出＋IO 注入，
+ * 模式分派钉测零真网）。读取顺序＝总闸 → cloud_gate 三态 → backend → 核对；
+ * 走到这里时 mode 一定非 off。流程：本地算 tag 树 → CNB API 翻页列构建历史
+ * （event=push 承重件；hasMore 终止、预算兜底、200 非 JSON＝不可达）→ 对每条
+ * success 记录在被测检出里 rev-parse sha^{tree}（对象缺失不作证）→ 树等即放
+ * 行；全部不中仍读 override（Plan r3 §2 机制沿用，评审 P1）——有效且期望树等
+ * ＝放行并如实回显、无效＝拒绝、读不到＝按不可达口径；全无＝拒绝＋换提交重
+ * 跑轮次指引。三态分语义（r3.2 第 3 条）：未配 CNB_TOKEN / 查不到绿证 / 接口
+ * 不可达——shadow 下一律 notice 不拦（双轨期正是 secret 未配时段）；enforce
+ * 下拒绝且三态指引各不同（配 token / 重跑轮次 / 重跑本 job）。
  */
-async function cloudGateCnbForRun(mode: 'shadow' | 'enforce', tag: string, commit: string, cwd: string): Promise<void> {
-  const token = (process.env.CNB_TOKEN ?? '').trim()
-  if (token === '') {
+export interface CnbCheckIo {
+  log: (kind: 'error' | 'notice', title: string, text: string, nextStep?: string) => void
+  exit: (code: number) => never
+  fetchImpl: CnbFetchLike
+  gitRun: (args: string[], cwd: string) => GitRunResult
+  readOverride: () => OverrideRead
+}
+
+export async function cloudGateCnbCheck(input: {
+  mode: 'shadow' | 'enforce'
+  tag: string
+  commit: string
+  cwd: string
+  token: string
+  remote: string
+  io: CnbCheckIo
+}): Promise<void> {
+  const { mode, tag, io } = input
+  const refuse = (message: string, nextStep: string): never => {
+    io.log('error', '云门 CNB 核对未通过', message, nextStep)
+    io.exit(1)
+  }
+  const shadowNote = (title: string, text: string, nextStep?: string): void => {
+    io.log('notice', `${title}（shadow 只记录，不拦）`, text, nextStep)
+  }
+  const passAnnounce = (text: string): void => {
+    // 结论行带翻页数与记录数（评审修6：轮次记录与构建日志互证的面）。
+    io.log('notice', mode === 'enforce' ? '云门 CNB 树校验通过' : '云门 CNB 树校验通过（shadow 只记录，不拦）', text)
+  }
+
+  if (input.token === '') {
     if (mode === 'enforce') {
-      announce(
-        'error',
-        '云门 CNB 核对未通过',
+      refuse(
         `enforce+cnb：未配 CNB_TOKEN，无法核对 tag ${tag} 的 CNB 构建历史（这是「未配置」，不是「没绿」，指引与重跑轮次分开）`,
         CNB_TOKEN_NEXT_STEP,
       )
-      process.exit(1)
     }
-    announce(
-      'notice',
-      '云门 CNB 核对未配置（shadow 只记录，不拦）',
-      `未配 CNB_TOKEN，跳过 tag ${tag} 的 CNB 构建历史核对`,
-      CNB_TOKEN_NEXT_STEP,
-    )
+    shadowNote('云门 CNB 核对未配置', `未配 CNB_TOKEN，跳过 tag ${tag} 的 CNB 构建历史核对`, CNB_TOKEN_NEXT_STEP)
     return
   }
   // 本地先算 tag 树（preflight 是全量检出；读不到按不可达口径停）。
-  const tagTreeResult = gitRun(['rev-parse', '--verify', `${commit}^{tree}`], cwd)
+  const tagTreeResult = input.io.gitRun(['rev-parse', '--verify', `${input.commit}^{tree}`], input.cwd)
   if (tagTreeResult.exitCode !== 0) {
-    const message = `读不到 tag ${tag} 提交（${commit}）的树哈希（git rev-parse 失败）：${tagTreeResult.stderr.trim()}`
-    if (mode === 'enforce') refuseCloudGate(message, 'tree-mismatch', CLOUD_GATE_UNREADABLE_NEXT_STEP)
-    announce('notice', '云门 CNB 核对读不到（shadow 只记录，不拦；重跑本 job 再核对）', message)
+    const message = `读不到 tag ${tag} 提交（${input.commit}）的树哈希（git rev-parse 失败）：${tagTreeResult.stderr.trim()}`
+    if (mode === 'enforce') refuse(message, CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    shadowNote('云门 CNB 核对读不到', message, CLOUD_GATE_UNREADABLE_NEXT_STEP)
     return
   }
   const tagTree = tagTreeResult.stdout.trim()
 
-  const fetched = await fetchCnbBuildRecords(globalThis.fetch as CnbFetchLike, token)
+  const fetched = await fetchCnbBuildRecords(input.io.fetchImpl, input.token)
   if (!fetched.ok) {
-    // 接口不可达/封顶截断：shadow 只记录；enforce 拒绝＋「重跑本 job」（沿
-    // CLOUD_GATE_UNREADABLE 口径——这是「读不到」不是「没绿」）。
-    if (mode === 'enforce') refuseCloudGate(fetched.message, 'tree-mismatch', CLOUD_GATE_UNREADABLE_NEXT_STEP)
-    announce('notice', '云门 CNB 核对读不到（shadow 只记录，不拦；重跑本 job 再核对）', fetched.message)
+    // 接口不可达（含 200 非 JSON 体）：shadow 只记录；enforce 拒绝＋「重跑本
+    // job」（沿 CLOUD_GATE_UNREADABLE 口径——这是「读不到」不是「没绿」）。
+    if (mode === 'enforce') refuse(fetched.message, CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    shadowNote('云门 CNB 核对读不到', fetched.message, CLOUD_GATE_UNREADABLE_NEXT_STEP)
     return
   }
+  const scanNote = `（翻页 ${fetched.pages}、记录 ${fetched.records.length}）`
 
   const treeOf = (sha: string): string | null => {
-    const result = gitRun(['rev-parse', '--verify', `${sha}^{tree}`], cwd)
+    const result = input.io.gitRun(['rev-parse', '--verify', `${sha}^{tree}`], input.cwd)
     return result.exitCode === 0 ? result.stdout.trim() : null // 对象缺失＝不作证
   }
   const verdict = evaluateCnbGate({ tag, tagTree, records: fetched.records, treeOf })
   if (verdict.ok) {
-    if (mode === 'enforce') {
-      announce('notice', '云门 CNB 树校验通过', verdict.message)
-      return
-    }
-    announce('notice', '云门 CNB 树校验通过（shadow 只记录，不拦）', verdict.message)
+    passAnnounce(`${verdict.message}${scanNote}`)
     return
   }
-  if (mode === 'enforce') refuseCloudGate(verdict.message, 'tree-mismatch', CNB_RERUN_ROUND_NEXT_STEP)
-  announce('notice', '云门 CNB 核对无绿证（shadow 只记录，不拦）', verdict.message, CNB_RERUN_ROUND_NEXT_STEP)
+
+  // CNB 无绿证仍读 override（机制沿用，评审 P1）：有效且期望树等＝放行并如实
+  // 回显；无效＝拒绝（fail-closed）；期望树不等＝拒绝（为另一次内容开的不能
+  // 挪用）；读不到＝按不可达口径。
+  const overrideRead = input.io.readOverride()
+  if (overrideRead.kind === 'ok') {
+    const overrideVerdict = evaluateCloudGate({ tag, tagTree, markers: [], override: overrideRead.override })
+    if (overrideVerdict.ok) {
+      passAnnounce(`${overrideVerdict.message}${scanNote}`)
+      return
+    }
+    if (mode === 'enforce') refuse(overrideVerdict.message, CLOUD_GATE_NEXT_STEP['override-tree-mismatch'])
+    shadowNote('云门 CNB override 期望树不等', overrideVerdict.message, CLOUD_GATE_NEXT_STEP['override-tree-mismatch'])
+    return
+  }
+  if (overrideRead.kind === 'invalid') {
+    if (mode === 'enforce') refuse(overrideRead.message, CLOUD_GATE_NEXT_STEP['override-invalid'])
+    shadowNote('云门 CNB override 标注无效', overrideRead.message, CLOUD_GATE_NEXT_STEP['override-invalid'])
+    return
+  }
+  if (overrideRead.kind === 'unreadable') {
+    if (mode === 'enforce') refuse(overrideRead.message, CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    shadowNote('云门 CNB override 读不到', overrideRead.message, CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    return
+  }
+  // 无 override 载体：维持「无绿证」拒绝＋换提交重跑轮次指引。
+  if (mode === 'enforce') refuse(verdict.message, CNB_RERUN_ROUND_NEXT_STEP)
+  shadowNote('云门 CNB 核对无绿证', verdict.message, CNB_RERUN_ROUND_NEXT_STEP)
 }
 
 async function runCheck(argv: string[]): Promise<void> {
@@ -867,7 +954,25 @@ async function runCheck(argv: string[]): Promise<void> {
   // → 核对。off 在上一步已返回——backend 键不读、零变化（此时非法值也不报）。
   const backend = readCloudGateBackend(values.config)
   if (backend === 'cnb') {
-    await cloudGateCnbForRun(cloudGateMode, values.tag!, values.commit!, values.cwd!)
+    // POO-628（评审 P2-4）：发号道已过＝「核对阶段的任何抛错」都不该被顶层
+    // catch 误判成校验拒绝——shadow 下必须 notice＋exit 0。旗标给顶层 catch
+    // 分流（enforce 仍按拒绝走）。
+    laneGatePassedMode = cloudGateMode
+    await cloudGateCnbCheck({
+      mode: cloudGateMode,
+      tag: values.tag!,
+      commit: values.commit!,
+      cwd: values.cwd!,
+      token: (process.env.CNB_TOKEN ?? '').trim(),
+      remote: values.remote!,
+      io: {
+        log: announce,
+        exit: (code) => process.exit(code),
+        fetchImpl: globalThis.fetch as CnbFetchLike,
+        gitRun,
+        readOverride: () => readGateOverride(values.remote!, values.tag!, values.cwd!),
+      },
+    })
     return
   }
   // backend=github（现状）：两层闸分工（POO-621 r2 第 2 条）——主闸在取号前
@@ -906,6 +1011,17 @@ if (import.meta.main) {
     // stack itself stays available as a debug annotation.
     if (process.env.GITHUB_ACTIONS === 'true' && error instanceof Error && error.stack) {
       process.stdout.write(`::debug::${annotationText(error.stack)}\n`)
+    }
+    // 评审 P2-4：已过发号道的 shadow＝云门核对阶段的抛错只记录不拦（exit 0）；
+    // 其余（参数错误、发号道失败、enforce）照旧按拒绝处理。
+    if (laneGatePassedMode === 'shadow') {
+      announce(
+        'notice',
+        '云门 CNB 核对异常（shadow 只记录，不拦）',
+        error instanceof Error ? error.message : String(error),
+        '重跑本 job 再核对。',
+      )
+      process.exit(0)
     }
     refuse(error instanceof Error ? error.message : String(error), '核对本次发布的 tag 与提交参数后重跑；仍失败则请发版负责人处理。')
   }
