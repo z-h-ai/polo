@@ -37,42 +37,101 @@ const REVIEWER = {
  * Chromium-shaped execCommand stub. Returns a disposer; the undo stack is
  * exposed so tests can assert an entry was recorded (the dispatch's
  * "直接断言撤销栈存在" option) before driving `document.execCommand('undo')`.
+ *
+ * r2 加强（POO-619 P2-2 审查意见）—— the stub models the two Chromium facts
+ * the round-1 shape could not observe:
+ *   1. a SCRIPTED innerHTML assignment clears the native undo stack (the
+ *      controlled write-back and the mention-signature rebuild both go
+ *      through innerHTML) — without this model the pre-sync bookkeeping in
+ *      insertMentionBadge is unobservable (a missing pre-sync still passed
+ *      every round-1 test), and
+ *   2. execCommand applies to the selection's OWN editable — with the caret
+ *      in a foreign contenteditable the insert lands THERE.
+ * Undo restores fire the input event Chromium would, with inputType
+ * `historyUndo` (the history-frame channel). The stub's own restore stands in
+ * for the NATIVE undo mechanism (which moves the stack pointer without
+ * clearing it), so it is exempt from the wipe model.
  */
 function installExecCommandStub(getEditor: () => HTMLElement | null) {
   const undoStack: string[] = []
   const owner = document as unknown as { execCommand?: (command: string, ui?: boolean, value?: string) => boolean }
   const original = owner.execCommand
+  const wipeModeled = new WeakSet<HTMLElement>()
+  let restoring = false
+
+  // Chromium: ANY SCRIPTED innerHTML assignment on the editable clears its
+  // undo stack.
+  const modelUndoWipeOnInnerHtml = (editor: HTMLElement) => {
+    if (wipeModeled.has(editor)) return
+    const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML')
+    if (!descriptor?.get || !descriptor.set) return
+    wipeModeled.add(editor)
+    Object.defineProperty(editor, 'innerHTML', {
+      configurable: true,
+      get() { return descriptor.get!.call(editor) },
+      set(value: string) {
+        if (!restoring) undoStack.length = 0
+        descriptor.set!.call(editor, value)
+      },
+    })
+  }
+
+  // The contenteditable the LIVE selection belongs to (walk up from the
+  // range's container) — execCommand's real target.
+  const selectionEditable = (): HTMLElement | null => {
+    const selection = window.getSelection()
+    if (!selection || selection.rangeCount === 0) return null
+    let node: Node | null = selection.getRangeAt(0).startContainer
+    while (node) {
+      if (node instanceof HTMLElement && node.isContentEditable) return node
+      node = node.parentNode
+    }
+    return null
+  }
+
+  const insertAtRange = (command: string, value: string | undefined, target: HTMLElement, range: Range, selection: Selection) => {
+    undoStack.push(target.innerHTML)
+    range.deleteContents()
+    let nodes: Node[]
+    if (command === 'insertHTML') {
+      nodes = Array.from(new DOMParser().parseFromString(value ?? '', 'text/html').body.childNodes)
+    } else {
+      nodes = [document.createTextNode(value ?? '')]
+    }
+    for (const node of nodes) {
+      range.insertNode(node)
+      range.setStartAfter(node)
+      range.setEndAfter(node)
+    }
+    // Chromium leaves the caret after the inserted content.
+    selection.removeAllRanges()
+    selection.addRange(range)
+    target.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
   owner.execCommand = (command: string, _ui?: boolean, value?: string): boolean => {
     const editor = getEditor()
+    if (editor) modelUndoWipeOnInnerHtml(editor)
     const selection = window.getSelection()
     if (!editor || !selection || selection.rangeCount === 0) return false
     const range = selection.getRangeAt(0)
-    if (!editor.contains(range.startContainer)) return false
     if (command === 'insertHTML' || command === 'insertText') {
-      undoStack.push(editor.innerHTML)
-      range.deleteContents()
-      let nodes: Node[]
-      if (command === 'insertHTML') {
-        nodes = Array.from(new DOMParser().parseFromString(value ?? '', 'text/html').body.childNodes)
-      } else {
-        nodes = [document.createTextNode(value ?? '')]
-      }
-      for (const node of nodes) {
-        range.insertNode(node)
-        range.setStartAfter(node)
-        range.setEndAfter(node)
-      }
-      // Chromium leaves the caret after the inserted content.
-      selection.removeAllRanges()
-      selection.addRange(range)
-      editor.dispatchEvent(new Event('input', { bubbles: true }))
+      const target = selectionEditable()
+      if (!target) return false
+      insertAtRange(command, value, target, range, selection)
       return true
     }
     if (command === 'undo') {
       const snapshot = undoStack.pop()
       if (snapshot === undefined) return false
-      editor.innerHTML = snapshot
-      editor.dispatchEvent(new Event('input', { bubbles: true }))
+      restoring = true
+      try {
+        editor.innerHTML = snapshot
+      } finally {
+        restoring = false
+      }
+      // Chromium fires an input event with the history inputType.
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'historyUndo' }))
       return true
     }
     return false
@@ -91,6 +150,17 @@ function setModelCaret(editor: HTMLElement, position: number) {
   const range = document.createRange()
   range.setStart(editor.firstChild as Node, position)
   range.collapse(true)
+  const selection = window.getSelection()!
+  selection.removeAllRanges()
+  selection.addRange(range)
+}
+
+/** Collapse the caret at the editor's very end (multi-text-node safe — the
+ * execCommand stub does not normalize adjacent text nodes). */
+function setModelCaretAtEnd(editor: HTMLElement) {
+  const range = document.createRange()
+  range.selectNodeContents(editor)
+  range.collapse(false)
   const selection = window.getSelection()!
   selection.removeAllRanges()
   selection.addRange(range)
@@ -277,6 +347,109 @@ describe('POO-619 COR-04 — picking an @ item keeps ⌘Z working (insertMention
     // The editor was not touched.
     expect(box.innerHTML).toBe('hi ')
   })
+
+  // POO-619 r2 (P1-3) — the LIVE selection may sit in ANOTHER contenteditable
+  // (a popover input, a second composer). execCommand would render the badge
+  // THERE (the stub models Chromium: the insert goes where the selection
+  // lives). The attribution guard refuses first, so the caller keeps the
+  // controlled write and the badge lands in THIS editor only.
+  it('refuses to insert when the selection belongs to a foreign contenteditable', () => {
+    const changes: string[] = []
+    editor = renderControlledEditor(changes)
+    const box = screen.getByRole('textbox') as HTMLElement
+    setModelCaret(box, 3)
+
+    // A second editable owns the caret now. The foreign caret sits at its
+    // START, and the foreign editable is a SPAN: the caret measure clones the
+    // common-ancestor structure, and an empty cloned foreign DIV would add a
+    // phantom '\n' (+1 to the caret) that fails in setModelRange BEFORE
+    // execCommand — hiding the guard under test.
+    const foreign = document.createElement('span')
+    foreign.setAttribute('contenteditable', 'true')
+    foreign.textContent = 'elsewhere '
+    document.body.appendChild(foreign)
+    const foreignRange = document.createRange()
+    foreignRange.setStart(foreign.firstChild as Node, 0)
+    foreignRange.collapse(true)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(foreignRange)
+
+    let applied = true
+    act(() => {
+      applied = editor.handle.current!.insertMentionBadge({
+        triggerStart: 3,
+        nextValue: 'hi [skill:reviewer] ',
+        nextCaret: 'hi [skill:reviewer] '.length,
+      })
+    })
+
+    // The DOM path declined: no badge in the foreign editor, none here yet —
+    // the caller falls back to the controlled write.
+    expect(applied).toBe(false)
+    expect(foreign.querySelector('[data-mention="true"]')).toBeNull()
+    expect(foreign.textContent).toBe('elsewhere ')
+
+    act(() => {
+      editor.setEditorValue('hi [skill:reviewer] ')
+    })
+    // The controlled re-render put the badge in THIS editor; state and DOM
+    // agree (the pick's value was not lost, and nothing leaked next door).
+    expect(box.querySelector('[data-mention="true"]')).toBeTruthy()
+    expect(editor.handle.current!.getRenderedInput().value).toBe('hi [skill:reviewer] ')
+
+    foreign.remove()
+  })
+
+  // POO-619 r2 (P2-2) — undoing back through a mention must not kill the
+  // NEXT undo step: the historyUndo frame restores a DOM the browser already
+  // agrees with, so the mention-signature rebuild (an innerHTML assignment —
+  // modeled here as a stack wipe) must be skipped for history* frames.
+  it('a ⌘Z after a history restore still works (no signature rebuild on historyUndo)', async () => {
+    const changes: string[] = []
+    editor = renderControlledEditor(changes, 'a')
+    const box = screen.getByRole('textbox') as HTMLElement
+    act(() => { box.focus() })
+
+    // Step 1 typed through the undo-able path: stack ['a'], DOM 'ab'.
+    setModelCaret(box, 1)
+    act(() => {
+      document.execCommand('insertText', false, 'b')
+    })
+    expect(editor.handle.current!.getRenderedInput().value).toBe('ab')
+    expect(stub.undoStack).toHaveLength(1)
+
+    // Step 2 the mention pick: stack ['a', 'ab'], badge in the DOM.
+    setModelCaretAtEnd(box)
+    act(() => {
+      editor.handle.current!.insertMentionBadge({
+        triggerStart: 2,
+        nextValue: 'ab[skill:reviewer] ',
+        nextCaret: 'ab[skill:reviewer] '.length,
+      })
+    })
+    expect(editor.handle.current!.getRenderedInput().value).toBe('ab[skill:reviewer] ')
+    expect(stub.undoStack).toHaveLength(2)
+
+    // ⌘Z #1 reverts the pick. The restore's historyUndo frame must NOT
+    // rebuild innerHTML — that would wipe the remaining undo entry.
+    let undidOnce = false
+    await act(async () => {
+      undidOnce = document.execCommand('undo', false)
+    })
+    expect(undidOnce).toBe(true)
+    expect(editor.handle.current!.getRenderedInput().value).toBe('ab')
+    expect(box.querySelector('[data-mention="true"]')).toBeNull()
+    expect(stub.undoStack).toHaveLength(1)
+
+    // ⌘Z #2 — the pre-pick typing step. Dies when the restore rebuilt.
+    let undidTwice = false
+    await act(async () => {
+      undidTwice = document.execCommand('undo', false)
+    })
+    expect(undidTwice).toBe(true)
+    expect(editor.handle.current!.getRenderedInput().value).toBe('a')
+  })
 })
 
 describe('POO-619 COR-04 — small transforms keep ⌘Z working (applyLocalTextEdit)', () => {
@@ -306,22 +479,25 @@ describe('POO-619 COR-04 — small transforms keep ⌘Z working (applyLocalTextE
   })
 
   it('smart-typography replaces the pattern span and one undo reverts it', async () => {
+    // POO-619 COR-05 removed the `--` (en-dash) rule — the example rides a
+    // SURVIVING rule: `-> ` → `→ ` (the exact span applySmartTypography
+    // reports for 'log -> ').
     const changes: string[] = []
-    editor = renderControlledEditor(changes, 'log --')
+    editor = renderControlledEditor(changes, 'log ->')
     const box = screen.getByRole('textbox') as HTMLElement
     act(() => { box.focus() })
     setModelCaret(box, 6)
 
     act(() => {
-      editor.handle.current!.applyLocalTextEdit({ start: 4, end: 6, replacement: '–', caret: 6 })
+      editor.handle.current!.applyLocalTextEdit({ start: 4, end: 6, replacement: '→', caret: 6 })
     })
-    expect(editor.handle.current!.getRenderedInput().value).toBe('log –')
+    expect(editor.handle.current!.getRenderedInput().value).toBe('log →')
     expect(stub.undoStack).toHaveLength(1)
 
     await act(async () => {
       document.execCommand('undo', false)
     })
-    expect(editor.handle.current!.getRenderedInput().value).toBe('log --')
+    expect(editor.handle.current!.getRenderedInput().value).toBe('log ->')
   })
 
   it('refuses to run without editor focus (caller keeps the controlled write)', () => {

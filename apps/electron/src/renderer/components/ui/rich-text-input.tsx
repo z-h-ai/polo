@@ -57,8 +57,11 @@ export interface RichTextInputProps extends Omit<React.HTMLAttributes<HTMLDivEle
   workspaceId?: string
   /** Whether the input is disabled */
   disabled?: boolean
-  /** Called when input changes (provides value and cursor position for mention detection) */
-  onInput?: (value: string, cursorPosition: number) => void
+  /** Called when input changes (provides value and cursor position for mention detection).
+   * POO-619 r2: `inputType` rides along (Chromium's InputEvent.inputType) so
+   * consumers can tell history frames (historyUndo/historyRedo) from real
+   * typing and skip their transforms on undo/redo restores. */
+  onInput?: (value: string, cursorPosition: number, inputType?: string) => void
   /** POO-306 D5/CMD-11: called ONLY while IME composition is active (the
    * regular `onInput` is suppressed then, and `onChange` holds the committed
    * text). Lets trigger-based panels track composing letters — the composer's
@@ -697,6 +700,14 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
           || currentText.slice(replaceEnd) !== after) {
           return false
         }
+        // POO-619 r2: the LIVE selection may belong to ANOTHER editable (a
+        // popover input, a second composer) — execCommand would render the
+        // badge THERE. Refuse and let the caller keep the controlled write
+        // (the value-sync renders the badge in THIS editor).
+        const selection = window.getSelection()
+        if (!selection?.anchorNode || !element.contains(selection.anchorNode)) {
+          return false
+        }
 
         // The SAME renderer a full re-render uses — no second HTML source.
         // The leading ZWS caret-guard is only needed when the badge lands at
@@ -792,21 +803,28 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       lastValueRef.current = newText
       cursorPositionRef.current = cursorPos
 
+      // POO-619 r2: ⌘Z/⌘⇧Z restore a DOM the browser already agrees with —
+      // badges included. Rebuilding innerHTML on a history frame would wipe
+      // Chromium's native undo stack MID-history (the second ⌘Z dies). The
+      // signature still tracks the restored DOM; only the rebuild is skipped.
+      const isHistoryRestore = inputType === 'historyUndo' || inputType === 'historyRedo'
       // Check if mentions changed - if so, we need to re-render HTML
       const newSignature = getMentionSignature(newText, skillSlugs, sourceSlugs)
       if (newSignature !== lastMentionSignatureRef.current) {
         lastMentionSignatureRef.current = newSignature
-        // Re-render with badges
-        isInternalUpdate.current = true
-        const html = textToHTML(newText, skills, sources, workspaceId)
-        divRef.current.innerHTML = html || '<br>' // Empty contenteditable needs a BR
-        // Restore cursor
-        setCursorPosition(divRef.current, cursorPos)
-        isInternalUpdate.current = false
+        if (!isHistoryRestore) {
+          // Re-render with badges
+          isInternalUpdate.current = true
+          const html = textToHTML(newText, skills, sources, workspaceId)
+          divRef.current.innerHTML = html || '<br>' // Empty contenteditable needs a BR
+          // Restore cursor
+          setCursorPosition(divRef.current, cursorPos)
+          isInternalUpdate.current = false
+        }
       }
 
       onChange(newText)
-      onInput?.(newText, cursorPos)
+      onInput?.(newText, cursorPos, inputType)
     }, [onChange, onInput, onCompositionInput, skills, sources, skillSlugs, sourceSlugs, workspaceId])
 
     // Handle composition (IME)

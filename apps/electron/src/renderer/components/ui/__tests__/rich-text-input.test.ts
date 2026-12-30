@@ -162,19 +162,73 @@ describe('RichTextInput getCaretRect (POO-619)', () => {
     view.unmount()
   })
 
-  it('measures a selection inside the editor (non-zero rect passes through)', () => {
+  // POO-619 r2 (P3): happy-dom reports zero rects for every range, so the
+  // measurement branch is only observable with a STUBBED range rect. With a
+  // controllable rect the pass-through becomes a REAL assertion: a non-zero
+  // rect is returned as-is, a controlled zero rect still drops to null.
+  it('returns the measured rect as-is, and null for a controlled zero rect (stubbed range rect)', () => {
     const handle = createRef<RichTextInputHandle>()
     const view = render(createElement(RichTextInput, {
       ref: handle, value: 'draft', onChange: () => {},
     }))
     const editor = view.getByRole('textbox')
-    setSelectionOn(editor, false)
+    const originalMeasure = Range.prototype.getBoundingClientRect
+    const measured = {
+      x: 12, y: 34, left: 12, top: 34, width: 1, height: 18,
+      right: 13, bottom: 52, toJSON: () => ({}),
+    } as DOMRect
+    const zero = {
+      x: 0, y: 0, left: 0, top: 0, width: 0, height: 0,
+      right: 0, bottom: 0, toJSON: () => ({}),
+    } as DOMRect
+    try {
+      // A non-zero measurement passes through untouched.
+      Range.prototype.getBoundingClientRect = () => measured
+      setSelectionOn(editor)
+      expect(handle.current!.getCaretRect()).toBe(measured)
 
-    // happy-dom reports zero rects, so only the attribution gate can be
-    // observed here — a selection inside the editor reaches the measurement
-    // branch (a foreign one cannot, asserted above).
-    const rect = handle.current!.getCaretRect()
-    expect(rect === null || typeof rect.width === 'number').toBe(true)
+      // A zero rect means nothing was measured — the null branch (the same
+      // gate the un-stubbed happy-dom environment always exercises above).
+      Range.prototype.getBoundingClientRect = () => zero
+      expect(handle.current!.getCaretRect()).toBeNull()
+    } finally {
+      Range.prototype.getBoundingClientRect = originalMeasure
+    }
+    view.unmount()
+  })
+})
+
+// ============================================================================
+// POO-619 r2 (P1-2) — the editor forwards the native inputType to onInput so
+// the composer can skip its transforms on history frames (⌘Z/⌘⇧Z restores).
+// ============================================================================
+
+describe('RichTextInput onInput forwards inputType (POO-619)', () => {
+  it('passes the native inputType as the third argument (typing and history frames)', () => {
+    const inputs: Array<{ value: string; caret: number; inputType?: string }> = []
+    const view = render(createElement(RichTextInput, {
+      value: '', onChange: () => {},
+      onInput: (value, caret, inputType) => inputs.push({ value, caret, inputType }),
+    }))
+    const editor = view.getByRole('textbox')
+    const placeCaretAtEnd = () => {
+      const range = document.createRange()
+      range.selectNodeContents(editor)
+      range.collapse(false)
+      const selection = window.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }
+
+    editor.textContent = 'h'
+    placeCaretAtEnd()
+    fireEvent.input(editor, { data: 'h', inputType: 'insertText' })
+    editor.textContent = 'hi '
+    placeCaretAtEnd()
+    fireEvent.input(editor, { data: ' ', inputType: 'historyUndo' })
+
+    expect(inputs[0]).toEqual({ value: 'h', caret: 1, inputType: 'insertText' })
+    expect(inputs[1]).toEqual({ value: 'hi ', caret: 3, inputType: 'historyUndo' })
     view.unmount()
   })
 })
