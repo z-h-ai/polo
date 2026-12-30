@@ -186,6 +186,23 @@ describe('seedConnectorIdentities', () => {
     expect(readlinkSync(copied)).toBe(outside)
   })
 
+  test('readdir 顺序无关：connectors 下只有 symlink 条目（无目录条目先行）也照样落（POO-628：CNB run cnb-2bo-1kb41jlt4 上 Linux readdir 把链接排前，父目录未建即 ENOENT symlink）', () => {
+    const root = rootOf('symlink-order')
+    const shared = join(root, 'connector-identities')
+    const connectorsDir = join(shared, 'feishu', 'config', 'connectors')
+    mkdirSync(connectorsDir, { recursive: true, mode: 0o700 })
+    const outside = join(root, 'outside-secret.txt')
+    writeFileSync(outside, 'outside\n', { mode: 0o600 })
+    symlinkSync(outside, join(connectorsDir, 'link.json'))
+    const instanceDir = instanceOf(root)
+
+    seedConnectorIdentities({ instanceDir, identitiesDir: shared })
+
+    const copied = join(instanceDir, 'config', 'connectors', 'link.json')
+    expect(lstatSync(copied).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(copied)).toBe(outside)
+  })
+
   test('多平台同名账号记录按 space+connectorId 并集合并（审查 P3-3），内容断言、不后写覆盖先写', () => {
     const root = rootOf('multi')
     const shared = makeSharedRoot(root, ['feishu', 'dingtalk'])

@@ -113,6 +113,10 @@ export function assertSeedableIdentities(identitiesDir: string): SeedPlan {
  */
 export function applySeedConnectorIdentities(instanceDir: string, plan: SeedPlan): string[] {
   const target = join(instanceDir, 'config', 'connectors')
+  // 父目录不能依赖复制顺序：readdir 在 Linux 上可能把 symlink/文件条目排在任何
+  // 目录条目之前，此时 target 尚未被 copyIdentityTree 建出，symlinkSync/copyFile
+  // 直接 ENOENT（POO-628：CNB run cnb-2bo-1kb41jlt4 双实录）。
+  mkdirSync(target, { recursive: true })
   for (const platform of plan.platforms) {
     const connectorsDir = join(plan.identitiesDir, platform, 'config', 'connectors')
     for (const entry of readdirSync(connectorsDir, { withFileTypes: true })) {
