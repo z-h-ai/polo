@@ -7,6 +7,8 @@ import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import {
   __resetProjectDirectoryCacheForTests,
   __resetProjectVisitsForTests,
+  projectDirectoryMembersOf,
+  readProjectDirectoryCache,
   rememberProjectDirectory,
   type ProjectDirectoryEntry,
 } from '@/lib/project-directory'
@@ -306,6 +308,136 @@ function entry(overrides: Partial<ProjectDirectoryEntry>): ProjectDirectoryEntry
     ...overrides,
   }
 }
+
+describe('POO-624 members preview — 目录缓存卫语句（fail-closed）', () => {
+  /** The cache key format is a verified harness contract (project-directory
+   * module header) — a bad frame must be seeded through the SAME key the
+   * reader looks up. */
+  function cacheKeyOf(accountId: string, productSpaceId: string): string {
+    return `poo196.projects:directory-cache:${accountId}:${productSpaceId}`
+  }
+
+  it('a) projectDirectoryMembersOf: 合法数组逐元素通过；非数组/形状坏（accountId 数字、空串、displayName 非串非 null）→ undefined', () => {
+    const valid = [
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: '/api/avatars/acc-1' },
+      { accountId: 'acc-2', displayName: null, avatarUrl: null },
+    ]
+    expect(projectDirectoryMembersOf(valid)).toEqual([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: '/api/avatars/acc-1' },
+      { accountId: 'acc-2', displayName: null, avatarUrl: null },
+    ])
+    expect(projectDirectoryMembersOf([])).toEqual([])
+    // Fail-closed vectors: not an array / half-shaped elements.
+    expect(projectDirectoryMembersOf(undefined)).toBeUndefined()
+    expect(projectDirectoryMembersOf('nope')).toBeUndefined()
+    expect(projectDirectoryMembersOf([{ accountId: 42, displayName: null, avatarUrl: null }])).toBeUndefined()
+    expect(projectDirectoryMembersOf([{ accountId: '', displayName: null, avatarUrl: null }])).toBeUndefined()
+    expect(projectDirectoryMembersOf([{ accountId: 'a', displayName: 3, avatarUrl: null }])).toBeUndefined()
+    expect(projectDirectoryMembersOf([{ accountId: 'a', displayName: null, avatarUrl: true }])).toBeUndefined()
+    expect(projectDirectoryMembersOf([null])).toBeUndefined()
+    // One bad element poisons the WHOLE array (no partial previews).
+    expect(projectDirectoryMembersOf([
+      { accountId: 'a', displayName: null, avatarUrl: null },
+      { accountId: 42, displayName: null, avatarUrl: null },
+    ])).toBeUndefined()
+  })
+
+  it('b) 播种含合法 members 的帧 → 读回 entry.members 相等（缓存与页面共用线形状）', () => {
+    const members = [
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: '/api/avatars/acc-1' },
+      { accountId: 'acc-2', displayName: null, avatarUrl: null },
+    ]
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [
+      entry({ id: 'pj-m', members }),
+    ])
+    const cached = readProjectDirectoryCache(ACCOUNT_ID, CURRENT_ORG_ID)
+    expect(cached).not.toBeNull()
+    expect(cached).toHaveLength(1)
+    expect(cached![0]!.members).toEqual(members)
+  })
+
+  it('c) 播种 members 形状坏（accountId 数字）的帧 → readProjectDirectoryCache 整体 null（fail-closed，绝不半读）', () => {
+    const badFrame = [
+      {
+        id: 'pj-bad',
+        name: '坏帧项目',
+        role: 'member',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        organizationProductSpaceId: CURRENT_ORG_ID,
+        members: [{ accountId: 42, displayName: null, avatarUrl: null }],
+      },
+    ]
+    window.localStorage.setItem(cacheKeyOf(ACCOUNT_ID, CURRENT_ORG_ID), JSON.stringify(badFrame))
+    expect(readProjectDirectoryCache(ACCOUNT_ID, CURRENT_ORG_ID)).toBeNull()
+  })
+
+  it('d) 播种旧帧（无 members 键）→ 照常通过（升级不炸既有缓存）', () => {
+    const legacyFrame = [
+      {
+        id: 'pj-old',
+        name: '旧帧项目',
+        role: 'manager',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        organizationProductSpaceId: CURRENT_ORG_ID,
+        memberCount: 5,
+      },
+    ]
+    window.localStorage.setItem(cacheKeyOf(ACCOUNT_ID, CURRENT_ORG_ID), JSON.stringify(legacyFrame))
+    const cached = readProjectDirectoryCache(ACCOUNT_ID, CURRENT_ORG_ID)
+    expect(cached).not.toBeNull()
+    expect(cached![0]!.members).toBeUndefined()
+    expect(cached![0]!.memberCount).toBe(5)
+  })
+
+  it('e) 重复 accountId 的帧 → 保留首个（一人一面）；重复帧里混形状坏仍整体 undefined', () => {
+    // 审查修复 P3-9: the SAME account riding two rows (a backend hiccup or
+    // a hand-edited cache frame) must not paint the same face twice — the
+    // FIRST occurrence wins, order is stable.
+    expect(projectDirectoryMembersOf([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+      { accountId: 'acc-1', displayName: '重复的李明', avatarUrl: '/api/avatars/acc-1' },
+    ])).toEqual([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+    ])
+    // Dedup never weakens the fail-closed shape gate: a duplicate frame that
+    // ALSO carries a half-shaped row still answers undefined (no partial).
+    expect(projectDirectoryMembersOf([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-1', displayName: null, avatarUrl: null },
+      { accountId: 42, displayName: null, avatarUrl: null },
+    ])).toBeUndefined()
+  })
+
+  it('f) 缓存读路径同样去重：手改帧带重复 accountId → 读出 members 保留首个，绝不出现重复 key', () => {
+    // 复验修复: the cache guard VALIDATES members but must not hand the raw
+    // frame on — readProjectDirectoryCache pushes the DEDUPED read so a
+    // hand-edited frame cannot paint the same face twice.
+    const dupFrame = [
+      {
+        id: 'pj-dup',
+        name: '重复帧项目',
+        role: 'member',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        organizationProductSpaceId: CURRENT_ORG_ID,
+        members: [
+          { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+          { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+          { accountId: 'acc-1', displayName: '重复的李明', avatarUrl: '/api/avatars/acc-1' },
+        ],
+      },
+    ]
+    window.localStorage.setItem(cacheKeyOf(ACCOUNT_ID, CURRENT_ORG_ID), JSON.stringify(dupFrame))
+    const cached = readProjectDirectoryCache(ACCOUNT_ID, CURRENT_ORG_ID)
+    expect(cached).not.toBeNull()
+    expect(cached).toHaveLength(1)
+    expect(cached![0]!.members).toEqual([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+    ])
+  })
+})
 
 // ── Pure helpers ─────────────────────────────────────────────────────────────
 

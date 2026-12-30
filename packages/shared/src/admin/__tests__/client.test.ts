@@ -3572,3 +3572,85 @@ describe('AdminClient POO-487 poo205 r4 negotiation (project members + organizat
     expect(fetchCalls[0]!.url).not.toContain('?');
   });
 });
+
+describe('AdminClient POO-624 poo205 r5 negotiation (organization projects list)', () => {
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  /** One r5 enterprise row: the r1 fields plus the r3/r4/r5 layers. */
+  const r5ProjectsBody = {
+    contractVersion: 'poo205-contract-r5',
+    organizationEnterpriseId: 'org-1',
+    projects: [{
+      id: 'proj-1',
+      organizationEnterpriseId: 'org-1',
+      organizationProductSpaceId: 'space-1',
+      name: '华东区资料库',
+      createdByAccountId: 'acc-1',
+      createdAt: '2026-11-08T00:00:00.000Z',
+      updatedAt: '2026-11-08T00:00:00.000Z',
+      myRole: 'member',
+      memberCount: 5,
+      fileEditPolicy: 'everyone',
+      archivedAt: null,
+      members: [
+        { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+        { accountId: 'acc-2', displayName: null, avatarUrl: null },
+      ],
+    }],
+  };
+  /** The frozen r1 body an OLD backend (含 r4-aware) answers to the unknown
+   * r5 literal — no fileEditPolicy/archivedAt/members anywhere. */
+  const legacyProjectsBody = {
+    contractVersion: 'poo205-contract-r1',
+    organizationEnterpriseId: 'org-1',
+    projects: [{
+      id: 'proj-1',
+      organizationEnterpriseId: 'org-1',
+      organizationProductSpaceId: 'space-1',
+      name: '华东区资料库',
+      createdByAccountId: 'acc-1',
+      createdAt: '2026-11-08T00:00:00.000Z',
+      updatedAt: '2026-11-08T00:00:00.000Z',
+      myRole: 'member',
+      memberCount: 5,
+    }],
+  };
+
+  it('listProjects negotiates r5 on the wire and parses the r5 envelope (members preview served)', async () => {
+    mockJsonFetch(r5ProjectsBody);
+    const client = new AdminClient('https://admin.example.com');
+    const response = await client.listProjects('access-token', 'org-1', 'r5');
+    expect('contractVersion' in response && response.contractVersion).toBe('poo205-contract-r5');
+    // The parse landed on the R5 branch — the row carries the r4 archive
+    // stamp and the r5 members preview (the union's legacy branch rows type
+    // without those keys, hence the explicit r5 row view).
+    const r5Row = response.projects[0] as { archivedAt: unknown; members: Array<{ accountId: string; displayName: string | null }> };
+    expect(r5Row.archivedAt).toBeNull();
+    expect(r5Row.members).toHaveLength(2);
+    expect(r5Row.members[0]).toMatchObject({ accountId: 'acc-1', displayName: '李明' });
+    expect(r5Row.members[1]).toMatchObject({ accountId: 'acc-2', displayName: null });
+    expect(fetchCalls[0]!.url).toContain('/api/client/organizations/org-1/projects?');
+    expect(fetchCalls[0]!.url).toContain('clientProjectContract=poo205-contract-r5');
+  });
+
+  it('listProjects falls through to the frozen r1 branch when an old backend answers the legacy literal', async () => {
+    mockJsonFetch(legacyProjectsBody);
+    const client = new AdminClient('https://admin.example.com');
+    const response = await client.listProjects('access-token', 'org-1', 'r5');
+    expect('contractVersion' in response && response.contractVersion).toBe('poo205-contract-r1');
+    // The frozen rows carry none of the negotiated layers — the trusted pm
+    // service re-reads with 'r4' from here (补读兜底).
+    expect('members' in (response.projects[0] ?? {})).toBe(false);
+    expect('fileEditPolicy' in (response.projects[0] ?? {})).toBe(false);
+    expect('archivedAt' in (response.projects[0] ?? {})).toBe(false);
+    expect(fetchCalls[0]!.url).toContain('clientProjectContract=poo205-contract-r5');
+  });
+
+  it('listProjects fails closed on an unknown contract version (never downgraded)', async () => {
+    mockJsonFetch({ ...r5ProjectsBody, contractVersion: 'poo205-contract-r9' });
+    await expect(new AdminClient('https://admin.example.com').listProjects('access-token', 'org-1', 'r5'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+});
+
