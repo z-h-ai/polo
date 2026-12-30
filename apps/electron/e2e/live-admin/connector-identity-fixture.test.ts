@@ -189,8 +189,7 @@ describe('seedConnectorIdentities', () => {
     expect(modeOf(join(instanceDir, 'config', 'connectors'))).toBe(0o700)
   })
 
-  test('readdir 顺序无关：connectors 下只有 symlink 条目（无目录条目先行）也照样落（POO-628：CNB run cnb-2bo-1kb41jlt4 上 Linux readdir 把链接排前，父目录未建即 ENOENT symlink）', () => {
-    const modeOf = (p: string): number => statSync(p).mode & 0o777
+  test('readdir 顺序无关：connectors 下只有 symlink 条目（无账号记录布局）也照样落且凭据目录 0700（POO-628：CNB run cnb-2bo-1kb41jlt4 上 Linux readdir 把链接排前，父目录未建即 ENOENT symlink；审查 P1-1 权限回归钉）', () => {
     const root = rootOf('symlink-order')
     const shared = join(root, 'connector-identities')
     const connectorsDir = join(shared, 'feishu', 'config', 'connectors')
@@ -205,6 +204,9 @@ describe('seedConnectorIdentities', () => {
     const copied = join(instanceDir, 'config', 'connectors', 'link.json')
     expect(lstatSync(copied).isSymbolicLink()).toBe(true)
     expect(readlinkSync(copied)).toBe(outside)
+    // 凭据目录权限钉（审查 P1-1）：无账号记录布局下 target 由入口 mkdir 建出，
+    // 固定 0700（recursive 的 mode 会被 umask 影响，产品侧显式 chmod 兜住）。
+    expect(statSync(join(instanceDir, 'config', 'connectors')).mode & 0o777).toBe(0o700)
   })
 
   test('多平台同名账号记录按 space+connectorId 并集合并（审查 P3-3），内容断言、不后写覆盖先写', () => {
