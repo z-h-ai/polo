@@ -1782,6 +1782,8 @@ async function scenarioCM09(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
   }
 
   acc.currentStep = 'shift-enter'
+  // 2026-12-30 裁决：换行属空白，按 POO-618 触发统一规则（INLINE_MENTION_TRIGGER
+  // 空白结束 @query）弹层应随查询失效关闭——验收期望=换行 + 无选中 + 弹层已关。
   const step = await runStep(acc, ctx, main, 'shift-enter', async () => {
     await tapKey(main, KEY_ENTER_SHIFT)
     await sleep(400)
@@ -1791,12 +1793,10 @@ async function scenarioCM09(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
     const insertedToken = /\[(skill|source|file|folder):/.test(text)
     if (!hasNewline) throw new CdpError(`编辑器没有换行（text=${JSON.stringify(text).slice(0, 80)}）`)
     if (insertedToken) throw new CdpError('有行被选中（编辑器出现了引用记号）——Shift+Enter 被当成选中')
-    if (!popover.open) {
-      // 换行进了、没有选中，但弹层关了：换行的 \n 按共享触发规则（空白结束 @query）
-      // 使查询失效，弹层随之关闭——与 Plan 的「菜单仍在」预期相悖，如实记 FAIL 供裁决。
-      throw new CdpError(`Shift+Enter 后弹层关了（换行已插入 text=${JSON.stringify(text).slice(0, 80)}；\\n 按触发规则结束 @query 使弹层关闭——与 Plan「菜单仍在」相悖）`)
+    if (popover.open) {
+      throw new CdpError(`Shift+Enter 后弹层仍开着（换行的 \\n 应按 POO-618 触发统一规则结束 @query 并关闭弹层；text=${JSON.stringify(text).slice(0, 80)}）`)
     }
-    return { text: JSON.stringify(text).slice(0, 80), rows: popover.rows }
+    return { text: JSON.stringify(text).slice(0, 80), closed_by_trigger_rule: true }
   })
   const shot = await shootAcc(ctx, acc, '01-shift-enter')
   if (step.ok) {
@@ -1804,14 +1804,15 @@ async function scenarioCM09(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
       name: 'shift-enter',
       passed: true,
       status: 'passed',
+      note: '弹层关闭为期望行为：换行属空白，按 POO-618 触发统一规则（INLINE_MENTION_TRIGGER 空白结束 @query）弹层随查询失效关闭（2026-12-30 裁决改定验收期望，产品行为正确）',
       screenshot: shot,
-      observed: step.value as { text: string; rows: number },
+      observed: step.value as { text: string; closed_by_trigger_rule: boolean },
     })
   } else {
-    // 失败记录由 runStep 落（note 已含机制与 Plan 相悖点）；这里只补裁决提示进最后一条。
+    // 失败记录由 runStep 落；这里补裁决口径进最后一条。
     const last = acc.steps[acc.steps.length - 1]
     if (last && last.name === 'shift-enter' && !last.note) {
-      last.note = '换行与不误选两条已满足；弹层未保持——Plan「菜单仍在」与产品触发规则（空白结束 @query）相悖，待裁决'
+      last.note = '期望按 POO-618 触发统一规则：换行 + 无选中 + 弹层随查询失效关闭（2026-12-30 裁决）'
     }
   }
 }
@@ -2027,6 +2028,12 @@ async function cmdRun(argv: string[]): Promise<void> {
     }
     return ids as ScenarioId[]
   })()
+  // --cm06-legs generic：CM-06 只跑通用 @ 腿（个人实例上项目腿不可达/不需要）。
+  const cm06LegsRaw = optionalFlag(flags, 'cm06-legs')
+  if (cm06LegsRaw !== undefined && cm06LegsRaw !== 'generic') {
+    throw new LiveAdminError('USAGE_ERROR', `--cm06-legs 只支持 generic，收到：${cm06LegsRaw}`, 2)
+  }
+  const cm06GenericOnly = cm06LegsRaw === 'generic'
 
   const repoRoot = defaultRepoRoot()
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
@@ -2080,7 +2087,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     currentMain = await attachMainWindow(cdp, 60000)
     const main = currentMain
 
-    const needsProjectPhase = requested.some((id) => PROJECT_PHASE_SCENARIOS.includes(id) || id === 'CM-06')
+    const needsProjectPhase = requested.some((id) => PROJECT_PHASE_SCENARIOS.includes(id)) || (requested.includes('CM-06') && !cm06GenericOnly)
     const needsPlainPhase = requested.some((id) => PLAIN_PHASE_SCENARIOS.includes(id) || id === 'CM-06')
     let navigationError: string | null = null
 
@@ -2115,7 +2122,7 @@ async function cmdRun(argv: string[]): Promise<void> {
           if (result.status === 'failed') failed += 1
           if (result.status === 'skipped') skipped += 1
         }
-        if (requested.includes('CM-06')) {
+        if (requested.includes('CM-06') && !cm06GenericOnly) {
           const acc = makeAcc(ctx, 'CM-06')
           try {
             await scenarioCM06ProjectLegs(ctx, main, acc)
