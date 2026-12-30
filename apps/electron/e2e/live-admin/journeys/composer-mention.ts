@@ -860,11 +860,16 @@ async function enterProjectCardByName(main: CdpSession, name: string, timeoutMs 
 }
 
 /** 新建非项目纯会话（首页的「新建会话」入口；核对输入框在、项目侧栏不在、无旧消息）。 */
-async function startPlainSession(main: CdpSession): Promise<void> {
-  // 三次尝试：首页视图偶发重渲染会让 new-chat 标记短暂消失（实测 最后值:null）。
-  let lastError: string | null = null
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    await goHomeReady(main)
+async function startPlainSession(main: CdpSession, projectName: string): Promise<void> {
+  // 实测：home 的左栏 rail 收起后没有可见的展开入口（toggle 元素 0×0、⌘B/开关都不回），
+  // 而项目会话的左栏一定带可见的「新建会话」——所以先进项目会话再从那里新建纯会话。
+  const inProject = await evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(PROJECT_TAB_HEADER_SELECTOR)}))`).catch(() => false)
+  if (!inProject) {
+    await enterProjectCardByName(main, projectName)
+  }
+  const clicked = await clickTextButtonLocal(main, '^新建会话$', 20000)
+  if (!clicked) {
+    // 兜底：data-tutorial 标记的按钮（部分形态里它是唯一入口）。
     const buttonVisible = await evaluate<boolean>(main, `(() => {
       const el = document.querySelector(${JSON.stringify(NEW_CHAT_SELECTOR)});
       if (!el) return false;
@@ -872,29 +877,9 @@ async function startPlainSession(main: CdpSession): Promise<void> {
       return r.width > 0 && r.height > 0;
     })()`).catch(() => false)
     if (!buttonVisible) {
-      // 左栏 rail 收起时新建会话按钮不可见：先点表头的侧栏开关（client-driving 配方）。
-      const toggled = await clickTextButtonLocal(main, '切换侧栏', 8000)
-      if (toggled === null) {
-        await clickSelector(main, '[data-testid="navigator-sidebar-toggle"]', 8000).catch(() => undefined)
-      }
-      await sleep(800)
+      throw new LiveAdminError('NEW_CHAT_NOT_FOUND', '项目会话左栏里没有可见的「新建会话」按钮（文字与 data-tutorial 都没点上）', 1)
     }
-    try {
-      if (buttonVisible) {
-        await clickSelector(main, NEW_CHAT_SELECTOR, 20000)
-      } else {
-        const clicked = await clickTextButtonLocal(main, '^新建会话$', 20000)
-        if (!clicked) throw new CdpError('data-tutorial 标记不可见且文字按钮也没点到')
-      }
-      lastError = null
-      break
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-      log(`新建会话第 ${attempt} 次尝试没点上：${redactSecrets(lastError)}`)
-    }
-  }
-  if (lastError !== null) {
-    throw new LiveAdminError('NEW_CHAT_NOT_FOUND', `三次尝试都没点上新会话入口（最后一次：${redactSecrets(lastError)}）`, 1)
+    await clickSelector(main, NEW_CHAT_SELECTOR, 20000)
   }
   const composer = await pollFor(() => evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(COMPOSER_SELECTOR)}))`).catch(() => false), 30000, 500)
   if (!composer) {
@@ -2143,7 +2128,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     if (needsPlainPhase) {
       try {
         await resetComposerFixture(main)
-        await startPlainSession(main)
+        await startPlainSession(main, projectName)
         plainSessionReady = true
       } catch (error) {
         const message = `${error instanceof LiveAdminError ? error.code : 'NAV_FAILED'}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`
