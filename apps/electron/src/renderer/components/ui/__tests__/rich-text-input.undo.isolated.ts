@@ -195,7 +195,7 @@ interface ControlledEditor {
   handle: React.RefObject<RichTextInputHandle | null>
   changes: string[]
   /** Every frame the editor publishes through onInput (value + caret + inputType). */
-  inputs: Array<{ value: string; caret: number; inputType: string }>
+  inputs: Array<{ value: string; caret: number; inputType?: string }>
   /** Pushes a new value through the CONTROLLED prop (full value-sync rebuild). */
   setEditorValue: (value: string) => void
 }
@@ -204,7 +204,7 @@ interface ControlledEditor {
 function renderControlledEditor(changes: string[], initialValue = 'hi '): ControlledEditor {
   const handle = createRef<RichTextInputHandle>()
   const setValueHolder = { current: (_value: string) => {} }
-  const inputs: Array<{ value: string; caret: number; inputType: string }> = []
+  const inputs: Array<{ value: string; caret: number; inputType?: string }> = []
   function Harness() {
     const [value, setValue] = useState(initialValue)
     setValueHolder.current = setValue
@@ -212,7 +212,7 @@ function renderControlledEditor(changes: string[], initialValue = 'hi '): Contro
       ref: handle,
       value,
       onChange: (next: string) => { changes.push(next); setValue(next) },
-      onInput: (next: string, caret: number, inputType: string) => { inputs.push({ value: next, caret, inputType }) },
+      onInput: (next: string, caret: number, inputType?: string) => { inputs.push({ value: next, caret, inputType }) },
       skills: [REVIEWER],
     })
   }
@@ -620,7 +620,7 @@ describe('POO-619 COR-04 — small transforms keep ⌘Z working (applyLocalTextE
     expect(selection.rangeCount).toBe(1)
     const range = selection.getRangeAt(0)
     expect(range.collapsed).toBe(false)
-    expect(range.startContainer).toBe(foreign.firstChild)
+    expect(range.startContainer).toBe(foreign.firstChild!)
     expect(range.startOffset).toBe(4)
     expect(range.endOffset).toBe(6)
     // This editor's content is untouched by the out-of-bounds frame.
