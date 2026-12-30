@@ -40,6 +40,7 @@ import type {
   PmUpdateProjectMemberInput,
   ListPersonalProjectsResponseR4Negotiated,
   ListProjectsResponseR4Negotiated,
+  ListProjectsResponseR5Negotiated,
   PersonalProjectMutationResponse,
   PersonalProjectMutationResponseR4Negotiated,
   PersonalProjectSummary,
@@ -438,14 +439,19 @@ function assertPersonalScopeCurrent(scope: ProjectMembersPersonalScope): void {
  * EXCLUDES archived projects from the default list (spec D9); an old backend
  * answers the frozen r1/r3 wire and the r4-negotiated union falls back to it
  * (the renderer reads 「无键即未归档」). The default list stays the archive
- * EXCLUSION surface; the archived rows live behind pm:listArchivedProjects. */
+ * EXCLUSION surface; the archived rows live behind pm:listArchivedProjects.
+ * POO-624 (POL-422 members-summary slice): the negotiation upgrades to r5 —
+ * r5 = r4 + the per-project `members` preview; an r5-aware backend answers
+ * the members summary on every enterprise row, an OLDER backend answers the
+ * frozen r4/r3/r1 wire and the r5-negotiated union digests it (键缺席即旧后台
+ * — the renderer keeps its memberCount 文字门). */
 export async function pmListProjects(
   input: PmListProjectsInputR2,
-): Promise<ListProjectsResponseR4Negotiated | ListPersonalProjectsResponseR4Negotiated> {
+): Promise<ListProjectsResponseR5Negotiated | ListPersonalProjectsResponseR4Negotiated> {
   if ('organizationEnterpriseId' in input) {
     const scope = await requireOrganizationScope(input)
     try {
-      const result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r4')
+      const result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r5')
       assertOrganizationScopeCurrent(scope)
       return result
     } catch (error) {
