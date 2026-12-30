@@ -240,13 +240,17 @@ afterEach(() => {
 describe('POO-618 SHF-05 — the four remaining panels yield ⌘Enter to the send', () => {
   it('⌘Enter with the 资料弹层 open sends the draft and closes the popover', async () => {
     const { handlers } = harness({ withProjectAssets: true })
-    typeComposerText('正文@')
+    // POO-619 COR-02: the asset popover's @ trigger now requires a real
+    // trigger position (line start / whitespace / bracket — the SAME gate the
+    // generic @ menu always had), so the draft feeds `正文 @` — `正文@`
+    // (mid-word) deliberately no longer floats the panel.
+    typeComposerText('正文 @')
     await waitFor(() => expect(document.querySelector(PANELS.asset)).toBeTruthy())
     await waitFor(() => expect(document.querySelector('[data-testid="pc-mention-option-shelf-1"]')).toBeTruthy())
 
     cmdEnter()
     expect(handlers.submissions).toHaveLength(1)
-    expect(handlers.submissions[0]?.message).toBe('正文@')
+    expect(handlers.submissions[0]?.message).toBe('正文 @')
     // P0-1: the send closed the float in the same beat.
     await waitFor(() => expect(document.querySelector(PANELS.asset)).toBeNull())
   })

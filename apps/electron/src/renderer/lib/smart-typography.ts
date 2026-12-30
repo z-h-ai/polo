@@ -10,9 +10,11 @@
  * - <-> → ↔ (left-right arrow)
  * - => → ⇒ (double right arrow)
  * - <=> → ⇔ (double bidirectional arrow)
- * - -- → – (en-dash)
  * - ... → … (ellipsis)
- * - != → ≠ (not equal)
+ *
+ * POO-619 COR-05 定案: `--` (en-dash) and `!=` (≠) were REMOVED on purpose —
+ * they kept rewriting CLI/technical drafts (`git log --oneline `, `a != b`).
+ * No settings gate: not worth a door for two rules.
  */
 
 interface Replacement {
@@ -34,8 +36,6 @@ const REPLACEMENTS: Replacement[] = [
   { pattern: '->', replacement: '→' },
   { pattern: '<-', replacement: '←' },
   { pattern: '=>', replacement: '⇒' },
-  { pattern: '--', replacement: '–' },
-  { pattern: '!=', replacement: '≠' },
 ]
 
 interface SmartTypographyResult {
@@ -45,6 +45,12 @@ interface SmartTypographyResult {
   cursor: number
   /** Whether a replacement was made */
   replaced: boolean
+  /** POO-619 COR-04 — the replaced span in the ORIGINAL text ([start, end))
+   * and the replacement applied over it, so callers can apply the change as
+   * a small undo-able editor edit instead of a controlled value write-back. */
+  start?: number
+  end?: number
+  replacement?: string
 }
 
 /**
@@ -104,7 +110,14 @@ export function applySmartTypography(
       const cursorAdjustment = pattern.length - replacement.length
       const newCursor = cursor - cursorAdjustment
 
-      return { text: newText, cursor: newCursor, replaced: true }
+      return {
+        text: newText,
+        cursor: newCursor,
+        replaced: true,
+        start: patternStart,
+        end: patternStart + pattern.length,
+        replacement,
+      }
     }
   }
 

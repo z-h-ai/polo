@@ -293,6 +293,31 @@ describe('POO-595 每文件独立进程执行器', () => {
     expect(jobsRes.stderr).toContain('FAST_TEST_JOBS')
     expect(jobsRes.stderr).toContain('回落 3')
 
+    // 0 与前导零形态（00）三个既有旋钮一并回落（POO-629 终轮必修）：`00` 是
+    // 全数字会穿过旧 `0` 分支——JOBS=00 分片当 0 → 零 worker → $((block % JOBS))
+    // 除零脚本当场死（exit 1 无汇总）；TIMEOUT/BUDGET=00 落到 `sleep 00`＝
+    // sleep 0 → 看门狗/预算立刻开火。修复后 warning 走 stderr 且正常跑完
+    // （假 bun 秒过 → exit 0、调用数不变）。
+    for (const [knob, fallback] of [
+      ['FAST_TEST_JOBS', '回落 3'],
+      ['FAST_TEST_TIMEOUT_SECS', '回落 180'],
+      ['FAST_TEST_BUDGET_SECS', '回落 5400'],
+    ] as const) {
+      for (const zero of ['0', '00'] as const) {
+        const zeroSandbox = makeSandbox(`zero-${knob}-${zero}`)
+        // FAST_TEST_PER_TEST_TIMEOUT_MS 显式传空串闭掉父环境（沿 SLOW-01 缺省
+        // 钉先例）：invocations 是逐字断言，父环境带该旋钮会改写 --timeout。
+        const zeroRes = runExecutor(zeroSandbox, 'ok1.test.ts\n', {
+          [knob]: zero,
+          FAST_TEST_PER_TEST_TIMEOUT_MS: '',
+        })
+        expect(zeroRes.status).toBe(0)
+        expect(zeroRes.stderr).toContain(`${knob}='${zero}'`)
+        expect(zeroRes.stderr).toContain(fallback)
+        expect(zeroRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+      }
+    }
+
     const unknown = makeSandbox('unknown-arg')
     const res = spawnSync('bash', [unknown.script, '--list', '-', '--bogus'], {
       encoding: 'utf8',
@@ -301,7 +326,7 @@ describe('POO-595 每文件独立进程执行器', () => {
     })
     expect(res.status).toBe(2)
     expect(res.stderr).toContain('未知参数')
-  })
+  }, { timeout: 60_000 })
 
   it('PFR-05: 清单格式守恒——空行跳过、重复保留首次、顺序保持，文件与 stdin 两种来源一致', () => {
     const manifest = ['a.test.ts', '', 'b.test.ts', 'a.test.ts', './a.test.ts', ''].join('\n')
@@ -412,7 +437,14 @@ describe('POO-595 每文件独立进程执行器', () => {
       // 本用例的假 bun 在每次调用前先 slurp 干 stdin（最坏情形）。
       const sandbox = makeSandbox('stdin-starve')
       const files = Array.from({ length: 30 }, (_, i) => `zz-t${String(i + 1).padStart(2, '0')}.test.ts`)
-      const res = runExecutor(sandbox, files.join('\n') + '\n', { FAKE_SLURP_STDIN: '1' })
+      // POO-629：spawn/用例预算 120s → 300s（wow2 同款 30 文件夹具实测破 120s，
+      // 2026-12-30）。实证注记：本夹具本机整跑实测 1.56s——破 120s 需稳定 77×
+      // 慢，wow2 的超时更像瞬时争用（扫描/磁盘抖动），不是稳定慢机；门禁路径
+      // 真正生效的是每文件看门狗 FAST_TEST_TIMEOUT_SECS（默认 180s，wow2 实测
+      // 破掉后用 300 抬过），此内部 300s 只是余量，不改变门禁路径行为。
+      // 不选夹具瘦身（30→10）：30 文件保住 GT-RN-05 场景实际走到的
+      // 三个 10 文件 worker 分片形态；放宽预算不动任何断言，只放慢时钟包络。
+      const res = runExecutor(sandbox, files.join('\n') + '\n', { FAKE_SLURP_STDIN: '1' }, 300_000)
       expect(res.status).toBe(0)
       const rows = readResults(sandbox)
       expect(rows).toHaveLength(30)
@@ -422,6 +454,52 @@ describe('POO-595 每文件独立进程执行器', () => {
       }
       expect(pgrepResiduals(sandbox)).toBe('')
     },
-    { timeout: 120_000 },
+    { timeout: 300_000 },
+  )
+
+  it(
+    'SLOW-01: 单测试断言超时可配（POO-629）——缺省 30000 逐字同旧、旋钮生效、非法值回落',
+    () => {
+      // 缺省零变化钉：不设 FAST_TEST_PER_TEST_TIMEOUT_MS 时，spawn 出的命令与
+      // POO-629 之前的硬编码逐字相同（`test --isolate --timeout=30000 <path>`）。
+      // 显式传空串钉闭父环境：runExecutor 透传 ...process.env，父进程若带着该
+      // 旋钮（慢机自己设了 90000 跑门禁），缺省子用例必红。空串经脚本的
+      // `${VAR:-30000}` 视同未设，落回 30000（对真实脚本验证：命令仍
+      // `--timeout=30000`，2026-12-30 审查实证）。
+      const def = makeSandbox('per-test-timeout-default')
+      const defRes = runExecutor(def, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: '' })
+      expect(defRes.status).toBe(0)
+      expect(defRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+
+      // 旋钮生效：慢机场景设 90000。它管的是没有显式超时的慢用例——用例内
+      // `{ timeout: ... }` 压过 CLI --timeout（审查实证），gate-cache GATE-09
+      // 自带显式 `{ timeout: 90_000 }`，不受本旋钮管（只引测试编号不引行号：
+      // re-pin 后行号漂移，POO-629 终轮）。
+      const knob = makeSandbox('per-test-timeout-knob')
+      const knobRes = runExecutor(knob, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: '90000' })
+      expect(knobRes.status).toBe(0)
+      expect(knobRes.invocations).toEqual(['invoked: test --isolate --timeout=90000 ok1.test.ts'])
+
+      // 非法值回落 30000，warning 走 stderr（与 JOBS/TIMEOUT_SECS/BUDGET_SECS 同规）。
+      const bad = makeSandbox('per-test-timeout-bad')
+      const badRes = runExecutor(bad, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: 'abc' })
+      expect(badRes.status).toBe(0)
+      expect(badRes.stderr).toContain('FAST_TEST_PER_TEST_TIMEOUT_MS')
+      expect(badRes.stderr).toContain('回落 30000')
+      expect(badRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+
+      // 0 与前导零形态（00）一并回落 30000（POO-629 审查 P3-4）：bun 把
+      // --timeout=0 当无上限＝静默关掉单测试超时，`00`/`000` 会穿透 `0` 分支，
+      // 校验按 0[0-9]* 拒掉（沿 PFR-04 对 JOBS 测 0 的先例）。
+      for (const zero of ['0', '00'] as const) {
+        const zeroSandbox = makeSandbox(`per-test-timeout-zero-${zero}`)
+        const zeroRes = runExecutor(zeroSandbox, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: zero })
+        expect(zeroRes.status).toBe(0)
+        expect(zeroRes.stderr).toContain(`FAST_TEST_PER_TEST_TIMEOUT_MS='${zero}'`)
+        expect(zeroRes.stderr).toContain('回落 30000')
+        expect(zeroRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+      }
+    },
+    { timeout: 60_000 },
   )
 })

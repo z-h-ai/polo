@@ -177,35 +177,6 @@ mock.module('@polo-ai/ui', () => {
     isPreviewableFileName: () => true,
     legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
-    // POO-585 barrel split: useViewerChromeLayout joined the barrel — null
-    // default keeps the optional consumers on their no-host path (these
-    // suites never assert viewer chrome layout).
-    // The rest of the POO-585 viewer-chrome barrel: null = non-hosted default
-    // path (viewer keeps its own header), passthrough keeps portal children
-    // visible, void hooks keep registration calls inert.
-    ViewerChromeProvider: ({ children }: { children?: any }) => createElement("div", null, children),
-    ViewerChromePortal: ({ children }: { children?: any }) => createElement("div", null, children),
-    ViewerChromeOutlet: () => null,
-    useViewerChrome: () => null,
-    useViewerChromeCapabilities: () => {},
-    useViewerChromeMenuActions: () => {},
-    useViewerChromeZoom: () => {},
-    // Inert registry: setters/no-ops, getters return the resting defaults so
-    // hosted viewers see the non-hosted-equivalent chrome.
-    createViewerChromeRegistry: () => ({
-      setOutlet: () => {},
-      setWidth: () => {},
-      setCaps: () => {},
-      setLayout: () => {},
-      requestZoom: () => {},
-      publishMenuActions: () => {},
-      subscribe: () => () => {},
-      getCaps: (caps => () => caps)({ marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }),
-      getLayout: (layout => () => layout)({ showSource: true, showToggles: true, showPageTotal: true, zoomForm: "full", markerForm: "full", editToggleForm: "full", showSaveStatus: true, syncChipCompact: false }),
-      getZoomRequest: () => null,
-      getMenuActions: (actions => () => actions)([]),
-    }),
-    useViewerChromeLayout: () => null,
   }
 })
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({

@@ -8,7 +8,8 @@ import type { PcAssetListResponse, PcSearchResponseCompat } from '@polo-ai/share
 import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 // P2-8: ONE `@` trigger rule everywhere — the constant lives with the generic
 // mention menu and both surfaces match the exact same regex (no drifted copy).
-import { INLINE_MENTION_TRIGGER, type MentionInputElement } from '@/components/ui/mention-menu'
+import { INLINE_MENTION_TRIGGER, isValidMentionTrigger, type MentionInputElement } from '@/components/ui/mention-menu'
+import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import { ViewportPortal, useCloseOnViewportResize, clampFloatLeft, clampFloatBottom } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
 import {
@@ -154,7 +155,7 @@ export interface UseAssetMentionResult {
    *  Returns true while the `@` trigger is active (popover owns the caret). */
   handleInputChanged: (value: string, cursorPosition: number) => boolean
   /** Route keydowns here FIRST; true = consumed (popover owns this key). */
-  handleKeyDown: (event: { key: string; metaKey?: boolean; ctrlKey?: boolean }) => boolean
+  handleKeyDown: (event: { key: string; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }) => boolean
   /** POO-618 Q3 — replays the LAST non-empty search (the error face's exit). */
   retry: () => void
   /** Pick the highlighted option (Enter/click). */
@@ -331,18 +332,27 @@ export function useAssetMention({
       return false
     }
 
+    // POO-619 COR-02: the SAME validity gate the generic @ menu applies —
+    // the @ must be a real mention trigger (start of input, or preceded by
+    // whitespace/bracket). Without it, typing an email address
+    // (name@example.com) floated the 资料面板 behind every keystroke.
     const triggerStart = textBeforeCursor.length - atMatch[0].length
+    if (!isValidMentionTrigger(textBeforeCursor, triggerStart)) {
+      if (isOpen) close()
+      return false
+    }
     triggerStartRef.current = triggerStart
 
     if (inputRef.current) {
-      const caretRect = inputRef.current.getCaretRect?.()
-      if (caretRect && caretRect.x > 0) {
-        setPosition({ x: caretRect.x, y: caretRect.y })
-      } else {
-        const rect = inputRef.current.getBoundingClientRect()
-        const lineHeight = 20
-        const linesBeforeCursor = textBeforeCursor.split('\n').length - 1
-        setPosition({ x: rect.left, y: rect.top + (linesBeforeCursor + 1) * lineHeight })
+      // POO-619 COR-01 — ONE caret-anchor cadence with every composer float:
+      // the shared resolver (real caret measurement first, container fallback
+      // with the ACTUAL computed line-height, empty-rect defense, container
+      // clamp). The old hand-copied fallback hardcoded a 20px line-height,
+      // had no zero-rect defense and no clamp — it drifted onto the wrong row
+      // on long multi-line drafts and could anchor outside the input box.
+      const anchor = resolveComposerFloatAnchor(inputRef.current, textBeforeCursor)
+      if (anchor) {
+        setPosition(anchor)
       }
     }
 
@@ -438,7 +448,7 @@ export function useAssetMention({
     pickHit(hit)
   }, [pickHit])
 
-  const handleKeyDown = React.useCallback((event: { key: string; metaKey?: boolean; ctrlKey?: boolean }) => {
+  const handleKeyDown = React.useCallback((event: { key: string; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }) => {
     if (!isOpen) return false
     switch (event.key) {
       case 'ArrowDown':
@@ -452,6 +462,9 @@ export function useAssetMention({
         // POO-618 Q5: modifier combos belong to the send shortcut — never a
         // row pick, even over a full shelf.
         if (event.metaKey || event.ctrlKey) return false
+        // POO-619 COR-03: Shift+Enter inserts a newline in the draft (and
+        // Shift+Tab is focus traversal) — never a row pick.
+        if (event.shiftKey) return false
         // Enter only consumes when a row is highlighted-and-available; with
         // zero rows the send must keep working.
         if (selectableCount > 0) {

@@ -41,6 +41,10 @@ function Harness(props: {
   listDefault?: () => Promise<PcAssetListResponse>
   /** POO-618: the 「查看全部资料」 exit (project files view switch stand-in). */
   onOpenLibrary?: () => void
+  /** POO-619: the caret rect the stubbed editor reports (anchor primary path). */
+  caretRect?: DOMRect | null
+  /** POO-619: the container rect the stubbed editor reports (anchor fallback). */
+  containerRect?: DOMRect
 }) {
   const inputRef = useRef<MentionInputElement | null>(null)
   const [applied, setApplied] = useState({ value: '', cursor: 0 })
@@ -68,8 +72,8 @@ function Harness(props: {
         // happy-dom types selectionStart as nullable; adapt to the hook's
         // MentionInputElement contract (caret rect stays on the fallback path).
         inputRef.current = {
-          getBoundingClientRect: () => el.getBoundingClientRect(),
-          getCaretRect: () => null,
+          getBoundingClientRect: () => props.containerRect ?? el.getBoundingClientRect(),
+          getCaretRect: () => (props.caretRect !== undefined ? props.caretRect : null),
           value: el.value,
           selectionStart: el.selectionStart ?? el.value.length,
         }
@@ -162,6 +166,10 @@ function mountHarness(options: {
   onPick?: (hit: AssetMentionHit) => void
   listDefault?: () => Promise<PcAssetListResponse>
   onOpenLibrary?: () => void
+  /** POO-619: stubbed caret rect (anchor primary path). */
+  caretRect?: DOMRect | null
+  /** POO-619: stubbed container rect (anchor fallback). */
+  containerRect?: DOMRect
 }) {
   const calls: string[] = []
   const applied: Array<{ value: string; cursor: number }> = []
@@ -184,6 +192,8 @@ function mountHarness(options: {
       handles,
       listDefault: options.listDefault,
       onOpenLibrary: options.onOpenLibrary,
+      caretRect: options.caretRect,
+      containerRect: options.containerRect,
     }),
   ))
   return { calls, applied, picks, handles, view }
@@ -466,6 +476,28 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
     })
   })
 
+  // POO-619 COR-03 — Shift+Enter breaks a line in the draft; over a full
+  // shelf it must NOT pick the highlighted row.
+  it('Shift+Enter is never a row pick (COR-03); plain Enter still picks', () => {
+    const picks: AssetMentionHit[] = []
+    const { handles } = mountHarness({
+      listDefault: () => Promise.resolve(SHELF),
+      onPick: (hit) => picks.push(hit),
+    })
+    type('@')
+    return waitFor(() => {
+      expect(handles.state?.options.length).toBeGreaterThan(0)
+    }).then(() => {
+      const consumed = handles.state!.handleKeyDown({ key: 'Enter', shiftKey: true })
+      expect(consumed).toBe(false)
+      expect(picks).toHaveLength(0)
+      // Plain Enter still picks (control).
+      const picked = handles.state!.handleKeyDown({ key: 'Enter' })
+      expect(picked).toBe(true)
+      expect(picks).toHaveLength(1)
+    })
+  })
+
   // P1-3 — the shelf fires IMMEDIATELY on the bare `@` while typing only
   // schedules a debounced search (300ms). A shelf response that lands in that
   // window must be DROPPED, never rendered as if it matched the query the
@@ -551,5 +583,110 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
     await screen.findByTestId('pc-mention-option-asset-1')
     expect(screen.queryByTestId('pc-mention-preparing')).toBeNull()
     expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('results')
+  })
+})
+
+/**
+ * POO-619 COR-02 — the asset popover applies the SAME trigger-validity gate
+ * as the generic @ menu (`isValidMentionTrigger`): the @ must start a token
+ * (line start / after whitespace / after an opening bracket). An email
+ * address typed into the composer must never float the 资料面板.
+ */
+describe('AssetMentionPopover POO-619 — email addresses do not trigger the popover (COR-02)', () => {
+  it('typing name@example.com never opens the popover and burns no search', async () => {
+    const { calls } = mountHarness({})
+    for (const text of ['n', 'na', 'name', 'name@', 'name@ex', 'name@example', 'name@example.com']) {
+      type(text)
+      await act(async () => { await sleep(20) })
+      expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+    }
+    await act(async () => { await sleep(340) })
+    expect(calls).toEqual([])
+  })
+
+  it('an @ preceded by a letter does not open the popover', () => {
+    const { handles } = mountHarness({})
+    type(' foo@bar')
+    expect(handles.state!.isOpen).toBe(false)
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+
+  it('an @ preceded by whitespace still opens the popover', async () => {
+    mountHarness({})
+    type('hello @spec')
+    await screen.findByTestId('pc-mention-popover')
+  })
+
+  it('an @ preceded by an opening bracket still opens the popover', async () => {
+    mountHarness({})
+    type('(@spec')
+    await screen.findByTestId('pc-mention-popover')
+  })
+
+  it('a mid-word @ closes a popover the caret later invalidated', () => {
+    const { handles } = mountHarness({})
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    // The user moves the caret to the start and types a word before the @:
+    // the trigger is now mid-word and the popover must close.
+    type('name@spec')
+    expect(handles.state!.isOpen).toBe(false)
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+})
+
+/**
+ * POO-619 COR-01 — the caret anchor goes through the SHARED resolver
+ * (`resolveComposerFloatAnchor`), not a hand-copied fallback. The hook's
+ * `position` is the observable: primary = the editor's real caret rect,
+ * fallback = the container estimate (the MentionInputElement stub carries no
+ * `element`, so the resolver's deterministic 20px default line-height applies).
+ */
+describe('AssetMentionPopover POO-619 — the caret anchor uses the shared resolver', () => {
+  function makeRect(init: { left: number; top: number; width: number; height: number }): DOMRect {
+    return {
+      left: init.left,
+      top: init.top,
+      width: init.width,
+      height: init.height,
+      right: init.left + init.width,
+      bottom: init.top + init.height,
+      x: init.left,
+      y: init.top,
+      toJSON: () => ({}),
+    } as unknown as DOMRect
+  }
+
+  it('prefers the editor caret rect for the anchor (primary path)', () => {
+    const { handles } = mountHarness({
+      caretRect: makeRect({ left: 321, top: 445, width: 1, height: 18 }),
+    })
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    expect(handles.state!.position).toEqual({ x: 321, y: 445 })
+  })
+
+  it('falls back to the container estimate when the caret is not measurable', () => {
+    const { handles } = mountHarness({
+      caretRect: null,
+      containerRect: makeRect({ left: 100, top: 200, width: 400, height: 200 }),
+    })
+    // No caret rect → the resolver anchors to the container's left edge and
+    // estimates the caret row's bottom edge (top + 1 × 20 — the single-line
+    // stub feed has no newline before the caret; no `element` is exposed on
+    // the stub, so the resolver's default line-height applies).
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    expect(handles.state!.position).toEqual({ x: 100, y: 200 + 1 * 20 })
+  })
+
+  it('keeps the last anchor when the container rect carries no layout (zero-rect defense)', () => {
+    const { handles } = mountHarness({ caretRect: null })
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    // happy-dom reports an all-zero container rect — the shared resolver
+    // refuses to anchor (the old hand-copied fallback would have "anchored"
+    // to rect.top + 20 regardless).
+    expect(handles.state!.position).toEqual({ x: 0, y: 0 })
   })
 })

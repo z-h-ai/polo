@@ -384,6 +384,11 @@ export function InlineMentionMenu({
           // to app/system shortcuts (⌘Enter sends) — never a row pick, and
           // the composer's released ⌘Enter must not be swallowed here.
           if (e.metaKey || e.ctrlKey || e.altKey) return
+          // POO-619 COR-03: Shift+Enter inserts a newline in the draft (and
+          // Shift+Tab is focus traversal) — never a row pick. Covers the
+          // start face's tail row too (r2 review: Shift+Enter over the tail
+          // activated it instead of breaking the line).
+          if (e.shiftKey) return
           e.preventDefault()
           if (flatItems[selectedIndex]) {
             onSelect(flatItems[selectedIndex])
@@ -701,7 +706,12 @@ export interface UseInlineMentionReturn {
   selectableTail: boolean
   handleInputChange: (value: string, cursorPosition: number) => void
   close: () => void
-  handleSelect: (item: MentionItem) => { value: string; cursorPosition: number }
+  /**
+   * POO-619 COR-04 — the result also carries `triggerStart` (the model index
+   * the replaced `@query` token starts at) so the composer can insert the
+   * badge through the editor's undo-able execCommand path.
+   */
+  handleSelect: (item: MentionItem) => { value: string; cursorPosition: number; triggerStart: number }
   /**
    * Select from an EXPLICIT live value/caret instead of this hook's committed
    * snapshot. POO-196 review R-1: the project-asset popover's extra skill/source
@@ -713,7 +723,7 @@ export interface UseInlineMentionReturn {
     value: string,
     cursorPosition: number,
     item: MentionItem,
-  ) => { value: string; cursorPosition: number }
+  ) => { value: string; cursorPosition: number; triggerStart: number }
 }
 
 export function useInlineMention({
@@ -890,7 +900,7 @@ export function useInlineMention({
     }
   }, [inputRef, basePath])
 
-  const handleSelect = React.useCallback((item: MentionItem): { value: string; cursorPosition: number } => {
+  const handleSelect = React.useCallback((item: MentionItem): { value: string; cursorPosition: number; triggerStart: number } => {
     let result = ''
     let newCursorPosition = 0
 
@@ -912,7 +922,7 @@ export function useInlineMention({
     setFileResults([])
     fileCache.current = []
 
-    return { value: result, cursorPosition: newCursorPosition }
+    return { value: result, cursorPosition: newCursorPosition, triggerStart: atStart }
   }, [onSelect, atStart, workspaceId])
 
   const close = React.useCallback(() => {
@@ -929,7 +939,7 @@ export function useInlineMention({
     fileCache.current = []
   }, [])
 
-  const handleSelectAt = React.useCallback((value: string, cursorPosition: number, item: MentionItem): { value: string; cursorPosition: number } => {
+  const handleSelectAt = React.useCallback((value: string, cursorPosition: number, item: MentionItem): { value: string; cursorPosition: number; triggerStart: number } => {
     // Recompute the trigger from the value the caller passes: this hook's own
     // snapshot is stale whenever another `@` surface owned the caret. When no
     // trigger resolves (the asset trigger accepts characters this menu does
@@ -943,7 +953,7 @@ export function useInlineMention({
     const inserted = insertMentionText(value, cursorPosition, triggerStart, item, workspaceId)
     onSelect(item)
     close()
-    return inserted
+    return { ...inserted, triggerStart }
   }, [onSelect, close, workspaceId])
 
   // POO-618 Q6: the composer's key router reads the SAME filtered count the

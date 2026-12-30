@@ -256,6 +256,43 @@ describe('POO-618 — the zero-row starting faces (SHF-04)', () => {
     })
     expect(selected).toEqual(['reviewer'])
   })
+
+  // POO-619 COR-03 — Shift+Enter must break a line in the draft, not pick
+  // the highlighted row: the listener skips shiftKey (no preventDefault, no
+  // selection, menu stays open).
+  it('Shift+Enter over a filled menu neither picks nor preventDefaults (COR-03)', () => {
+    const selected: string[] = []
+    const openChanges: boolean[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: (open) => openChanges.push(open),
+      sections: [{
+        id: 'skills',
+        label: 'Skills',
+        items: [{
+          id: 'reviewer',
+          type: 'skill',
+          label: 'Reviewer',
+          skill: fakeSkill('reviewer', 'Reviewer'),
+        }],
+      }],
+      onSelect: (item) => selected.push(item.id),
+      position: { x: 100, y: 100 },
+    })))
+
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    act(() => {
+      document.dispatchEvent(event)
+    })
+    expect(selected).toEqual([])
+    expect(openChanges).toEqual([])
+    expect(event.defaultPrevented).toBe(false)
+    // Plain Enter still picks.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(selected).toEqual(['reviewer'])
+  })
 })
 
 // ============================================================================
@@ -311,6 +348,36 @@ describe('POO-618 P2-5 — the start face tail row is keyboard-activatable', () 
     })
     expect(opens).toHaveLength(opensBefore)
     expect(closes).toHaveLength(closesBefore)
+  })
+
+  // Review r2 (POO-619 COR-03) — the r2 review measured Shift+Enter over the
+  // START FACE's tail row activating the row instead of breaking the line:
+  // the tail branch sits behind the same Enter/Tab case, so the shiftKey skip
+  // must cover it too.
+  it('Shift+Enter over the tail row breaks a line instead of activating it (COR-03)', () => {
+    const opens: number[] = []
+    const closes: boolean[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: (open: boolean) => closes.push(open),
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      onOpenWorkingDirectory: () => opens.push(1),
+    })))
+
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    act(() => {
+      document.dispatchEvent(event)
+    })
+    expect(opens).toHaveLength(0)
+    expect(closes).toEqual([])
+    expect(event.defaultPrevented).toBe(false)
+    // The tail stays activatable by a plain Enter.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(opens).toHaveLength(1)
   })
 
   // Review r2 — with the tail as the ONLY selectable row, ↑/↓ have nothing
