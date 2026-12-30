@@ -3,7 +3,16 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
-import { judgeRound, judgeRounds, parseRounds, type DualTrackRound } from './gate-dual-track'
+import {
+  filterLocalRedByGuardList,
+  guardListBlobFor,
+  judgeRound,
+  judgeRounds,
+  parseRedList,
+  parseRounds,
+  validateRedListEntry,
+  type DualTrackRound,
+} from './gate-dual-track'
 
 // POO-622 — 切云判据的纯判定面（判据权威＝POO-621 定案 Q5）。
 
@@ -171,9 +180,10 @@ describe('gate-dual-track CLI', () => {
         '--cloud-log', '/tmp/cloud.log',
         '--cloud-run-url', 'https://example.invalid/runs/1',
         '--local-verdict', 'red',
-        '--local-red-list', 'apps/a.test.ts:超时, apps/b.test.ts:超时',
+        // POO-628 条目语法：「路径::用例名」（旧单冒号写法已被 record 校验拒绝）。
+        '--local-red-list', 'apps/a.test.ts::超时, apps/b.test.ts::超时',
         '--local-log', '/tmp/local.log',
-        '--attribution', JSON.stringify([{ test: 'apps/a.test.ts:超时', evidence: '三条证据链', side: 'local' }]),
+        '--attribution', JSON.stringify([{ test: 'apps/a.test.ts::超时', evidence: '三条证据链', side: 'local' }]),
         '--round-label', 'r1',
         '--rounds', roundsPath,
       ])
@@ -185,7 +195,7 @@ describe('gate-dual-track CLI', () => {
       expect(rounds[0]!.cloud.log).toBe('/tmp/cloud.log')
       expect(rounds[0]!.cloud.run_url).toBe('https://example.invalid/runs/1')
       expect(rounds[0]!.local.verdict).toBe('red')
-      expect(rounds[0]!.local.red_list).toEqual(['apps/a.test.ts:超时', 'apps/b.test.ts:超时'])
+      expect(rounds[0]!.local.red_list).toEqual(['apps/a.test.ts::超时', 'apps/b.test.ts::超时'])
       expect(rounds[0]!.round_label).toBe('r1')
       expect(rounds[0]!.attributions).toHaveLength(1)
       // judge 读同一份文件：1 轮 < 3 → 不可切（exit 1），输出带逐轮判定与连续数。
@@ -210,13 +220,13 @@ describe('gate-dual-track CLI', () => {
     try {
       const result = runCli([
         'record', '--sha', sha40, '--tree', tree40,
-        '--cloud-verdict', 'green', '--cloud-red-list', 'apps/x.test.ts:红',
+        '--cloud-verdict', 'green', '--cloud-red-list', 'apps/x.test.ts::红',
         '--local-verdict', 'green',
         '--rounds', roundsPath,
       ])
       expect(result.status).toBe(2)
       expect(result.stderr).toContain('cloud verdict=green 时 red_list 必须为空')
-      expect(result.stderr).toContain('apps/x.test.ts:红')
+      expect(result.stderr).toContain('apps/x.test.ts::红')
       // 拒绝时不得落盘半条记录。
       expect(() => readFileSync(roundsPath, 'utf8')).toThrow()
     } finally {
@@ -233,5 +243,173 @@ describe('gate-dual-track CLI', () => {
     expect(badVerdict.stderr).toContain('只认 green|red|absent')
     const unknownFlag = runCli(['record', '--sha', sha40, '--tree', tree40, '--cloud-verdict', 'green', '--wat', 'x', '--rounds', join(tmpdir(), 'unused.jsonl')])
     expect(unknownFlag.status).toBe(2)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-628 — 平台守卫口径与判据绑定面（POO-621 r3/r3.1/r3.2）：
+// 条目语法（拒绝泳道级、文件级/「路径::用例名」落盘）、guard_list_blob 进轮次
+// 记录、清单变更 judge 重新计数、judge 清单口径过滤、结论权注记随 backend。
+// ---------------------------------------------------------------------------
+describe('validateRedListEntry（POO-628 条目语法）', () => {
+  it('拒绝泳道级汇总条目并提示用 executor results.tsv 展开', () => {
+    expect(() => validateRedListEntry('sweep[apps/a.test.ts; apps/b.test.ts]')).toThrow(/泳道级汇总|results\.tsv/)
+    expect(() => validateRedListEntry('heavy[apps/a.test.ts]')).toThrow(/results\.tsv/)
+  })
+  it('文件级与「路径::用例名」都收；绝对路径/反斜杠/单冒号拒绝', () => {
+    expect(() => validateRedListEntry('apps/a.test.ts')).not.toThrow()
+    expect(() => validateRedListEntry('apps/a.test.ts::嵌套 describe 里的用例名')).not.toThrow()
+    expect(() => validateRedListEntry('/abs/a.test.ts')).toThrow(/仓库相对路径/)
+    expect(() => validateRedListEntry('apps\\a.test.ts')).toThrow(/仓库相对路径/)
+    expect(() => validateRedListEntry('apps/a.test.ts:单冒号')).toThrow(/双冒号/)
+    expect(() => validateRedListEntry('apps/a.test.ts::')).toThrow(/两段都不能为空/)
+    expect(() => validateRedListEntry('::用例名')).toThrow(/两段都不能为空/)
+  })
+  it('parseRedList 逐条校验后返回数组；空串返回空数组', () => {
+    expect(parseRedList(' apps/a.test.ts , apps/b.test.ts::x ')).toEqual(['apps/a.test.ts', 'apps/b.test.ts::x'])
+    expect(parseRedList('')).toEqual([])
+    expect(() => parseRedList('sweep[ok]')).toThrow(/泳道级汇总/)
+  })
+})
+
+describe('guardListBlobFor / filterLocalRedByGuardList（POO-628 纯函数）', () => {
+  const sha40 = 'a'.repeat(40)
+  it('git 成功出 40 位哈希；失败/非哈希输出回落空串（--verify 防回显口径）', () => {
+    const ok = guardListBlobFor(sha40, () => ({ exitCode: 0, stdout: `f${'e'.repeat(39)}\n` }))
+    expect(ok).toBe('f' + 'e'.repeat(39))
+    const missing = guardListBlobFor(sha40, () => ({ exitCode: 128, stdout: '' }))
+    expect(missing).toBe('')
+    // rev-parse 不带 --verify 时会把参数回显到 stdout——非 40 位一律拒绝。
+    const echoed = guardListBlobFor(sha40, () => ({ exitCode: 0, stdout: `${sha40}:scripts/test-lane-darwin-only.txt\n` }))
+    expect(echoed).toBe('')
+  })
+  it('清单口径过滤：清单内文件的本机红滤掉（按路径段，「::」取路径段），清单空＝不过滤', () => {
+    const guard = ['apps/guarded.test.ts', 'packages/g.test.ts']
+    const reds = ['apps/guarded.test.ts::用例一', 'apps/free.test.ts', 'packages/g.test.ts']
+    const { kept, filtered } = filterLocalRedByGuardList(reds, guard)
+    expect(kept).toEqual(['apps/free.test.ts'])
+    expect(filtered).toEqual(['apps/guarded.test.ts::用例一', 'packages/g.test.ts'])
+    expect(filterLocalRedByGuardList(reds, [])).toEqual({ kept: reds, filtered: [] })
+  })
+})
+
+describe('judgeRounds 清单口径与 blob 口径链（POO-628）', () => {
+  const guardEntries = ['apps/guarded.test.ts']
+  const sha40 = 'a'.repeat(40)
+  it('清单内本机红不算分歧：无归因也算数；清单外未归因红仍不算数', () => {
+    const guardedRed = round({ local: { verdict: 'red', red_list: ['apps/guarded.test.ts::用例'] } })
+    const report = judgeRounds([guardedRed], { guardEntries })
+    expect(report.perRound[0]!.counts).toBe(true)
+    expect(report.perRound[0]!.reason).toContain('守卫清单口径滤掉本机红 1 条')
+    const foreignRed = round({ local: { verdict: 'red', red_list: ['apps/other.test.ts::用例'] } })
+    const foreign = judgeRounds([foreignRed], { guardEntries })
+    expect(foreign.perRound[0]!.counts).toBe(false)
+    expect(foreign.perRound[0]!.reason).toContain('未归因')
+  })
+  it('连续轮次 blob 不同＝口径变更重新起算；缺失字段（旧轮）与新轮不连算', () => {
+    const blob = 'c'.repeat(40)
+    // 用显式 sha 构造三轮同 blob 绿轮 → 可切。
+    const s = (c: string) => (c + sha40).slice(0, 40)
+    const three = [
+      { ...round({ sha: s('1') }), guard_list_blob: blob },
+      { ...round({ sha: s('2') }), guard_list_blob: blob },
+      { ...round({ sha: s('3') }), guard_list_blob: blob },
+    ]
+    expect(judgeRounds(three).switchable).toBe(true)
+    expect(judgeRounds(three).streak).toBe(3)
+    // 中间轮换清单 → 链断在中间轮，只有最新一轮算数。
+    const mixed = [{ ...three[0]!, guard_list_blob: blob }, { ...three[1]!, guard_list_blob: 'd'.repeat(40) }, three[2]!]
+    expect(judgeRounds(mixed).streak).toBe(1)
+    expect(judgeRounds(mixed).switchable).toBe(false)
+    // 旧轮无字段（空串）与新轮 blob 不连算。
+    const legacy = [{ ...round({ sha: s('1') }) }, three[1]!, three[2]!]
+    expect(judgeRounds(legacy).streak).toBe(2)
+  })
+  it('结论权注记随 backend：github＝macos 挡车；cnb＝判据来源 release-gate-cnb.ts', () => {
+    expect(judgeRounds([round()]).authorityNote).toContain('macos job 挡车')
+    const cnb = judgeRounds([round()], { backend: 'cnb' })
+    expect(cnb.authorityNote).toContain('release-gate-cnb.ts')
+    expect(cnb.authorityNote).toContain('通报面')
+  })
+})
+
+describe('record/judge CLI 守卫口径（POO-628 CLI 层）', () => {
+  const script = join(import.meta.dir, 'gate-dual-track.ts')
+  const sha40b = 'a'.repeat(40)
+  const tree40b = 'b'.repeat(40)
+  function runCli(args: string[]) {
+    const result = spawnSync('bun', [script, ...args], { encoding: 'utf8' })
+    return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
+  }
+  it('record 拒绝泳道级条目并提示 results.tsv 展开（不落盘）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo628-dual-track-'))
+    const roundsPath = join(dir, 'rounds.jsonl')
+    try {
+      const result = runCli([
+        'record', '--sha', sha40b, '--tree', tree40b,
+        '--cloud-verdict', 'green',
+        '--local-verdict', 'red', '--local-red-list', 'sweep[a.test.ts; b.test.ts]',
+        '--rounds', roundsPath,
+      ])
+      expect(result.status).toBe(2)
+      expect(result.stderr).toContain('results.tsv')
+      expect(() => readFileSync(roundsPath, 'utf8')).toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  it('record 显式 --guard-list-blob 落盘进轮次；blob 缺席自动取（假 sha→空串）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo628-dual-track-'))
+    const roundsPath = join(dir, 'rounds.jsonl')
+    const blob = 'e'.repeat(40)
+    try {
+      const result = runCli([
+        'record', '--sha', sha40b, '--tree', tree40b,
+        '--cloud-verdict', 'green', '--local-verdict', 'green',
+        '--guard-list-blob', blob,
+        '--rounds', roundsPath,
+      ])
+      expect(result.status).toBe(0)
+      const rounds = parseRounds(readFileSync(roundsPath, 'utf8'))
+      expect(rounds[0]!.guard_list_blob).toBe(blob)
+      expect(result.stdout).toContain('守卫清单blob=' + blob.slice(0, 12))
+      const auto = runCli([
+        'record', '--sha', 'f'.repeat(40), '--tree', tree40b,
+        '--cloud-verdict', 'green', '--local-verdict', 'green',
+        '--rounds', roundsPath,
+      ])
+      expect(auto.status).toBe(0)
+      const rounds2 = parseRounds(readFileSync(roundsPath, 'utf8'))
+      // 假 sha 在真实仓里 rev-parse 不到清单对象 → 自动取＝空串（缺席）。
+      expect(rounds2[1]!.guard_list_blob).toBe('')
+      expect(result.stderr).not.toContain('非法')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  it('record 拒绝非 40 位显式 blob（fail-closed）', () => {
+    const result = runCli([
+      'record', '--sha', sha40b, '--tree', tree40b,
+      '--cloud-verdict', 'green', '--local-verdict', 'green',
+      '--guard-list-blob', 'not-a-blob',
+      '--rounds', join(tmpdir(), 'unused-poo628.jsonl'),
+    ])
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('--guard-list-blob')
+  })
+  it('judge --backend cnb 输出 CNB 结论权注记；非法 backend 拒绝', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo628-dual-track-'))
+    const roundsPath = join(dir, 'rounds.jsonl')
+    try {
+      runCli(['record', '--sha', sha40b, '--tree', tree40b, '--cloud-verdict', 'green', '--local-verdict', 'green', '--rounds', roundsPath])
+      const cnb = runCli(['judge', '--rounds', roundsPath, '--backend', 'cnb'])
+      expect(cnb.stdout).toContain('release-gate-cnb.ts')
+      expect(cnb.stdout).toContain('通报面')
+      const bad = runCli(['judge', '--rounds', roundsPath, '--backend', 'gitlab'])
+      expect(bad.status).toBe(2)
+      expect(bad.stderr).toContain('--backend')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
