@@ -920,8 +920,34 @@ export function FreeFormInput({
   const assetListId = `composer-asset-list-${React.useId()}`
   const labelListId = `composer-label-list-${React.useId()}`
   const handleComposerActiveOptionChange = React.useCallback(
-    (active: { listId: string; optionId: string | null } | null) => setComposerAriaActive(active),
+    (active: { listId: string; optionId: string | null } | null, listId: string) => {
+      setComposerAriaActive(prev => {
+        // POO-620 审查 P3-4 — an identical report keeps the previous object
+        // identity, so React bails out of the needless re-render.
+        if (active && prev && prev.listId === active.listId && prev.optionId === active.optionId) return prev
+        // POO-620 审查 P3-2 — a live report always wins; a close (null) clears
+        // only when the CLOSING list owns the current report. Otherwise the
+        // later-in-JSX float's stale null landed after an earlier float's
+        // fresh report in the same commit and wiped the live aria wiring
+        // (last-writer-wins: # → @ left the editor without aria-controls
+        // while the @ menu was open).
+        if (active) return active
+        return prev?.listId === listId ? null : prev
+      })
+    },
     [],
+  )
+  const handleMentionActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, mentionListId),
+    [handleComposerActiveOptionChange, mentionListId],
+  )
+  const handleAssetActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, assetListId),
+    [handleComposerActiveOptionChange, assetListId],
+  )
+  const handleLabelActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, labelListId),
+    [handleComposerActiveOptionChange, labelListId],
   )
 
   // Listen for craft:insert-text events (generic mechanism for inserting text into input)
@@ -2530,7 +2556,7 @@ export function FreeFormInput({
           basePath={workingDirectory}
           onOpenWorkingDirectory={onWorkingDirectoryChange ? openWorkingDirectoryFromMentionMenu : undefined}
           listId={mentionListId}
-          onActiveOptionChange={handleComposerActiveOptionChange}
+          onActiveOptionChange={handleMentionActiveOptionChange}
         />
 
         {/* POO-196: @ project-asset mention popover (project sessions only) —
@@ -2544,7 +2570,7 @@ export function FreeFormInput({
           composerRef={containerRef}
           composerWidth={composerWidth}
           listId={assetListId}
-          onActiveOptionChange={handleComposerActiveOptionChange}
+          onActiveOptionChange={handleAssetActiveOptionChange}
         />
 
         {/* POO-402 U3: the inline `$` skill panel (project composer only —
@@ -2647,7 +2673,7 @@ export function FreeFormInput({
           composerRef={containerRef}
           composerWidth={composerWidth}
           listId={labelListId}
-          onActiveOptionChange={handleComposerActiveOptionChange}
+          onActiveOptionChange={handleLabelActiveOptionChange}
         />
 
         {/* Controlled EditPopover for "Add New Label" — opens when user selects

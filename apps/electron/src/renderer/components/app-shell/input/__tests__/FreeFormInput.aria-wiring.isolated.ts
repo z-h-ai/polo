@@ -290,6 +290,32 @@ describe('PSH-01 — the editor points at the open # menu', () => {
 })
 
 // ============================================================================
+// POO-620 审查 P3-2 — the report merge must be last-writer-SAFE: when one
+// float closes in the same commit another opens, the closing float's null
+// lands AFTER the opening float's report (the label menu sits later in JSX
+// than the mention menu) and used to wipe the live wiring — the editor lost
+// aria-controls while a menu was still open.
+// ============================================================================
+describe('PSH-01 — the report merge is last-writer-safe (POO-620 审查 P3-2)', () => {
+  it('switching # → @ keeps the mention list wired (the closing # menu must not wipe it)', () => {
+    harness()
+    typeComposerText('#')
+    expect(screen.getByTestId('inline-label-menu')).toBeTruthy()
+    expect(ariaControls()).toMatch(/^composer-label-list/)
+
+    // Replace the draft in one commit: the # menu closes while the @ menu
+    // opens. The mention menu renders BEFORE the label menu, so the label's
+    // close-report (null) fires last — it must not erase the mention's
+    // just-published report.
+    typeComposerText('@p')
+    expect(screen.getByTestId('inline-mention-menu')).toBeTruthy()
+    expect(screen.queryByTestId('inline-label-menu')).toBeNull()
+    expect(ariaControls()).toMatch(/^composer-mention-list/)
+    expect(ariaActiveDescendant()).toBe(`${ariaControls()}-opt-0`)
+  })
+})
+
+// ============================================================================
 // POO-620 审查 P3-1 — the floats' list ids are per-instance: two same-screen
 // composers (each with its @ menu open) must not render duplicate listbox
 // ids, or the editor's aria pointer could land in the OTHER composer's panel.
@@ -299,7 +325,9 @@ describe('PSH-01 — the list ids are instance-unique (POO-620 审查 P3-1)', ()
   it('two same-screen composers render distinct mention list ids', () => {
     harness()
     const firstEditor = latestInputProps.current
-    harness()
+    // The second mount's harness store-write lands on the ALREADY mounted
+    // first composer — under act, like any subscriber state update.
+    act(() => { harness() })
     const secondEditor = latestInputProps.current
     expect(firstEditor).toBeTruthy()
     expect(secondEditor).toBeTruthy()
