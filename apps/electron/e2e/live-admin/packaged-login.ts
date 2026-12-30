@@ -848,6 +848,52 @@ export function openExternalRealOpened(events: SystemOpenEvent[]): boolean {
 }
 
 /**
+ * 这些 journey 码可能是「客户端连不上 admin」的表现：点开始后拿不到 flow（等待块不出）、
+ * 拿不到授权链接、批准后轮询不收敛。凭据类错误（PRE_LOGIN_FAILED 的 401/403）不在此列——
+ * 那说明已经连上了 admin，绝不能改判成网络。
+ */
+const ADMIN_REACHABILITY_CANDIDATE_CODES = new Set(['WAITING_BLOCK_MISSING', 'AUTHORIZE_URL_MISSING', 'LOGIN_TIMEOUT'])
+
+/**
+ * 网络层可达性探测（PKGL-04b）：任何 HTTP 状态（含 4xx/5xx）都算「连上了」；
+ * 只有 DNS/连接层抛错才算不可达。默认 5 秒预算，fetchImpl 可注入供单测。
+ */
+export async function probeAdminReachable(
+  origin: string,
+  timeoutMs = 5000,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  try {
+    await fetchImpl(origin, { signal: AbortSignal.timeout(timeoutMs), redirect: 'manual' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 打包链的网络归因增强（PKGL-04b，run-2 实证）：dev 链靠 stderr 的
+ * `desktopLoginInit failed: Failed to reach admin server` 把 WAITING_BLOCK_MISSING 归因到
+ * 网络瞬时（client-driving.md §4 同码行）；打包构建关闭 electron-log，这条日志不存在，
+ * admin 不可达时只报出不带上下文的 journey 码，自救提示也指不到「等 10 秒重跑/查可达性」。
+ * journey 失败后主动探一次 admin origin：连不上 → 改报 `ADMIN_ORIGIN_UNREACHABLE` 并给
+ * 网络自救提示；连得上 → 保留 journey 原码原文案，不把产品/时序问题误报成网络。
+ */
+export async function attributeAdminUnreachable(
+  journey: Extract<BrowserLoginRealResult, { ok: false }>,
+  adminOrigin: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Extract<BrowserLoginRealResult, { ok: false }>> {
+  if (!ADMIN_REACHABILITY_CANDIDATE_CODES.has(journey.code)) return journey
+  if (await probeAdminReachable(adminOrigin, 5000, fetchImpl)) return journey
+  return {
+    code: 'ADMIN_ORIGIN_UNREACHABLE',
+    message: `admin origin ${adminOrigin} 连不上（DNS/连接失败）：${journey.code} 是网络瞬时的表现，不是凭据问题`,
+    hint: '等 10 秒重跑一次（网络瞬时重跑即过）；持续失败则查该主机可达性（VPN/代理/DNS），或核对 --admin-origin 拼写。',
+  }
+}
+
+/**
  * 复用路径把上一轮留在 run/ 的真开事件日志轮转出去再清空（M5）：不轮转会把上一轮的事件
  * 记进本轮证据——PKGL-02 幂等命中没有真开，却报 `open_external_real_opened: true`。
  * 归档名带上一轮的启动时间（归属记录里的 started_at），同一毫秒重跑加序号；轮转失败
@@ -1107,6 +1153,14 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
     // 更新检查发生在启动窗口；再采下去只会把收尾期间的无关连接算进来。
     stopUpdateWatcher()
 
+    // 失败归因增强（PKGL-04b）：dev 链靠 stderr 的 `desktopLoginInit failed: Failed to
+    // reach admin server` 把 WAITING_BLOCK_MISSING 归因到网络瞬时（client-driving.md §4）；
+    // 打包构建关闭 electron-log，这条日志不存在，网络不可达就只剩一个不带上下文的 journey 码
+    // （2026-12-30 run-2 实测）。journey 失败后主动探一次 admin origin 补上这一环。
+    const attributedFailure = journey.ok
+      ? null
+      : await attributeAdminUnreachable(journey, adminOrigin)
+
     // 事件与落点：真开事件复制进证据目录（实例 run/ 收尾会被清）。
     const openEvents = readSystemOpenEvents(systemOpenLogPath)
     if (existsSync(systemOpenLogPath)) {
@@ -1116,13 +1170,25 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
       console.error(`[packaged-login] journey 成功：screen=${journey.screen}，系统侧真开/外联事件 ${openEvents.length} 条`)
     } else {
       console.error(`[packaged-login] journey 失败：code=${journey.code}（${journey.message.slice(0, 200)}）`)
+      if (attributedFailure && attributedFailure.code !== journey.code) {
+        console.error(`[packaged-login] 归因修正：${journey.code} → ${attributedFailure.code}（admin origin 不可达）`)
+      }
     }
+
+    const outcomeFields = attributedFailure
+      ? {
+          code: attributedFailure.code,
+          message: attributedFailure.message,
+          ...(attributedFailure.hint ? { hint: attributedFailure.hint } : {}),
+        }
+      : {
+          code: 'OK' as const,
+          message: `登录完成（screen=${journey.screen}）`,
+        }
 
     const result: PackagedLoginResult = {
       ok: journey.ok,
-      code: journey.ok ? 'OK' : journey.code,
-      message: journey.ok ? `登录完成（screen=${journey.screen}）` : journey.message,
-      ...(journey.ok ? {} : journey.hint ? { hint: journey.hint } : {}),
+      ...outcomeFields,
       // approve 场景不会落在登录卡（'login-card' 是 deny 的落点）；类型并集里有它，
       // 归不到 home/space-select 就按 'other' 记，不硬塞。
       ...(journey.ok ? { screen: journey.screen === 'login-card' ? ('other' as const) : journey.screen } : {}),

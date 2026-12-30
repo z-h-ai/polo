@@ -39,6 +39,8 @@ import {
   parseProcessRow,
   probeOwnerRecord,
   probeScreenWithRetry,
+  attributeAdminUnreachable,
+  probeAdminReachable,
   resolveObservedHostIps,
   rebuildableCleanupTargets,
   resolvePackagedApp,
@@ -1093,5 +1095,43 @@ describe('probeScreenWithRetry（PKGL-02 幂等探测：冷启动渲染窗口内
     }, { budgetMs: 15000, intervalMs: 500, now: c.now, sleep: c.sleep })
     expect(screen).toBe('home')
     expect(n).toBe(3)
+  })
+})
+
+describe('attributeAdminUnreachable / probeAdminReachable（PKGL-04b 网络归因）', () => {
+  // run-2 实证：打包构建关闭 electron-log，§4 表依赖的 stderr
+  // `desktopLoginInit failed: Failed to reach admin server` 不存在，admin 不可达时
+  // 只报出不带上下文的 journey 码。这里在 journey 失败后主动探 admin origin 补归因。
+  const unreachableFetch = (async () => { throw new Error('getaddrinfo ENOTFOUND') }) as typeof fetch
+  const reachableFetch = (async () => new Response('', { status: 503 })) as typeof fetch
+
+  it('probe：任何 HTTP 状态（含 5xx）都算可达，只有网络层抛错算不可达', async () => {
+    expect(await probeAdminReachable('https://example.test', 1000, reachableFetch)).toBe(true)
+    expect(await probeAdminReachable('https://example.test', 1000, unreachableFetch)).toBe(false)
+  })
+
+  it('候选码 + admin 不可达 → 改报 ADMIN_ORIGIN_UNREACHABLE，自救指向等 10 秒重跑/查可达性', async () => {
+    const attributed = await attributeAdminUnreachable(
+      { ok: false, scenario: 'approve', code: 'WAITING_BLOCK_MISSING', message: '点开始后等待块没有出现', screenshots: [], stderrTail: '', open_external_recorded: 0 },
+      'https://staging-unreachable.poo587.invalid',
+      unreachableFetch,
+    )
+    expect(attributed.code).toBe('ADMIN_ORIGIN_UNREACHABLE')
+    expect(attributed.message).toContain('staging-unreachable.poo587.invalid')
+    expect(attributed.message).toContain('不是凭据问题')
+    expect(attributed.hint).toContain('等 10 秒重跑')
+    expect(attributed.hint).toContain('可达性')
+  })
+
+  it('admin 可达 → 保留 journey 原码原文案（不把产品/时序问题误报成网络）', async () => {
+    const journey = { ok: false as const, scenario: 'approve' as const, code: 'WAITING_BLOCK_MISSING', message: '点开始后等待块没有出现', screenshots: [] as string[], stderrTail: '', open_external_recorded: 0 }
+    const attributed = await attributeAdminUnreachable(journey, 'https://staging.admin.z-h-ai.com', reachableFetch)
+    expect(attributed).toEqual(journey)
+  })
+
+  it('凭据类错误（PRE_LOGIN_FAILED）不在候选集：能报出 401 说明已连上 admin，绝不改判成网络', async () => {
+    const journey = { ok: false as const, scenario: 'approve' as const, code: 'PRE_LOGIN_FAILED', message: '密码预登录失败：HTTP 401 invalid_credentials', screenshots: [] as string[], stderrTail: '', open_external_recorded: 0 }
+    const attributed = await attributeAdminUnreachable(journey, 'https://staging-unreachable.poo587.invalid', unreachableFetch)
+    expect(attributed).toEqual(journey)
   })
 })
