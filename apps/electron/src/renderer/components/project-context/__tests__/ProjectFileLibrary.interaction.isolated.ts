@@ -116,39 +116,6 @@ mock.module('@polo-ai/ui', async () => {
     OfficePreview: () => null,
     OfficeTextVersion: () => null,
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
-    // POO-585 (v0.124.0): the FilePreviewPane in this graph names the
-    // viewer-chrome barrel exports; this suite's POO-450-era stub predates
-    // them. Hooks resolve to the「outside a tabbed host」null path (the
-    // pre-POO-585 rendering); the host-side registry (unused here — no tabbed
-    // host mounts) is a no-op object matching the real one's initial state.
-    useViewerChrome: () => null,
-    useViewerChromeLayout: () => null,
-    useViewerChromeCapabilities: () => {},
-    useViewerChromeMenuActions: () => {},
-    useViewerChromeZoom: () => {},
-    ViewerChromePortal: () => null,
-    ViewerChromeOutlet: () => null,
-    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
-    createViewerChromeRegistry: () => {
-      // Snapshot getters return STABLE references — useSyncExternalStore
-      // compares with Object.is (the real registry caches these fields too).
-      const zeroCaps = { marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }
-      const fullLayout = { showSource: true, showToggles: true, showPageTotal: true, zoomForm: 'full', markerForm: 'full', editToggleForm: 'full', showSaveStatus: true, syncChipCompact: false }
-      const noMenuActions: unknown[] = []
-      return {
-        setOutlet: () => {},
-        setWidth: () => {},
-        setCaps: () => {},
-        setLayout: () => {},
-        requestZoom: () => {},
-        publishMenuActions: () => {},
-        subscribe: () => () => {},
-        getCaps: () => zeroCaps,
-        getLayout: () => fullLayout,
-        getZoomRequest: () => null,
-        getMenuActions: () => noMenuActions,
-      }
-    },
   }
 })
 // POO-215 U5: the row action menu renders through Radix dropdowns, which

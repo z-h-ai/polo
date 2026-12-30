@@ -167,35 +167,6 @@ mock.module('@polo-ai/ui', () => {
     useViewerChromeZoom: viewerChrome.useViewerChromeZoom,
     usePlatform,
     Spinner: NullComponent,
-    // POO-585 barrel split: useViewerChromeLayout joined the barrel — null
-    // default keeps the optional consumers on their no-host path (these
-    // suites never assert viewer chrome layout).
-    // The rest of the POO-585 viewer-chrome barrel: null = non-hosted default
-    // path (viewer keeps its own header), passthrough keeps portal children
-    // visible, void hooks keep registration calls inert.
-    ViewerChromeProvider: ({ children }: { children?: any }) => createElement("div", null, children),
-    ViewerChromePortal: ({ children }: { children?: any }) => createElement("div", null, children),
-    ViewerChromeOutlet: () => null,
-    useViewerChrome: () => null,
-    useViewerChromeCapabilities: () => {},
-    useViewerChromeMenuActions: () => {},
-    useViewerChromeZoom: () => {},
-    // Inert registry: setters/no-ops, getters return the resting defaults so
-    // hosted viewers see the non-hosted-equivalent chrome.
-    createViewerChromeRegistry: () => ({
-      setOutlet: () => {},
-      setWidth: () => {},
-      setCaps: () => {},
-      setLayout: () => {},
-      requestZoom: () => {},
-      publishMenuActions: () => {},
-      subscribe: () => () => {},
-      getCaps: (caps => () => caps)({ marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }),
-      getLayout: (layout => () => layout)({ showSource: true, showToggles: true, showPageTotal: true, zoomForm: "full", markerForm: "full", editToggleForm: "full", showSaveStatus: true, syncChipCompact: false }),
-      getZoomRequest: () => null,
-      getMenuActions: (actions => () => actions)([]),
-    }),
-    useViewerChromeLayout: () => null,
     FileTypeIcon: NullComponent,
     getFileTypeLabel: () => 'File',
     CodeBlock: NullComponent,
@@ -241,41 +212,6 @@ mock.module('@polo-ai/ui', () => {
     // barrel — link-time stubs only (no report fires in this suite).
     loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
     pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
-    // POO-585 (v0.124.0): the pane graph's viewer-chrome chain (FilePreviewPane /
-    // RightSidebarPane / BrowserAreaNavRow) names these barrel exports; this
-    // suite's POO-450-era stub predates them. Hooks resolve to the「outside a
-    // tabbed host」null path (the pre-POO-585 rendering); the host-side registry
-    // is a no-op object matching the real one's initial state (zero caps, full
-    // layout) so BrowserAreaChrome's layout ladder never reads undefined.
-    useViewerChrome: () => null,
-    useViewerChromeLayout: () => null,
-    useViewerChromeCapabilities: () => {},
-    useViewerChromeMenuActions: () => {},
-    useViewerChromeZoom: () => {},
-    ViewerChromePortal: NullComponent,
-    ViewerChromeOutlet: NullComponent,
-    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
-    createViewerChromeRegistry: () => {
-      // Snapshot getters must return STABLE references (useSyncExternalStore
-      // compares with Object.is — a fresh literal per call loops forever; the
-      // real registry caches these fields the same way).
-      const zeroCaps = { marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }
-      const fullLayout = { showSource: true, showToggles: true, showPageTotal: true, zoomForm: 'full', markerForm: 'full', editToggleForm: 'full', showSaveStatus: true, syncChipCompact: false }
-      const noMenuActions: unknown[] = []
-      return {
-        setOutlet: () => {},
-        setWidth: () => {},
-        setCaps: () => {},
-        setLayout: () => {},
-        requestZoom: () => {},
-        publishMenuActions: () => {},
-        subscribe: () => () => {},
-        getCaps: () => zeroCaps,
-        getLayout: () => fullLayout,
-        getZoomRequest: () => null,
-        getMenuActions: () => noMenuActions,
-      }
-    },
   }
 })
 

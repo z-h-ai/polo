@@ -139,35 +139,6 @@ mock.module('@polo-ai/ui', () => {
     // '@polo-ai/ui' — inert stubs close the imports.
     PdfPagedViewer: passthrough('div'),
     ViewerStateKeyProvider: passthrough('div'),
-    // POO-585 barrel split: useViewerChromeLayout joined the barrel — null
-    // default keeps the optional consumers on their no-host path (these
-    // suites never assert viewer chrome layout).
-    // The rest of the POO-585 viewer-chrome barrel: null = non-hosted default
-    // path (viewer keeps its own header), passthrough keeps portal children
-    // visible, void hooks keep registration calls inert.
-    ViewerChromeProvider: ({ children }: { children?: any }) => createElement("div", null, children),
-    ViewerChromePortal: ({ children }: { children?: any }) => createElement("div", null, children),
-    ViewerChromeOutlet: () => null,
-    useViewerChrome: () => null,
-    useViewerChromeCapabilities: () => {},
-    useViewerChromeMenuActions: () => {},
-    useViewerChromeZoom: () => {},
-    // Inert registry: setters/no-ops, getters return the resting defaults so
-    // hosted viewers see the non-hosted-equivalent chrome.
-    createViewerChromeRegistry: () => ({
-      setOutlet: () => {},
-      setWidth: () => {},
-      setCaps: () => {},
-      setLayout: () => {},
-      requestZoom: () => {},
-      publishMenuActions: () => {},
-      subscribe: () => () => {},
-      getCaps: (caps => () => caps)({ marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }),
-      getLayout: (layout => () => layout)({ showSource: true, showToggles: true, showPageTotal: true, zoomForm: "full", markerForm: "full", editToggleForm: "full", showSaveStatus: true, syncChipCompact: false }),
-      getZoomRequest: () => null,
-      getMenuActions: (actions => () => actions)([]),
-    }),
-    useViewerChromeLayout: () => null,
     applyChangeHighlights: () => {},
     clearChangeHighlights: () => {},
     ensureFileEditorHighlightStyles: () => {},
@@ -207,39 +178,6 @@ mock.module('@polo-ai/ui', () => {
     DataTableOverlay: () => null,
     DocumentFormattedMarkdownOverlay: () => null,
     ActivityCardsOverlay: () => null,
-    // POO-585 (v0.124.0): the pane graph's viewer-chrome chain (FilePreviewPane /
-    // RightSidebarPane) names these barrel exports; this suite's stub predates
-    // them. Hooks resolve to the「outside a tabbed host」null path (the
-    // pre-POO-585 rendering); the host-side registry (unused here — no tabbed
-    // host mounts) is a no-op object matching the real one's initial state.
-    // Snapshot getters return STABLE references — useSyncExternalStore compares
-    // with Object.is (the real registry caches these fields too).
-    useViewerChrome: () => null,
-    useViewerChromeLayout: () => null,
-    useViewerChromeCapabilities: () => {},
-    useViewerChromeMenuActions: () => {},
-    useViewerChromeZoom: () => {},
-    ViewerChromePortal: () => null,
-    ViewerChromeOutlet: () => null,
-    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
-    createViewerChromeRegistry: () => {
-      const zeroCaps = { marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }
-      const fullLayout = { showSource: true, showToggles: true, showPageTotal: true, zoomForm: 'full', markerForm: 'full', editToggleForm: 'full', showSaveStatus: true, syncChipCompact: false }
-      const noMenuActions: unknown[] = []
-      return {
-        setOutlet: () => {},
-        setWidth: () => {},
-        setCaps: () => {},
-        setLayout: () => {},
-        requestZoom: () => {},
-        publishMenuActions: () => {},
-        subscribe: () => () => {},
-        getCaps: () => zeroCaps,
-        getLayout: () => fullLayout,
-        getZoomRequest: () => null,
-        getMenuActions: () => noMenuActions,
-      }
-    },
   }
 })
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
