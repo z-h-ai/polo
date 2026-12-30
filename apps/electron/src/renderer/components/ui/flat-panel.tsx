@@ -38,9 +38,11 @@ const STATUS_ROW = 'flex h-8 w-full items-center gap-2 px-3 text-left text-[13px
  * POO-620 PSH-02 — how long after a keyboard navigation key (↑↓/Enter) a row
  * hover is NOT written back to the host. While the window is live the mouse
  * may sit still on a row the user is steering PAST with the keyboard; the
- * hover must not steal the highlight. A real mouse move after the window
- * expires restores normal hover-following. Implementation detail of the
- * hover contract — the duration was left open by the card.
+ * hover must not steal the highlight. Rows report through onMouseMove: the
+ * mouse arriving inside the window is swallowed, and a real move after the
+ * window expires restores hover-following — including on the row the pointer
+ * never left (POO-620 审查 P2). Implementation detail of the hover contract —
+ * the duration was left open by the card.
  */
 export const FLAT_KEYBOARD_HOVER_SUPPRESS_MS = 600
 
@@ -178,7 +180,12 @@ function FlatRowView({
       // Chromium focuses a div on pointer-down; keep focus where the host put it.
       onMouseDown={(e) => e.preventDefault()}
       onClick={() => row.run?.()}
-      onMouseEnter={() => {
+      // POO-620 审查 P2 — hover rides onMouseMove (not onMouseEnter): a pointer
+      // that entered during the keyboard window and STAYED on the row never
+      // fires enter again, so only a move can restore the highlight once the
+      // window expires. Repeats are cheap — a same-index write-back is a
+      // no-op setState in the host (React bails out).
+      onMouseMove={() => {
         if (!disabled) onHover()
       }}
       className={cn(ROW, selected && ROW_SELECTED, disabled && 'cursor-not-allowed opacity-50')}
