@@ -313,6 +313,39 @@ describe('POO-618 P2-5 — the start face tail row is keyboard-activatable', () 
     expect(closes).toHaveLength(closesBefore)
   })
 
+  // Review r2 — with the tail as the ONLY selectable row, ↑/↓ have nothing
+  // to walk: the old wrap-around computed `flatItems.length - 1 = -1` and
+  // silently killed the tail's highlight.
+  it('↑/↓ over the tail-only face keep the tail highlighted (no -1 wrap)', () => {
+    const opens: number[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: () => {},
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      onOpenWorkingDirectory: () => opens.push(1),
+    })))
+
+    const tail = screen.getByTestId('inline-mention-set-working-dir')
+    expect(tail.getAttribute('data-selected')).toBe('true')
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
+    })
+    expect(tail.getAttribute('data-selected')).toBe('true')
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    })
+    expect(tail.getAttribute('data-selected')).toBe('true')
+    // And the tail still activates after the arrows.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(opens).toHaveLength(1)
+  })
+
   it('the 「输入名称搜索文件」 status hint carries NO selectable semantics (no fake highlight)', () => {
     render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
       open: true,

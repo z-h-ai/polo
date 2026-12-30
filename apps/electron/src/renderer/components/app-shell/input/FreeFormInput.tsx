@@ -220,6 +220,16 @@ export interface FollowUpInputItem {
   color?: string
 }
 
+/** Review r2: the no-follow-ups default must be identity-stable — a fresh
+ * `[]` per render recreated submitMessage every render and re-subscribed the
+ * craft:submit-input listener (hosts that don't pass followUpItems, e.g.
+ * the project landing composer). The same class of leak ships with the
+ * `sources` / `skills` defaults, which sit in submitMessage's dependency
+ * chain (skills transitively through badgeSkills). */
+const NO_FOLLOW_UP_ITEMS: FollowUpInputItem[] = []
+const NO_SOURCES: LoadedSource[] = []
+const NO_SKILLS: LoadedSkill[] = []
+
 export interface FreeFormInputProps {
   /** Placeholder text(s) for the textarea - can be array for rotation */
   placeholder?: string | string[]
@@ -497,10 +507,10 @@ export function FreeFormInput({
   unstyled = false,
   onHeightChange,
   onFocusChange,
-  sources = [],
+  sources = NO_SOURCES,
   enabledSourceSlugs = [],
   onSourcesChange,
-  skills = [],
+  skills = NO_SKILLS,
   labels = [],
   sessionLabels = [],
   onLabelAdd,
@@ -513,7 +523,7 @@ export function FreeFormInput({
   disableSend = false,
   isEmptySession = false,
   contextStatus,
-  followUpItems = [],
+  followUpItems = NO_FOLLOW_UP_ITEMS,
   onFollowUpClick,
   onFollowUpIndexClick,
   compactMode = false,
@@ -1892,6 +1902,18 @@ export function FreeFormInput({
     }
   }
 
+  // POO-618 review r2 — the close callbacks are ALL stable (useCallback with
+  // stable deps; the slash/skill ones transitively through
+  // disarmLandingRerun's [] deps). submitMessage consumes THESE instead of
+  // the per-render hook result objects, so its own identity — and the
+  // craft:submit-input listener subscription in the effect below — stays
+  // put across unrelated re-renders (a focus flip used to re-subscribe).
+  const closeAssetMention = assetMention.close
+  const closeInlineMention = inlineMention.close
+  const closeInlineSlash = inlineSlash.close
+  const closeInlineLabel = inlineLabel.close
+  const closeInlineSkill = inlineSkill.close
+
   // Submit message - backend handles queueing and interruption
   const submitMessage = React.useCallback(() => {
     const hasContent = input.trim() || attachments.length > 0 || followUpItems.length > 0
@@ -1915,11 +1937,11 @@ export function FreeFormInput({
     // 「+」 menu/drawer). The refused paths above (empty draft, disabled,
     // submitGate rejection, disableSend) keep the panels: the user is still
     // composing. Enter/⌘Enter/click/programmatic sends all ride this path.
-    assetMention.close()
-    inlineMention.close()
-    inlineSlash.close()
-    inlineLabel.close()
-    inlineSkill.close()
+    closeAssetMention()
+    closeInlineMention()
+    closeInlineSlash()
+    closeInlineLabel()
+    closeInlineSkill()
     setPlusMenuOpen(false)
     if (compactMode) setPlusDrawerOpen(false)
 
@@ -1977,7 +1999,7 @@ export function FreeFormInput({
     })
 
     return true
-  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue, assetMention, inlineMention, inlineSlash, inlineLabel, inlineSkill, compactMode])
+  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue, closeAssetMention, closeInlineMention, closeInlineSlash, closeInlineLabel, closeInlineSkill, setPlusMenuOpen, setPlusDrawerOpen, compactMode])
 
   // Listen for craft:submit-input events (simulate pressing the Send button)
   React.useEffect(() => {

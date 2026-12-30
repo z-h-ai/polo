@@ -115,7 +115,13 @@ interface HarnessOptions {
   withWorkingDirectory?: boolean
 }
 
-function harness(extra: HarnessOptions = {}): { handlers: Handlers; unmount: () => void } {
+function harness(extra: HarnessOptions = {}): {
+  handlers: Handlers
+  unmount: () => void
+  /** Re-renders the SAME instance with (optionally new) props — the listener
+   * re-subscription probe rides this. */
+  rerender: (extraProps?: Record<string, unknown>) => void
+} {
   const handlers: Handlers = { submissions: [] }
   const electronAPI = {
     debugLog: () => {},
@@ -174,7 +180,19 @@ function harness(extra: HarnessOptions = {}): { handlers: Handlers; unmount: () 
       ),
     ),
   )
-  return { handlers, unmount: view.unmount }
+  return {
+    handlers,
+    unmount: view.unmount,
+    rerender: (extraProps?: Record<string, unknown>) => {
+      view.rerender(
+        createElement(TooltipProvider, null,
+          createElement(I18nextProvider, { i18n },
+            createElement(FreeFormInput, { ...props, ...extraProps } as never),
+          ),
+        ),
+      )
+    },
+  }
 }
 
 /** Types into the composer through the real onInput path (value + caret). */
@@ -363,5 +381,66 @@ describe('POO-618 P2-5 / SHF-04 — the start face tail raises the working-direc
     expect(trigger!.getAttribute('aria-expanded')).toBe('true')
     // And the tail did NOT steal the send — nothing was submitted.
     expect(handlers.submissions).toHaveLength(0)
+  })
+})
+
+// ============================================================================
+// POO-618 review round 2
+// ============================================================================
+
+describe('POO-618 review r2 — composer key router & subscription stability', () => {
+  // P2-6 — the zero-row Tab guard (FreeFormInput inlineMention.isOpen
+  // branch): a Tab with the menu open NEVER reaches the browser's focus
+  // move. Regression shape: zero-result query (no rows, no tail) — exactly
+  // the state that used to fall through the router and blur the draft.
+  it('Tab over a zero-result @query is preventDefault-ed: the menu stays, nothing sends', async () => {
+    const { handlers } = harness({ noGenericMentionSource: true })
+    typeComposerText('正文 @zzz')
+    await waitFor(() => expect(document.querySelector(PANELS.genericMention)).toBeTruthy())
+
+    // fireEvent returns false when a handler called preventDefault.
+    const defaulted = fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Tab' })
+    expect(defaulted).toBe(false)
+    // Tab is neither a close nor a send: the no-results face STAYS.
+    expect(document.querySelector(PANELS.genericMention)).toBeTruthy()
+    expect(handlers.submissions).toHaveLength(0)
+  })
+
+  // Review r2 — submitMessage consumes the five STABLE close callbacks, so
+  // unrelated re-renders (a focus flip) keep its identity and the
+  // craft:submit-input window listener is subscribed exactly once.
+  it('unrelated re-renders do not re-subscribe the craft:submit-input listener', () => {
+    let addCalls = 0
+    let removeCalls = 0
+    const realAdd = window.addEventListener.bind(window)
+    const realRemove = window.removeEventListener.bind(window)
+    window.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      if (type === 'craft:submit-input') addCalls += 1
+      return realAdd(type, listener, options)
+    }) as typeof window.addEventListener
+    window.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+      if (type === 'craft:submit-input') removeCalls += 1
+      return realRemove(type, listener, options)
+    }) as typeof window.removeEventListener
+
+    try {
+      const { handlers, rerender } = harness()
+      expect(addCalls).toBe(1)
+
+      // Parent-driven re-renders with fresh identities on props that do not
+      // feed the submit path (the focus-flip shape): subscribe count stays.
+      act(() => { rerender({ onFocusChange: () => {} }) })
+      act(() => { rerender({ disabled: undefined }) })
+      expect(addCalls).toBe(1)
+      expect(removeCalls).toBe(0)
+
+      // And the single subscription still works end to end.
+      typeComposerText('带正文的草稿')
+      act(() => { window.dispatchEvent(new CustomEvent('craft:submit-input', { detail: {} })) })
+      expect(handlers.submissions).toHaveLength(1)
+    } finally {
+      window.addEventListener = realAdd
+      window.removeEventListener = realRemove
+    }
   })
 })

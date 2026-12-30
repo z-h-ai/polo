@@ -364,11 +364,19 @@ export function InlineMentionMenu({
       switch (e.key) {
         case 'ArrowDown':
           e.preventDefault()
-          setSelectedIndex(prev => (prev < flatItems.length - 1 ? prev + 1 : 0))
+          // Review r2 (label-menu 的 if (!showAddLabel) 先例): with fewer
+          // than two item rows there is nothing to walk — a bare start with
+          // only the tail row must NOT let the wrap-around compute -1 and
+          // kill the tail's highlight.
+          if (flatItems.length > 1) {
+            setSelectedIndex(prev => (prev < flatItems.length - 1 ? prev + 1 : 0))
+          }
           break
         case 'ArrowUp':
           e.preventDefault()
-          setSelectedIndex(prev => (prev > 0 ? prev - 1 : flatItems.length - 1))
+          if (flatItems.length > 1) {
+            setSelectedIndex(prev => (prev > 0 ? prev - 1 : flatItems.length - 1))
+          }
           break
         case 'Enter':
         case 'Tab':
