@@ -6,25 +6,31 @@
 //
 //   bun scripts/release-gate-cloud.ts run --ref release/v0.126.0 \
 //     --expected-sha <40位头提交> [--round-label <标签>] [--with-boot-probe] \
-//     [--budget-minutes 150] [--repo z-h-ai/polo]
+//     [--budget-minutes 210] [--repo z-h-ai/polo]
 //
 // 断线接手（等待超时后重新附着同一 run 续等，不重复派发）：
 //
 //   bun scripts/release-gate-cloud.ts run --attach <runId> --ref <分支> \
 //     --expected-sha <40位>
 //
-// 认领键（r2 第 5 条）：事件 ＋ head_sha == expected_sha ＋ head 分支匹配 ＋
-// 派发后时间窗；push 路（release/**、hotfix/** 推送自动出的 shadow 轮）认领同键
-// （event 不限，同 sha 同分支同窗内的 run 就是这次门禁）。判据按 job 名读 macos
-// 结论——ubuntu（portable）只记录不判（r2.1 第 1 条）。
+// 认领键（r2 第 5 条 + 复核修订）：sha＋分支匹配优先，时间窗放宽到派发−120 分钟
+// （push 轮由推送自动出的 shadow 轮可能早于派发请求创建，5 分钟容差实测太窄）；
+// 窗内无命中则回退 adopt 该键（sha＋分支）最新 run。判据按 job 名读 macos 结论
+// ——ubuntu（portable）只记录不判（r2.1 第 1 条；workflow 显式 name: macos 钉住
+// 显示名，本脚本按 j.name === 'macos' 取）。
 //
 // 出口码（success/failure 之外一律失联类 2）：
-//   0 = macos job success（门禁绿；marker job 已推 gate-green 标记）
+//   0 = macos job success 且 marker job success（门禁绿＋gate-green 标记已推；
+//       只看 macos 不够——绿没落成标记，preflight 的树等核对会扑空）
 //   1 = macos job failure（门禁红＝真红，必须处理）
 //   2 = 失联类，按结论分动作：
-//       - 等待超时（仍在跑，预算 150 分钟耗尽）→ 给出 --attach 同一 run 的续等命令
+//       - 等待超时（仍在跑，预算 210 分钟耗尽）→ 给出 --attach 同一 run 的续等命令
 //       - run 被新 run 取代（cancelled 且有更新的同键 run）→ 本进程改认最新续等
-//       - startup_failure → 自动重派发一次（同 ref 同 expected_sha；再失败则上报）
+//       - startup_failure → 自动重派发一次（同 ref 同 expected_sha 同 boot_probe
+//         入参；重派发后排除旧 run id，不再认回旧 run；再失败则上报）
+//       - macos 绿但 marker job 未 success → 出口 2，提示重跑 marker
+//       - 已到终态但没有任何可用结论（含 cancelled 无更新 run、timed_out 等）
+//         → 一律上报真实结论原文，绝不对终态 run 给续等提示
 //       - action_required → 上报用户（Q8：停下等，用户明说放行才可带病发车）
 //
 // gh 命令面沿仓内既有用法（.release-lane.json 的 ci_running：gh run list
@@ -41,11 +47,12 @@ import { formatGateSummary } from './gate-summary'
 
 export const GATE_WORKFLOW_FILE = 'release-gate.yml'
 export const DEFAULT_GATE_REPO = 'z-h-ai/polo'
-export const DEFAULT_BUDGET_MINUTES = 150
+export const DEFAULT_BUDGET_MINUTES = 210
 export const POLL_SECONDS = 60
-// 本机时钟与 GitHub createdAt 的容差：run 创建略晚于派发请求，放宽 5 分钟吃
-// 网络与对表误差——只放宽不收紧，认领键挡陈年 run 靠的是窗的下界。
-export const CLAIM_CLOCK_SKEW_MS = 5 * 60 * 1000
+// 本机时钟与 GitHub createdAt 的容差：认领窗下界＝派发−120 分钟。push 轮（同一
+// 提交推送自动出的 shadow run）的 createdAt 可以远早于派发请求——5 分钟容差实测
+// 认不回 push 轮；只放宽不收紧，窗只是首选匹配，窗内无命中还有回退（claimGateRun）。
+export const CLAIM_CLOCK_SKEW_MS = 120 * 60 * 1000
 
 const SHA_PATTERN = /^[a-f0-9]{40}$/
 
@@ -64,6 +71,9 @@ export interface GateRunView {
   status: string
   conclusion: string | null
   url: string
+  /** gh run view --json 附加字段：认领键核对（attach 与认领路统一比对）用。 */
+  headSha?: string
+  headBranch?: string
   jobs?: Array<{ name: string; conclusion: string | null; status: string }>
 }
 
@@ -89,18 +99,17 @@ export interface ClaimKey {
   notBeforeMs: number
   /** 时间窗上界（ms）：预算截止，防捡起窗外的陈年 run。 */
   notAfterMs: number
+  /** 排除的旧 run id（startup_failure 重派发后不再认回旧 run）。 */
+  excludeIds?: number[]
 }
 
-/**
- * 认领：同键 run 里挑最新一条（databaseId 最大＝创建最晚）。push 路认领同键：
- * event 不限时，同 sha 同分支同窗内的 push 轮与派发轮是同一次门禁的两条入口。
- */
-export function claimGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunListItem | null {
+function pickGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunListItem | null {
   let best: GateRunListItem | null = null
   for (const run of runs) {
     if (run.headSha !== key.expectedSha) continue
     if (run.headBranch !== key.headBranch) continue
     if (key.event !== 'any' && run.event !== key.event) continue
+    if (key.excludeIds?.includes(run.databaseId)) continue
     const createdAt = Date.parse(run.createdAt)
     if (Number.isNaN(createdAt)) continue
     if (createdAt < key.notBeforeMs || createdAt > key.notAfterMs) continue
@@ -110,11 +119,32 @@ export function claimGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunLis
 }
 
 /**
+ * 认领（复核修订）：sha＋分支匹配优先——先按认领窗挑最新同键 run（databaseId
+ * 最大＝创建最晚）；窗内无命中则回退 adopt 该键最新 run（event 不限、不设窗），
+ * 认领窗只决定首选，不让同一次门禁的 run 失联。排除名单两段都生效（重派发后
+ * 不认回旧 startup_failure）。
+ */
+export function claimGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunListItem | null {
+  return (
+    pickGateRun(runs, key)
+    ?? pickGateRun(runs, { ...key, event: 'any', notBeforeMs: 0, notAfterMs: Number.MAX_SAFE_INTEGER })
+  )
+}
+
+/**
  * 判据（r2.1 第 1 条）：按 job 名读 macos 结论；ubuntu/portable 只记录。
+ * 依赖 workflow 里 macos job 显式 `name: macos`（release-gate.yml 已钉住；GHA
+ * job 无 name 时显示名默认＝id，显式钉住防改名漂移——读不到结论＝失联）。
  * macos job 不存在（run 没跑到它）＝读不到就停，返回 null 由上层按失联处理。
  */
 export function macosJobConclusion(view: GateRunView): string | null {
   const job = view.jobs?.find((j) => j.name === 'macos')
+  return job ? job.conclusion : null
+}
+
+/** marker job 结论：出口 0 要它 success（绿必须真的落成 gate-green 标记）。 */
+export function markerJobConclusion(view: GateRunView): string | null {
+  const job = view.jobs?.find((j) => j.name === 'marker')
   return job ? job.conclusion : null
 }
 
@@ -132,12 +162,24 @@ export type GateExitAction =
   | { kind: 'escalate'; message: string }
 
 /**
- * 出口分动作（r2.1 复核采纳项）：macos success=0；failure=1；其余一律 2，按
- * 结论分流——cancelled 且有更新同键 run → 认领最新；startup_failure → 重派发
- * 一次；action_required → 上报用户；其余（含预算耗尽仍在跑）→ 续等同一 run。
+ * 出口分动作（r2.1 复核采纳项 + 复审修订）：macos success 且 marker success=0；
+ * macos failure=1；其余一律 2，按结论分流——cancelled 且有更新同键 run → 认领
+ * 最新；startup_failure → 重派发一次；action_required → 上报用户；已到终态但
+ * 没有任何可用结论（含 cancelled 无更新 run、timed_out、skipped 等）→ 一律
+ * escalate 并带真实结论原文，绝不对终态 run 给续等提示；只有未到终态才续等。
  */
 export function exitActionFor(view: GateRunView, macosConclusion: string | null, budgetLeftMs: number, newerSameKeyRunExists: boolean): GateExitAction {
-  if (macosConclusion === 'success') return { kind: 'green' }
+  if (macosConclusion === 'success') {
+    // 出口 0 需要两个事实：macos 绿 ＋ marker job success（标记真的推了）。
+    // marker 没立成标时 preflight 的树等核对会扑空——绿未落盘，按失联类出口 2。
+    const marker = markerJobConclusion(view)
+    if (marker === 'success') return { kind: 'green' }
+    const runId = view.url.split('/').pop() ?? '<runId>'
+    return {
+      kind: 'escalate',
+      message: `macos job 绿，但 marker job 结论=${marker ?? '读不到'}：gate-green 标记未确认已推，不能按绿发车（出口 0 需两个事实都成立）。重跑标记 job：gh run rerun ${runId} --failed --job <marker>；仍失败则上报`,
+    }
+  }
   if (macosConclusion === 'failure') return { kind: 'red' }
   if (view.conclusion === 'cancelled' && newerSameKeyRunExists) {
     return { kind: 'adopt-newest', message: `run 被新 run 取代（并发排队语义），改认领最新同键 run 续等` }
@@ -149,6 +191,15 @@ export function exitActionFor(view: GateRunView, macosConclusion: string | null,
     return {
       kind: 'escalate',
       message: 'run 停在 action_required：门禁未给结论。POO-621 定案 Q8 失联口径＝停下等；用户明说放行才可带病发车，卡与发布记录如实记载',
+    }
+  }
+  // 已终态却没命中任何已知结论（cancelled 无更新 run、timed_out、skipped、
+  // 未知新值……）：一律按失联上报真实结论原文，不给续等提示（复审 P1：终态
+  // run 续等是空转，等到的还是同一个终态）。
+  if (view.status === 'completed') {
+    return {
+      kind: 'escalate',
+      message: `run 已到终态但没有可用结论（conclusion=${JSON.stringify(view.conclusion)}，macos=${macosConclusion ?? '读不到'}）：按失联上报（Q8 停下等），不给续等提示`,
     }
   }
   if (budgetLeftMs <= 0) {
@@ -183,18 +234,21 @@ function usage(): string {
   return [
     'Usage:',
     '  bun scripts/release-gate-cloud.ts run --ref <分支> --expected-sha <40位头提交>',
-    '        [--round-label <标签>] [--with-boot-probe] [--budget-minutes 150]',
+    '        [--round-label <标签>] [--with-boot-probe] [--budget-minutes 210]',
     '        [--repo z-h-ai/polo] [--attach <runId>]',
   ].join('\n')
 }
 
+/** 结论行的总结论标签：green/red/失联（出口 2 一律失联，与 POO-623 lost 口径统一）。 */
+type VerdictLabel = 'green' | 'red' | '失联'
+
 /** 结论行：四字段汇总（gate-summary 同款）＋ run 链接 ＋ 树哈希。 */
-function printVerdict(logFile: string, green: boolean, counts: string, exitLabel: string, runUrl: string, sha: string): void {
+function printVerdict(logFile: string, verdict: VerdictLabel, counts: string, exitLabel: string, runUrl: string, sha: string): void {
   const summary = formatGateSummary({
-    verdict: green ? 'green' : 'red',
+    verdict,
     counts,
     countsKey: '结论',
-    failures: green ? [] : [exitLabel],
+    failures: verdict === 'green' ? [] : [exitLabel],
     failuresKey: '出口',
     logPath: logFile,
   })
@@ -205,7 +259,7 @@ function printVerdict(logFile: string, green: boolean, counts: string, exitLabel
 
 function failLostContact(logFile: string, exitLabel: string, message: string, runUrl = '', sha = ''): never {
   log(logFile, message)
-  printVerdict(logFile, false, message, exitLabel, runUrl, sha)
+  printVerdict(logFile, '失联', message, exitLabel, runUrl, sha)
   process.exit(2)
 }
 
@@ -260,6 +314,8 @@ async function runCommand(argv: string[]): Promise<void> {
 
   let claimedId: number | null = attachId
   let redispatched = false
+  // startup_failure 重派发后不再认回旧 run：旧 run id 进排除名单。
+  const excludedRunIds: number[] = []
 
   while (true) {
     // 认领：无指名 run 时按认领键挑最新；有指名（attach/已认领）直接用。
@@ -273,6 +329,7 @@ async function runCommand(argv: string[]): Promise<void> {
         headBranch: branch,
         notBeforeMs: dispatchAt === 0 ? 0 : dispatchAt - CLAIM_CLOCK_SKEW_MS,
         notAfterMs: deadline,
+        excludeIds: [...excludedRunIds],
       }
       const found = claimGateRun(runs, key)
       if (found === null) {
@@ -285,7 +342,7 @@ async function runCommand(argv: string[]): Promise<void> {
       log(logFile, `claimed: run ${found.databaseId}（${found.event}，${found.url}）`)
     }
 
-    const viewOut = gh(['run', 'view', String(claimedId), '--repo', repo, '--json', 'status,conclusion,url,jobs'], 60_000)
+    const viewOut = gh(['run', 'view', String(claimedId), '--repo', repo, '--json', 'status,conclusion,url,jobs,headSha,headBranch'], 60_000)
     if (viewOut.exitCode !== 0) {
       if (Date.now() >= deadline) failLostContact(logFile, 'view-failed', `run ${claimedId} 读不到结论且预算耗尽（失联类）：${viewOut.stderr.trim()}`)
       log(logFile, `gh run view ${claimedId} 失败：${viewOut.stderr.trim()}（稍后重试）`)
@@ -299,6 +356,15 @@ async function runCommand(argv: string[]): Promise<void> {
       failLostContact(logFile, 'view-parse-failed', `run ${claimedId} 状态输出解析失败（读不到就停）：${error instanceof Error ? error.message : String(error)}`)
     }
 
+    // 认领键核对（attach 与认领路统一比对）：view 报出的 sha/分支必须与
+    // --expected-sha/--ref 一致，不等即出口 2——附在别人的 run 上等待是空等。
+    if (view.headSha !== undefined && view.headSha !== '' && view.headSha.toLowerCase() !== expectedSha) {
+      failLostContact(logFile, 'claim-mismatch', `run ${claimedId} 的 headSha=${view.headSha} ≠ --expected-sha ${expectedSha}（认领键不符，不猜、不等）`, view.url, expectedSha)
+    }
+    if (view.headBranch !== undefined && view.headBranch !== '' && view.headBranch !== branch) {
+      failLostContact(logFile, 'claim-mismatch', `run ${claimedId} 的 headBranch=${view.headBranch} ≠ --ref ${branch}（认领键不符，不猜、不等）`, view.url, expectedSha)
+    }
+
     const macosConclusion = macosJobConclusion(view)
     const portableConclusion = portableJobConclusion(view)
     log(logFile, `run ${claimedId}: status=${view.status} conclusion=${view.conclusion ?? '-'} macos=${macosConclusion ?? '-'} portable=${portableConclusion ?? '-'}（ubuntu 只记录不判）`)
@@ -306,7 +372,7 @@ async function runCommand(argv: string[]): Promise<void> {
     if (view.status !== 'completed') {
       if (Date.now() >= deadline) {
         log(logFile, `等待预算耗尽（${budgetMinutes} 分钟），run ${claimedId} 仍在 ${view.status}。重新附着同一 run 续等（不重复派发）：bun scripts/release-gate-cloud.ts run --attach ${claimedId} --ref ${branch} --expected-sha ${expectedSha}`)
-        printVerdict(logFile, false, `预算耗尽，run ${claimedId} 未到终态`, 'budget-exhausted', view.url, expectedSha)
+        printVerdict(logFile, '失联', `预算耗尽，run ${claimedId} 未到终态`, 'budget-exhausted', view.url, expectedSha)
         process.exit(2)
       }
       await Bun.sleep(Math.min(POLL_SECONDS * 1000, Math.max(1000, deadline - Date.now())))
@@ -325,9 +391,9 @@ async function runCommand(argv: string[]): Promise<void> {
     if (action.kind === 'green' || action.kind === 'red') {
       const green = action.kind === 'green'
       const detail = green
-        ? 'macos 门禁绿；marker 已推 refs/release/gate-green/<head_sha>（读取方 fetch 后按树等核对）'
+        ? 'macos job 绿且 marker job success：gate-green 标记已推 refs/release/gate-green/<head_sha>（读取方 fetch 后按树等核对）'
         : 'macos 门禁红＝真红，必须处理（POO-621 定案 Q5）'
-      printVerdict(logFile, green, detail, action.kind, view.url, expectedSha)
+      printVerdict(logFile, green ? 'green' : 'red', detail, action.kind, view.url, expectedSha)
       process.exit(green ? 0 : 1)
     }
     if (action.kind === 'escalate') {
@@ -343,8 +409,9 @@ async function runCommand(argv: string[]): Promise<void> {
         failLostContact(logFile, 'startup_failure-again', 'startup_failure 重派发已用过一次，不再重试（失联类上报，Q8 停下等）', view.url, expectedSha)
       }
       redispatched = true
-      log(logFile, action.message)
-      const again = gh(['workflow', 'run', GATE_WORKFLOW_FILE, '--repo', repo, '--ref', branch, '-f', `ref=${branch}`, '-f', `expected_sha=${expectedSha}`, '-f', `round_label=${values['round-label'] ?? ''}`, '-f', 'with_boot_probe=false'], 60_000)
+      if (claimedId !== null) excludedRunIds.push(claimedId)
+      log(logFile, `${action.message}（旧 run ${claimedId} 进排除名单，保留 with_boot_probe=${values['with-boot-probe'] ? 'true' : 'false'} 入参）`)
+      const again = gh(['workflow', 'run', GATE_WORKFLOW_FILE, '--repo', repo, '--ref', branch, '-f', `ref=${branch}`, '-f', `expected_sha=${expectedSha}`, '-f', `round_label=${values['round-label'] ?? ''}`, '-f', `with_boot_probe=${values['with-boot-probe'] ? 'true' : 'false'}`], 60_000)
       if (again.exitCode !== 0) failLostContact(logFile, 'redispatch-failed', `startup_failure 重派发失败：${again.stderr.trim()}`, view.url, expectedSha)
       claimedId = null
       continue
