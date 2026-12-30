@@ -223,11 +223,15 @@ describe('conclusion line and tree binding', () => {
 // ---------------------------------------------------------------------------
 
 describe('enable guide', () => {
-  it('lists login, create-repo, credential helper and dry-run steps for missing auth', () => {
+  it('lists login, web-UI repo creation, credential helper and dry-run steps', () => {
     const guide = enableGuide({ authMissing: true, cli: 'cnb', repo: CNB_REPO, gitUrl: CNB_GIT_URL })
     expect(guide).toContain('cnb status')
-    expect(guide).toContain('create-repo')
-    expect(guide).toContain('--visibility private')
+    // 建仓实测（2026-12-30 errcode 10025）：CLI 建仓被高风险门禁拦，指引必须
+    // 让用户在网页端亲自建仓，不得给会被拦的 CLI 建仓命令当主路径。
+    expect(guide).toContain('网页端')
+    expect(guide).toContain('10025')
+    expect(guide).toContain('Private')
+    expect(guide).not.toContain('repositories create-repo')
     expect(guide).toContain('git-credential')
     expect(guide).toContain('--dry-run')
     // 指引不携带任何 token 形状的字符串。

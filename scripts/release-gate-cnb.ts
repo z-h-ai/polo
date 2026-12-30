@@ -222,6 +222,11 @@ export function buildConclusionLine(opts: {
 /**
  * 一次性启用指引（POO-621 定案 7：凭据属启用面，脚本缺失凭据时打指引，
  * 不阻塞主力线；绝不臆造凭据或代填 token）。
+ *
+ * 建仓实测注（2026-12-30）：CLI 建仓被 CNB 高风险门禁拦——
+ * errcode 10025「High-risk operation, only supported by the user in person.
+ * Application cnb_cli is missing required scopes: group-resource:rw」——
+ * 建仓必须用户在 CNB 网页端亲自完成，指引据此写。
  */
 export function enableGuide(opts: {
   authMissing?: boolean
@@ -239,10 +244,11 @@ export function enableGuide(opts: {
   const lines = [
     head,
     `  1. 登录检查：${opts.cli} status；未登录则 ${opts.cli} login`,
-    `  2. 建仓（Private，参照 polo-admin 先例）：`,
-    `     ${opts.cli} repositories create-repo --slug z-h-ai --name polo --visibility private \\`,
-    `       --description "polo 业务仓的 CNB 备援镜像（测试段流水线用），源仓库在 GitHub z-h-ai/polo"`,
-    `  3. git 凭据走 cnb CLI credential helper（本脚本已按一次调用携带，不写仓库配置；`,
+    `  2. 建仓（用户在 CNB 网页端亲自建——CLI 建仓被 CNB 高风险门禁拦，2026-12-30 实测`,
+    `     errcode 10025「only supported by the user in person」＋缺 group-resource:rw 作用域）：`,
+    `     在 ${opts.repo.split('/')[0]} 组下建 ${opts.repo.split('/')[1]}，可见性 Private（参照 polo-admin 先例），`,
+    `     描述建议：「polo 业务仓的 CNB 备援镜像（测试段流水线用），源仓库在 GitHub z-h-ai/polo」`,
+    `  3. git 凭据走 cnb CLI credential helper（本脚本按一次性 -c 携带，不写仓库配置；`,
     `     要持久化可自行：git config --global credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'）`,
     `  4. 自检（零远端写入）：bun scripts/release-gate-cnb.ts --dry-run`,
     `  5. 真跑：bun scripts/release-gate-cnb.ts --branch <分支名> [--sha <40位提交号>]`,

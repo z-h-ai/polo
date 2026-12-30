@@ -1,0 +1,58 @@
+# CNB 测试段备援（POO-623）启用配方与分工
+
+GitHub 不可用（Actions 排队遥遥无期、组织预算拦私有仓、断链事故）时，测试段门禁可以搬到 CNB（腾讯云原生构建）跑。权威依据：卡 POO-621（2026-12-30 定案：CNB 实际接线，**GitHub 不可用时用户可选**在 CNB 跑测试段）；链路实现：`.cnb.yml`（测试段流水线）＋`scripts/release-gate-cnb.ts`（触发器）。主链不动——CNB 是备援，不自动切，启用权在用户。
+
+## 何时选 CNB（用户选择面）
+
+| 情形 | 选什么 |
+| --- | --- |
+| GitHub 可达（常态） | 主力链：本地门禁 / POO-622 云门，CNB 不参与 |
+| GitHub Actions 被预算拦、排队不可用，但 git 推 GitHub 仍通 | 等主力线自愈或 POO-622 的口径；CNB 是选项之一，由用户明说 |
+| GitHub 整体断链（推不上去） | 测试段→CNB 备援；构建/发布→POO-589 本机链（见下分工表） |
+| 只想多一轨证据（非断链） | 可以；CNB 轮次是普通测试轮，不替代门禁判定 |
+
+选择方式是显式动作：跑 `bun scripts/release-gate-cnb.ts` 就是用户在选 CNB，没有任何自动 fallback 逻辑。
+
+## 分工表（与备用发版链 POO-589）
+
+| 面 | 归属 | 载体 |
+| --- | --- | --- |
+| 测试段门禁备援（validate:ci、三泳道、逐文件隔离） | **本卡（POO-623）** | CNB Linux runner，`.cnb.yml` 三段流水线 |
+| 构建与发布通道备援（十资产、签名公证、publish） | **POO-589 本机链** | `scripts/local-release-lane.ts`（甲 github-draft / 乙 server-direct） |
+| mac 专属段（沙箱审计已退役、打包启动探针） | 不在 CNB——CNB 无 mac 机器 | 主力链 GitHub mac runner 或本机 |
+| **GitHub 全断场景拼图** | 测试段走 CNB ＋ 构建发布走 POO-589 **乙模式**（server-direct） | 两卡各管一段 |
+
+**乙模式口径（POO-621 r2.1 定案措辞）**：乙模式不经云门（不调 POO-622 的 gate-green/override 检查，沿其自身 record 欠账机制）；此时测试证据＝**用户选择的 CNB 轮次**——即由本卡流水线产出的构建日志与四字段结论承担测试证据面。
+
+## 启用流程（一条链，只需一次）
+
+1. **登录检查**：`cnb status`（未登录 `cnb login`）。
+2. **建仓（必须用户在 CNB 网页端亲自建）**：在 `z-h-ai` 组下建 `polo`，可见性 **Private**（参照 polo-admin 先例），描述建议「polo 业务仓的 CNB 备援镜像（测试段流水线用），源仓库在 GitHub z-h-ai/polo」。
+   2026-12-30 实测：CLI 建仓被 CNB 高风险门禁拦——`errcode 10025 "High-risk operation, only supported by the user in person"`，且 CLI 应用缺 `group-resource:rw` 作用域；个人命名空间同接口 404（create-repo 是组级端点）。**不要找 CLI 绕路，这一步只能本人来。**
+3. **git 凭据**：走 cnb CLI 的 credential helper——触发脚本按一次性 `-c credential.helper='!<cnb> git-credential'` 携带，token 只在 cnb CLI 本地登录态里，不写仓库配置、不落盘。要持久化可自行 `git config --global credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'`。（2026-12-30 已实测该链路可用：`git credential fill` 经 helper 取回 token。）
+4. **自检（零远端写入）**：`bun scripts/release-gate-cnb.ts --dry-run`——打印将执行的 push/start-build/轮询命令＋期望树哈希。
+5. **真跑**：`bun scripts/release-gate-cnb.ts --branch <分支名> [--sha <40位>]`——直推 CNB→触发→轮询→四字段＋树哈希结论行。
+
+## 用法要点
+
+- **分支键**：`.cnb.yml` 配置在 `dev` 与 `gate/*` 两个分支键下（CNB checkout 只取触发分支，门禁与被测提交必须在同一条分支线上）。直推分支名必须匹配其中一个键；冒烟/补轮用 `gate/<名字>`。
+- **双触发**：push 到匹配分支自动触发；脚本走 `cnb build start-build --event api_trigger_gate --sha <40位>` 手动钉提交触发。
+- **出口码**（POO-621 契约）：绿=0、红=1、失联/等待超时/本地设置缺失=2（后者打一次性启用指引）。
+- **结论行带树哈希**：期望提交树 vs 构建提交树（POO-622 树绑定口径），结论只对树负责；轮询预算 150 分钟。
+- **四字段汇总**：`gate-summary.ts` 同款格式；三段全量日志由流水线 `cat` 进 CNB 构建日志（构建页 `https://cnb.cool/z-h-ai/polo/-/build/logs/<sn>`）——容器销毁后工作区文件不可恢复，证据只在构建日志里。
+
+## 结论标注口径
+
+- CNB 流水线只有 Linux runner，**不含 macOS 段**（CNB 无 mac 机器）。凡引用 CNB 轮结论（含乙模式的发布记录），一律带标注「不含 macOS 段，mac 结论未覆盖」；流水线 summary 段与脚本结论行已固定输出该标注。
+- CNB 是用户显式选择的测试段执行位：其红按 POO-621 定案 Q5 的云端红口径对待（红＝真红必须处理，本机多出的绿红分歧逐条归因），不因「备援」降权；门禁入口与跑多少的口径仍归 test-gates 技能。
+
+## 现状与待验证（2026-12-30 实现期，如实记录）
+
+- **已实证**：`z-h-ai` 组存在（仅 polo-admin，Private）；登录态与凭据 helper 链路可用；触发脚本 dry-run 全链计划与树哈希输出正确；凭据缺失/仓库缺失路径打指引退出 2 不崩；`.cnb.yml` YAML 结构与定向 tsc 通过。
+- **流水线未实测**：建仓被 10025 高风险门禁拦（只能用户亲自），无仓可推可触发。启用（第 2 步）完成后，首跑按第 5 步执行即补上实测；首跑应关注：`node:22-bookworm-slim` 镜像拉取、apt/npm/PyPI 三源可达性、三段时长（首跑 gate-cache 空桶全量）、`gate/*` 通配分支键是否被 CNB 识别（不识别则把键改为直推分支名字面量）。降级取证的确切报错已记入 POO-623 卡与实现期汇报。
+
+## 边界
+
+- 版本号仍由发号器分配；CNB 轮不发号、不推 tag、不产发布物。
+- CNB 仓是镜像性质的备援仓：只推测试分支/dev，不作为源仓库；不要把 GitHub 之外的历史写进来。
+- 本备援不改变发车流程与云门判定（POO-622），乙模式的欠账机制归 POO-589。
