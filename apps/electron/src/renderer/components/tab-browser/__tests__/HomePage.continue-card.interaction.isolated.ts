@@ -105,10 +105,12 @@ const ORG_ENTERPRISE_ID = 'ent-org-continue'
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
 
-/** Installs the pm:listProjects fixture. */
-function installProjectDirectory(projects: Array<Record<string, unknown>>) {
+/** Installs the pm:listProjects fixture. POO-624: the contractVersion is
+ * overridable so a test can answer the r5 members-summary shape (default
+ * stays the frozen r1). */
+function installProjectDirectory(projects: Array<Record<string, unknown>>, contractVersion = 'poo205-contract-r1') {
   pmListProjects.mockImplementation(async () => ({
-    contractVersion: 'poo205-contract-r1',
+    contractVersion,
     organizationEnterpriseId: ORG_ENTERPRISE_ID,
     projects,
   }))
@@ -404,6 +406,67 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(screen.getByTestId('home-continue-action').textContent).toBe('继续对话')
     // The enterprise member fallback (>1) rides the right side.
     expect(screen.getByTestId('home-continue-card').textContent).toContain('5 位成员')
+  })
+
+  it('POO-624 a) r5 members 行：横卡渲染头像堆叠（3 面 + size-[22px] 的 +2 徽标），旧文字门让位', async () => {
+    const twoHoursAgo = Date.now() - 2 * HOUR_MS
+    installProjectDirectory([
+      projectSummary('pj-continue', '连续项目', {
+        memberCount: 5,
+        members: [
+          { accountId: 'acc-1', displayName: '李明', avatarUrl: '/api/avatars/acc-1' },
+          { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+          // The unnamed member rides INSIDE the max=3 slice so the fallback
+          // face is actually rendered (joined-time ascending on the wire).
+          { accountId: 'acc-3', displayName: null, avatarUrl: null },
+          { accountId: 'acc-4', displayName: '赵六', avatarUrl: null },
+          { accountId: 'acc-5', displayName: '钱七', avatarUrl: null },
+        ],
+      }),
+    ], 'poo205-contract-r5')
+    installSessions([
+      sessionMeta({
+        id: 's-real',
+        projectId: 'pj-continue',
+        name: '最近的会话',
+        preview: '最近的会话',
+        lastFinalMessageId: 'm1',
+        lastMessageAt: twoHoursAgo,
+        createdAt: Date.now() - 3 * DAY_MS,
+      }),
+    ])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-continue-card')).toBeTruthy())
+
+    const stack = screen.getByTestId('home-continue-members')
+    // max=3 faces; the badge counts the rest from memberCount (5 − 3 = +2).
+    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(3)
+    // The unnamed member falls back to the shared 未命名成员 label.
+    expect(stack.textContent).toContain('未')
+    // The badge is the same height as the faces it sits with (22px).
+    const badge = Array.from(stack.children).find(child => child.textContent === '+2')
+    expect(badge).toBeTruthy()
+    expect(badge!.className).toContain('size-[22px]')
+    // The stack names the size for screen readers; the frozen 文字门 text is
+    // gone from the card face (the stack replaces it).
+    expect(stack.getAttribute('aria-label')).toContain('5 位成员')
+    expect(screen.getByTestId('home-continue-card').textContent).not.toContain('位成员')
+  })
+
+  it('POO-624 b) memberCount=1 + members 一条：单头像、无徽标（拍板：有 members 即弃旧文字门）', async () => {
+    installProjectDirectory([
+      projectSummary('pj-solo', '单人项目', {
+        memberCount: 1,
+        members: [{ accountId: 'acc-solo', displayName: '李明', avatarUrl: null }],
+      }),
+    ], 'poo205-contract-r5')
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-continue-card')).toBeTruthy())
+
+    const stack = screen.getByTestId('home-continue-members')
+    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(1)
+    expect(stack.textContent).not.toContain('+')
+    expect(screen.getByTestId('home-continue-card').textContent).not.toContain('位成员')
   })
 
   it('复审 M6：已打开圆点在横卡里以流内兄弟落在文本与主按钮之间（shrink-0 + 卡片 gap 留距，不压按钮）', async () => {
