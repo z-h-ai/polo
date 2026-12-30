@@ -585,7 +585,8 @@ function isInside(childPath: string, ancestorPath: string): boolean {
  * 真实路径解析：路径还不存在时，往上找第一个存在的祖先，解析后把整段剩余尾段拼回。
  * 只往上一层会让多级不存在的路径解析不出来，从而被 isInside 当作「不在内」放行。
  */
-function safeRealpath(path: string): string | null {
+/** 真实路径解析（POO-587 打包入口的 DMG 卷判定也用）：软链与非存在尾段的处理见实现。 */
+export function safeRealpath(path: string): string | null {
   const target = resolve(path)
   try { return resolve(realpathSync(target)) } catch { /* 路径还不存在：往上找锚点 */ }
   let rest = basename(target)

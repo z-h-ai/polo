@@ -668,6 +668,7 @@ describe('verifyAfterLaunch（七项核对，含 app_home 与 open-external guar
       fake_admin_pid: null,
       handler_before: await readProtocolHandler(),
       other_instances_at_launch: [],
+      connector_identities_dir: null,
       started_at: new Date().toISOString(),
     }
   }
