@@ -113,6 +113,12 @@ export interface SessionInfo {
   fake_admin_pid: number | null
   handler_before: HandlerSnapshot
   other_instances_at_launch: number[]
+  /**
+   * 本次启动播种连接器夹具实际用的夹具根（--seed-connectors 才有值，否则 null）：
+   * stop 回采优先读它——回采侧若按 stop 时刻的环境变量解析，可能与播种侧不同根，
+   * 错根回采会把实例身份盖进（甚至盖掉）用户真实的夹具。
+   */
+  connector_identities_dir: string | null
   started_at: string
 }
 
@@ -1277,6 +1283,10 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
   // 平台不播种（分区机制未验证，POO-588「不做」）。
   const seededAuthPartitions = seedPlan ? seedAuthPartitionsForPlan(instanceDir, seedPlan) : []
 
+  // 播种实际用的夹具根固化进会话文件（见 SessionInfo.connector_identities_dir）：
+  // stop 回采读它，不按 stop 时刻的环境变量重解析。
+  const connectorIdentitiesDir = seedPlan ? seedPlan.identitiesDir : null
+
   // 5) 证据目录（可选；--evidence-dir 或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）。
   const evidenceDir: string | null = pickEvidenceDir(options.evidenceDir)
   if (evidenceDir) {
@@ -1438,6 +1448,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
             fake_admin_pid: fakeAdmin?.pid ?? null,
             handler_before: handlerBefore,
             other_instances_at_launch: others.map((o) => o.pid),
+            connector_identities_dir: connectorIdentitiesDir,
             started_at: new Date().toISOString(),
           },
           instanceDir,
@@ -1477,6 +1488,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         fake_admin_pid: fakeAdmin?.pid ?? null,
         handler_before: handlerBefore,
         other_instances_at_launch: others.map((o) => o.pid),
+        connector_identities_dir: connectorIdentitiesDir,
         started_at: new Date().toISOString(),
       }
       writePrivate(sessionFile, `${JSON.stringify(session, null, 2)}\n`)
@@ -1541,9 +1553,16 @@ function gitHead(repoRoot: string): string {
  * 授权窗登录态分区「存在即采、先验活再写」，与是否 --purge 无关（D4）。实例目录不存在或
  * 里面没有可采物 → 全部 skipped 不报错（ACR-04）；回采本身的意外错误不拦收尾——夹具保持
  * 原样，错误只记类名（与预检第 7 项的兜底同规）。
+ * 夹具根优先用 launch 播种时记进会话文件的 `connector_identities_dir`（旧会话文件没有该
+ * 字段或值不对时回退环境变量解析）：回采侧按 stop 时刻环境变量解析可能与播种侧不同根，
+ * 错根回采会把实例身份盖进用户真实的夹具。
  */
-function recaptureForStop(instanceDir: string): { recapturedConnectors: RecaptureOutcome; recapturedAuthPartition: RecaptureOutcome } {
-  const identitiesDir = resolveConnectorIdentitiesDir()
+function recaptureForStop(
+  instanceDir: string,
+  recordedIdentitiesDir?: unknown,
+): { recapturedConnectors: RecaptureOutcome; recapturedAuthPartition: RecaptureOutcome } {
+  const recorded = typeof recordedIdentitiesDir === 'string' && recordedIdentitiesDir.trim() ? recordedIdentitiesDir : undefined
+  const identitiesDir = recorded ?? resolveConnectorIdentitiesDir()
   const safe = (run: () => RecaptureOutcome, label: string): RecaptureOutcome => {
     try {
       return run()
@@ -1552,13 +1571,27 @@ function recaptureForStop(instanceDir: string): { recapturedConnectors: Recaptur
       return { status: 'kept-fixture', detail: `${label}回采未完成（内部错误：${name}），夹具保持原样` }
     }
   }
+  // 平台清单与播种侧同源（AUTH_PARTITION_PLATFORMS），两边口径不分叉；当前清单只有一个
+  // 平台，聚合结果与单平台逐字一致，平台增多时把各平台结果合并进 StopResult 的单条。
+  const partitionOutcomes = (AUTH_PARTITION_PLATFORMS as readonly string[]).map((platform) =>
+    safe(() => recaptureAuthPartition(instanceDir, resolveFixtureAuthPartitionDir(identitiesDir, platform)), '授权窗登录态分区'),
+  )
   return {
     recapturedConnectors: safe(() => recaptureConnectors(instanceDir, identitiesDir), '连接器身份'),
-    recapturedAuthPartition: safe(
-      () => recaptureAuthPartition(instanceDir, resolveFixtureAuthPartitionDir(identitiesDir, 'feishu')),
-      '授权窗登录态分区',
-    ),
+    recapturedAuthPartition: mergeAuthPartitionOutcomes(partitionOutcomes),
   }
+}
+
+/** 多平台分区回采结果聚合成 StopResult 的单条：采了 > 保夹具 > 没有可采物（detail 逐平台拼接）。 */
+function mergeAuthPartitionOutcomes(outcomes: RecaptureOutcome[]): RecaptureOutcome {
+  if (outcomes.length === 1) return outcomes[0] as RecaptureOutcome
+  for (const status of ['recaptured', 'kept-fixture'] as const) {
+    const hits = outcomes.filter((outcome) => outcome.status === status)
+    if (hits.length > 0) {
+      return { status, detail: hits.map((outcome) => outcome.detail).join('；') }
+    }
+  }
+  return { status: 'skipped', detail: outcomes.map((outcome) => outcome.detail).join('；') }
 }
 
 export async function stopIsolatedClient(options: StopOptions): Promise<StopResult> {
@@ -1591,6 +1624,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
       : { quit_via: 'not-running', signaled_pids: [], descendants_cleaned: [], no_residual_process: true }
     const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
     // 收尾回采（POO-588）：rmSync 之前把实例里还活着的身份与授权窗登录态分区采回夹具。
+    // 没有会话文件就没有播种根可读，按环境变量解析（与旧行为一致）。
     const recapture = recaptureForStop(instanceDir)
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
@@ -1636,7 +1670,8 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
   const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
   // 收尾回采（POO-588）：此刻客户端进程已退出（terminateLaunched 完成）、rmSync 尚未执行，
   // 实例里的分区与身份就是这个实例运行期间最新的一份；验活只能离线做（读文件判据）。
-  const recapture = recaptureForStop(instanceDir)
+  // 夹具根以 launch 播种时记进会话文件的为准（旧会话文件没有该字段时回退环境变量）。
+  const recapture = recaptureForStop(instanceDir, session.connector_identities_dir)
   if (options.purge) {
     rmSync(instanceDir, { recursive: true, force: true })
   }

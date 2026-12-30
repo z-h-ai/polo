@@ -35,7 +35,7 @@ export const AUTH_PARTITION_PLATFORMS = ['feishu'] as const
 
 // ------------------------------------------------------------------ 验活
 
-/** 验活四态：valid（有未过期登录态）/ expired（有记录但全过期）/ unknown（读不出，fail-safe 不写夹具）/ missing（目录不存在）。 */
+/** 验活四态：valid（有未过期的持久 cookie）/ expired（有持久 cookie 但全过期）/ unknown（未读到可判定的持久 cookie，fail-safe 不写夹具）/ missing（目录不存在）。 */
 export type AuthPartitionStatus = 'valid' | 'expired' | 'unknown' | 'missing'
 
 export interface AuthPartitionInspection {
@@ -49,9 +49,11 @@ export interface AuthPartitionInspection {
 /** Chrome 纪元（1601-01-01）与 Unix 纪元（1970-01-01）的毫秒差。 */
 const CHROME_EPOCH_OFFSET_MS = 11_644_473_600_000
 
-/** 判据命中的来源，写进 detail（主判据不够时落辅助判据，来源必须显形）。 */
+/** 判据来源，写进 detail（唯一判据就是 Cookies 库里的有效期，来源显形便于验收核对）。 */
 const EVIDENCE_COOKIE = 'cookie 有效期'
-const EVIDENCE_LOCAL_STORAGE = 'Local Storage 目录存在（cookie 全是会话 cookie 时的辅助判据）'
+
+/** unknown 态的固定可能原因（输出卫生：不带 cookie 值、不带 SQLite 错误原文；不写「分区被占用」——夹具是普通目录没人占用）。 */
+const UNKNOWN_REASONS = '分区为空、手工拷入的半截分区、Electron 版本差异'
 
 export interface InspectAuthPartitionInput {
   /** 注入当前时间（单测定死「过期/未过期」边界）；缺省 now。 */
@@ -59,13 +61,16 @@ export interface InspectAuthPartitionInput {
 }
 
 /**
- * 离线验活实例/夹具分区（不碰网络、不碰产品码）：
+ * 离线验活实例/夹具分区（不碰网络、不碰产品码）。唯一判据是 Cookies 库里的有效期：
  * - 目录不存在 → missing；
  * - `<分区>/Cookies` 缺失、只读打开失败、表结构读不出来 → unknown（fail-safe：回采据此不动夹具）；
  * - host_key 等于 feishu.cn 或以 .feishu.cn 结尾的 cookie（只取 host_key 与 expires_utc 两列）
- *   里 ≥1 条 expires_utc 晚于现在 → valid（报最早过期时间）；有记录但全过期时，若
- *   `<分区>/Local Storage` 目录存在也判 valid（辅助判据：真实登录态可能只落会话 cookie，
- *   expires_utc=0，此时以 Local Storage 为凭，detail 写明判据来源）；否则 → expired。
+ *   里，持久 cookie（expires_utc>0）≥1 条晚于现在 → valid（报最早过期时间）；
+ * - 有持久 cookie 但全部已过期 → expired。`<分区>/Local Storage` 目录不能当凭据：
+ *   Chromium 建 StoragePartition 时就会创建 Local Storage/leveldb（连 Cookies 都没有的
+ *   分区也有它），真机恒在——据此判有效会把过期登录态整体盖回夹具（2026-12-30 审查实证）；
+ * - 没有任何持久 cookie（无行 / 全是 expires_utc=0 的会话 cookie）→ unknown，detail 写明
+ *   「未读到可判定的持久 cookie，不覆盖夹具」与可能原因。
  */
 export function inspectAuthPartition(dir: string, input: InspectAuthPartitionInput = {}): AuthPartitionInspection {
   if (!existsSync(dir)) {
@@ -73,44 +78,52 @@ export function inspectAuthPartition(dir: string, input: InspectAuthPartitionInp
   }
   const cookiesFile = join(dir, 'Cookies')
   if (!existsSync(cookiesFile)) {
-    return { status: 'unknown', detail: `授权窗分区里没有 Cookies 文件，读不出登录态判据：${dir}` }
+    return { status: 'unknown', detail: `授权窗分区里没有 Cookies 文件，未读到可判定的持久 cookie，不覆盖夹具（可能原因：${UNKNOWN_REASONS}）：${dir}` }
   }
   const now = input.now ?? new Date()
   const rows = readCookieExpiries(cookiesFile)
   if (rows === null) {
-    return { status: 'unknown', detail: `授权窗分区的 Cookies 读不出（可能被客户端占用或格式不符）：${dir}` }
+    return {
+      status: 'unknown',
+      detail: `授权窗分区的 Cookies 读不出，未读到可判定的持久 cookie，不覆盖夹具（可能原因：不是 SQLite 库或文件损坏、${UNKNOWN_REASONS}）：${dir}`,
+    }
   }
   const feishu = rows.filter((row) => row.host === 'feishu.cn' || row.host.endsWith('.feishu.cn'))
-  const futureExpiries = feishu
+  // 只有持久 cookie 能当判据：expires_utc=0 是会话 cookie（关窗即失效），既不算有效也不算已过期。
+  const durable = feishu.filter((row) => !row.session)
+  const futureExpiries = durable
     .map((row) => row.expiresAtMs)
     .filter((ms) => Number.isFinite(ms) && ms > now.getTime())
   if (futureExpiries.length > 0) {
     const earliest = new Date(Math.min(...futureExpiries)).toISOString()
     return {
       status: 'valid',
-      detail: `授权窗分区登录态有效（判据：${EVIDENCE_COOKIE}，feishu.cn ${feishu.length} 条里 ${futureExpiries.length} 条未过期，最早过期 ${earliest}）：${dir}`,
+      detail: `授权窗分区登录态有效（判据：${EVIDENCE_COOKIE}，feishu.cn 持久 cookie ${durable.length} 条里 ${futureExpiries.length} 条未过期，最早过期 ${earliest}）：${dir}`,
       earliestExpiryIso: earliest,
     }
   }
-  if (feishu.length > 0 && existsSync(join(dir, 'Local Storage'))) {
+  if (durable.length > 0) {
+    const sessionNote = feishu.length > durable.length ? `，另有 ${feishu.length - durable.length} 条会话 cookie 不作判据` : ''
     return {
-      status: 'valid',
-      // 辅助判据（卡面校准点）：真实夹具可能只有会话 cookie（expires_utc=0），此时以
-      // Local Storage 目录为凭；判据来源必须写明，P7 真机验收据此校准。
-      detail: `授权窗分区登录态有效（判据：${EVIDENCE_LOCAL_STORAGE}，feishu.cn 共 ${feishu.length} 条且全是会话 cookie）：${dir}`,
+      status: 'expired',
+      detail: `授权窗分区登录态已过期（feishu.cn 持久 cookie 共 ${durable.length} 条全部过期${sessionNote}）：${dir}`,
     }
   }
-  if (feishu.length > 0) {
-    return { status: 'expired', detail: `授权窗分区登录态已过期（feishu.cn 共 ${feishu.length} 条 cookie 全部过期）：${dir}` }
+  const shape = feishu.length > 0
+    ? `feishu.cn 共 ${feishu.length} 条全是会话 cookie，expires_utc=0`
+    : '没有 feishu.cn 的 cookie 行'
+  return {
+    status: 'unknown',
+    detail: `授权窗分区未读到可判定的持久 cookie，不覆盖夹具（${shape}；可能原因：${UNKNOWN_REASONS}）：${dir}`,
   }
-  return { status: 'unknown', detail: `授权窗分区 Cookies 里没有 feishu.cn 的 cookie，读不出登录态判据：${dir}` }
 }
 
 /**
  * 只读打开 Cookies 库，取全部行的 host_key 与 expires_utc 两列（不取名字与值）。
+ * `session` 标记 expires_utc=0 的会话 cookie（无到期时间，不能当验活判据）。
  * 库打不开、表不在、列不对一律返回 null（调用方按 unknown 处理），绝不抛出。
  */
-function readCookieExpiries(cookiesFile: string): { host: string; expiresAtMs: number }[] | null {
+function readCookieExpiries(cookiesFile: string): { host: string; expiresAtMs: number; session: boolean }[] | null {
   let db: Database
   try {
     db = new Database(cookiesFile, { readonly: true })
@@ -122,11 +135,11 @@ function readCookieExpiries(cookiesFile: string): { host: string; expiresAtMs: n
       host_key?: unknown
       expires_utc?: unknown
     }[]
-    const out: { host: string; expiresAtMs: number }[] = []
+    const out: { host: string; expiresAtMs: number; session: boolean }[] = []
     for (const row of rows) {
       if (typeof row.host_key !== 'string') continue
       const micros = typeof row.expires_utc === 'number' ? row.expires_utc : Number(row.expires_utc)
-      out.push({ host: row.host_key, expiresAtMs: micros / 1000 - CHROME_EPOCH_OFFSET_MS })
+      out.push({ host: row.host_key, expiresAtMs: micros / 1000 - CHROME_EPOCH_OFFSET_MS, session: micros === 0 })
     }
     return out
   } catch {
@@ -147,15 +160,16 @@ export interface SeedAuthPartitionInput {
 /**
  * 把夹具分区整目录拷进实例（--seed-connectors 的分区半边；调用前实例目录刚被整份重建、
  * 尚未拉起任何进程）。复用 copyIdentityTree 语义：目录 0700、文件按源权限 chmod、软链
- * 不跟随、跳过 locks/ 与 *.tmp。夹具分区缺失抛 LiveAdminError（退出码 1）——启动侧在
- * 调用前已按缺失分级记结果不抛错（D3），这里兜底防止静默播出一个空分区。
+ * 不跟随、跳过 locks/ 与 *.tmp。夹具分区缺失抛 LiveAdminError（退出码 2，对齐 POO-546
+ * 「2=用法/夹具缺失」口径）——启动侧在调用前已按缺失分级记结果不抛错（D3），这里兜底
+ * 防止静默播出一个空分区。
  */
 export function seedAuthPartition({ instanceDir, fixtureDir }: SeedAuthPartitionInput): void {
   if (!existsSync(fixtureDir)) {
     throw new LiveAdminError(
       'AUTH_PARTITION_FIXTURE_MISSING',
       `授权窗登录态夹具分区不存在：${fixtureDir}`,
-      1,
+      2,
       '先对验收实例做一次真实登录（授权窗显示已登录），实例收尾（stop）会自动回采建夹具。',
     )
   }
@@ -223,15 +237,16 @@ export interface InspectFixtureAuthPartitionInput {
  * 预检第 7 项的分区夹具检查（POO-588）：只读夹具分区、只报状态，永不阻塞——调用方
  * （scripts/e2e-preflight.ts 第 7 项）把 detail 追加进本项、状态硬压 pass/autofixed。
  * - missing → 「无授权窗登录态夹具（首次使用先登录一次采集）」；
- * - valid → 报最早过期时间；
+ * - valid → 报最早过期时间（valid 只能来自 cookie 有效期，恒带这个时间）；
  * - expired → 明确提示已过期与处置（重新登录一次采集，只影响需要授权窗登录态的旅程）；
- * - unknown → 写明读不出与可能原因（Cookies 缺失、Electron 版本差异、分区被占用）。
+ * - unknown → 原样透传验活的「未读到可判定的持久 cookie，不覆盖夹具」与可能原因。
  */
 export function inspectFixtureAuthPartition(
   input: InspectFixtureAuthPartitionInput = {},
 ): FixtureAuthPartitionInspection {
   const root = input.identitiesDir ?? resolveConnectorIdentitiesDir()
-  const fixtureDir = resolveFixtureAuthPartitionDir(root, 'feishu')
+  // 平台清单与播种/回采同源（AUTH_PARTITION_PLATFORMS）；预检 detail 是单条文案，报首个支持平台。
+  const fixtureDir = resolveFixtureAuthPartitionDir(root, AUTH_PARTITION_PLATFORMS[0])
   const verdict = inspectAuthPartition(fixtureDir, { now: input.now })
   const notes = [`# auth-partition fixture: ${fixtureDir}`, `# auth-partition status: ${verdict.status}`]
   switch (verdict.status) {
@@ -242,7 +257,7 @@ export function inspectFixtureAuthPartition(
         status: 'valid',
         detail: verdict.earliestExpiryIso
           ? `授权窗登录态夹具有效，最早过期 ${verdict.earliestExpiryIso}`
-          : `授权窗登录态夹具有效（${EVIDENCE_LOCAL_STORAGE}）`,
+          : '授权窗登录态夹具有效',
         notes,
       }
     case 'expired':
@@ -254,7 +269,7 @@ export function inspectFixtureAuthPartition(
     default:
       return {
         status: 'unknown',
-        detail: `授权窗登录态夹具读不出判据（${verdict.detail}）；可能原因：Cookies 缺失、Electron 版本差异或分区正被占用，不阻塞起跑`,
+        detail: `授权窗登录态夹具读不出判据（${verdict.detail}），不阻塞起跑`,
         notes,
       }
   }

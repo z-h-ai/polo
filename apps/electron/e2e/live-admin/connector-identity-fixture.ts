@@ -151,7 +151,8 @@ function isSkippedName(name: string, isDirectory: boolean): boolean {
  * 整体替换一个夹具目录（POO-588 回采用；先验活再写，验活由调用方负责）：
  * - 先把来源整目录拷进目标同层的临时目录（拷贝失败在这里显形，目标分毫未动）；
  * - 再把现有目标原子换名让位、临时目录换名补位（同层 rename，原子）；
- * - 补位失败把旧目标换回原位并清掉临时目录——换名失败或中途出错都不破坏目标现状。
+ * - 全程包在 try 里：拷贝、让位、补位任一步失败都清掉暂存目录；让位已发生的把旧目标
+ *   换回原位——任何失败路径都不破坏目标现状，也不把整份凭据副本留在 `.<dest>-…tmp`。
  * 临时目录名以 .tmp 结尾，落在 isSkippedName 的跳过名单里，不会被后续拷贝带进实例。
  */
 export function replaceIdentityTreeAtomically(
@@ -164,17 +165,20 @@ export function replaceIdentityTreeAtomically(
   const stagedDir = join(parent, `.${basename(dest)}-new-${suffix}.tmp`)
   const previousDir = join(parent, `.${basename(dest)}-old-${suffix}.tmp`)
   mkdirSync(parent, { recursive: true, mode: 0o700 })
-  copyIdentityTree(src, stagedDir)
-  const hadPrevious = existsSync(dest)
-  if (hadPrevious) rename(dest, previousDir) // 旧夹具整体让位（同层换名，原子）
+  let movedAside = false
   try {
+    copyIdentityTree(src, stagedDir)
+    if (existsSync(dest)) {
+      rename(dest, previousDir) // 旧夹具整体让位（同层换名，原子）
+      movedAside = true
+    }
     rename(stagedDir, dest)
   } catch (error) {
-    // 补位失败：旧夹具换回原位，临时目录清掉，夹具维持调用前的现状。
-    if (hadPrevious) {
+    // 任一步失败：暂存目录清掉；旧夹具已让位的换回原位，夹具维持调用前的现状。
+    rmSync(stagedDir, { recursive: true, force: true })
+    if (movedAside) {
       try { rename(previousDir, dest) } catch { /* 换回也失败时只能让错误显形 */ }
     }
-    rmSync(stagedDir, { recursive: true, force: true })
     throw error
   }
   rmSync(previousDir, { recursive: true, force: true })

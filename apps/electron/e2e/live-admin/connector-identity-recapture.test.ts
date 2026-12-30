@@ -43,7 +43,7 @@ interface Call {
   timeoutMs: number
 }
 
-type RunResult = { exitCode: number | null; stdout: string; stderrTail: string }
+type RunResult = { exitCode: number | null; stdout: string }
 
 /** 假跑器：按 HOME（即实例身份目录）分流，把每次调用记进 calls。 */
 function runnerFor(decide: (home: string) => RunResult, calls: Call[]): CliRunner {
@@ -56,7 +56,6 @@ function runnerFor(decide: (home: string) => RunResult, calls: Call[]): CliRunne
 const okStatus = (user: Record<string, unknown>): RunResult => ({
   exitCode: 0,
   stdout: JSON.stringify({ identities: { user } }),
-  stderrTail: '',
 })
 
 const NOW = new Date('2026-06-01T00:00:00.000Z')
@@ -144,9 +143,9 @@ describe('recaptureConnectors（验活通过才写夹具）', () => {
   test.each([
     ['读不出身份（工具报 missing）', okStatus({ status: 'missing', tokenStatus: 'valid' }), '工具读不出这份身份'],
     ['tokenStatus 不在白名单', okStatus({ status: 'ok', tokenStatus: 'weird' }), 'tokenStatus 不在白名单'],
-    ['超时/无法执行', { exitCode: null, stdout: '', stderrTail: 'DECOY-CLI-STDERR-5f2' }, '状态查询超时或无法执行'],
-    ['退出非 0', { exitCode: 3, stdout: '', stderrTail: 'DECOY-CLI-STDERR-5f2' }, '状态查询退出码 3'],
-    ['输出不是 JSON', { exitCode: 0, stdout: 'DECOY-CLI-STDOUT-4a8', stderrTail: '' }, '状态查询输出无法解析'],
+    ['超时/无法执行', { exitCode: null, stdout: '' }, '状态查询超时或无法执行'],
+    ['退出非 0', { exitCode: 3, stdout: '' }, '状态查询退出码 3'],
+    ['输出不是 JSON', { exitCode: 0, stdout: 'DECOY-CLI-STDOUT-4a8' }, '状态查询输出无法解析'],
   ])('验活读不出（%s）→ 不采，夹具保持原样，CLI 原文不透传', (_label, run, expectedReason) => {
     const root = rootOf('recapture-unreadable')
     const instanceDir = join(root, 'instance-907')

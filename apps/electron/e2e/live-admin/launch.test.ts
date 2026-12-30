@@ -1208,6 +1208,7 @@ function makeSessionInstance(repoRoot: string, instance: number): string {
     fake_admin_pid: null,
     handler_before: { supported: false, schemes: {} },
     other_instances_at_launch: [],
+    connector_identities_dir: null,
     started_at: new Date().toISOString(),
   }
   writeFileSync(join(instanceDir, 'session.json'), `${JSON.stringify(session)}\n`, { mode: 0o600 })
@@ -1325,6 +1326,40 @@ describe('stopIsolatedClient 收尾回采（POO-588：rmSync 之前，与是否 
     }
   })
 
+  test('会话文件记录的夹具根优先于 stop 时刻的环境变量（播种根写进 session.json，回采不重解析）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-root-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-root-repo-'))
+    // launch 播种用的根记在会话文件里；stop 时刻的环境变量指到另一个根。
+    const seededRoot = join(base, 'identities-at-launch')
+    const envRoot = join(base, 'identities-at-stop')
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = envRoot
+    try {
+      const instanceDir = makeSessionInstance(repoRoot, 919)
+      const sessionFile = join(instanceDir, 'session.json')
+      const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as Record<string, unknown>
+      session.connector_identities_dir = seededRoot
+      writeFileSync(sessionFile, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600 })
+      makeCookiesFile(resolveInstanceAuthPartitionDir(instanceDir), Date.now() + 3 * 24 * 3600_000)
+
+      const result = await stopIsolatedClient({ instance: 919, repoRoot, purge: true })
+
+      expect(result.recaptured_auth_partition.status).toBe('recaptured')
+      // 回采落在会话记录的根（launch 播种那份），环境变量指到的根分毫未动。
+      expect(existsSync(join(resolveFixtureAuthPartitionDir(seededRoot, 'feishu'), 'Cookies'))).toBe(true)
+      expect(existsSync(envRoot)).toBe(false)
+      expect(existsSync(instanceDir)).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
   test('无会话分支（not-running）同样先回采再 purge；purge=false 时实例目录保留', async () => {
     const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-nosess-'))
     const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-nosess-repo-'))
@@ -1398,5 +1433,10 @@ describe('stopIsolatedClient 收尾回采（POO-588：rmSync 之前，与是否 
     }
     // 兜底：回采内部的意外错误只记类名，收尾与 purge 不被拦。
     expect(source).toContain('回采未完成（内部错误：')
+    // 夹具根以 launch 播种时记进会话文件的为准：launch 写、stop 读（回采侧不按
+    // stop 时刻的环境变量重解析，错根回采会顶掉用户真实夹具）。
+    expect(source).toContain('connector_identities_dir: connectorIdentitiesDir,')
+    expect(source).toContain('recaptureForStop(instanceDir, session.connector_identities_dir)')
+    expect(source).toContain('resolveFixtureAuthPartitionDir(identitiesDir, platform)')
   })
 })

@@ -31,14 +31,17 @@ const AUTH_STATUS_TIMEOUT_MS = 30_000
 export type CliRunner = (cmd: string[], env: Record<string, string>, timeoutMs: number) => {
   exitCode: number | null
   stdout: string
-  stderrTail: string
 }
 
-/** 缺省真跑器（与预检 defaultCliRunner 同规：spawnSync 出错按退出码 null 交付）。 */
+/**
+ * 缺省真跑器（与预检 defaultCliRunner 同规：spawnSync 出错按退出码 null 交付）。
+ * killSignal 用 SIGKILL：本模块跑在 stop 收尾路径上，30s 超时后必须立刻放弃，
+ * 不能被卡死不退的 lark-cli 挂住整个收尾。
+ */
 export const defaultCliRunner: CliRunner = (cmd, env, timeoutMs) => {
-  const res = spawnSync(cmd[0], cmd.slice(1), { env, encoding: 'utf8', timeout: timeoutMs })
-  if (res.error) return { exitCode: null, stdout: '', stderrTail: String(res.error) }
-  return { exitCode: res.status, stdout: res.stdout ?? '', stderrTail: (res.stderr ?? '').trim() }
+  const res = spawnSync(cmd[0], cmd.slice(1), { env, encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' })
+  if (res.error) return { exitCode: null, stdout: '' }
+  return { exitCode: res.status, stdout: res.stdout ?? '' }
 }
 
 // ------------------------------------------------------------------ 验活（独立实现，语义同预检）

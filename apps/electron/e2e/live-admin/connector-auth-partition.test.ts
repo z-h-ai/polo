@@ -42,7 +42,7 @@ const chromeMicrosAt = (atMs: number): number => (atMs + CHROME_EPOCH_OFFSET_MS)
 const msFrom = (offsetMs: number): number => Date.now() + offsetMs
 
 /** 受控 Cookies 库：真实表结构形状（只建实现会读的 host_key/expires_utc 两列 + 诱饵的名与值）。 */
-function makeCookies(dir: string, rows: { host: string; atMs: number }[]): string {
+function makeCookies(dir: string, rows: { host: string; atMs: number; session?: boolean }[]): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const file = join(dir, 'Cookies')
   const db = new Database(file)
@@ -50,8 +50,9 @@ function makeCookies(dir: string, rows: { host: string; atMs: number }[]): strin
     db.exec('CREATE TABLE cookies (name TEXT NOT NULL, value TEXT NOT NULL, host_key TEXT NOT NULL, expires_utc INTEGER NOT NULL)')
     const insert = db.query('INSERT INTO cookies (name, value, host_key, expires_utc) VALUES (?, ?, ?, ?)')
     for (const row of rows) {
-      // 名与值都是诱饵串：实现只允许读 host_key/expires_utc，任何一列泄漏进输出都会被断言抓到。
-      insert.run('DECOY-COOKIE-NAME-3f1', 'DECOY-COOKIE-VALUE-7d3', row.host, chromeMicrosAt(row.atMs))
+      // session: true 写真正的会话 cookie（expires_utc=0，无到期时间）；名与值都是诱饵串：
+      // 实现只允许读 host_key/expires_utc，任何一列泄漏进输出都会被断言抓到。
+      insert.run('DECOY-COOKIE-NAME-3f1', 'DECOY-COOKIE-VALUE-7d3', row.host, row.session ? 0 : chromeMicrosAt(row.atMs))
     }
   } finally {
     db.close()
@@ -60,7 +61,7 @@ function makeCookies(dir: string, rows: { host: string; atMs: number }[]): strin
 }
 
 /** 造一个分区目录（带受控 Cookies 与诱饵 Local Storage，可选）。 */
-function makePartition(root: string, options: { cookies?: { host: string; atMs: number }[]; localStorage?: boolean } = {}): string {
+function makePartition(root: string, options: { cookies?: { host: string; atMs: number; session?: boolean }[]; localStorage?: boolean } = {}): string {
   const dir = join(root, 'instance-907', 'user-data', 'session', 'Partitions', 'connector-auth')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   if (options.cookies) makeCookies(dir, options.cookies)
@@ -105,26 +106,38 @@ describe('inspectAuthPartition（离线验活四态）', () => {
     expect(verdict.detail).not.toContain('example.com')
   })
 
-  test('expired：feishu.cn 有记录但全部过期，且没有 Local Storage 目录（辅助判据不成立）', () => {
+  test('expired：feishu.cn 持久 cookie 全部过期；Local Storage 目录在也一样（钉住「目录恒在 ⇒ 有效」的洞）', () => {
     const root = rootOf('inspect-expired')
-    const dir = makePartition(root, { cookies: [{ host: '.feishu.cn', atMs: PAST }] })
+    const dir = makePartition(root, { cookies: [{ host: '.feishu.cn', atMs: PAST }], localStorage: true })
     const verdict = inspectAuthPartition(dir)
     expect(verdict.status).toBe('expired')
     expect(verdict.detail).toContain('全部过期')
+    expect(verdict.detail).not.toContain('有效')
     expect(verdict.earliestExpiryIso).toBeUndefined()
+    // 同形态但没有 Local Storage 目录：同一个判定（目录不是判据）。
+    const bare = makePartition(mkOut(root, 'bare'), { cookies: [{ host: '.feishu.cn', atMs: PAST }] })
+    expect(inspectAuthPartition(bare).status).toBe('expired')
   })
 
-  test('辅助判据：cookie 全是会话 cookie（expires_utc=0）但 Local Storage 目录在 → valid，detail 写明判据来源', () => {
-    const root = rootOf('inspect-auxiliary')
-    // expires_utc=0 → 换算后远早于任何 now：主判据不命中，落辅助判据。
-    const dir = makePartition(root, { cookies: [{ host: '.feishu.cn', atMs: 0 }], localStorage: true })
+  test('unknown：cookie 全是会话 cookie（expires_utc=0）→ 未读到可判定的持久 cookie，Local Storage 目录不作数', () => {
+    const root = rootOf('inspect-session-only')
+    // expires_utc=0（真会话 cookie，无到期时间）：没有持久 cookie，落 unknown（fail-safe）。
+    const dir = makePartition(root, { cookies: [{ host: '.feishu.cn', session: true }], localStorage: true })
     const verdict = inspectAuthPartition(dir)
-    expect(verdict.status).toBe('valid')
-    expect(verdict.detail).toContain('Local Storage')
+    expect(verdict.status).toBe('unknown')
+    expect(verdict.detail).toContain('未读到可判定的持久 cookie')
+    expect(verdict.detail).toContain('会话 cookie')
+    expect(verdict.detail).toContain('Electron 版本差异')
+    // 目录存在不再是有效判据，detail 不得把它当凭据。
+    expect(verdict.detail).not.toContain('Local Storage')
     expect(verdict.earliestExpiryIso).toBeUndefined()
-    // 同形态但没有 Local Storage 目录 → 维持 expired（辅助判据只是补主判据的盲区）。
-    const bare = makePartition(mkOut(root, 'bare'), { cookies: [{ host: '.feishu.cn', atMs: 0 }] })
-    expect(inspectAuthPartition(bare).status).toBe('expired')
+    // 混合形态：会话 cookie 之外还有一条已过期持久 cookie → expired（有过期凭据就报过期）。
+    const mixed = makePartition(mkOut(root, 'mixed'), {
+      cookies: [{ host: '.feishu.cn', session: true }, { host: '.feishu.cn', atMs: PAST }],
+    })
+    const mixedVerdict = inspectAuthPartition(mixed)
+    expect(mixedVerdict.status).toBe('expired')
+    expect(mixedVerdict.detail).toContain('另有 1 条会话 cookie 不作判据')
   })
 
   test('unknown：目录在但没有 Cookies 文件 / Cookies 是坏库 / 库里没有 feishu.cn cookie（fail-safe）', () => {
@@ -181,7 +194,7 @@ function makeFixture(root: string, marker: string): string {
 }
 
 describe('seedAuthPartition（整目录拷进实例，copyIdentityTree 语义）', () => {
-  test('夹具分区缺失 → AUTH_PARTITION_FIXTURE_MISSING（启动侧在调用前已分级记结果，这里兜底）', () => {
+  test('夹具分区缺失 → AUTH_PARTITION_FIXTURE_MISSING（退出码 2，对齐 POO-546「夹具缺失=用法错误」）', () => {
     const root = rootOf('seed-missing')
     try {
       seedAuthPartition({ instanceDir: join(root, 'instance-907'), fixtureDir: join(root, 'no-such') })
@@ -190,7 +203,7 @@ describe('seedAuthPartition（整目录拷进实例，copyIdentityTree 语义）
       expect(error).toBeInstanceOf(LiveAdminError)
       const e = error as LiveAdminError
       expect(e.code).toBe('AUTH_PARTITION_FIXTURE_MISSING')
-      expect(e.exitCode).toBe(1)
+      expect(e.exitCode).toBe(2)
     }
   })
 
@@ -253,7 +266,33 @@ describe('recaptureAuthPartition（先验活再写；原子换名）', () => {
     makePartition(root, { localStorage: true })
     const outcome = recaptureAuthPartition(join(root, 'instance-907'), fixtureDir)
     expect(outcome.status).toBe('kept-fixture')
-    expect(outcome.detail).toContain('读不出')
+    expect(outcome.detail).toContain('未读到可判定的持久 cookie')
+    expect(outcome.detail).not.toContain('Local Storage')
+    expect(readFileSync(join(fixtureDir, 'marker.txt'), 'utf8')).toBe('fixture-original')
+  })
+
+  test('带 Local Storage 目录的全过期分区 → expired：回采 kept-fixture，夹具原样、无 .tmp 残留（审查实证的洞）', () => {
+    const root = rootOf('recapture-expired-with-ls')
+    const fixtureDir = makeFixture(root, 'fixture-original')
+    makePartition(root, { cookies: [{ host: '.feishu.cn', atMs: PAST }], localStorage: true })
+    const outcome = recaptureAuthPartition(join(root, 'instance-907'), fixtureDir)
+    expect(outcome.status).toBe('kept-fixture')
+    expect(outcome.detail).toContain('验活不过')
+    expect(outcome.detail).toContain('已过期')
+    expect(readFileSync(join(fixtureDir, 'marker.txt'), 'utf8')).toBe('fixture-original')
+    for (const entry of readdirSync(join(fixtureDir, '..'))) {
+      expect(entry.includes('.tmp')).toBe(false)
+    }
+  })
+
+  test('全会话 cookie（expires_utc=0）→ unknown：不覆盖夹具，Local Storage 目录在也不采', () => {
+    const root = rootOf('recapture-session-only')
+    const fixtureDir = makeFixture(root, 'fixture-original')
+    makePartition(root, { cookies: [{ host: '.feishu.cn', session: true }], localStorage: true })
+    const outcome = recaptureAuthPartition(join(root, 'instance-907'), fixtureDir)
+    expect(outcome.status).toBe('kept-fixture')
+    expect(outcome.detail).toContain('验活不过')
+    expect(outcome.detail).toContain('未读到可判定的持久 cookie')
     expect(readFileSync(join(fixtureDir, 'marker.txt'), 'utf8')).toBe('fixture-original')
   })
 
@@ -271,7 +310,7 @@ describe('recaptureAuthPartition（先验活再写；原子换名）', () => {
     expect(outcome.status).toBe('recaptured')
     expect(outcome.detail).toContain('最早过期')
     expect(readFileSync(join(fixtureDir, 'marker.txt'), 'utf8')).toBe('instance-new')
-    // 新夹具同样保留验活判据（Local Storage 目录跟着整树拷过来）。
+    // 新夹具保留整树内容（Local Storage 目录跟着拷过来，但它不是验活判据，只是分区的一部分）。
     expect(existsSync(join(fixtureDir, 'Local Storage'))).toBe(true)
     // 旧内容整体消失，夹具同层没有临时目录残留。
     expect(existsSync(join(fixtureDir, 'Network', 'Cookies'))).toBe(false)
@@ -349,6 +388,9 @@ describe('inspectFixtureAuthPartition（预检第 7 项共用；只报状态，�
     expect(unknown.status).toBe('unknown')
     expect(unknown.detail).toContain('读不出判据')
     expect(unknown.detail).toContain('Electron 版本差异')
+    expect(unknown.detail).toContain('分区为空')
+    // 夹具是普通目录没人占用，「分区正被占用」不再是可能原因（审查修正）。
+    expect(unknown.detail).not.toContain('占用')
 
     for (const inspection of [missing, valid, expired, unknown]) {
       expect(JSON.stringify(inspection)).not.toContain('DECOY-COOKIE-VALUE-7d3')
