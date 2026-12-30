@@ -25,7 +25,8 @@
     "manual_flag": "--manual（真实地址实例才等真人确认；验收不用）",
     "journey": "apps/electron/e2e/live-admin/browser-login-real.ts --scenario approve|deny --account-role enterprise|personal --admin-origin <与 launch --admin-url 同源>",
     "fake_admin": "launch --fake-admin：login.ts 由决策端点自动批准",
-    "preflight": "scripts/e2e-preflight.ts 第 4 项恒验档案里的 enterprise、personal 档能否登录 staging（登不上 → blocked）；--fake-admin 跳过"
+    "preflight": "scripts/e2e-preflight.ts 第 4 项恒验档案里的 enterprise、personal 档能否登录 staging（登不上 → blocked）；--fake-admin 跳过",
+    "packaged_entry": "apps/electron/e2e/live-admin/packaged-login.ts --app auto --account <档案> --instance <N> --evidence-dir <目录>（POO-587，2026-12-30 起可用，安装包/已安装测试构建真机验收通过）；打包产物没有 wrapper 与 session.json，login.ts / browser-login-real.ts 接不了打包实例，guard 恒 'none'——授权页真开进默认浏览器一次，由系统侧差分记录（open_external_recorded）；--evidence-dir 必须在工作树之外（本卡惯例 polo-dir/.task/acceptance/<任务卡>/run-<n>/）；配方、参数与自救对照表见 references/client-driving.md 第 4/8 节"
   },
   "journeys": {
     "login": {
@@ -84,14 +85,9 @@
       "until": "候选安装包上的冒烟另有卡接入"
     },
     {
-      "item": "钥匙串 Safe Storage 条目是否按 POLO_AI_APP_NAME 隔离未核实",
+      "item": "钥匙串 Safe Storage 条目是否按 POLO_AI_APP_NAME 隔离——已部分实证（POO-587 run-2）：打包验收实例（POLO_AI_APP_NAME=\"Polo AI Acceptance <N>\" + 隔离 env）完成一次真实 staging 登录后 login keychain 零新增条目（dump-keychain 前后 diff 为空；四个候选名 find-generic-password 均 not found），登录态走实例目录 credentials/credentials.enc（POLO_AI_SHARED_CREDENTIALS_DIR 指向实例目录）与 config.json，完全不落真实钥匙串；真实 app 侧的 Safe Storage 条目命名隔离仍待专项核实",
       "blocks": [],
-      "until": "专项核实后更新第 5 节"
-    },
-    {
-      "item": "打包版（安装包、已安装的测试构建）上没有仓内的自动登录配方：browser-login-real 依赖 launch.ts 的会话文件与 openExternal 护栏；过往各线靠 /tmp 里的临时脚本",
-      "blocks": ["packaged-app-login"],
-      "until": "立卡补打包版登录入口（同样走密码预登录 + 批准）"
+      "until": "对真实 app（日常在用那份，POLO_AI_APP_NAME 未设）专项核实 Safe Storage 条目命名后更新 SKILL.md 第 5 节"
     }
   ]
 }
