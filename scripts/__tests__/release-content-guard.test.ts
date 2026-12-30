@@ -782,8 +782,9 @@ describe('检查五：渲染层真实打包（mock run）', () => {
 describe('检查六：发布说明对账（mock run，不真调外部脚本）', () => {
   it('对账脚本不认识新旗标（退出非 0、输出非 JSON）→ 打印未执行，不红', () => {
     const captured: { cmd: string[]; env: Record<string, string> | undefined }[] = []
+    const reconRoot = makeReconRoot()
     const res = runNotesReconciliation({
-      root: makeReconRoot(),
+      root: reconRoot,
       releaseBranch: 'rel/branch',
       env: { RELEASE_NOTES: 'release: 9.9.9 notes' },
       logDir: makeTempDir('release-guard-notes-log-'),
@@ -791,11 +792,12 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
     })
     expect(res.finding).toBeUndefined()
     expect(res.notes.some((n) => n.message.includes('未执行') && n.message.includes('对账脚本未升级'))).toBe(true)
-    // POO-593 旗标全部传到位
+    // POO-593 U6 旗标契约全部传到位：脚本路径锚定守卫自身目录（不依赖 cwd），
+    // --config 指向 root 的发号机制配置（与守卫读 online_version 同一份）。
     const notesCall = captured.find((c) => c.cmd[0] === 'bun')!
     expect(notesCall.cmd).toEqual([
       'bun',
-      'scripts/release-notes-check.ts',
+      join(REPO_ROOT, 'scripts', 'release-notes-check.ts'),
       'check',
       '--tag',
       'v9.9.9',
@@ -807,6 +809,8 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
       'c'.repeat(40),
       '--base',
       'v1.2.2',
+      '--config',
+      join(reconRoot, '.release-lane.json'),
       '--json',
     ])
     expect(notesCall.env!.RELEASE_NOTES).toBe('release: 9.9.9 notes')
@@ -926,6 +930,125 @@ describe('检查六：发布说明对账（mock run，不真调外部脚本）',
     expect(res.finding).toBeDefined()
     expect(res.finding!.problem).toContain('write-tree')
   })
+})
+
+// ---------------------------------------------------------------------------
+// U6 集成：合并后阶段走真实对账子进程（临时 git 仓，不经 mock run）
+// ---------------------------------------------------------------------------
+
+/**
+ * 造一个「发号前」临时仓：历史发布 v1.0.1／v1.0.2（tag＋发布分支都在，
+ * v1.0.2 经提交主题归组通过 → 校准成立），当前班 v1.0.3 已 squash 到 main
+ * 但未打 tag——正是发号器合并后、提交与打 tag 前的仓库形态。分支上的卡号
+ * 提交钉在过去时间（与 release-notes-check.test.ts 的 PAST_DATES 同理：同秒
+ * 提交会被历史校准的时间过滤排除，校准必须 deterministically 通过）。
+ *
+ * opts.historicGhostCard：给 v1.0.2 的 tag 说明塞一张幽灵卡，让该 tag 在
+ * 校准回放里计拦（replay.blocked=1）→ 当前班的拒绝降级为 hint，用来测
+ * ⚠ 提示≠通过 这条三态。卡号必须是 POO- 形态（extractCardRefs 只认
+ * POO-/POL- 前缀，FIX-1 一类不会被当作卡）。
+ */
+function buildReconE2eRepo(opts: { historicGhostCard?: string } = {}): { repo: string; branch: string; okNotes: string; ghostNotes: string } {
+  const repo = makeTempDir('release-guard-recon-e2e-')
+  const PAST = { GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z' }
+  const git = (args: string[], extraEnv: Record<string, string> = {}): void => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...process.env, ...extraEnv } })
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
+  }
+  const commitAll = (message: string, env: Record<string, string> = {}): void => {
+    git(['add', '-A'])
+    git(['commit', '-m', message], env)
+  }
+  const train = (version: string, card: string, file: string, squashMessage?: string): void => {
+    writeFileSync(join(repo, 'package.json'), `{"name":"fixture","version":"${version}"}\n`)
+    commitAll(`bump to ${version}`)
+    git(['checkout', '-qb', `release/pre-v${version}`])
+    writeFileSync(join(repo, file), `${file} (${card})\n`)
+    commitAll(`${card}: ${file} 落地`, PAST)
+    git(['checkout', '-q', 'main'])
+    git(['merge', '--squash', `release/pre-v${version}`])
+    commitAll(squashMessage ?? `release: ${version} - train（${card}）`)
+    git(['tag', `v${version}`])
+  }
+  git(['init', '-q', '-b', 'main'])
+  git(['config', 'user.email', 'guard-test@example.invalid'])
+  git(['config', 'user.name', 'guard-test'])
+  mkdirSync(join(repo, 'packages/shared/src'), { recursive: true })
+  writeFileSync(join(repo, 'packages/shared/package.json'), '{"name":"@polo-ai/shared","version":"0.0.0","exports":{"./index":"./src/index.ts"}}\n')
+  writeFileSync(join(repo, 'packages/shared/src/index.ts'), 'export {}\n')
+  mkdirSync(join(repo, '.github/workflows'), { recursive: true })
+  writeFileSync(join(repo, '.github/workflows/electron-artifact-full.yml'), MINIMAL_WORKFLOW)
+  writeFileSync(join(repo, '.release-lane.json'), '{"version":1,"enabled":true,"online_version":["bash","-c","echo 1.0.2"]}\n')
+  writeFileSync(join(repo, 'package.json'), '{"name":"fixture","version":"1.0.0"}\n')
+  commitAll('base')
+  train('1.0.1', 'POO-8001', 'feat-1.ts')
+  train(
+    '1.0.2',
+    'POO-8002',
+    'feat-2.ts',
+    opts.historicGhostCard === undefined ? undefined : `release: 1.0.2 - train（POO-8002、${opts.historicGhostCard}）`,
+  )
+  // 当前班：squash 完、未打 tag（HEAD＝合并结果，索引干净）
+  writeFileSync(join(repo, 'package.json'), '{"name":"fixture","version":"1.0.3"}\n')
+  commitAll('bump to 1.0.3')
+  git(['checkout', '-qb', 'release/pre-v1.0.3'])
+  writeFileSync(join(repo, 'feat-3.ts'), 'feat-3 (POO-8003)\n')
+  commitAll('POO-8003: feat-3 落地', PAST)
+  git(['checkout', '-q', 'main'])
+  git(['merge', '--squash', 'release/pre-v1.0.3'])
+  commitAll('release: 1.0.3 - train（POO-8003）')
+  return {
+    repo,
+    branch: 'release/pre-v1.0.3',
+    okNotes: 'release: 1.0.3 - train（POO-8003）',
+    ghostNotes: 'release: 1.0.3 - train（POO-8099）',
+  }
+}
+
+function runGuardCliMerged(repo: string, env: Record<string, string>): { status: number; stdout: string } {
+  const r = spawnSync('bun', [join(REPO_ROOT, 'scripts', 'release-content-guard.ts'), 'check', '--json'], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+    timeout: 120_000,
+  })
+  return { status: r.status ?? -1, stdout: r.stdout }
+}
+
+describe('U6 集成：合并后阶段走真实对账子进程（临时 git 仓，POO-593）', () => {
+  it('对账 pass：说明里的卡都在发布分支上 → 守卫绿，notes 打「通过」而非「未执行」', () => {
+    const fx = buildReconE2eRepo()
+    const r = runGuardCliMerged(fx.repo, { GIT_FLOW_RELEASE_BRANCH: fx.branch, RELEASE_NOTES: fx.okNotes })
+    expect(r.status).toBe(0)
+    const report = JSON.parse(r.stdout) as { red: boolean; notes: { check: string; message: string }[] }
+    expect(report.red).toBe(false)
+    expect(report.notes.some((n) => n.check === 'release-notes' && n.message.includes('发布说明对账：通过'))).toBe(true)
+    // 从「未执行」变实：对账检查不允许再出现任何未执行占位
+    expect(report.notes.some((n) => n.check === 'release-notes' && n.message.includes('未执行'))).toBe(false)
+  }, 120_000)
+
+  it('对账 fail：说明引用的卡不在发布分支 → 守卫红（GD-09 的「红」）', () => {
+    const fx = buildReconE2eRepo()
+    const r = runGuardCliMerged(fx.repo, { GIT_FLOW_RELEASE_BRANCH: fx.branch, RELEASE_NOTES: fx.ghostNotes })
+    expect(r.status).toBe(1)
+    const report = JSON.parse(r.stdout) as { red: boolean; findings: { check: string; problem: string }[] }
+    expect(report.red).toBe(true)
+    const finding = report.findings.find((f) => f.check === 'release-notes')
+    expect(finding).toBeDefined()
+    expect(finding!.problem).toContain('发布说明对账不通过')
+    expect(finding!.problem).toContain('POO-8099')
+  }, 120_000)
+
+  it('对账 hint：校准回放里有被拦的历史 tag → ⚠ 提示≠通过，守卫不红', () => {
+    const fx = buildReconE2eRepo({ historicGhostCard: 'POO-8098' })
+    const r = runGuardCliMerged(fx.repo, { GIT_FLOW_RELEASE_BRANCH: fx.branch, RELEASE_NOTES: fx.ghostNotes })
+    expect(r.status).toBe(0)
+    const report = JSON.parse(r.stdout) as { red: boolean; notes: { check: string; message: string }[] }
+    expect(report.red).toBe(false)
+    const note = report.notes.find((n) => n.check === 'release-notes' && n.message.includes('提示≠通过'))
+    expect(note).toBeDefined()
+    expect(note!.message).toContain('POO-8099')
+  }, 120_000)
 })
 
 describe('日志落盘卫生（建议13）', () => {

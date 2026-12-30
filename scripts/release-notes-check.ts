@@ -57,6 +57,21 @@
 // The gate follows the repository switch: `.release-lane.json` `enabled`
 // not true skips the whole lane family, same rule as release-lane-check.ts
 // and the pre-push hook.
+//
+// Pre-issuance mode (POO-593 U6): the content guard's post-merge phase calls
+// this script with `--release-branch <发布分支>` and `--diff-tree <树对象>`
+// BEFORE the tag exists. The diff end becomes the tree object (`git
+// write-tree` on the caller side — git accepts a tree object just fine), card
+// attribution still runs over `base..<release-branch>` commit subjects, and
+// the `--commit` flag is accepted but never read: there is no release commit
+// yet, so no commit-message notes fallback and NO time filter (发号前没有 tag
+// 时刻可言). An explicit branch that does not resolve is a SKIP (the release
+// tool named it authoritatively — undeterminable, not a hint), while the
+// legacy tag-derived lookup keeps its hint ladder. `--json` turns the whole
+// verdict into one machine-readable line
+// `{"status":"pass"|"hint"|"skip"|"fail","reason":<串>}` — pass/hint/skip
+// exit 0, fail exits 1; without `--json` the human output and behavior are
+// byte-for-byte what they were before.
 
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
@@ -232,23 +247,46 @@ export function releaseBranch(remote: string, tag: string): string | undefined {
 
 export interface ReconcileRange {
   base: string
-  commit: string
+  /**
+   * Legacy diff end and tag-time source. Pre-issuance mode (POO-593 U6)
+   * leaves it undefined: no release commit exists yet, so `--commit` is
+   * accepted by the CLI but never read (no message fallback, no time filter).
+   */
+  commit?: string
+  /** Pre-issuance diff end: a tree object (`git write-tree` on the caller side). */
+  diffTree?: string
   notes: string
   remote: string
   tag?: string
+  /**
+   * Pre-issuance explicit attribution branch (POO-593 U6 `--release-branch`,
+   * resolved to refs/heads/<名>). When absent the legacy tag-derived lookup
+   * applies; when that lookup also fails there is no attribution path.
+   */
+  branchRef?: string
+  /** Pre-issuance: no tag moment exists — the time filter stays off. */
+  noTimeFilter?: boolean
 }
 
 /** One tag's reconciliation: claimed cards, diff files, subject verdict. */
 function reconcileRange(range: ReconcileRange): ReconcileVerdict & { cards: string[]; diffFiles: string[] } {
   const cards = extractCardRefs(range.notes)
-  const diffFiles = gitOutput(['diff', '--name-only', range.base, range.commit], '列发布差异文件')
+  const diffEnd = range.diffTree ?? range.commit
+  if (diffEnd === undefined) {
+    throw new Error('对账缺少差异终点：需要 --diff-tree <树对象>（发号前）或 --commit <发布提交>（旧路径）')
+  }
+  const diffFiles = gitOutput(['diff', '--name-only', range.base, diffEnd], '列发布差异文件')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '')
-  const branch = range.tag === undefined ? undefined : releaseBranch(range.remote, range.tag)
-  const tagTime = Number(
-    gitOutput(['show', '-s', '--format=%ct', range.commit], '读发布提交时间').trim(),
-  )
+  const branch = range.branchRef !== undefined
+    ? range.branchRef
+    : range.tag === undefined ? undefined : releaseBranch(range.remote, range.tag)
+  // tagTime comes from the release commit in the legacy path only; in
+  // pre-issuance mode it is never read and the filter stays off entirely.
+  const tagTime = range.noTimeFilter === true || range.commit === undefined
+    ? undefined
+    : Number(gitOutput(['show', '-s', '--format=%ct', range.commit], '读发布提交时间').trim())
   const commits =
     branch === undefined
       ? []
@@ -401,8 +439,23 @@ function announce(kind: 'error' | 'warning' | 'notice', title: string, text: str
 }
 
 function refuse(message: string, nextStep: string): never {
+  // POO-593 U6: under --json the verdict is the single-line object and the
+  // exit code carries the red — the content guard parses stdout for `status`,
+  // so no annotation rides along.
+  if (process.argv.slice(2).includes('--json')) {
+    process.stdout.write(JSON.stringify({ status: 'fail', reason: message }) + '\n')
+    process.exit(1)
+  }
   announce('error', '发布说明对账未通过', message, nextStep)
   process.exit(1)
+}
+
+/** POO-593 U6: the machine verdict the guard's runNotesReconciliation consumes. */
+type NotesCheckStatus = 'pass' | 'hint' | 'skip' | 'fail'
+
+/** One JSON line, no annotations — the guard slices stdout for its finding. */
+function jsonVerdict(status: NotesCheckStatus, reason: string): void {
+  process.stdout.write(JSON.stringify({ status, reason }) + '\n')
 }
 
 export const RELEASE_NOTES_MISSING_NEXT_STEP =
@@ -427,7 +480,14 @@ function emitStepOutput(result: 'pass' | 'hint'): void {
 }
 
 /** Degradation reasons the hint mode reports verbatim. */
-function hintMode(reason: string, missing: string[], replay: ReplayResult): never {
+function hintMode(reason: string, missing: string[], replay: ReplayResult, json: boolean): never {
+  if (json) {
+    // hint≠pass: the reason carries the degradation cause plus this run's
+    // unattributed cards as a reminder, mirroring the human message below.
+    const missingNote = missing.length > 0 ? `；未归组卡（提醒，不拦截）：${missing.join('、')}` : ''
+    jsonVerdict('hint', `${reason}${missingNote}`)
+    process.exit(0)
+  }
   emitStepOutput('hint')
   const missingNote =
     missing.length > 0 ? `本次未归组卡（提醒，不拦截）：${missing.join('、')}。` : ''
@@ -483,18 +543,38 @@ async function runCheck(argv: string[]): Promise<void> {
       remote: { type: 'string', default: 'origin' },
       'notes-file': { type: 'string' },
       config: { type: 'string', default: LANE_CONFIG_PATH },
+      // POO-593 U6 pre-issuance mode: explicit release branch + index-tree
+      // diff end + machine verdict. All three are optional; without them the
+      // legacy behavior below is byte-for-byte unchanged.
+      'release-branch': { type: 'string' },
+      'diff-tree': { type: 'string' },
+      json: { type: 'boolean', default: false },
     },
     strict: true,
   })
-  for (const required of ['tag', 'commit'] as const) {
+  const json = values.json === true
+  const explicitBranch = values['release-branch']?.trim() || undefined
+  const diffTree = values['diff-tree']?.trim() || undefined
+  const preIssuance = explicitBranch !== undefined || diffTree !== undefined
+  for (const required of (preIssuance ? ['tag'] : ['tag', 'commit']) as const) {
     if (!values[required]) throw new Error(`Missing --${required}`)
   }
+  if (preIssuance && diffTree === undefined && !values.commit) {
+    throw new Error('发号前模式需要 --diff-tree <树对象>（或 --commit <发布分支 tip>）来定随车差异')
+  }
   if (!isLaneEnabled(values.config)) {
+    if (json) {
+      jsonVerdict('skip', `${values.config} 的 enabled 不是 true，发号器已关闭——对账不可判`)
+      return
+    }
     announce('notice', '发号器已关闭', `${values.config} 的 enabled 不是 true，跳过发布说明对账。`)
     return
   }
-  const commit = values.commit!.trim().toLowerCase()
   const tag = values.tag!.trim()
+  // POO-593 U6: in pre-issuance mode --commit is accepted but never used
+  // (no notes fallback, no tagTime, no diff end — the tree object replaces
+  // it). The guard's subprocess still passes it, so it must stay legal.
+  const commit = values.commit === undefined ? undefined : values.commit.trim().toLowerCase()
 
   let notes = ''
   if (values['notes-file']) {
@@ -504,26 +584,60 @@ async function runCheck(argv: string[]): Promise<void> {
     notes = readFileSync(values['notes-file'], 'utf8')
   } else if (process.env.RELEASE_NOTES) {
     notes = process.env.RELEASE_NOTES
+  } else if (preIssuance) {
+    // 发号前没有可回退的发布提交信息：说明必须由发版工具交给本检查（Q4-4A）。
+    throw new Error('缺发布说明：--notes-file 或 RELEASE_NOTES 环境变量（发号前模式不回退读提交信息）')
   } else {
-    notes = gitOutput(['show', '-s', '--format=%B', commit], '读发布说明')
+    notes = gitOutput(['show', '-s', '--format=%B', commit!], '读发布说明')
   }
 
   const cards = extractCardRefs(notes)
   if (cards.length === 0) {
+    if (json) {
+      jsonVerdict('pass', '说明没有卡号段，按旧格式说明放行')
+      return
+    }
     emitStepOutput('pass')
     announce('notice', '发布说明对账通过（旧格式）', '说明没有卡号段，按旧格式说明放行。')
     return
   }
+
+  // Attribution branch (POO-593 U6): an explicit --release-branch wins over
+  // the tag-derived lookup and is authoritative — one that does not resolve
+  // is a SKIP (undeterminable), not a hint; the derived lookup keeps its hint
+  // ladder below.
+  let branchRef: string | undefined
+  if (explicitBranch !== undefined) {
+    const ref = `refs/heads/${explicitBranch}`
+    if (resolveRev(ref) === '') {
+      const reason = `显式发布分支 ${ref} 在本地不存在——归组不可判（不可判不计入拦截）`
+      if (json) {
+        jsonVerdict('skip', reason)
+        return
+      }
+      announce('warning', '发布说明对账（不可判）', reason, '核对 GIT_FLOW_RELEASE_BRANCH 与本地分支后重跑。')
+      return
+    }
+    branchRef = ref
+  } else {
+    branchRef = releaseBranch(values.remote!, tag)
+  }
+
   const confirmed = readConfirmedDistortionTags(values.config)
 
   // Baseline (review P0-1, round 2 P1a): the online predecessor tag the
-  // workflow passes from the contract preflight. A run without --base keeps
-  // the first-parent baseline and still reconciles; only an empty or
-  // unresolvable --base is a degradation reason, never a guessed baseline.
+  // workflow passes from the contract preflight. A legacy run without --base
+  // keeps the first-parent baseline and still reconciles; in pre-issuance
+  // mode there is no release commit to parent from, so a missing/unresolvable
+  // --base is a degradation reason, never a guessed baseline.
   let base = ''
   let baselineReason = ''
   if (values.base === undefined) {
-    base = firstParent(commit)
+    if (preIssuance) {
+      baselineReason = '未传 --base（发号前模式没有第一父提交可回退）'
+    } else {
+      base = firstParent(commit!)
+    }
   } else {
     const requested = values.base.trim()
     if (requested === '') {
@@ -539,11 +653,20 @@ async function runCheck(argv: string[]): Promise<void> {
   }
 
   if (baselineReason !== '') {
-    hintMode(baselineReason, cards, replayHistory({ remote: values.remote!, excludeTag: tag, excludeTags: confirmed }))
+    hintMode(baselineReason, cards, replayHistory({ remote: values.remote!, excludeTag: tag, excludeTags: confirmed }), json)
   }
 
-  const branch = releaseBranch(values.remote!, tag)
-  const verdict = reconcileRange({ base, commit, notes, remote: values.remote!, tag })
+  const diffEndLabel = diffTree ?? commit!
+  const verdict = reconcileRange({
+    base,
+    commit: diffTree === undefined ? commit : undefined,
+    diffTree,
+    notes,
+    remote: values.remote!,
+    tag,
+    branchRef,
+    noTimeFilter: preIssuance,
+  })
   if (verdict.missing.length > 0) {
     const replay = replayHistory({ remote: values.remote!, excludeTag: tag, excludeTags: confirmed })
     if (confirmed.includes(tag)) {
@@ -551,13 +674,15 @@ async function runCheck(argv: string[]): Promise<void> {
         `本 tag ${tag} 在已确认历史失真清单（notes_check_confirmed_distortion_tags），按既有裁决降级为提示`,
         verdict.missing,
         replay,
+        json,
       )
     }
-    if (branch === undefined) {
+    if (branchRef === undefined) {
       hintMode(
         `本版发布分支不存在（release/pre-${tag} 与 release/${tag} 均无），归组不可判——不可判不计入拦截，也不计入失真`,
         verdict.missing,
         replay,
+        json,
       )
     }
     if (replay.blocked > 0) {
@@ -565,6 +690,7 @@ async function runCheck(argv: string[]): Promise<void> {
         `历史回放里 ${replay.blocked} 个合法历史 tag 会被当前口径拦下（误拦未清零）`,
         verdict.missing,
         replay,
+        json,
       )
     }
     // Round 2 P1b-e: an empty replay must never read as clean history — a
@@ -575,21 +701,30 @@ async function runCheck(argv: string[]): Promise<void> {
         '历史回放没有经归组通过的样本（全部跳过或旧格式），归组路径未经验证——空回放不当作干净历史',
         verdict.missing,
         replay,
+        json,
       )
     }
     refuse(
-      `说明里的卡号在本次 ${base.slice(0, 12)}..${commit.slice(0, 12)} 差异中找不到改动：${verdict.missing.join('、')}`
-        + `（说明共引 ${cards.length} 张卡，差异 ${verdict.diffFiles.length} 个文件；按 ${branch} 提交主题归组，历史回放已校准）`,
+      `说明里的卡号在本次 ${base.slice(0, 12)}..${diffEndLabel.slice(0, 12)} 差异中找不到改动：${verdict.missing.join('、')}`
+        + `（说明共引 ${cards.length} 张卡，差异 ${verdict.diffFiles.length} 个文件；按 ${branchRef} 提交主题归组，历史回放已校准）`,
       RELEASE_NOTES_MISSING_NEXT_STEP,
     )
+  }
+  if (json) {
+    jsonVerdict(
+      'pass',
+      `说明里的 ${cards.length} 张卡（${cards.join('、')}）都在本次 ${base.slice(0, 12)}..${diffEndLabel.slice(0, 12)} 差异中`
+        + `（按 ${branchRef} 主题归组）`,
+    )
+    return
   }
   emitStepOutput('pass')
   announce(
     'notice',
     '发布说明对账通过',
-    `说明里的 ${cards.length} 张卡（${cards.join('、')}）都在本次 ${base.slice(0, 12)}..${commit.slice(0, 12)} 差异中`
-      + `（按 ${branch} 主题归组）`
-      + `${values.base === undefined ? '；--base 未传，基线=第一父提交（本机调试口径）' : ''}。`,
+    `说明里的 ${cards.length} 张卡（${cards.join('、')}）都在本次 ${base.slice(0, 12)}..${diffEndLabel.slice(0, 12)} 差异中`
+      + `（按 ${branchRef} 主题归组）`
+      + `${values.base === undefined && !preIssuance ? '；--base 未传，基线=第一父提交（本机调试口径）' : ''}。`,
   )
 }
 
@@ -622,6 +757,8 @@ if (import.meta.main) {
     } else {
       throw new Error(
         'Usage: bun scripts/release-notes-check.ts check --tag vX.Y.Z --commit <sha> --base <前序版本 tag> [--remote origin] [--notes-file path] [--config .release-lane.json]\n'
+          + '       bun scripts/release-notes-check.ts check --tag vX.Y.Z --release-branch <发布分支> --diff-tree <树对象> --base <线上前序 tag> --json\n'
+          + '           （POO-593 发号前模式：输出 {"status":"pass|hint|skip|fail","reason":...}，fail 退出 1，其余退出 0）\n'
           + '       bun scripts/release-notes-check.ts replay [--limit 15] [--remote origin] [--config .release-lane.json]',
       )
     }

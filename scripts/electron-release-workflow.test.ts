@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "bun:test";
+import { load } from "js-yaml";
 
 const reusable = readFileSync(
   ".github/workflows/electron-artifact-full.yml",
@@ -25,6 +26,66 @@ describe("Electron release workflow boundaries", () => {
     expect(reusable).not.toContain("release:\n    types:");
     expect(reusable).toContain("contents: read");
     expect(reusable).not.toContain("contents: write");
+  });
+
+  // POO-593 U4 step-whitelist tripwire (定案「云端新增只看树即可判的预检必须
+  // 接进终检」): preflight may only contain steps that either ARE the
+  // pre-tag content guard or are registered below as「非只看树即可判」with a
+  // reason. A brand-new step fails here with the way out spelled out.
+  it("keeps every preflight step on the tree-only whitelist (POO-593 U4 tripwire)", () => {
+    const doc = load(release) as {
+      jobs?: { preflight?: { steps?: Array<Record<string, unknown>> } };
+    };
+    const steps = doc.jobs?.preflight?.steps ?? [];
+    expect(steps.length).toBeGreaterThan(0);
+    const whitelist = [
+      "actions/checkout@v4",
+      "oven-sh/setup-bun@v2",
+      "Verify the tag was issued by the release lane issuer",
+      "Re-run the pre-tag content guard against the tagged tree",
+      "Validate tag, versions, commit, and online predecessor",
+      "Reconcile release notes card references against the release diff",
+      "Upload predecessor contract",
+    ];
+    const offenders: string[] = [];
+    for (const step of steps) {
+      // 只有 uses: 没有 name 的步骤按 uses 核对（与 Plan 的白名单口径一致）。
+      const label =
+        typeof step.name === "string" && step.name !== ""
+          ? step.name
+          : String(step.uses ?? "");
+      if (!whitelist.includes(label)) offenders.push(label);
+    }
+    if (offenders.length > 0) {
+      throw new Error(
+        `preflight 出现白名单外的步骤「${offenders.join("、")}」：`
+          + "把该检查并进发号前守卫（scripts/release-content-guard.ts 的 check 子命令），"
+          + "或在本测试的白名单里登记为「非只看树即可判」并写明理由",
+      );
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("pins the pre-tag content guard step between the lane-issuer check and the contract preflight (POO-593 U4)", () => {
+    const doc = load(release) as {
+      jobs?: { preflight?: { steps?: Array<Record<string, unknown>> } };
+    };
+    const steps = doc.jobs?.preflight?.steps ?? [];
+    const laneStep = steps.findIndex(
+      (s) => s.name === "Verify the tag was issued by the release lane issuer",
+    );
+    const guardStep = steps.findIndex(
+      (s) =>
+        typeof s.run === "string" &&
+        (s.run as string).includes("release-content-guard.ts check"),
+    );
+    const contractStep = steps.findIndex((s) => s.id === "release");
+    expect(laneStep).toBeGreaterThan(-1);
+    expect(guardStep).toBeGreaterThan(-1);
+    expect(contractStep).toBeGreaterThan(-1);
+    // 兜底位置（定案已核）：发号道校验之后、发布契约预检之前。
+    expect(guardStep).toBeGreaterThan(laneStep);
+    expect(guardStep).toBeLessThan(contractStep);
   });
 
   it("blocks production on all platform builds and Draft Release assembly", () => {

@@ -15,6 +15,7 @@ import {
   collectTagBindingEvidence,
   detectMagic,
   evaluateBunAvailability,
+  evaluateContentGuardRun,
   evaluateDiskHeadroom,
   evaluateDiskSpace,
   evaluateGhAuth,
@@ -48,6 +49,7 @@ import {
   runBuild,
   runImportAssets,
   runValidationCore,
+  SELF_CHECK_IDS,
   shellQuote,
   type CheckItem,
   type ExecResult,
@@ -150,6 +152,45 @@ describe('self-check verdicts', () => {
     ])
     expect(blocked.verdict).toBe('blocked')
     expect(blocked.blockedBy).toEqual(['updates-server', 'mac-signing-identity'])
+  })
+
+  // POO-593 U7：发号前终检项（content-guard）三态。
+  it('grades the content guard green on exit 0, red on a hit, and red-with-distinct-guidance when it never ran', () => {
+    const green = evaluateContentGuardRun({ ran: true, exitCode: 0 })
+    expect(green.id).toBe('content-guard')
+    expect(green.status).toBe('green')
+    expect(green.remediation).toBeUndefined()
+
+    const hit = evaluateContentGuardRun({ ran: true, exitCode: 1, error: '冲突标记：1 处' })
+    expect(hit.status).toBe('red')
+    expect(hit.detail).toContain('守卫命中')
+    expect(hit.remediation).toContain('bun scripts/release-content-guard.ts check')
+
+    const notRan = evaluateContentGuardRun({ ran: false, exitCode: null, error: '找不到 scripts/release-content-guard.ts' })
+    expect(notRan.status).toBe('red')
+    expect(notRan.detail).toContain('守卫没跑成')
+    // 没跑成≠命中：指引必须区分「守卫脚本不可执行」类原因
+    expect(notRan.remediation).toContain('没跑成≠守卫命中')
+    expect(notRan.remediation).not.toContain('按输出修完再自检')
+  })
+
+  it('includes content-guard in SELF_CHECK_IDS and blocks the self-check when it is red', () => {
+    expect(SELF_CHECK_IDS).toContain('content-guard')
+    const ready = evaluateSelfCheck([
+      ...greenBase,
+      check('gh-auth', 'green'),
+      check('notarization-credentials', 'yellow'),
+      check('content-guard', 'green'),
+    ])
+    expect(ready.verdict).toBe('ready')
+    const blocked = evaluateSelfCheck([
+      ...greenBase,
+      check('gh-auth', 'green'),
+      check('notarization-credentials', 'yellow'),
+      check('content-guard', 'red'),
+    ])
+    expect(blocked.verdict).toBe('blocked')
+    expect(blocked.blockedBy).toContain('content-guard')
   })
 
   it('grades notarization credentials yellow (does not block builds) and gh red when unauthenticated', () => {

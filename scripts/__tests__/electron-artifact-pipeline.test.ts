@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { AUDIT_PRODUCING_MODES, LEGAL_MODES } from '../release-validation-modes'
 import { findPiAgentImageMarkerProblems } from '../assert-production-electron-output'
 
 const root = join(import.meta.dir, '..', '..')
@@ -652,6 +653,43 @@ describe('Electron final artifact validation pipeline', () => {
     const macValidator = read('apps/electron/scripts/validate-final-artifacts.sh')
     expect(macValidator).toContain('"$MODE" != "signing"')
     expect(macValidator).toContain('platform=macos mode=$MODE')
+  })
+
+  // POO-593 U4 漂移钉（风险 5）：验证档的能力表曾是四份重复（workflow 矩阵、
+  // validate-final-artifacts.sh、afterSign.cjs、备用链 resolveMacValidationMode）。
+  // scripts/release-validation-modes.ts 收敛为单一事实源后，本钉比对 shell 与
+  // cjs 里的模式字面量，防止两处字面量漂离能力表。
+  it('keeps validate-final-artifacts.sh and afterSign.cjs mode literals equal to the capability table (POO-593 U4 drift pin)', () => {
+    const validator = read('apps/electron/scripts/validate-final-artifacts.sh')
+    const lines = validator.split('\n')
+
+    // 非法模式检查行必须恰好列 LEGAL_MODES 四个字面量（各一次、无其它模式）。
+    const illegalCheckLines = lines.filter(
+      (line) => (line.match(/\[ "\$MODE" != "/g) ?? []).length >= 2,
+    )
+    expect(illegalCheckLines).toHaveLength(1)
+    const illegalModes = [...illegalCheckLines[0]!.matchAll(/\$MODE" != "([a-z]+)"/g)].map((m) => m[1]!)
+    expect([...illegalModes].sort()).toEqual([...LEGAL_MODES].sort())
+
+    // 审计段落条件行集（三模式 OR 链）：凡出现的行必须恰好列
+    // AUDIT_PRODUCING_MODES 三个字面量（各一次、无 smoke）。
+    const auditChain = '[ "$MODE" = "full" ] || [ "$MODE" = "bootstrap" ] || [ "$MODE" = "signing" ]'
+    const auditLines = lines.filter((line) => line.includes(auditChain))
+    expect(auditLines.length).toBeGreaterThan(0)
+    for (const line of auditLines) {
+      const modes = [...line.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
+      expect([...modes].sort()).toEqual([...AUDIT_PRODUCING_MODES].sort())
+    }
+    // smoke 是唯一不产审计的模式：任何 = 条件行都不得把 smoke 与产审计模式并列。
+    for (const line of lines) {
+      if (!line.includes('[ "$MODE" = "')) continue
+      const modes = [...line.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
+      const mixesSmokeIntoAudit = modes.includes('smoke') && modes.some((m) => (AUDIT_PRODUCING_MODES as readonly string[]).includes(m))
+      expect(mixesSmokeIntoAudit).toBe(false)
+    }
+
+    // afterSign.cjs：smoke 直接返回（不产签名审计记录），与能力表同源。
+    expect(read('apps/electron/scripts/afterSign.cjs')).toContain("if (mode === 'smoke') return;")
   })
 
   it('verifies immutable previous assets before every setup or install write', () => {

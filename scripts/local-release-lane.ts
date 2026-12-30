@@ -85,6 +85,8 @@ export const MIN_FREE_DISK_BYTES = 40 * 1024 * 1024 * 1024
 export const SSH_PROBE_TIMEOUT_MS = 20_000
 export const GH_AUTH_TIMEOUT_MS = 10_000
 export const GITHUB_REACHABILITY_TIMEOUT_MS = 5_000
+/** 发号前终检静态四查上限（守卫预算：干净树静态部分秒级，30s 是富余）。 */
+export const CONTENT_GUARD_TIMEOUT_MS = 30_000
 export const GITHUB_REACHABILITY_URL = 'https://github.com'
 export const MIRROR_ENV_KEYS = ['ELECTRON_MIRROR', 'ELECTRON_BUILDER_BINARIES_MIRROR'] as const
 /**
@@ -200,6 +202,7 @@ export const SELF_CHECK_IDS = [
   'signing-release-env',
   'gh-auth',
   'notarization-credentials',
+  'content-guard',
 ] as const
 
 export function evaluateBunAvailability(available: boolean, version: string): CheckItem {
@@ -397,6 +400,38 @@ export function evaluateGhAuth(authenticated: boolean, ghMissing: boolean): Chec
     remediation: authenticated
       ? undefined
       : 'gh 缺失则安装 gh；未认证则 gh auth login。GitHub 完全不可达（走模式乙）时本项预期为红，不影响模式乙',
+  }
+}
+
+/**
+ * 发号前终检（POO-593 U7，定案「备用发版链的 self-check 复用终检」）：备用链
+ * 在构建前跑一遍守卫的只读静态四查，红即 blocked（evaluateSelfCheck 现有语
+ * 义）。三态：跑了且 exit 0 → 绿；跑了且非 0 → 红（守卫命中，按其输出修）；
+ * 没跑成（脚本缺失／spawn 失败／超时）→ 红，指引区分「守卫脚本不可执行」——
+ * 没跑成不等于命中，修法完全不同。
+ */
+export function evaluateContentGuardRun(input: { ran: boolean; exitCode: number | null; error?: string }): CheckItem {
+  const label = '发号前终检（release-content-guard 静态四查）'
+  if (!input.ran) {
+    return {
+      id: 'content-guard',
+      label,
+      status: 'red',
+      detail: `守卫没跑成（${input.error ?? 'spawn 失败'}）`,
+      remediation: '没跑成≠守卫命中：先排查「守卫脚本不可执行」类原因——确认仓库根有 scripts/release-content-guard.ts、bun 可用（bun --version）、未超时——再重试 self-check',
+    }
+  }
+  const ok = input.exitCode === 0
+  return {
+    id: 'content-guard',
+    label,
+    status: ok ? 'green' : 'red',
+    detail: ok
+      ? '守卫静态四查全绿（exit 0）'
+      : `守卫命中（exit ${input.exitCode}）${input.error ? `：${input.error}` : ''}`,
+    remediation: ok
+      ? undefined
+      : '在仓库根手跑 bun scripts/release-content-guard.ts check，按输出修完再自检',
   }
 }
 
@@ -1399,7 +1434,36 @@ async function collectSelfCheckItems(root: string): Promise<CheckItem[]> {
   items.push(evaluateGhAuth(ghAuth.exitCode === 0, ghMissing))
 
   items.push(evaluateNotarizationCredentials(mergedEnv))
+
+  // 发号前终检（POO-593 U7）：备用链 self-check 复用守卫的只读静态检查
+  // （cwd=root）。经 `env -u` 摘掉 GIT_FLOW_RELEASE_BRANCH——守卫按「有该变
+  // 量＝合并后」定阶段（空串也算有），ambient 泄漏的变量不得把自检拉进合并
+  // 后阶段（渲染层打包、发布说明对账）；self-check 只验静态四查。
+  items.push(await collectContentGuardItem(root))
   return items
+}
+
+async function collectContentGuardItem(root: string): Promise<CheckItem> {
+  const guardScript = join(root, 'scripts', 'release-content-guard.ts')
+  if (!(await pathExists(guardScript))) {
+    return evaluateContentGuardRun({ ran: false, exitCode: null, error: '找不到 scripts/release-content-guard.ts' })
+  }
+  try {
+    const result = await execCapture('env', [
+      '-u', 'GIT_FLOW_RELEASE_BRANCH',
+      'bun', guardScript, 'check',
+    ], { cwd: root, timeoutMs: CONTENT_GUARD_TIMEOUT_MS })
+    if (result.timedOut) {
+      return evaluateContentGuardRun({ ran: false, exitCode: null, error: `超时（${CONTENT_GUARD_TIMEOUT_MS / 1000}s 保护）` })
+    }
+    return evaluateContentGuardRun({
+      ran: true,
+      exitCode: result.exitCode,
+      error: result.exitCode === 0 ? undefined : `${result.stdout}\n${result.stderr}`.trim().slice(0, 120),
+    })
+  } catch (err) {
+    return evaluateContentGuardRun({ ran: false, exitCode: null, error: String(err instanceof Error ? err.message : err).slice(0, 120) })
+  }
 }
 
 function printCheckItems(items: CheckItem[]): void {

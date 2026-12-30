@@ -58,13 +58,18 @@
 //   6. release-notes reconciliation (post-merge). Requires the release tool
 //      to hand over RELEASE_NOTES (design Q4-4A); without it the check is
 //      「未执行：发版工具未升级」 and never runs — the old script would
-//      wrongly fall back to the HEAD commit message. The --json `status`
-//      field dispatches pass (green) / hint / skip (⚠ notes, not red) / an
-//      unknown shape (「未执行：对账输出不认识」) — placeholder values until
-//      U6 upgrades scripts/release-notes-check.ts; correct them against the
-//      script's actual output then. Subprocess timeouts (online_version 30s,
-//      reconciliation 60s) are 「未执行」 and not red. `git write-tree`
-//      failing is an index-level breakage and stays red.
+//      wrongly fall back to the HEAD commit message. POO-593 U6 contract:
+//      the subprocess runs
+//      `release-notes-check.ts check --tag v<version> --release-branch
+//      <GIT_FLOW_RELEASE_BRANCH> --commit <branch tip> --diff-tree
+//      <write-tree> --base <online predecessor> --config <root>/.release-lane.json
+//      --json` and prints one line {"status":"pass"|"hint"|"skip"|"fail",
+//      "reason":<串>} — pass/hint/skip exit 0 (dispatched to green note /
+//      ⚠ hint ≠ pass / ⚠ undeterminable), fail exits 1 and lands here as a
+//      red finding. An unparseable or unknown-shape exit-0 output is
+//      「未执行：对账输出不认识」 (never red). Subprocess timeouts
+//      (online_version 30s, reconciliation 60s) are 「未执行」 and not red.
+//      `git write-tree` failing is an index-level breakage and stays red.
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -803,6 +808,8 @@ function exportKeysOrThrow(content: string, sourceLabel: string): string[] {
 // ---------------------------------------------------------------------------
 
 const WORKFLOW_REL_PATH = '.github/workflows/electron-artifact-full.yml'
+/** 发号机制仓库侧配置（对账读 online_version，子进程经 --config 读同一份）。 */
+const LANE_CONFIG_FILE = '.release-lane.json'
 const AUDIT_STEP_NAME = 'Require macOS Developer ID signing audit'
 
 export interface ValidationLegPlan {
@@ -1090,8 +1097,8 @@ export function runRendererBuild(opts: { root: string; run?: RunFn; logDir?: str
 }
 
 // ---------------------------------------------------------------------------
-// Check 6: release-notes reconciliation (defensive until U6 upgrades the
-// release-notes-check.ts CLI — see the file-header note)
+// Check 6: release-notes reconciliation (POO-593 U6: the pre-issuance CLI
+// contract lives in the file-header note; mockable via opts.run)
 // ---------------------------------------------------------------------------
 
 export interface NotesReconResult {
@@ -1155,7 +1162,7 @@ export function runNotesReconciliation(opts: {
 
   // online previous tag: `.release-lane.json` `online_version` command array
   let laneOnline: string | null = null
-  const laneRaw = readFileSyncSafe(join(opts.root, '.release-lane.json'))
+  const laneRaw = readFileSyncSafe(join(opts.root, LANE_CONFIG_FILE))
   if (laneRaw === null) {
     note('发布说明对账：未执行：读不到 .release-lane.json')
   } else {
@@ -1210,7 +1217,10 @@ export function runNotesReconciliation(opts: {
     }
   }
 
-  const scriptPath = opts.notesScriptPath ?? 'scripts/release-notes-check.ts'
+  // The subprocess must not depend on cwd: resolve the sibling script and the
+  // lane config from the guard's own anchors, so the merged phase works the
+  // same from any working directory (and in temp-repo integration tests).
+  const scriptPath = opts.notesScriptPath ?? join(import.meta.dir, 'release-notes-check.ts')
   const cmd = [
     'bun',
     scriptPath,
@@ -1225,6 +1235,8 @@ export function runNotesReconciliation(opts: {
     tree.stdout.trim(),
     '--base',
     laneOnline,
+    '--config',
+    join(opts.root, LANE_CONFIG_FILE),
     '--json',
   ]
   const envPatch: Record<string, string> = { RELEASE_NOTES: opts.env.RELEASE_NOTES }
@@ -1246,8 +1258,9 @@ export function runNotesReconciliation(opts: {
       note('发布说明对账：未执行：对账脚本退出 0 但输出解析不出 --json 对象（不拦）')
       return { notes, logPath: writeLog(logPath, logLines) }
     }
-    // 三态分流（POO-593 U0 review 应修4）：status 字段名与取值先按
-    // pass|hint|skip 实现——U6 升级 release-notes-check.ts 时以其实际输出为准校正。
+    // 三态分流（POO-593 U6 契约，与 release-notes-check.ts 的 --json 输出
+    // 逐字对齐）：status ∈ pass|hint|skip 时退出 0，本处打绿/⚠ 提示≠通过/
+    // ⚠ 不可判；fail 走退出 1（下方按「退出非 0 且输出可解析」判红）。
     const status = typeof (parsed as { status?: unknown }).status === 'string' ? (parsed as { status: string }).status : null
     if (status === 'pass') {
       notes.push({ check: 'release-notes', message: '发布说明对账：通过' })

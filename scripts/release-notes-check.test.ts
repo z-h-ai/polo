@@ -44,6 +44,7 @@ let repo = ''
 let dirtyRepo = ''
 let branchlessRepo = ''
 let guardRepo = ''
+let preIssueRepo = ''
 let notesFile = ''
 
 function git(inRepo: string, args: string[], extraEnv: Record<string, string> = {}): string {
@@ -223,7 +224,39 @@ beforeAll(() => {
   writeCommit(guardRepo, 'release: v6.6.3 - ghost train（POO-601）', { 'c.txt': 'c\n' })
   guardCommit.release3 = git(guardRepo, ['rev-parse', 'HEAD']).trim()
   git(guardRepo, ['tag', 'v6.6.3'])
-})
+
+  // The pre-issuance repo (POO-593 U6): v5.5.0 is an old-format bootstrap
+  // tag, v5.5.1 a calibrated squash release with its branch intact, and the
+  // CURRENT train (v5.5.2) is squash-merged onto main but NOT tagged — the
+  // exact state the content guard sees right before the issuer commits and
+  // tags. Its tree object stands in for the guard's `git write-tree`.
+  preIssueRepo = mkdtempSync(join(tmpdir(), 'polo-notes-check-preissue-'))
+  repos.push(preIssueRepo)
+  writeLaneOn(preIssueRepo)
+  git(preIssueRepo, ['init', '-q', '-b', 'main', preIssueRepo])
+  git(preIssueRepo, ['config', 'user.email', 'gate@example.com'])
+  git(preIssueRepo, ['config', 'user.name', 'gate'])
+  writeCommit(preIssueRepo, 'release: v5.5.0 - old format', { 'a.txt': 'a\n' })
+  git(preIssueRepo, ['tag', 'v5.5.0'])
+  git(preIssueRepo, ['checkout', '-q', '-b', 'release/pre-v5.5.1'])
+  writeCommit(preIssueRepo, 'POO-701: 第一班——f1 落地', { 'f1.ts': 'f1 (POO-701)\n' }, PAST_DATES)
+  git(preIssueRepo, ['checkout', '-q', 'main'])
+  git(preIssueRepo, ['merge', '--squash', 'release/pre-v5.5.1'])
+  git(preIssueRepo, ['commit', '-m', 'release: v5.5.1 - first（POO-701）'])
+  git(preIssueRepo, ['tag', 'v5.5.1'])
+  git(preIssueRepo, ['checkout', '-q', '-b', 'release/pre-v5.5.2'])
+  writeCommit(preIssueRepo, 'POO-702: 第二班——f2 落地', { 'f2.ts': 'f2 (POO-702)\n' }, PAST_DATES)
+  git(preIssueRepo, ['checkout', '-q', 'main'])
+  git(preIssueRepo, ['merge', '--squash', 'release/pre-v5.5.2'])
+  git(preIssueRepo, ['commit', '-m', 'release: v5.5.2 - second（POO-702）'])
+
+  // The hint case needs an UNCALIBRATED repo (empty replay / 误拦未清零).
+  // guardRepo qualifies; give it a current-train branch whose tip tree the
+  // diff-tree flag can point at, then leave HEAD back on main.
+  git(guardRepo, ['checkout', '-q', '-b', 'release/pre-v6.6.4'])
+  writeCommit(guardRepo, 'POO-604: 第四班——e 落地', { 'e.ts': 'e (POO-604)\n' }, PAST_DATES)
+  git(guardRepo, ['checkout', '-q', 'main'])
+}, 60_000)
 
 afterAll(() => {
   for (const path of repos) rmSync(path, { recursive: true, force: true })
@@ -617,6 +650,98 @@ describe('release-notes-check CLI (RB-03)', () => {
     ])
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('发布说明对账未通过')
+  })
+})
+
+describe('release-notes-check pre-issuance mode (POO-593 U6)', () => {
+  // The content guard's subprocess contract: --release-branch + --diff-tree +
+  // --json, with the notes text riding in via RELEASE_NOTES (Q4-4A). Every
+  // case passes the fixture lane config so the real repo's switch stays out
+  // (P2-15), same rule as the CLI cases above.
+  const preIssueArgs = (extra: Record<string, string>): string[] => [
+    '--config', join(preIssueRepo, 'lane-on.json'),
+    '--tag', 'v5.5.2',
+    '--release-branch', 'release/pre-v5.5.2',
+    '--diff-tree', extra.tree,
+    '--base', 'v5.5.1',
+    '--json',
+  ]
+  // Tree objects must be resolved lazily (per test): a describe body runs at
+  // collection time, before beforeAll has built the fixture repos.
+  const headTree = (): string => git(preIssueRepo, ['rev-parse', 'HEAD^{tree}']).trim()
+  const ghostTree = (): string => git(guardRepo, ['rev-parse', 'release/pre-v6.6.4^{tree}']).trim()
+
+  it('hard-fails (status fail, exit 1) when the notes claim a card the release branch does not carry (GD-09 red)', () => {
+    // Calibrated history (v5.5.1 passes through attribution), intact explicit
+    // branch, resolvable base — nothing degrades, so the ghost card refuses.
+    const result = runCli(preIssueRepo, preIssueArgs({ tree: headTree() }), {
+      RELEASE_NOTES: 'release: v5.5.2 - second（POO-709）',
+    })
+    expect(result.status).toBe(1)
+    const verdict = JSON.parse(result.stdout.trim()) as { status: string; reason: string }
+    expect(verdict.status).toBe('fail')
+    expect(verdict.reason).toContain('POO-709')
+  })
+
+  it('passes (status pass, exit 0) when every claimed card attributes through the explicit branch', () => {
+    const result = runCli(preIssueRepo, preIssueArgs({ tree: headTree() }), {
+      RELEASE_NOTES: 'release: v5.5.2 - second（POO-702）',
+    })
+    expect(result.status).toBe(0)
+    const verdict = JSON.parse(result.stdout.trim()) as { status: string; reason: string }
+    expect(verdict.status).toBe('pass')
+    expect(verdict.reason).toContain('POO-702')
+  })
+
+  it('degrades to a hint (status hint, exit 0) when the calibration replay never passed attribution', () => {
+    // guardRepo's replay has no subject-attribution pass (old-format only, one
+    // blocked tag), so the empty-replay guard keeps this a hint, never a block.
+    const result = runCli(guardRepo, [
+      '--config', join(guardRepo, 'lane-on.json'),
+      '--tag', 'v6.6.4',
+      '--release-branch', 'release/pre-v6.6.4',
+      '--diff-tree', ghostTree(),
+      '--base', 'v6.6.3',
+      '--json',
+    ], { RELEASE_NOTES: 'release: v6.6.4 - fourth（POO-609）' })
+    expect(result.status).toBe(0)
+    const verdict = JSON.parse(result.stdout.trim()) as { status: string; reason: string }
+    expect(verdict.status).toBe('hint')
+    expect(verdict.reason).toContain('POO-609')
+  })
+
+  it('reports a missing explicit release branch as skip (status skip, exit 0)', () => {
+    // The explicit branch is authoritative: one the tool names but that does
+    // not resolve locally is undeterminable — never a hint, never a block.
+    const tree = git(repo, ['rev-parse', 'v9.9.10^{tree}']).trim()
+    const result = runCli(repo, [
+      '--config', join(repo, 'lane-on.json'),
+      '--tag', 'v9.9.11',
+      '--release-branch', 'release/pre-v9.9.11',
+      '--diff-tree', tree,
+      '--base', 'v9.9.10',
+      '--json',
+    ], { RELEASE_NOTES: 'release: v9.9.11 - ghost（POO-777）' })
+    expect(result.status).toBe(0)
+    const verdict = JSON.parse(result.stdout.trim()) as { status: string; reason: string }
+    expect(verdict.status).toBe('skip')
+    expect(verdict.reason).toContain('release/pre-v9.9.11')
+  })
+
+  it('keeps the legacy human output byte-identical when --json is absent (regression)', () => {
+    // Same fixture and inputs the legacy CLI cases use, minus the new flags:
+    // the human channel must be untouched by the pre-issuance upgrade.
+    const result = runCli(repo, [
+      '--config', join(repo, 'lane-on.json'),
+      '--tag', 'v9.9.9',
+      '--commit', commit.release,
+      '--base', commit.base,
+    ])
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('发布说明对账通过')
+    expect(result.stdout).toContain('release/pre-v9.9.9')
+    expect(result.stdout).not.toContain('"status"')
+    expect(result.stdout).not.toContain('{')
   })
 })
 
