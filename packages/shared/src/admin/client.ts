@@ -170,7 +170,9 @@ import {
   PROJECT_CONTRACT_VERSION,
   PROJECT_CONTRACT_R3_QUERY_VALUE,
   PROJECT_CONTRACT_R4_QUERY_VALUE,
+  PROJECT_CONTRACT_R5_QUERY_VALUE,
   ListProjectsResponseR4NegotiatedSchema,
+  ListProjectsResponseR5NegotiatedSchema,
   ListPersonalProjectsResponseR4NegotiatedSchema,
   ProjectMutationResponseR4NegotiatedSchema,
   PersonalProjectMutationResponseR4NegotiatedSchema,
@@ -213,6 +215,7 @@ import {
   type ListProjectsResponse,
   type ListProjectsResponseNegotiated,
   type ListProjectsResponseR4Negotiated,
+  type ListProjectsResponseR5Negotiated,
   type ListPersonalProjectsResponseR4Negotiated,
   type ProjectMutationResponseR4Negotiated,
   type PersonalProjectMutationResponseR4Negotiated,
@@ -1078,7 +1081,7 @@ function isRetryableAdminAttempt(
  * `'r1'`/undefined append nothing — an old backend and an un-negotiated
  * request get the identical frozen r1 wire.
  */
-function contractQuerySuffix(contract?: 'r1' | 'r3' | 'r4'): string {
+function contractQuerySuffix(contract?: 'r1' | 'r3' | 'r4' | 'r5'): string {
   if (contract === 'r3') return `?clientProjectContract=${PROJECT_CONTRACT_R3_QUERY_VALUE}`;
   // POO-537 (POL-397 archive slice): the SAME negotiation parameter carries
   // the r4 literal — an r4-aware backend upgrades the rows with `archivedAt`
@@ -1086,6 +1089,12 @@ function contractQuerySuffix(contract?: 'r1' | 'r3' | 'r4'): string {
   // and answers the frozen r1/r3 wire, which the r4-negotiated union falls
   // back to (the renderer reads 「无键即未归档」).
   if (contract === 'r4') return `?clientProjectContract=${PROJECT_CONTRACT_R4_QUERY_VALUE}`;
+  // POO-624 (POL-422 members-summary slice): the SAME negotiation parameter
+  // carries the r5 literal — an r5-aware backend upgrades the rows with the
+  // per-project `members` preview and stamps the r5 contractVersion; an
+  // older backend ignores the parameter and answers the frozen r4/r3/r1
+  // wire, which the r5-negotiated union falls back to (键缺席即旧后台).
+  if (contract === 'r5') return `?clientProjectContract=${PROJECT_CONTRACT_R5_QUERY_VALUE}`;
   return '';
 }
 
@@ -3408,12 +3417,19 @@ export class AdminClient {
   async listProjects(
     accessToken: string,
     organizationEnterpriseId: string,
-    contract?: 'r1' | 'r3' | 'r4',
-  ): Promise<ListProjectsResponseNegotiated | ListProjectsResponseR4Negotiated> {
+    contract?: 'r1' | 'r3' | 'r4' | 'r5',
+  ): Promise<ListProjectsResponseNegotiated | ListProjectsResponseR4Negotiated | ListProjectsResponseR5Negotiated> {
     const response = await this.request<unknown>(
       `${this.organizationProjectsPath(organizationEnterpriseId, '/projects')}${contractQuerySuffix(contract)}`,
       { method: 'GET', accessToken },
     );
+    // POO-624: an 'r5' request parses the r5-first union — an r5-aware
+    // backend answers ListProjectsResponseR5 (the `members` preview on every
+    // enterprise row, r4's archivedAt inherited); an older backend's frozen
+    // r4/r3/r1 body falls through the union unchanged (键缺席即旧后台).
+    if (contract === 'r5') {
+      return this.readSuccessResponse(response, ListProjectsResponseR5NegotiatedSchema);
+    }
     // POO-537: an 'r4' request parses the r4-first union — an r4-aware
     // backend answers ListProjectsResponseR4 (archivedAt on every row,
     // null = unarchived); an old backend's frozen r1/r3 body falls through

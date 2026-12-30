@@ -570,3 +570,58 @@ export const PersonalProjectMutationResponseR4NegotiatedSchema = z.union([
   PersonalProjectMutationResponseSchema,
 ])
 export type PersonalProjectMutationResponseR4Negotiated = z.output<typeof PersonalProjectMutationResponseR4NegotiatedSchema>
+
+
+// ===== 追加区起点（POL-422/POO-624，poo205 r5 members-summary slice）。
+// ===== 上方 r1–r4 常量与全部 schema 一字不动。协商语义与 r4 同形：
+// ===== 缺省/未知值答冻结形状；仅精确 r5 字面量升级。零新错误码。
+// ===== POL-422 后台仓同形实现（字段/类型逐字一致；仅引号风格随本文件）。
+
+/** POL-422: the r5 members-summary negotiation. An r5 request upgrades the
+ * r4 shapes with a per-project `members` preview (accountId / displayName /
+ * avatarUrl, ≤8, joined-time ascending); every other request keeps the
+ * frozen bytes. */
+export const PROJECT_CONTRACT_VERSION_R5 = 'poo205-contract-r5'
+/** The query parameter VALUE that negotiates r5 (equals the version literal
+ * by design; kept separate so the param wire token is greppable). */
+export const PROJECT_CONTRACT_R5_QUERY_VALUE = 'poo205-contract-r5'
+
+/** POL-422: the per-project members summary item. `displayName`/`avatarUrl`
+ * are nullable — an unnamed/unpictured member falls back to the client-side
+ * initials block (existing UserAvatar semantics). */
+export const PROJECT_MEMBERS_SUMMARY_LIMIT_MAX = 8
+export const ProjectMembersSummaryItemSchema = z.object({
+  accountId: z.string().min(1),
+  displayName: z.string().nullable(),
+  avatarUrl: z.string().nullable(),
+}).strict()
+export type ProjectMembersSummaryItem = z.output<typeof ProjectMembersSummaryItemSchema>
+
+/** r5 企业摘要 = r4 摘要 + `members` 预览。`.extend` 连带继承 r4 的
+ * `archivedAt`（可选可空）——预期行为：r5 行照旧携带归档时间戳，键序仍是
+ * r1-then-r3-then-r4-then-r5 的严格前缀链。 */
+export const ProjectSummaryR5Schema = ProjectSummaryR4Schema.extend({
+  members: z.array(ProjectMembersSummaryItemSchema).max(PROJECT_MEMBERS_SUMMARY_LIMIT_MAX),
+}).strict()
+export type ProjectSummaryR5 = z.output<typeof ProjectSummaryR5Schema>
+
+export const ListProjectsResponseR5Schema = z.object({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R5),
+  organizationEnterpriseId: z.string().min(1),
+  projects: z.array(ProjectSummaryR5Schema).max(PROJECT_LIST_LIMIT_MAX),
+}).strict()
+export type ListProjectsResponseR5 = z.output<typeof ListProjectsResponseR5Schema>
+
+/** POL-422: an r5 request parses the r5-first union — an r5-aware backend
+ * answers R5 (members on every enterprise row); older backends' frozen
+ * r4/r3/r1 bodies fall through the union unchanged (键缺席即旧后台).
+ * 判定仍完全由 `contractVersion` 字面量承担：r5 体被 r4/r3/r1 的 `.strict()`
+ * 拒收（版本字面量不符），r4/r3/r1 体缺 `members` 键被 R5 拒收——解析
+ * 结果无歧义。 */
+export const ListProjectsResponseR5NegotiatedSchema = z.union([
+  ListProjectsResponseR5Schema,
+  ListProjectsResponseR4Schema,
+  ListProjectsResponseR3Schema,
+  ListProjectsResponseSchema,
+])
+export type ListProjectsResponseR5Negotiated = z.output<typeof ListProjectsResponseR5NegotiatedSchema>
