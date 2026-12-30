@@ -69,6 +69,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 
 ## 已知坑
 
+- **取号/续跑的改写步骤不可与全量门禁并发（2026-12-30，POO-593 发车实证）**：占号与 --resume 的版本改写会跑 `bun install --lockfile-only`，能把正在跑门禁的同一工作树的 node_modules 剪出缺包（js-yaml/semver 消失），sweep 出 0.07 秒「Cannot find package」假红与「cwd 被删」——窗口在手时等全量门禁出结论后再续跑，或让两者不同时碰一棵树。门禁红先查逐文件日志（.gate-cache/<指纹>/sweep/files/）里是否「Cannot find package」再定分锅。
 - **清理门禁/发布相关进程禁用 pkill 模式（2026-12-25，POO-549）**：`pkill -f release-gate.sh` 一类按名字匹配的清理会误杀他线正在跑的门禁包装进程（实证报废过一次裁决）。清自己的进程按确切 PID 收；发现他线在途门禁只报告不杀。
 - **gf-rs/gf-rf（git-flow 起步/收尾脚本）被未跟踪目录挡时：只挪未跟踪子项且挪到仓外（2026-12-27，三次实证）**：stash 放仓内自身又成脏项；混有已跟踪内容的目录整搬会制造假「已删除」。挪到 /tmp，发完立即还原。
 - **设计素材漂移销号（2026-12-27，POO-262）**：改设计系统登记源（index.css/spec.md/fixtures.tsx 等）的卡收口前跑 `build.py --check` 当场消化漂移（本卡再生或当场立跟进卡），禁「既有漂移按 Plan 不在本卡修」跨发版累积；来源指纹只由脚本更新不手改。
@@ -104,7 +105,8 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 
 - 未获用户明示批准，代理不得以任何方式（含 gh API）批准生产门；用户模糊授权（「确认都发了，就收尾」）不构成批准指令。获用户明示批准后，代理可代为执行 approve 并留痕（2026-12-27 拍板）。
 - production 审批前查该环境评审人配置与目标 sha 部署状态链：无评审人配置的环境 waiting 会自行解除、无人审批直接上生产；approve 返回 FORBIDDEN 优先按「部署已被处理」排查。
-- 生产门 gh API 批准用有审批权的账号令牌（个人账号不在审批人列表时用 org 级 zhzc-ai 令牌走 pending_deployments），且须用户明示批准在先。
+- 生产门 gh API 批准用有审批权的账号令牌（当前 gh 身份即评审人时 current_user_can_approve=true 可直批），且须用户明示批准在先。2026-12-30 实证：pending_deployments 的批准请求已改为按 **environment_ids**（旧 deployment_ids 形态返回 422「is not a permitted key」；environment id 从 GET pending_deployments 的 environment.id 取）。
+
 - 发布前人工验收门未获用户回复不得默认视为通过，也不存在「既存授权放行」：只能挂起或如实标未验（2026-12-27 拍板）。
 - 卡面承诺的管理入口须与承接卡同批或先行兑现，否则不发版；发布/活动前门禁含「生产配置核对」项（模型开放清单等）。
 - 独立复查作发布门必须在打 tag 之前出结论，不得与 CI 构建并行跑（复查不干净 abort 在 tag 之前）。
