@@ -5,6 +5,14 @@
 //
 // 硬规则：生产地址永不作为验收目标（validateAdminUrl，任何进程启动之前）。
 // 收尾只给命令行里带本实例标记路径（wrapper 路径）的进程发信号，绝不按进程名批量结束。
+//
+// POO-596：实例台账 <实例目录>/run/instance.json——仓内四个正当启动点（launch.ts 与三个
+// apps-refactor 旅程的重启/升级路径）各写一次，让每个正当路径拉起的实例都收得到。
+// `stop --all` 的发现面 = ps 全表扫描里的客户端形态候选（classifyClientRow 五类：
+// launch-wrapper / dev / packaged / script-shell / unknown）；发信号边界与单实例逐字一致：
+// 只对本工作树归属的 launch-wrapper 实例（及其假服务）、--kill-pid 点名且类别在白名单内的
+// 进程发信号；dev 与 packaged 是受保护类，任何旗标都不收；其他工作树归属与归属不明只报。
+// 收不干净如实列 residual_processes（退出码 1），不再报「已清理干净」的假成功。
 
 import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
@@ -16,6 +24,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -67,6 +76,72 @@ export interface StopOptions {
   repoRoot?: string
   evidenceDir?: string
   purge: boolean
+  /** --all：发现式收尾（POO-596）。默认只收本工作树归属的 launch-wrapper 实例，其余只报。 */
+  all?: boolean
+  /** --dry-run（仅 --all）：只列计划清单，不发信号、不删任何东西。 */
+  dryRun?: boolean
+  /** --include-other-worktrees（仅 --all）：显式放行其他工作树归属的 launch-wrapper 实例。 */
+  includeOtherWorktrees?: boolean
+  /** --kill-pid p1,p2（仅 --all）：点名放行，类别白名单与防 pid 复用见 stopAllDiscoveredInstances。 */
+  killPids?: number[]
+  /**
+   * 单测注入接缝（POO-596 R2）：行源变换，缺省恒等。唯一目的是把单测的发现面限制在测试
+   * 临时目录（或复扫时追加假行），生产路径绝不传；调用方漏传时归属判定也会把真实实例
+   * 归为 other-worktree 只报，双保险。
+   */
+  discoverRowsOverride?: (rows: { pid: number; command: string }[]) => { pid: number; command: string }[]
+}
+
+/**
+ * 实例台账（POO-596 D1）：`<实例目录>/run/instance.json`。四个正当启动点在 spawn 拿到 pid
+ * 之后各写一次，让 stop 的发现式收尾能把扫到的进程归对主。夹具壳、dev 入口没有实例目录，
+ * 不登记（发现清单按 dev/script-shell 点名）。
+ */
+export interface InstanceLedger {
+  schema_version: 1
+  started_by: 'launch.ts' | 'apps-refactor.restart-preserve' | 'apps-refactor-tabs.restart-preserve' | 'apps-refactor-upgrade.spawn-upgraded'
+  instance_dir: string
+  marker: string
+  pid: number
+  debug_port: number
+  /** 起它的脚本所在工作树根；归属比较时两边都再取真实路径，软链拼写不会误判。 */
+  repo_root: string
+  instance: number
+  started_at: string
+}
+
+/** readInstanceLedger 的结果：损坏要点名（reason），不得当「无台账」静默吞掉（ST-05）。 */
+export type InstanceLedgerRead =
+  | { found: true; ledger: InstanceLedger; pid_matches: boolean }
+  | { found: false; reason: 'missing' | 'invalid' }
+
+export type DiscoveredCategory = 'launch-wrapper' | 'dev' | 'packaged' | 'script-shell' | 'unknown'
+
+export type DiscoveredAttribution = 'this-worktree' | 'other-worktree' | 'unattributed' | 'n/a'
+
+/** 发现清单的一项（POO-596 D2/D3）。非 wrapper 行没有实例目录与台账，attribution 恒 'n/a'。 */
+export interface DiscoveredInstance {
+  pid: number
+  command: string
+  category: DiscoveredCategory
+  attribution: DiscoveredAttribution
+  attributed_repo_root: string | null
+  instance_dir: string | null
+  instance: number | null
+  marker: string | null
+  debug_port: number
+  ledger: { found: boolean; reason?: 'missing' | 'invalid'; started_by?: string; repo_root?: string; pid_matches?: boolean }
+  action: 'stop' | 'stop-planned' | 'stopped' | 'residual' | 'report' | 'refused' | 'not-found'
+  quit_via?: string
+  hint?: string
+}
+
+/** --kill-pid 的逐 pid 回执（POO-596）。 */
+export interface KillPidReceipt {
+  pid: number
+  action: 'stopped' | 'stop-planned' | 'residual' | 'refused' | 'not-found'
+  category?: DiscoveredCategory
+  reason?: string
 }
 
 export interface HandlerEntry { path: string; bundleId: string }
@@ -139,17 +214,35 @@ export interface LaunchResult {
 
 export interface StopResult {
   ok: true
-  instance: number
-  quit_via: string
+  /** 'instance'：单实例收尾（旧字段取值与 POO-596 之前一致）；'all'：发现式收尾。 */
+  scope: 'instance' | 'all'
+  /** 干净判据（README 用它）：no_residual_process 且协议处理器未变（protocol_handler_changed !== true）。 */
+  clean: boolean
+  /** 单实例路径下取值与 POO-596 之前一致；--all 下为 null（逐实例数据在 stopped[] 里）。 */
+  instance: number | null
+  quit_via: string | null
   /** 是否存在会话文件：false 时下面两个基线字段无从比较，恒为 null。 */
-  had_session: boolean
+  had_session: boolean | null
   protocol_handler_changed: boolean | null
+  /**
+   * 复扫为唯一真相（POO-596）：一律取「收尾后重新发现」的结果——单实例为本实例号的
+   * launch-wrapper 残留，--all 为本次尝试收但仍活着的；不再有任何硬编码 true 的分支。
+   */
   no_residual_process: boolean
+  /** 属于本实例范围但收尾后仍活着的进程（this-worktree 与归属不明；other-worktree 进 reported，R3）。 */
+  residual_processes: DiscoveredInstance[]
+  /** 只报未收的：待确认、受保护类（dev/packaged）、其他工作树归属、--all dry-run 的计划。 */
+  reported: DiscoveredInstance[]
+  /** 仅 --all（dry-run 缺省）：本次收掉的实例，各带 quit_via。 */
+  stopped?: DiscoveredInstance[]
+  /** 仅传了 --kill-pid：逐 pid 回执。 */
+  kill_pids?: KillPidReceipt[]
+  dry_run: boolean
   other_instances_still_running: number[] | null
   purged: boolean
-  profile_dir: string
+  profile_dir: string | null
   /** open-external.jsonl 记录数（POO-544）：wrapper 把 openExternal 拦成录制不真开；缺文件按 0。 */
-  open_external_count: number
+  open_external_count: number | null
 }
 
 export interface FailureResult {
@@ -628,6 +721,283 @@ export function readOpenExternalCount(instanceDir: string): number {
   return readOpenExternalRecords(join(instanceDir, 'run', 'open-external.jsonl')).length
 }
 
+// ------------------------------------------------------------------ 实例台账（POO-596 D1）
+
+/** 台账文件路径：实例 run 目录内，随 --purge 自然消失，零全局状态（决定 1 选方案 A）。 */
+export function instanceLedgerPath(instanceDir: string): string {
+  return join(instanceDir, 'run', 'instance.json')
+}
+
+/**
+ * 组一份实例台账（纯函数：只校验与组装，不落盘）。marker 必须严格等于
+ * `<instanceDir>/run/launch-wrapper.cjs`（与 terminateLaunched 同一条纪律：只查后缀会放过
+ * `instance-908/run/…` 这类改短的写法）；pid 与 instance 必须是正整数。校验不过抛
+ * LiveAdminError（LEDGER_INVALID）。
+ */
+export function buildInstanceLedger(input: {
+  startedBy: InstanceLedger['started_by']
+  instanceDir: string
+  marker: string
+  pid: number
+  debugPort: number
+  repoRoot: string
+  instance: number
+}): InstanceLedger {
+  const expectedMarker = join(input.instanceDir, 'run', 'launch-wrapper.cjs')
+  if (input.marker !== expectedMarker) {
+    throw new LiveAdminError('LEDGER_INVALID', `台账 marker 必须严格等于本实例的包装入口路径：期望 ${expectedMarker}，收到 ${input.marker}`, 1)
+  }
+  if (!Number.isInteger(input.pid) || input.pid <= 0) {
+    throw new LiveAdminError('LEDGER_INVALID', `台账 pid 必须是正整数，收到 ${input.pid}`, 1)
+  }
+  if (!Number.isInteger(input.instance) || input.instance <= 0) {
+    throw new LiveAdminError('LEDGER_INVALID', `台账 instance 必须是正整数，收到 ${input.instance}`, 1)
+  }
+  return {
+    schema_version: 1,
+    started_by: input.startedBy,
+    instance_dir: input.instanceDir,
+    marker: input.marker,
+    pid: input.pid,
+    debug_port: input.debugPort,
+    repo_root: input.repoRoot,
+    instance: input.instance,
+    started_at: new Date().toISOString(),
+  }
+}
+
+/**
+ * 写实例台账（0600，覆盖写）。原子写（R12）：先写同目录临时文件再 rename，半截文件不会
+ * 冒充台账。写失败抛 LEDGER_WRITE_FAILED——四个写入点都在各自的失败清理范围内（launch
+ * 会终止刚起的客户端，restart / spawn-upgraded 会收拾自己拉起的进程），静默跳过等于
+ * 回到「靠自觉」。
+ */
+export function writeInstanceLedger(ledger: InstanceLedger): void {
+  const file = instanceLedgerPath(ledger.instance_dir)
+  const temp = `${file}.tmp-${process.pid}`
+  try {
+    writeFileSync(temp, `${JSON.stringify(ledger, null, 2)}\n`, { mode: 0o600 })
+    renameSync(temp, file)
+  } catch (error) {
+    try { rmSync(temp, { force: true }) } catch { /* 尽力而为 */ }
+    throw new LiveAdminError('LEDGER_WRITE_FAILED', `实例台账写入失败：${file}（${error instanceof Error ? error.message : String(error)}）`, 1)
+  }
+}
+
+/**
+ * 读实例台账（读取口径，ST-05）：缺文件 found:false/missing；非 JSON、字段缺失或 marker
+ * 不等于 `<instanceDir>/run/launch-wrapper.cjs` 的 found:false/invalid（损坏要点名，不得当
+ * 「无台账」静默吞掉）；台账在但 pid 对不上实际进程的 found:true/pid_matches:false。
+ */
+export function readInstanceLedger(instanceDir: string): InstanceLedgerRead {
+  let text: string
+  try {
+    text = readFileSync(instanceLedgerPath(instanceDir), 'utf8')
+  } catch {
+    return { found: false, reason: 'missing' }
+  }
+  let parsed: InstanceLedger
+  try {
+    parsed = JSON.parse(text) as InstanceLedger
+  } catch {
+    return { found: false, reason: 'invalid' }
+  }
+  const expectedMarker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+  const shapeOk = Boolean(parsed)
+    && parsed.schema_version === 1
+    && typeof parsed.started_by === 'string'
+    && typeof parsed.instance_dir === 'string'
+    && typeof parsed.marker === 'string'
+    && Number.isInteger(parsed.pid)
+    && typeof parsed.repo_root === 'string'
+    && Number.isInteger(parsed.instance)
+    && typeof parsed.started_at === 'string'
+  if (!shapeOk || parsed.marker !== expectedMarker) {
+    return { found: false, reason: 'invalid' }
+  }
+  return { found: true, ledger: parsed, pid_matches: markerAlive(parsed.pid, parsed.marker) }
+}
+
+// ------------------------------------------------------------------ 发现与分类（POO-596 D2）
+
+const ELECTRON_DIST_PREFIX_RE = /^.*node_modules\/electron\/dist\/Electron\.app\/Contents\/MacOS\/Electron(\s|$)/
+const ELECTRON_BIN_PREFIX_RE = /^.*node_modules\/\.bin\/electron(\s|$)/
+const ELECTRON_CLI_PREFIX_RE = /^node \S*node_modules\/electron\/cli\.js(\s|$)/
+const POLO_APP_PREFIX_RE = /^.*Polo AI\.app\/Contents\/MacOS\/Polo AI(\s|$)/
+
+/** Electron 开发形态（dist 二进制 / .bin shim / cli.js shim；行首匹配，路径段可含任意前缀）。 */
+function isElectronShapedCommand(command: string): boolean {
+  return ELECTRON_DIST_PREFIX_RE.test(command) || ELECTRON_BIN_PREFIX_RE.test(command) || ELECTRON_CLI_PREFIX_RE.test(command)
+}
+
+/**
+ * wrapper 客户端形态（发现式兜底判据）：三条与 isClientShapedCommand 逐字一致——含
+ * electron 字样、含 ` --remote-debugging-port=<数字>`、以实例包装入口尾段
+ * `/run/launch-wrapper.cjs` 结尾。这里只放宽「任意实例目录」；单实例 stop 的发信号判据
+ * 仍是 isClientShapedCommand（严格等于本实例 marker），防误关屏障不在这条线上。
+ */
+function isWrapperShapedCommand(command: string): boolean {
+  return (command.includes('Electron') || command.includes('electron') || command.includes('.bin/electron'))
+    && / --remote-debugging-port=\d+/.test(command)
+    && command.endsWith(MARKER_SUFFIX)
+}
+
+/** 去掉开头 skip 个词元与开关（- 开头）后的第一个位置参数；取不到返回 null。 */
+function firstPositionalArg(command: string, skip: number): string | null {
+  const tokens = command.split(/\s+/).filter(Boolean)
+  for (const token of tokens.slice(skip)) {
+    if (token.startsWith('-')) continue
+    return token
+  }
+  return null
+}
+
+/**
+ * 客户端候选分类（纯函数）：主进程（命令行无 ` --type=`，与 processesWithMarker 同款排除）
+ * 且命中五类之一，返回类别；否则返回 null（候选之外——ZCode / VS Code / Chrome for
+ * Testing / 各家 crashpad 的 argv[0] 都不以这些形态开头）。命中先到先得：launch-wrapper →
+ * packaged → dev → script-shell → unknown。路径段含空格（Polo AI.app）用行首正则，
+ * 不按空格切 argv[0]。
+ */
+export function classifyClientRow(command: string): DiscoveredCategory | null {
+  if (/\s--type=/.test(command)) return null
+  if (isWrapperShapedCommand(command)) return 'launch-wrapper'
+  if (POLO_APP_PREFIX_RE.test(command)) return 'packaged'
+  if (isElectronShapedCommand(command)) {
+    // cli.js shim 形态 argv[0] 是 node、第一个参数才是 cli.js 路径：位置参数从第三个词元起。
+    const skip = ELECTRON_CLI_PREFIX_RE.test(command) ? 2 : 1
+    const firstPositional = firstPositionalArg(command, skip)
+    if (firstPositional !== null) {
+      if (/apps\/electron$/.test(firstPositional)) return 'dev'
+      if (/\.(cjs|js|mjs|ts)$/.test(firstPositional)) return 'script-shell'
+    }
+    return 'unknown'
+  }
+  return null
+}
+
+/**
+ * wrapper 行反查实例目录：marker 是命令行最后一个词元（客户端 argv 的最后一个参数），
+ * 实例目录 = 最后一个空格之后、包装入口尾段之前的段。不按空格切 argv[0]（Polo AI.app
+ * 含空格），也不把后缀前的整段当目录——那段还带着 argv[0] 与参数。实例目录路径含空格时
+ * 此法失效（会把空格后的段漏掉），验收实例根按惯例不含空格。
+ */
+export function instanceDirOfMarker(command: string): string | null {
+  if (!command.endsWith(MARKER_SUFFIX)) return null
+  const start = command.lastIndexOf(' ', command.length - MARKER_SUFFIX.length - 1) + 1
+  return command.slice(start, command.length - MARKER_SUFFIX.length)
+}
+
+/** 命令行里的 --remote-debugging-port= 值；没有按 0（terminateLaunched 对 0 只走信号路径）。 */
+function debugPortOf(command: string): number {
+  const match = /(?:^|\s)--remote-debugging-port=(\d+)/.exec(command)
+  return match ? Number.parseInt(match[1] ?? '0', 10) : 0
+}
+
+/**
+ * 从命令行推断 Electron 二进制所在的工作树根（无台账时的归属依据）：dist / .bin 形态取
+ * argv[0] 前缀，cli.js shim 形态取 node 的第一个参数前缀。取不到返回 null。
+ */
+function inferredElectronRoot(command: string): string | null {
+  // 贪婪回溯取「最后一个 /node_modules/electron/…」：捕获组是它之前的工作树根（不含 node_modules）。
+  const direct = /^(.*)\/node_modules\/electron\/(?:dist\/Electron\.app\/Contents\/MacOS\/Electron|\.bin\/electron)(\s|$)/.exec(command)
+  if (direct) return direct[1] ?? null
+  const shim = /^node (.*)\/node_modules\/electron\/cli\.js(\s|$)/.exec(command)
+  return shim ? shim[1] ?? null : null
+}
+
+/** 实例目录反查实例号：目录名形如 instance-<N>，其余（含 --instance-root 自定义布局）返回 null。 */
+function instanceNumberOfDir(instanceDir: string): number | null {
+  const match = /^instance-(\d+)$/.exec(basename(instanceDir))
+  return match ? Number.parseInt(match[1] ?? '', 10) : null
+}
+
+/**
+ * launch-wrapper 行的归属判定（决定 2）：台账 repo_root 优先（两边取真实路径比较，台账与
+ * 二进制推断冲突时以台账为准）；台账缺失/损坏看 argv[0] 的 Electron 二进制是否在当前
+ * repoRoot 的 node_modules/electron 下；二进制在别的根下 → other-worktree；再推不出 →
+ * unattributed。
+ */
+function attributeWrapperInstance(input: {
+  command: string
+  ledgerRead: InstanceLedgerRead
+  repoRoot: string
+}): { attribution: DiscoveredAttribution; attributed_repo_root: string | null } {
+  if (input.ledgerRead.found) {
+    const root = input.ledgerRead.ledger.repo_root
+    if (root && sameRealPath(root, input.repoRoot)) return { attribution: 'this-worktree', attributed_repo_root: root }
+    if (root) return { attribution: 'other-worktree', attributed_repo_root: root }
+  }
+  const binaryRoot = inferredElectronRoot(input.command)
+  if (binaryRoot) {
+    if (sameRealPath(binaryRoot, input.repoRoot)) return { attribution: 'this-worktree', attributed_repo_root: binaryRoot }
+    return { attribution: 'other-worktree', attributed_repo_root: binaryRoot }
+  }
+  return { attribution: 'unattributed', attributed_repo_root: null }
+}
+
+/**
+ * 发现（纯读，不发任何信号）：对 ps 行逐条分类，wrapper 行再读台账、判归属。默认动作：
+ * 本工作树归属（含 --include-other-worktrees 显式放行的其他工作树）→ 'stop'，其余一律
+ * 'report'——dev / packaged 是受保护类，任何旗标都不收；script-shell / unknown 只能
+ * --kill-pid 显式点名。
+ */
+export function discoverInstances(
+  repoRoot: string,
+  rows: { pid: number; command: string }[],
+  opts: { includeOtherWorktrees?: boolean } = {},
+): DiscoveredInstance[] {
+  const discovered: DiscoveredInstance[] = []
+  for (const row of rows) {
+    const category = classifyClientRow(row.command)
+    if (!category) continue
+    const debugPort = debugPortOf(row.command)
+    if (category !== 'launch-wrapper') {
+      discovered.push({
+        pid: row.pid,
+        command: row.command,
+        category,
+        attribution: 'n/a',
+        attributed_repo_root: null,
+        instance_dir: null,
+        instance: null,
+        marker: null,
+        debug_port: debugPort,
+        ledger: { found: false },
+        action: 'report',
+        hint: category === 'dev' || category === 'packaged' ? 'protected-category' : '仅 --kill-pid 显式点名可收',
+      })
+      continue
+    }
+    const instanceDir = instanceDirOfMarker(row.command) ?? ''
+    const ledgerRead = readInstanceLedger(instanceDir)
+    const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+    const { attribution, attributed_repo_root } = attributeWrapperInstance({ command: row.command, ledgerRead, repoRoot })
+    const collectible = attribution === 'this-worktree' || (opts.includeOtherWorktrees === true && attribution === 'other-worktree')
+    discovered.push({
+      pid: row.pid,
+      command: row.command,
+      category,
+      attribution,
+      attributed_repo_root,
+      instance_dir: instanceDir,
+      instance: instanceNumberOfDir(instanceDir),
+      marker,
+      debug_port: debugPort,
+      ledger: ledgerRead.found
+        ? { found: true, started_by: ledgerRead.ledger.started_by, repo_root: ledgerRead.ledger.repo_root, pid_matches: ledgerRead.pid_matches }
+        : { found: false, reason: ledgerRead.reason },
+      action: collectible ? 'stop' : 'report',
+      hint: attribution === 'this-worktree'
+        ? undefined
+        : attribution === 'other-worktree'
+          ? 'other-worktree：先核归属；要收需 --include-other-worktrees'
+          : 'unattributed：归属不明只报；确认后可 --kill-pid 点名',
+    })
+  }
+  return discovered
+}
+
 function parsePositiveInt(value: string | null | undefined, label: string): number {
   if (value === null || value === undefined || !/^\d+$/.test(value)) {
     throw new LiveAdminError('USAGE_ERROR', `${label} 必须是正整数，收到：${value ?? '(缺)'}`, 2)
@@ -676,12 +1046,44 @@ export function parseCliArgs(argv: string[]): { command: 'launch' | 'stop'; opti
         throw new LiveAdminError('USAGE_ERROR', `stop 子命令不接受 --${flag}`, 2)
       }
     }
+    // POO-596（决定 4 / R7）：--all 与三个发现式旗标。互斥按旗标是否出现判断，不按解析后的
+    // 值——环境变量 POLO_LIVE_ADMIN_INSTANCE 设着时 --all 也要能用。
+    const all = flags.has('all')
+    const dryRun = flags.has('dry-run')
+    const includeOtherWorktrees = flags.has('include-other-worktrees')
+    const killPidsRaw = flags.get('kill-pid')
+    if (all && flags.has('instance')) {
+      throw new LiveAdminError('USAGE_ERROR', '--all 与 --instance 互斥（--all 按工作树归属收，不看单个实例号）', 2)
+    }
+    if (all && flags.has('instance-root')) {
+      throw new LiveAdminError('USAGE_ERROR', '--all 与 --instance-root 互斥（--all 按工作树归属，不看实例根）', 2)
+    }
+    if (all && flags.has('purge')) {
+      throw new LiveAdminError('USAGE_ERROR', '--all 与 --purge 互斥（--all 只收进程，不删任何实例目录——保留登录态的目录是并行会话的资产）', 2)
+    }
+    if (!all && (dryRun || includeOtherWorktrees || killPidsRaw !== undefined)) {
+      throw new LiveAdminError('USAGE_ERROR', '--dry-run / --include-other-worktrees / --kill-pid 只能与 --all 同用', 2)
+    }
+    let killPids: number[] | undefined
+    if (killPidsRaw !== undefined) {
+      if (killPidsRaw === null || !killPidsRaw.trim()) {
+        throw new LiveAdminError('USAGE_ERROR', '--kill-pid 需要逗号分隔的 pid 列表，例如 --kill-pid 123,456', 2)
+      }
+      killPids = killPidsRaw.split(',').map((part) => part.trim()).filter(Boolean).map((part) => parsePositiveInt(part, '--kill-pid'))
+      if (killPids.length === 0) {
+        throw new LiveAdminError('USAGE_ERROR', '--kill-pid 需要至少一个 pid，例如 --kill-pid 123', 2)
+      }
+    }
     const options: StopOptions = {
-      instance,
-      instanceRoot,
+      instance: all ? undefined : instance,
+      instanceRoot: all ? undefined : instanceRoot,
       repoRoot: flags.get('repo-root') ?? undefined,
       evidenceDir: flags.get('evidence-dir') ?? undefined,
       purge: flags.has('purge'),
+      all,
+      dryRun,
+      includeOtherWorktrees,
+      killPids,
     }
     return { command, options }
   }
@@ -1324,6 +1726,19 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     let debugPort = 0
     let wsUrl = ''
     try {
+      // 12.5) 实例台账（POO-596 D1）：spawn 拿到 pid 之后、任何等待之前先写一次。写失败即
+      // 失败（LEDGER_WRITE_FAILED 走本 try 的 catch：终止刚起的客户端），绝不静默留一个
+      // 收不到的实例。
+      writeInstanceLedger(buildInstanceLedger({
+        startedBy: 'launch.ts',
+        instanceDir,
+        marker: wrapperPath,
+        pid: spawnedPid,
+        debugPort: requestedPort,
+        repoRoot: safeRealpath(repoRoot) ?? repoRoot,
+        instance,
+      }))
+
       // 13) 取调试端口（按字节偏移，60 秒）。
       {
         const deadline = Date.now() + WAIT_TIMEOUT_MS
@@ -1351,6 +1766,17 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         const mains = processesWithMarker(wrapperPath).filter((r) => /MacOS\/Electron(\s|$)/.test(r.command))
         if (mains.length > 0) mainPid = Math.min(...mains.map((r) => r.pid))
       }
+
+      // 14.1) 台账修正（POO-596）：pid 以最终主进程为准、端口以刚取到的为准，再写一次。
+      writeInstanceLedger(buildInstanceLedger({
+        startedBy: 'launch.ts',
+        instanceDir,
+        marker: wrapperPath,
+        pid: mainPid,
+        debugPort,
+        repoRoot: safeRealpath(repoRoot) ?? repoRoot,
+        instance,
+      }))
 
       // 15) 连 CDP，等主窗口。
       let main: CdpSession
@@ -1480,8 +1906,91 @@ function gitHead(repoRoot: string): string {
 
 // ------------------------------------------------------------------ 收尾
 
+/** 发现用的 ps 行（可被单测的行源变换接缝 R2 替换）；排除本进程与 live-admin 工具自身。 */
+function stopDiscoveryRows(override?: StopOptions['discoverRowsOverride']): { pid: number; command: string }[] {
+  const raw = override ? override(psRows()) : psRows()
+  return raw
+    .filter((r) => r.pid !== process.pid)
+    .filter((r) => !/live-admin\/(launch|login|fake-admin|launch\.test)\.ts/.test(r.command))
+}
+
+/** 本实例目录的假服务 pid：只认命令行带 `<实例目录>/run/fake-admin-state.json` 的进程（决定 3 修 ：1507 假成功）。 */
+function fakeAdminPidFor(instanceDir: string): number | null {
+  const marker = join(instanceDir, 'run', 'fake-admin-state.json')
+  const row = psRows().find((r) => r.pid !== process.pid && r.command.includes(marker))
+  return row ? row.pid : null
+}
+
+/** marker 行里最小的客户端形态 pid（有效 pid 解析用；reduce 写法避开无参 Math.min 的 +Infinity）。 */
+function minPidRow(rows: { pid: number; command: string }[]): { pid: number; command: string } {
+  return rows.reduce((a, b) => (b.pid < a.pid ? b : a))
+}
+
+/**
+ * 单实例残留复扫 + 归属拆分（POO-596 R3）：收尾后重新发现是唯一真相。同实例号的
+ * launch-wrapper 进程里，this-worktree 与归属不明 → residual_processes（退出码 1）；
+ * other-worktree → reported（退出码不变 0，hint 指向 --include-other-worktrees）。
+ * 同一进程不重复入列：reported 不含 residual 成员（两个过滤器互斥）。
+ */
+function scanSingleInstanceResidual(
+  repoRoot: string,
+  options: StopOptions,
+  instance: number,
+  instanceDir: string,
+): { residual: DiscoveredInstance[]; reported: DiscoveredInstance[] } {
+  const rescan = discoverInstances(repoRoot, stopDiscoveryRows(options.discoverRowsOverride))
+  const sameNumber = rescan.filter((d) => d.category === 'launch-wrapper' && d.instance === instance)
+  const residual = sameNumber
+    .filter((d) => d.attribution !== 'other-worktree')
+    .map((d) => d.instance_dir !== null && d.instance_dir !== instanceDir
+      ? { ...d, hint: `实例 ${instance} 在别的实例根下还活着：带 --instance-root ${resolve(d.instance_dir, '..')} 重跑 stop，或用 stop --all` }
+      : d)
+  const reported = sameNumber
+    .filter((d) => d.attribution === 'other-worktree')
+    .map((d) => ({ ...d, hint: `实例 ${instance} 归属其他工作树：先核归属；要收用 stop --all --include-other-worktrees` }))
+  return { residual, reported }
+}
+
+/** stop 命令的退出码接缝（决定 3）：残留 → 1；只有待确认 / 干净 → 0。用法错误仍是 2（解析期抛）。 */
+export function stopExitCode(result: StopResult): number {
+  return result.residual_processes.length > 0 ? 1 : 0
+}
+
+/**
+ * 点名放行（--kill-pid，决定 2）：只处理调用方已按白名单核过的 pid（unknown / script-shell /
+ * 归属不明的 launch-wrapper；dev 与 packaged 在调用方就回 refused，这里不再复核）。
+ * SIGTERM → 等 5 秒 → SIGKILL → 等 3 秒；子孙沿用既有纪律：主进程死后仍在、且命令行含
+ * ` --type=` 才 TERM → 2 秒 → KILL。返回是否已停止（以 alive() 为准，最终仍由复扫裁决）。
+ */
+async function terminateDiscoveredByPid(pid: number): Promise<boolean> {
+  const descendants = descendantPids(pid)
+  try { process.kill(pid, 'SIGTERM') } catch { /* 已退出 */ }
+  const termDeadline = Date.now() + 5000
+  while (Date.now() < termDeadline && alive(pid)) await sleep(200)
+  if (alive(pid)) { try { process.kill(pid, 'SIGKILL') } catch { /* 已退出 */ } }
+  const killDeadline = Date.now() + 3000
+  while (Date.now() < killDeadline && alive(pid)) await sleep(200)
+  for (const child of descendants) {
+    if (!alive(child)) continue
+    if (!/\s--type=/.test(commandLineOf(child))) continue
+    try { process.kill(child, 'SIGTERM') } catch { /* 已退出 */ }
+  }
+  if (descendants.some((child) => alive(child) && /\s--type=/.test(commandLineOf(child)))) {
+    await sleep(2000)
+    for (const child of descendants) {
+      if (alive(child) && /\s--type=/.test(commandLineOf(child))) {
+        try { process.kill(child, 'SIGKILL') } catch { /* 已退出 */ }
+      }
+    }
+  }
+  return !alive(pid)
+}
+
 export async function stopIsolatedClient(options: StopOptions): Promise<StopResult> {
   const repoRoot = resolveRepoRoot(options.repoRoot, false)
+  if (options.all) return stopAllDiscoveredInstances(repoRoot, options)
+
+  // 单实例（既有语义；POO-596 修三处假成功：推错实例根、session.pid 过期、无会话假服务）。
   const instance = options.instance ?? INSTANCE_DEFAULT
   // 与 launch 同一条推导（含 --instance-root）：推回同一实例目录，--purge 才只删它不误删别的；
   // UNSAFE 的根在删任何东西之前就拒绝。
@@ -1489,80 +1998,92 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
   const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
   const sessionFile = join(instanceDir, 'session.json')
   const wrapperMarker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+  const fakeAdminMarker = join(instanceDir, 'run', 'fake-admin-state.json')
+
+  let quitVia: string
+  let hadSession: boolean
+  let handlerChanged: boolean | null
+  let stillRunning: number[] | null
+  let profileDir: string
 
   if (!existsSync(sessionFile)) {
     // 没有会话文件（实例从未启动，或启动在写会话前被打断）也能收尾：INSTANCE_ALREADY_RUNNING
     // 的 hint 指向 stop，这里不能走不通。仍按标记纪律（B6）：候选只取客户端形态、命令行带本实例
-    // 包装入口路径的进程；一个都没有就是 not-running，不算失败。主进程被信号之后才按 --type=
-    // 清理子孙（terminateLaunched 的既有顺序）。无会话基线，下面两个基线字段置 null。
-    // 候选必须同时带调试端口参数并以标记路径结尾（isClientShapedCommand）：命令行恰好含
-    // 标记路径的其他进程（如以其为参数打开的编辑器）绝不能成为候选。
+    // 包装入口路径的进程；一个都没有就是 not-running，不算失败。无会话分支也按假服务标记在
+    // ps 里找假服务 pid（决定 3：:1507 的假成功点），找到才传 marker（terminateLaunched 的
+    // isOurs 核对）。quit_via 暂记 receipt 值；no_residual_process 一律等复扫（决定 3）。
+    hadSession = false
+    handlerChanged = null
+    stillRunning = null
     const rows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command, wrapperMarker))
-    const receipt: TerminateReceipt = rows.length > 0
-      ? await terminateLaunched({
-          pid: Math.min(...rows.map((r) => r.pid)),
-          marker: wrapperMarker,
-          cdp_ws_url: '',
-          debug_port: 0,
-          fake_admin_pid: null,
-          fake_admin_marker: null,
-        }, wrapperMarker)
-      : { quit_via: 'not-running', signaled_pids: [], descendants_cleaned: [], no_residual_process: true }
-    const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
+    if (rows.length > 0) {
+      const main = minPidRow(rows)
+      const fakeAdminPid = fakeAdminPidFor(instanceDir)
+      const receipt = await terminateLaunched({
+        pid: main.pid,
+        marker: wrapperMarker,
+        cdp_ws_url: '',
+        debug_port: debugPortOf(main.command),
+        fake_admin_pid: fakeAdminPid,
+        fake_admin_marker: fakeAdminPid !== null ? fakeAdminMarker : null,
+      }, wrapperMarker)
+      quitVia = receipt.quit_via
+    } else {
+      quitVia = 'not-running'
+    }
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
     }
-    const result: StopResult = {
-      ok: true,
-      instance,
-      quit_via: receipt.quit_via,
-      had_session: false,
-      protocol_handler_changed: null, // 无启动前的快照可比较；包装入口本就拦掉协议注册
-      no_residual_process: receipt.no_residual_process,
-      other_instances_still_running: null,
-      purged: options.purge,
-      profile_dir: options.purge ? '(已删除)' : instanceDir,
-      open_external_count: openExternalCount,
+    profileDir = options.purge ? '(已删除)' : instanceDir
+  } else {
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
+    hadSession = true
+    // 有效 pid 解析（决定 3）：session.pid 过期时（restart 的 spawn→确认窗口最长约 200 秒，
+    // session.json 仍指旧 pid）改用 marker 行里最小的客户端形态 pid——以本实例目录 wrapper
+    // 结尾的客户端形态进程按标记纪律本就属于本实例，不算越界。端口按 R5：换了 pid 就取该行
+    // 命令行里的 --remote-debugging-port=（取不到传 0；真实启动行本来就是
+    // --remote-debugging-port=0），绝不用会话旧端口。
+    const markerRows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command, wrapperMarker))
+    const sessionRow = markerRows.find((r) => r.pid === session.pid) ?? null
+    const effectiveRow = sessionRow ?? (markerRows.length > 0 ? minPidRow(markerRows) : null)
+    const receipt = await terminateLaunched({
+      pid: effectiveRow ? effectiveRow.pid : session.pid,
+      marker: wrapperMarker,
+      cdp_ws_url: sessionRow ? session.cdp_ws_url : '',
+      debug_port: sessionRow ? session.debug_port : (effectiveRow ? debugPortOf(effectiveRow.command) : session.debug_port),
+      fake_admin_pid: session.fake_admin_pid,
+      fake_admin_marker: session.fake_admin_pid ? fakeAdminMarker : null,
+    }, wrapperMarker)
+    quitVia = receipt.quit_via
+
+    const handlerAfter = await readProtocolHandler()
+    handlerChanged = !handlerSame(session.handler_before, handlerAfter)
+
+    stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
+    if (options.purge) {
+      rmSync(instanceDir, { recursive: true, force: true })
     }
-    if (options.evidenceDir) {
-      const dir = resolve(options.evidenceDir)
-      assertOutsideRepo(dir, repoRoot, '证据目录')
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      writeFileSync(join(dir, 'stop-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
-    }
-    return result
+    profileDir = options.purge ? '(已删除)' : instanceDir
   }
-  const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
-
-  const receipt = await terminateLaunched({
-    pid: session.pid,
-    marker: session.marker,
-    cdp_ws_url: session.cdp_ws_url,
-    debug_port: session.debug_port,
-    fake_admin_pid: session.fake_admin_pid,
-    fake_admin_marker: session.fake_admin_pid ? join(instanceDir, 'run', 'fake-admin-state.json') : null,
-  }, wrapperMarker)
-
-  const handlerAfter = await readProtocolHandler()
-  const handlerChanged = !handlerSame(session.handler_before, handlerAfter)
-
-  const stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
 
   const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
-  if (options.purge) {
-    rmSync(instanceDir, { recursive: true, force: true })
-  }
-
+  // 复扫为唯一真相（决定 3）：no_residual_process 不再取任何分支的硬编码值；同实例号按归属拆分（R3）。
+  const { residual, reported } = scanSingleInstanceResidual(repoRoot, options, instance, instanceDir)
   const result: StopResult = {
     ok: true,
+    scope: 'instance',
+    clean: residual.length === 0 && handlerChanged !== true,
     instance,
-    quit_via: receipt.quit_via,
-    had_session: true,
+    quit_via: quitVia,
+    had_session: hadSession,
     protocol_handler_changed: handlerChanged,
-    no_residual_process: receipt.no_residual_process,
+    no_residual_process: residual.length === 0,
+    residual_processes: residual,
+    reported,
+    dry_run: false,
     other_instances_still_running: stillRunning,
     purged: options.purge,
-    profile_dir: options.purge ? '(已删除)' : instanceDir,
+    profile_dir: profileDir,
     open_external_count: openExternalCount,
   }
   if (options.evidenceDir) {
@@ -1570,6 +2091,139 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     assertOutsideRepo(dir, repoRoot, '证据目录')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeFileSync(join(dir, 'stop-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+  }
+  return result
+}
+
+/**
+ * 发现式收尾（POO-596 --all，决定 2）：默认只收本工作树归属的 launch-wrapper 实例；其他
+ * 工作树与归属不明只报（--include-other-worktrees 显式放行前者）；dev / packaged 受保护，
+ * 任何旗标都不收；script-shell / unknown 只能 --kill-pid 显式点名（发信号前逐字核对命令行，
+ * 防 pid 复用）。对每个要收的实例调用既有 terminateLaunched——marker 严格等于该实例目录的
+ * wrapper 路径（其入口断言保留），假服务按该实例目录的 fake-admin-state.json 找。收尾后
+ * 复扫是唯一真相：stopped / residual / reported 全部由复扫裁决。--all 只收进程，不删任何
+ * 实例目录（--purge 在解析期被拒）。
+ */
+async function stopAllDiscoveredInstances(repoRoot: string, options: StopOptions): Promise<StopResult> {
+  const dryRun = options.dryRun === true
+  const includeOtherWorktrees = options.includeOtherWorktrees === true
+  const discovered = discoverInstances(repoRoot, stopDiscoveryRows(options.discoverRowsOverride), { includeOtherWorktrees })
+  const targets = discovered.filter((d) => d.action === 'stop' && d.marker !== null && d.instance_dir !== null)
+
+  // 1) --kill-pid 点名放行：类别白名单（unknown / script-shell / 归属不明的 launch-wrapper）；
+  //    dev / packaged 一律 refused（R8：dry-run 下也回 refused，真机核对可带 --dry-run）。
+  //    --kill-pid × --dry-run：dry-run 优先，回执 action:'stop-planned'，不发信号。
+  const killReceipts: KillPidReceipt[] = []
+  for (const pid of options.killPids ?? []) {
+    const entry = discovered.find((d) => d.pid === pid) ?? null
+    if (!entry) {
+      killReceipts.push({ pid, action: 'not-found' })
+      continue
+    }
+    if (entry.category === 'dev' || entry.category === 'packaged') {
+      killReceipts.push({ pid, action: 'refused', category: entry.category, reason: 'protected-category' })
+      continue
+    }
+    if (entry.category === 'launch-wrapper' && entry.attribution !== 'unattributed') {
+      killReceipts.push({ pid, action: 'refused', category: entry.category, reason: 'wrapper-instance-use-stop' })
+      continue
+    }
+    if (dryRun) {
+      killReceipts.push({ pid, action: 'stop-planned', category: entry.category })
+      continue
+    }
+    // 发信号前逐字核对当前命令行等于发现时的命令行（防 pid 复用）。
+    if (!alive(pid) || commandLineOf(pid) !== entry.command) {
+      killReceipts.push({ pid, action: 'not-found', category: entry.category, reason: 'command-changed-or-exited' })
+      continue
+    }
+    const stoppedNow = await terminateDiscoveredByPid(pid)
+    killReceipts.push({ pid, action: stoppedNow ? 'stopped' : 'residual', category: entry.category })
+  }
+
+  // 2) 台账实例逐一收（dry-run 只列计划，不碰进程）。发信号对象与单实例逐字一致。
+  const attempted = new Map<number, DiscoveredInstance>()
+  if (!dryRun) {
+    for (const target of targets) {
+      if (!alive(target.pid) || commandLineOf(target.pid) !== target.command) continue // 发现后已退出/命令行已变：交给复扫裁决
+      const instanceDir = target.instance_dir as string
+      const fakeAdminPid = fakeAdminPidFor(instanceDir)
+      const receipt = await terminateLaunched({
+        pid: target.pid,
+        marker: target.marker as string,
+        cdp_ws_url: '',
+        debug_port: 0,
+        fake_admin_pid: fakeAdminPid,
+        fake_admin_marker: fakeAdminPid !== null ? join(instanceDir, 'run', 'fake-admin-state.json') : null,
+      }, target.marker as string)
+      attempted.set(target.pid, { ...target, quit_via: receipt.quit_via })
+    }
+  }
+
+  // 3) 复扫（唯一真相）：还在清单里的目标即残留；不在的记为已收；dry-run 的目标列为计划。
+  const rescan = discoverInstances(repoRoot, stopDiscoveryRows(options.discoverRowsOverride), { includeOtherWorktrees })
+  const rescanByPid = new Map(rescan.map((d) => [d.pid, d]))
+  const stopped: DiscoveredInstance[] = []
+  const planned: DiscoveredInstance[] = []
+  const residualProcesses: DiscoveredInstance[] = []
+  const covered = new Set<number>()
+  for (const target of targets) {
+    covered.add(target.pid)
+    if (dryRun) {
+      planned.push({ ...target, action: 'stop-planned' })
+      continue
+    }
+    const still = rescanByPid.get(target.pid)
+    if (still) {
+      residualProcesses.push({ ...still, action: 'residual' })
+      continue
+    }
+    const receipt = attempted.get(target.pid)
+    if (receipt) stopped.push({ ...receipt, action: 'stopped' })
+    // 未尝试（发现后已退出/命令行已变）且复扫也没有 → 进程确实没了，不进任何清单。
+  }
+  // kill-pid 回执以复扫裁决（刚发过信号的进程以复扫为准）；refused 的进程还活着，留在 reported。
+  for (const receipt of killReceipts) {
+    if (receipt.action === 'refused') continue
+    covered.add(receipt.pid)
+    if (receipt.action !== 'stopped' && receipt.action !== 'residual') continue
+    if (rescanByPid.has(receipt.pid)) {
+      receipt.action = 'residual'
+      residualProcesses.push({ ...(rescanByPid.get(receipt.pid) as DiscoveredInstance), action: 'residual' })
+    } else {
+      receipt.action = 'stopped'
+    }
+  }
+  // dry-run 的完整清单 = 计划（stop-planned）+ 未收的（reported 其余成员）。
+  const reported = [
+    ...(dryRun ? planned : []),
+    ...discovered.filter((d) => !covered.has(d.pid)),
+  ]
+
+  const result: StopResult = {
+    ok: true,
+    scope: 'all',
+    clean: residualProcesses.length === 0,
+    instance: null,
+    quit_via: null,
+    had_session: null,
+    protocol_handler_changed: null,
+    no_residual_process: residualProcesses.length === 0,
+    residual_processes: residualProcesses,
+    reported,
+    ...(dryRun ? {} : { stopped }),
+    ...(options.killPids !== undefined && options.killPids.length > 0 ? { kill_pids: killReceipts } : {}),
+    dry_run: dryRun,
+    other_instances_still_running: null,
+    purged: false,
+    profile_dir: null,
+    open_external_count: null,
+  }
+  if (options.evidenceDir) {
+    const dir = resolve(options.evidenceDir)
+    assertOutsideRepo(dir, repoRoot, '证据目录')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, dryRun ? 'stop-discovery.json' : 'stop-all-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
   }
   return result
 }
@@ -1616,7 +2270,11 @@ async function main(): Promise<void> {
     if (command === 'stop') {
       const result = await stopIsolatedClient(options as StopOptions)
       console.log(JSON.stringify(result, null, 2))
-      process.exitCode = 0
+      // POO-596（决定 3）：残留 → 1（新增行为），只有待确认（reported）→ 0，干净 → 0。
+      if (result.residual_processes.length > 0) {
+        console.error(`${LOG_PREFIX} 残留 ${result.residual_processes.length} 个进程，见 residual_processes`)
+      }
+      process.exitCode = stopExitCode(result)
       return
     }
     const result = await launchIsolatedClient(options as LaunchOptions)

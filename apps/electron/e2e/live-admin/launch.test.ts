@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Script } from 'node:vm'
@@ -11,17 +11,23 @@ import {
   assertOutsideRepo,
   attachStderrTail,
   buildChildEnv,
+  buildInstanceLedger,
+  classifyClientRow,
   commandLineOf,
+  discoverInstances,
   extractDevToolsPort,
   GUARD_PRELOAD_SOURCE,
+  instanceDirOfMarker,
   launchIsolatedClient,
   loadAccountProfile,
   parseCliArgs,
   pickEvidenceDir,
   processesWithMarker,
+  readInstanceLedger,
   readOpenExternalCount,
   readProtocolHandler,
   resolveInstanceDir,
+  stopExitCode,
   stopIsolatedClient,
   terminateLaunched,
   toFailureResult,
@@ -29,7 +35,9 @@ import {
   validateInstanceRoot,
   validateViewerUrl,
   verifyAfterLaunch,
+  writeInstanceLedger,
   WRAPPER_SOURCE,
+  type InstanceLedger,
   LiveAdminError,
 } from './launch.ts'
 import { resolveLoginProfile } from './login.ts'
@@ -763,7 +771,7 @@ describe('stopIsolatedClient（收尾不要求构建产物存在）', () => {
         started_at: new Date().toISOString(),
       }
       writeFileSync(join(instanceDir, 'session.json'), `${JSON.stringify(session)}\n`, { mode: 0o600 })
-      const result = await stopIsolatedClient({ instance: 908, repoRoot, purge: true })
+      const result = await stopIsolatedClient({ instance: 908, repoRoot, purge: true, discoverRowsOverride: rowsIn(base) })
       expect(result.ok).toBe(true)
       expect(result.had_session).toBe(true)
       expect(result.purged).toBe(true)
@@ -793,7 +801,7 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
       // 活进程，没有会话文件——对应「启动在写会话前被打断」的现场。标记路径必须是最后一个参数。
       const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'electron-stand-in', '--remote-debugging-port=52345', marker], { stdio: 'ignore' })
       await sleep(300)
-      const result = await stopIsolatedClient({ instance: 909, repoRoot, purge: true })
+      const result = await stopIsolatedClient({ instance: 909, repoRoot, purge: true, discoverRowsOverride: rowsIn(base) })
       expect(result.ok).toBe(true)
       expect(result.quit_via).not.toBe('not-running')
       expect(result.no_residual_process).toBe(true)
@@ -815,7 +823,7 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
     const savedBase = process.env.POLO_LIVE_ADMIN_BASE
     process.env.POLO_LIVE_ADMIN_BASE = base
     try {
-      const result = await stopIsolatedClient({ instance: 910, repoRoot, purge: false })
+      const result = await stopIsolatedClient({ instance: 910, repoRoot, purge: false, discoverRowsOverride: rowsIn(base) })
       expect(result.ok).toBe(true)
       expect(result.had_session).toBe(false)
       expect(result.quit_via).toBe('not-running')
@@ -850,7 +858,7 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
       const aliveOf = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
       expect(aliveOf(parent.pid ?? 0)).toBe(true)
       expect(aliveOf(childPid)).toBe(true)
-      const result = await stopIsolatedClient({ instance: 911, repoRoot, purge: true })
+      const result = await stopIsolatedClient({ instance: 911, repoRoot, purge: true, discoverRowsOverride: rowsIn(base) })
       expect(result.ok).toBe(true)
       expect(result.had_session).toBe(false)
       expect(result.quit_via).toBe('not-running')
@@ -884,7 +892,7 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
       await sleep(300)
       const aliveOf = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
       expect(aliveOf(decoy.pid ?? 0)).toBe(true)
-      const result = await stopIsolatedClient({ instance: 912, repoRoot, purge: true })
+      const result = await stopIsolatedClient({ instance: 912, repoRoot, purge: true, discoverRowsOverride: rowsIn(base) })
       expect(result.ok).toBe(true)
       expect(result.had_session).toBe(false)
       expect(result.quit_via).toBe('not-running')
@@ -1163,6 +1171,601 @@ describe('readOpenExternalCount（open-external.jsonl 记录数）', () => {
       expect(readOpenExternalCount(dir)).toBe(2)
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+// ------------------------------------------------------------------ POO-596（实例台账＋发现式收尾＋如实报告）
+
+/** 行源变换接缝（R2）的测试用法：把发现面限定在测试临时根，不扫全机、不发错信号。 */
+function rowsIn(root: string): (rows: { pid: number; command: string }[]) => { pid: number; command: string }[] {
+  return (rows) => rows.filter((r) => r.command.includes(root))
+}
+
+function aliveOf(pid: number): boolean {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+/** 找一个当前不存在的 pid（僵死模拟与 not-found 回执用）。 */
+function vacantPid(): number {
+  for (let pid = 5000; pid < 99999; pid += 1) {
+    if (!aliveOf(pid)) return pid
+  }
+  return 99998
+}
+
+/** Electron 形态的 argv[0]（R12 首选：spawn argv0 覆盖；软链方案是回退）。 */
+function electronArgv0(repoRoot: string): string {
+  return join(repoRoot, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
+}
+
+interface StandIn { pid: number; marker: string; kill: () => void }
+
+/**
+ * 起一个 30 秒后自然退出的 stand-in。markerSuffix 恒为最后一个参数（wrapper 兜底判据
+ * 要求以标记路径结尾）；argv0 覆盖成 Electron 形态路径时 ps 原样显示该形态（R12）。
+ */
+function spawnStandIn(input: {
+  instanceDir?: string
+  markerSuffix?: string
+  extraArgs?: string[]
+  argv0?: string
+  electronWordArg?: boolean
+}): StandIn {
+  const marker = input.markerSuffix ?? join(input.instanceDir ?? '/tmp/polo-live-admin-standin', 'run', 'launch-wrapper.cjs')
+  const args = ['-e', 'setTimeout(() => {}, 30000)']
+  if (input.electronWordArg !== false) args.push('electron-stand-in')
+  args.push(...(input.extraArgs ?? []))
+  args.push(marker)
+  const options: Parameters<typeof spawn>[2] = { stdio: 'ignore' }
+  if (input.argv0 !== undefined) options.argv0 = input.argv0
+  const child = spawn(process.execPath, args, options)
+  return { pid: child.pid ?? 0, marker, kill: () => { try { child.kill('SIGKILL') } catch { /* 已退出 */ } } }
+}
+
+/** 给实例目录写台账（测试便捷入口，走生产同一对 build/write）。 */
+function writeLedger(input: {
+  instanceDir: string
+  instance: number
+  pid: number
+  repoRoot: string
+  startedBy: InstanceLedger['started_by']
+  debugPort?: number
+}): void {
+  writeInstanceLedger(buildInstanceLedger({
+    startedBy: input.startedBy,
+    instanceDir: input.instanceDir,
+    marker: join(input.instanceDir, 'run', 'launch-wrapper.cjs'),
+    pid: input.pid,
+    debugPort: input.debugPort ?? 0,
+    repoRoot: input.repoRoot,
+    instance: input.instance,
+  }))
+}
+
+/** 会话文件夹具（handler_before 用非 macOS 快照，绕开协议处理器比较）。 */
+function writeSessionFixture(input: { instanceDir: string; instance: number; repoRoot: string; pid: number }): void {
+  const session = {
+    schema_version: 1,
+    instance: input.instance,
+    repo_root: input.repoRoot,
+    head: 'deadbeef',
+    main_bundle_sha256: 'x',
+    admin_url: 'http://127.0.0.1:9/',
+    admin_url_source: 'fake-admin',
+    account_profile: 'fake',
+    pid: input.pid,
+    debug_port: 0,
+    cdp_ws_url: '',
+    profile_dir: input.instanceDir,
+    marker: join(input.instanceDir, 'run', 'launch-wrapper.cjs'),
+    user_data_dir: join(input.instanceDir, 'user-data'),
+    fake_admin_pid: null,
+    handler_before: { supported: false, schemes: {} },
+    other_instances_at_launch: [] as number[],
+    started_at: new Date().toISOString(),
+  }
+  writeFileSync(join(input.instanceDir, 'session.json'), `${JSON.stringify(session)}\n`, { mode: 0o600 })
+}
+
+describe('实例台账（POO-596 D1）', () => {
+  const ledgerInput = (instanceDir: string, repoRoot: string) => ({
+    startedBy: 'launch.ts' as const,
+    instanceDir,
+    marker: join(instanceDir, 'run', 'launch-wrapper.cjs'),
+    pid: 4242,
+    debugPort: 0,
+    repoRoot,
+    instance: 907,
+  })
+
+  test('T-LEDGER-1：合法输入字段齐全；marker 不等于本实例包装入口路径时拒绝（LEDGER_INVALID）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-ledger-'))
+    try {
+      const ledger = buildInstanceLedger(ledgerInput(dir, '/tmp/some-repo'))
+      expect(ledger.schema_version).toBe(1)
+      expect(ledger.started_by).toBe('launch.ts')
+      expect(ledger.instance_dir).toBe(dir)
+      expect(ledger.marker).toBe(join(dir, 'run', 'launch-wrapper.cjs'))
+      expect(ledger.pid).toBe(4242)
+      expect(ledger.debug_port).toBe(0)
+      expect(ledger.repo_root).toBe('/tmp/some-repo')
+      expect(ledger.instance).toBe(907)
+      expect(Number.isNaN(new Date(ledger.started_at).getTime())).toBe(false)
+      for (const marker of ['/tmp/elsewhere/run/launch-wrapper.cjs', 'instance-908/run/launch-wrapper.cjs', '']) {
+        try {
+          buildInstanceLedger({ ...ledgerInput(dir, '/tmp/some-repo'), marker })
+          expect.unreachable()
+        } catch (error) {
+          expect(error).toBeInstanceOf(LiveAdminError)
+          expect((error as LiveAdminError).code).toBe('LEDGER_INVALID')
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('T-LEDGER-2：写读往返（0600）；缺文件/坏 JSON/marker 不符 = missing/invalid；pid 不符 pid_matches:false', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-ledger-io-'))
+    try {
+      mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+      expect(readInstanceLedger(dir)).toEqual({ found: false, reason: 'missing' })
+      const standIn = spawnStandIn({ instanceDir: dir })
+      try {
+        await sleep(300)
+        writeLedger({ instanceDir: dir, instance: 907, pid: standIn.pid, repoRoot: dir, startedBy: 'launch.ts' })
+        expect(statSync(join(dir, 'run', 'instance.json')).mode & 0o777).toBe(0o600)
+        const read = readInstanceLedger(dir)
+        expect(read.found).toBe(true)
+        if (read.found) {
+          expect(read.ledger.pid).toBe(standIn.pid)
+          expect(read.ledger.started_by).toBe('launch.ts')
+          expect(read.pid_matches).toBe(true)
+        }
+        writeLedger({ instanceDir: dir, instance: 907, pid: vacantPid(), repoRoot: dir, startedBy: 'launch.ts' })
+        const stale = readInstanceLedger(dir)
+        expect(stale.found).toBe(true)
+        expect(stale.found ? stale.pid_matches : null).toBe(false)
+      } finally {
+        standIn.kill()
+      }
+      writeFileSync(join(dir, 'run', 'instance.json'), '{ broken', { mode: 0o600 })
+      expect(readInstanceLedger(dir)).toEqual({ found: false, reason: 'invalid' })
+      writeFileSync(join(dir, 'run', 'instance.json'), JSON.stringify({ schema_version: 1, started_by: 'launch.ts', instance_dir: dir, marker: '/tmp/other/run/launch-wrapper.cjs', pid: 1, debug_port: 0, repo_root: dir, instance: 1, started_at: 'x' }), { mode: 0o600 })
+      expect(readInstanceLedger(dir)).toEqual({ found: false, reason: 'invalid' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('T-LEDGER-3：源码静态断言——launch.ts 与三个 journey lib 在各自 spawn 之后调用 writeInstanceLedger', () => {
+    const launchSource = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
+    expect((launchSource.match(/writeInstanceLedger\(buildInstanceLedger\(/g) ?? []).length).toBeGreaterThanOrEqual(2)
+    for (const lib of ['apps-refactor-lib.ts', 'apps-refactor-tabs-lib.ts', 'apps-refactor-upgrade-lib.ts']) {
+      const source = readFileSync(join(import.meta.dir, 'journeys', lib), 'utf8')
+      expect((source.match(/writeInstanceLedger\(buildInstanceLedger\(/g) ?? []).length).toBeGreaterThanOrEqual(1)
+    }
+  })
+})
+
+describe('classifyClientRow（POO-596 ST-02：逐类真实命令行推演）', () => {
+  test('T-CLASSIFY-1：决定 5 表样本逐条归类；ZCode/VS Code/Chrome for Testing 在候选之外', () => {
+    expect(classifyClientRow('/Users/wow/proj/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron --remote-debugging-port=0 /Users/wow/polo-acceptance-907/instance-907/run/launch-wrapper.cjs')).toBe('launch-wrapper')
+    expect(classifyClientRow('/Users/wow/project/z-h-ai/polo-dir/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron apps/electron --remote-debugging-port=9222')).toBe('dev')
+    expect(classifyClientRow('node /Users/wow/project/z-h-ai/polo-dir/node_modules/electron/cli.js apps/electron')).toBe('dev')
+    expect(classifyClientRow('/Users/wow/project/z-h-ai/polo-dir/node_modules/.bin/electron apps/electron')).toBe('dev')
+    expect(classifyClientRow('/Applications/Polo AI.app/Contents/MacOS/Polo AI')).toBe('packaged')
+    expect(classifyClientRow('/Applications/Polo AI.app/Contents/MacOS/Polo AI --remote-debugging-port=9227')).toBe('packaged')
+    expect(classifyClientRow('./Polo AI.app/Contents/MacOS/Polo AI --remote-debugging-port=9227')).toBe('packaged')
+    expect(classifyClientRow('/Users/wow/project/z-h-ai/polo-dir/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /tmp/poo196-experience/build/main.cjs')).toBe('script-shell')
+    expect(classifyClientRow('/Users/someone/other/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron .')).toBe('unknown')
+    expect(classifyClientRow('/Users/someone/other/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /tmp/examples')).toBe('unknown')
+    // 候选之外（argv[0] 不以任何候选形态开头；带调试端口也不变）
+    expect(classifyClientRow('/Applications/ZCode.app/Contents/MacOS/ZCode --remote-debugging-port=9333')).toBeNull()
+    expect(classifyClientRow('/Applications/Visual Studio Code.app/Contents/MacOS/Electron --vscode-window-id=2')).toBeNull()
+    expect(classifyClientRow('/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --remote-debugging-port=9223')).toBeNull()
+    expect(classifyClientRow('/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing Helper (Renderer).app/Contents/MacOS/Google Chrome for Testing Helper (Renderer) --type=renderer')).toBeNull()
+    expect(classifyClientRow('/Users/wow/.zcode/service/node_modules/electron-sock/bin/electron-sock --pipewire')).toBeNull()
+    // 正式 Polo 的 Helper：--type= 排除
+    expect(classifyClientRow('/Applications/Polo AI.app/Contents/Frameworks/Polo AI Helper (Renderer).app/Contents/MacOS/Polo AI Helper (Renderer) --type=renderer --session-handle=1')).toBeNull()
+  })
+
+  test('T-CLASSIFY-2：正式 Polo（±调试端口、相对 argv[0]）归 packaged；packaged/dev 处置恒 report', () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-classify-repo-'))
+    try {
+      const rows = [
+        { pid: vacantPid(), command: './Polo AI.app/Contents/MacOS/Polo AI --remote-debugging-port=9227' },
+        { pid: vacantPid(), command: '/Applications/Polo AI.app/Contents/MacOS/Polo AI' },
+      ]
+      const discovered = discoverInstances(repoRoot, rows)
+      expect(discovered.map((d) => d.category)).toEqual(['packaged', 'packaged'])
+      expect(discovered.every((d) => d.action === 'report')).toBe(true)
+      expect(discovered.every((d) => d.attribution === 'n/a' && d.hint === 'protected-category')).toBe(true)
+      // dev 同样恒 report
+      const devOnly = discoverInstances(repoRoot, [{ pid: vacantPid(), command: `${electronArgv0(repoRoot)} apps/electron` }])
+      expect(devOnly.map((d) => d.category)).toEqual(['dev'])
+      expect(devOnly.every((d) => d.action === 'report' && d.hint === 'protected-category')).toBe(true)
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('instanceDirOfMarker：wrapper 行取最后一个词元里的实例目录；非 wrapper 尾段返回 null', () => {
+    expect(instanceDirOfMarker('/tmp/base/instance-910/run/launch-wrapper.cjs')).toBe('/tmp/base/instance-910')
+    expect(instanceDirOfMarker('/tmp/base/instance-910/run/other.cjs')).toBeNull()
+    // 前面带着 argv[0] 与参数的完整命令行：只取最后一个词元的目录段，不把整段当目录。
+    expect(instanceDirOfMarker('/Applications/X.app/Contents/MacOS/Electron --remote-debugging-port=0 /tmp/base/instance-910/run/launch-wrapper.cjs')).toBe('/tmp/base/instance-910')
+    expect(instanceDirOfMarker('run/launch-wrapper.cjs')).toBeNull()
+  })
+})
+
+describe('stopIsolatedClient --all（发现式收尾，POO-596）', () => {
+  test('T-ALL-1：两个有台账的本工作树实例都被收，stopped=2、无残留、clean、退出码 0（ST-01）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-1-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-repo-1-'))
+    const dirA = join(base, 'instance-920')
+    const dirB = join(base, 'instance-921')
+    mkdirSync(join(dirA, 'run'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(dirB, 'run'), { recursive: true, mode: 0o700 })
+    const a = spawnStandIn({ instanceDir: dirA, argv0: electronArgv0(repoRoot), extraArgs: ['--remote-debugging-port=52321'] })
+    const b = spawnStandIn({ instanceDir: dirB, argv0: electronArgv0(repoRoot), extraArgs: ['--remote-debugging-port=52322'] })
+    try {
+      await sleep(300)
+      writeLedger({ instanceDir: dirA, instance: 920, pid: a.pid, repoRoot, startedBy: 'launch.ts' })
+      writeLedger({ instanceDir: dirB, instance: 921, pid: b.pid, repoRoot, startedBy: 'apps-refactor.restart-preserve', debugPort: 52322 })
+      const result = await stopIsolatedClient({ all: true, purge: false, repoRoot, discoverRowsOverride: rowsIn(base) })
+      expect(result.scope).toBe('all')
+      expect(result.dry_run).toBe(false)
+      expect(result.stopped?.length).toBe(2)
+      expect(result.stopped?.every((s) => s.quit_via !== undefined && s.quit_via !== 'not-running')).toBe(true)
+      expect(result.stopped?.every((s) => s.category === 'launch-wrapper' && s.attribution === 'this-worktree')).toBe(true)
+      expect(result.stopped?.every((s) => s.ledger.found && s.ledger.started_by !== undefined && s.ledger.pid_matches === true)).toBe(true)
+      expect(result.residual_processes).toEqual([])
+      expect(result.no_residual_process).toBe(true)
+      expect(result.clean).toBe(true)
+      expect(result.reported.length).toBe(0)
+      expect(stopExitCode(result)).toBe(0)
+      await sleep(200)
+      expect(aliveOf(a.pid)).toBe(false)
+      expect(aliveOf(b.pid)).toBe(false)
+    } finally {
+      a.kill()
+      b.kill()
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-ALL-2：无台账、Electron 二进制在测试 repoRoot 下 → 二进制推断归属本工作树并被收（ST-01/ST-05）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-2-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-repo-2-'))
+    const dir = join(base, 'instance-922')
+    mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+    const standIn = spawnStandIn({ instanceDir: dir, argv0: electronArgv0(repoRoot), extraArgs: ['--remote-debugging-port=52323'] })
+    try {
+      await sleep(300)
+      const result = await stopIsolatedClient({ all: true, purge: false, repoRoot, discoverRowsOverride: rowsIn(base) })
+      expect(result.stopped?.length).toBe(1)
+      expect(result.stopped?.[0]?.ledger).toEqual({ found: false, reason: 'missing' })
+      expect(result.stopped?.[0]?.attribution).toBe('this-worktree')
+      expect(result.no_residual_process).toBe(true)
+      expect(aliveOf(standIn.pid)).toBe(false)
+    } finally {
+      standIn.kill()
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-ALL-3：台账 repo_root 指向另一棵树 → 默认只报且存活；--include-other-worktrees 后被收（ST-02）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-3-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-repo-3-'))
+    const otherTree = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-other-3-'))
+    const dir = join(base, 'instance-923')
+    mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+    const standIn = spawnStandIn({ instanceDir: dir, argv0: electronArgv0(repoRoot), extraArgs: ['--remote-debugging-port=52324'] })
+    try {
+      await sleep(300)
+      // 台账优先于二进制推断：argv[0] 在当前树，台账记的是别的树 → other-worktree。
+      writeLedger({ instanceDir: dir, instance: 923, pid: standIn.pid, repoRoot: otherTree, startedBy: 'launch.ts' })
+      const reportOnly = await stopIsolatedClient({ all: true, purge: false, repoRoot, discoverRowsOverride: rowsIn(base) })
+      expect(aliveOf(standIn.pid)).toBe(true)
+      expect(reportOnly.stopped).toEqual([])
+      const entry = reportOnly.reported.find((d) => d.pid === standIn.pid)
+      expect(entry).toBeDefined()
+      expect(entry?.attribution).toBe('other-worktree')
+      expect(entry?.ledger.found).toBe(true)
+      expect(entry?.ledger.repo_root).toBe(otherTree)
+      expect(stopExitCode(reportOnly)).toBe(0)
+      const withFlag = await stopIsolatedClient({ all: true, purge: false, includeOtherWorktrees: true, repoRoot, discoverRowsOverride: rowsIn(base) })
+      expect(withFlag.stopped?.length).toBe(1)
+      expect(withFlag.stopped?.[0]?.attribution).toBe('other-worktree')
+      expect(withFlag.no_residual_process).toBe(true)
+      expect(stopExitCode(withFlag)).toBe(0)
+      expect(aliveOf(standIn.pid)).toBe(false)
+    } finally {
+      standIn.kill()
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+      rmSync(otherTree, { recursive: true, force: true })
+    }
+  })
+
+  test('T-ALL-4：--dry-run 清单完整、action 全是 stop-planned、进程全部存活', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-4-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-repo-4-'))
+    const dir = join(base, 'instance-924')
+    mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+    const standIn = spawnStandIn({ instanceDir: dir, argv0: electronArgv0(repoRoot), extraArgs: ['--remote-debugging-port=52325'] })
+    try {
+      await sleep(300)
+      const result = await stopIsolatedClient({ all: true, purge: false, dryRun: true, repoRoot, discoverRowsOverride: rowsIn(base) })
+      expect(result.dry_run).toBe(true)
+      expect(result.stopped).toBeUndefined()
+      const planned = result.reported.find((d) => d.pid === standIn.pid)
+      expect(planned).toBeDefined()
+      expect(planned?.action).toBe('stop-planned')
+      expect(planned?.category).toBe('launch-wrapper')
+      expect(result.residual_processes).toEqual([])
+      expect(stopExitCode(result)).toBe(0)
+      expect(aliveOf(standIn.pid)).toBe(true)
+    } finally {
+      standIn.kill()
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-ALL-5：--kill-pid 白名单（script-shell 收、dev/packaged 拒、未知 pid not-found；R8 dry-run 也拒）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-5-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-all-repo-5-'))
+    const fixtureDir = join(base, 'fixture')
+    mkdirSync(join(base, 'apps'), { recursive: true, mode: 0o700 })
+    mkdirSync(fixtureDir, { recursive: true, mode: 0o700 })
+    const scriptShellScript = join(fixtureDir, 'keepalive.cjs')
+    writeFileSync(scriptShellScript, '#!/bin/sh\nsleep 30\n', { mode: 0o755 })
+    const devScript = join(base, 'apps', 'electron')
+    writeFileSync(devScript, '#!/bin/sh\nsleep 30\n', { mode: 0o755 })
+    const scriptShellPid = spawn('/bin/sh', [scriptShellScript], { stdio: 'ignore', argv0: electronArgv0(repoRoot) }).pid ?? 0
+    const devPid = spawn('/bin/sh', [devScript], { stdio: 'ignore', argv0: electronArgv0(repoRoot) }).pid ?? 0
+    const packagedPid = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', '--remote-debugging-port=9227', join(base, 'packaged-standin')], { stdio: 'ignore', argv0: './Polo AI.app/Contents/MacOS/Polo AI' }).pid ?? 0
+    const missing = vacantPid()
+    try {
+      await sleep(300)
+      expect(aliveOf(scriptShellPid)).toBe(true)
+      expect(aliveOf(devPid)).toBe(true)
+      expect(aliveOf(packagedPid)).toBe(true)
+      const result = await stopIsolatedClient({
+        all: true,
+        purge: false,
+        killPids: [scriptShellPid, devPid, packagedPid, missing],
+        repoRoot,
+        discoverRowsOverride: rowsIn(base),
+      })
+      const receipts = result.kill_pids ?? []
+      expect(receipts.map((r) => r.pid)).toEqual([scriptShellPid, devPid, packagedPid, missing])
+      expect(receipts[0]?.action).toBe('stopped')
+      expect(receipts[0]?.category).toBe('script-shell')
+      expect(receipts[1]?.action).toBe('refused')
+      expect(receipts[1]?.reason).toBe('protected-category')
+      expect(receipts[2]?.action).toBe('refused')
+      expect(receipts[2]?.reason).toBe('protected-category')
+      expect(receipts[3]?.action).toBe('not-found')
+      expect(result.residual_processes).toEqual([])
+      expect(result.clean).toBe(true)
+      expect(stopExitCode(result)).toBe(0)
+      await sleep(200)
+      expect(aliveOf(scriptShellPid)).toBe(false)
+      expect(aliveOf(devPid)).toBe(true)
+      expect(aliveOf(packagedPid)).toBe(true)
+      // R8：dry-run 下 dev/packaged 照样 refused，且不发信号。
+      const dryRunReceipts = await stopIsolatedClient({
+        all: true,
+        purge: false,
+        dryRun: true,
+        killPids: [devPid, packagedPid],
+        repoRoot,
+        discoverRowsOverride: rowsIn(base),
+      })
+      expect((dryRunReceipts.kill_pids ?? []).map((r) => r.action)).toEqual(['refused', 'refused'])
+      expect(aliveOf(devPid)).toBe(true)
+      expect(aliveOf(packagedPid)).toBe(true)
+    } finally {
+      try { process.kill(scriptShellPid, 'SIGKILL') } catch { /* 已退出 */ }
+      try { process.kill(devPid, 'SIGKILL') } catch { /* 已退出 */ }
+      try { process.kill(packagedPid, 'SIGKILL') } catch { /* 已退出 */ }
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-ALL-6：--all 互斥与旗标约束（USAGE_ERROR 退出码 2）；R7 环境变量不拦 --all', () => {
+    for (const argv of [
+      ['stop', '--all', '--purge'],
+      ['stop', '--all', '--instance', '907'],
+      ['stop', '--all', '--instance-root', '/Users/example/polo-acceptance-907'],
+      ['stop', '--dry-run'],
+      ['stop', '--include-other-worktrees'],
+      ['stop', '--kill-pid', '1,2'],
+    ]) {
+      try {
+        parseCliArgs(argv)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+    }
+    const savedInstance = process.env.POLO_LIVE_ADMIN_INSTANCE
+    process.env.POLO_LIVE_ADMIN_INSTANCE = '907'
+    try {
+      const parsed = parseCliArgs(['stop', '--all'])
+      expect(parsed.command).toBe('stop')
+      expect((parsed.options as { all?: boolean }).all).toBe(true)
+      expect((parsed.options as { instance?: number }).instance).toBeUndefined()
+      expect((parsed.options as { purge?: boolean }).purge).toBe(false)
+      expect((parsed.options as { dryRun?: boolean }).dryRun).toBe(false)
+      const withKills = parseCliArgs(['stop', '--all', '--kill-pid', '12,34'])
+      expect((withKills.options as { killPids?: number[] }).killPids).toEqual([12, 34])
+    } finally {
+      if (savedInstance === undefined) delete process.env.POLO_LIVE_ADMIN_INSTANCE
+      else process.env.POLO_LIVE_ADMIN_INSTANCE = savedInstance
+    }
+  })
+})
+
+describe('stopIsolatedClient 收不干净如实报告（POO-596 ST-03）', () => {
+  test('T-RESID-1：同号实例在别的实例根下 → residual（退出码 1），单实例不越根收', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-1-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-repo-1-'))
+    const otherRootDir = join(base, 'other-root', 'instance-910', 'run')
+    mkdirSync(otherRootDir, { recursive: true, mode: 0o700 })
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    const standIn = spawnStandIn({ instanceDir: join(base, 'other-root', 'instance-910'), extraArgs: ['--remote-debugging-port=52341'] })
+    try {
+      await sleep(300)
+      const result = await stopIsolatedClient({ instance: 910, repoRoot, purge: false, discoverRowsOverride: rowsIn(base) })
+      expect(result.scope).toBe('instance')
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(false)
+      // R1：按 instance_dir 用 find 断言，不依赖数组下标。
+      const entry = result.residual_processes.find((d) => d.instance_dir === join(base, 'other-root', 'instance-910'))
+      expect(entry).toBeDefined()
+      expect(entry?.pid).toBe(standIn.pid)
+      expect(entry?.category).toBe('launch-wrapper')
+      expect(entry?.attribution).toBe('unattributed')
+      expect(entry?.instance).toBe(910)
+      expect(result.clean).toBe(false)
+      expect(stopExitCode(result)).toBe(1)
+      // R3：不双重报告——other 名单里没有 residual 成员。
+      expect(result.reported.some((d) => d.pid === standIn.pid)).toBe(false)
+      // 单实例不越根：stand-in 还活着。
+      expect(aliveOf(standIn.pid)).toBe(true)
+    } finally {
+      standIn.kill()
+      if (savedBase === undefined) delete process.env.POLO_LIVE_ADMIN_BASE
+      else process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-RESID-2：僵死模拟——复扫仍在清单的 wrapper 行如实进 residual（pid＋完整命令行＋类别＋归属）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-2-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-repo-2-'))
+    const ghost = vacantPid()
+    const fakeCommand = `${electronArgv0(repoRoot)} --remote-debugging-port=52342 ${join(base, 'instance-930', 'run', 'launch-wrapper.cjs')}`
+    // 行源变换（R2）：每次发现（含复扫）都追加同一行——模拟「复扫仍见、进程实际已退」的僵死现场。
+    const override = (rows: { pid: number; command: string }[]): { pid: number; command: string }[] =>
+      rows.filter((r) => r.command.includes(base)).concat([{ pid: ghost, command: fakeCommand }])
+    try {
+      const result = await stopIsolatedClient({ all: true, purge: false, repoRoot, discoverRowsOverride: override })
+      const entry = result.residual_processes.find((d) => d.pid === ghost)
+      expect(entry).toBeDefined()
+      expect(entry?.command).toBe(fakeCommand)
+      expect(entry?.category).toBe('launch-wrapper')
+      expect(entry?.attribution).toBe('this-worktree')
+      expect(entry?.instance).toBe(930)
+      expect(result.reported.some((d) => d.pid === ghost)).toBe(false)
+      expect(result.no_residual_process).toBe(false)
+      expect(result.clean).toBe(false)
+      expect(stopExitCode(result)).toBe(1)
+      expect(result.stopped).toEqual([])
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-RESID-3：session.pid 过期但 marker 进程在 → 收 stand-in，quit_via 不是 not-running（ST-01）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-3-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-repo-3-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    // 会话目录走与 stop 同一条推导：POLO_LIVE_ADMIN_BASE 定 base，resolveInstanceDir 推回同一目录。
+    const dir = resolveInstanceDir(repoRoot, 931)
+    mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+    const standIn = spawnStandIn({ instanceDir: dir, extraArgs: ['--remote-debugging-port=52343'] })
+    try {
+      await sleep(300)
+      // 会话里记一个已退出的 pid（restart 的 spawn→确认窗口的过期现场）。
+      writeSessionFixture({ instanceDir: dir, instance: 931, repoRoot, pid: vacantPid() })
+      const result = await stopIsolatedClient({ instance: 931, repoRoot, purge: false, discoverRowsOverride: rowsIn(base) })
+      expect(result.had_session).toBe(true)
+      expect(result.quit_via).not.toBe('not-running')
+      expect(result.no_residual_process).toBe(true)
+      expect(result.residual_processes).toEqual([])
+      expect(result.clean).toBe(true)
+      expect(stopExitCode(result)).toBe(0)
+      expect(aliveOf(standIn.pid)).toBe(false)
+    } finally {
+      standIn.kill()
+      if (savedBase === undefined) delete process.env.POLO_LIVE_ADMIN_BASE
+      else process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-COMPAT-2：单实例（有会话）路径下旧字段取值与 POO-596 之前逐项一致', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-compat-2-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-compat-repo-2-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    const dir = resolveInstanceDir(repoRoot, 932)
+    mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+    const standIn = spawnStandIn({ instanceDir: dir, extraArgs: ['--remote-debugging-port=52344'] })
+    try {
+      await sleep(300)
+      writeSessionFixture({ instanceDir: dir, instance: 932, repoRoot, pid: vacantPid() })
+      const result = await stopIsolatedClient({ instance: 932, repoRoot, purge: false, discoverRowsOverride: rowsIn(base) })
+      expect(result.ok).toBe(true)
+      expect(result.instance).toBe(932)
+      expect(result.quit_via).toBe('SIGTERM')
+      expect(result.had_session).toBe(true)
+      expect(result.protocol_handler_changed).toBe(false)
+      expect(result.no_residual_process).toBe(true)
+      expect(result.other_instances_still_running).toEqual([])
+      expect(result.purged).toBe(false)
+      expect(result.profile_dir).toBe(dir)
+      expect(result.open_external_count).toBe(0)
+    } finally {
+      standIn.kill()
+      if (savedBase === undefined) delete process.env.POLO_LIVE_ADMIN_BASE
+      else process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('T-RESID-4：无会话 + 假服务 stand-in → 主进程与假服务一并退出（ST-01）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-4-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-resid-repo-4-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    const dir = resolveInstanceDir(repoRoot, 933)
+    mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+    const stateFile = join(dir, 'run', 'fake-admin-state.json')
+    const standIn = spawnStandIn({ instanceDir: dir, extraArgs: ['--remote-debugging-port=52345'] })
+    const fakeAdmin = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'fake-admin-stand-in', stateFile], { stdio: 'ignore' })
+    try {
+      await sleep(300)
+      const result = await stopIsolatedClient({ instance: 933, repoRoot, purge: false, discoverRowsOverride: rowsIn(base) })
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toContain('fake-admin')
+      expect(result.no_residual_process).toBe(true)
+      await sleep(200)
+      expect(aliveOf(standIn.pid)).toBe(false)
+      expect(aliveOf(fakeAdmin.pid ?? 0)).toBe(false)
+    } finally {
+      standIn.kill()
+      try { fakeAdmin.kill('SIGKILL') } catch { /* 已退出 */ }
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
     }
   })
 })

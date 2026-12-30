@@ -67,8 +67,14 @@ stub 复用生产分享服务的路由实现（`apps/public-api`）加进程内�
 | `--viewer-url <回环 origin>` | POO-432：分享服务地址覆盖，写入子进程环境 `POLO_AI_VIEWER_URL`。只接受 `http://127.0.0.1:<端口>`、`http://localhost:<端口>` 或 `http://[::1]:<端口>`（必带显式端口，不带路径/查询/锚点；非法值解析期即拒，退出 2）。仅未打包运行生效——打包客户端恒用生产常量 `app.polo.z-h-ai.com`，环境变量被忽略。`stop` 不接受该参数 |
 | `--seed-connectors` | POO-546：启动前把连接器身份夹具（`~/.polo-acceptance/connector-identities/`，可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖）合并播种进实例 `config/connectors/`，连接器「已连接」状态免扫码（夹具绑定验收账号与空间）。清空实例目录之前先完成预检与夹具账号记录解析（G4）：夹具目录缺失或没有平台带 `config/connectors` 报 `SEED_CONNECTORS_MISSING`、账号记录损坏报 `SEED_CONNECTORS_INVALID`，都退出 2 且实例目录原样保留。播种只带本平台的连接记录（记录里混着的其他平台行不进实例），多个平台提供同名账号记录时按 `space + connectorId` 并集合并，不后写覆盖先写。结果 JSON 带 `seeded_connectors` 字段。`stop` 不接受该参数 |
 | `stop --purge` | 收尾时删除整个实例目录 |
+| `stop --all` | 发现式收尾（POO-596）：按 ps 全表扫描发现客户端形态进程并按归属处置，默认只收**本工作树归属**的 `launch-wrapper` 实例（台账 `run/instance.json` 优先，无台账看 Electron 二进制路径），其他工作树与归属不明只报。与 `--instance` / `--instance-root` / `--purge` 互斥（退出 2）——`--all` 只收进程，不删任何实例目录（并行会话保留登录态的实例目录是资产） |
+| `stop --all --dry-run` | 只读：列出发现清单与计划（`action:'stop-planned'`），不发任何信号、不删任何东西。真机收尾前固定先跑这一步看清单 |
+| `stop --all --include-other-worktrees` | 显式放行其他工作树归属的 `launch-wrapper` 实例（并行会话机器上先核归属再放行） |
+| `stop --all --kill-pid <pid,pid>` | 点名放行：只接受清单里类别为 `unknown` / `script-shell` / 归属不明的 `launch-wrapper` 的 pid；`dev` 与 `packaged`（正式 Polo / 打包副本）是受保护类，一律 `refused` 不动，`--dry-run` 下也回 `refused`。发信号前逐字核对当前命令行等于发现时命令行（防 pid 复用） |
 
-退出码：0 成功；1 启动或登录失败（进程已清理）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。
+每个 `--all` 的发现项都带 `category`（`launch-wrapper` / `dev` / `packaged` / `script-shell` / `unknown`）、`attribution`、完整命令行与台账读数（`ledger.found:false` 的无台账实例会被点名而非静默）。`dev`（`bun run electron:dev` 等开发态实例）与 `packaged` 没有任何旗标可放行。
+
+退出码：0 成功（stop 含「只有待确认清单、无本实例范围残留」）；1 启动或登录失败（进程已清理），或 stop 收尾后 `residual_processes` 非空（stderr 一行 `[live-admin] 残留 N 个进程，见 residual_processes`）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。
 
 ## 前提
 
@@ -91,11 +97,22 @@ for f in ~/.polo-ai/config.json ~/.polo-ai/config-defaults.json; do [ -f "$f" ] 
 
 ## 收尾
 
+单实例收尾（要删目录才带 `--purge`；不带则保留实例目录与登录态）：
+
 ```
-bun apps/electron/e2e/live-admin/launch.ts stop --instance 907 --purge
+bun apps/electron/e2e/live-admin/launch.ts stop --instance 907 --instance-root ~/polo-acceptance-907 --purge
 ```
 
-结果里 `ok`、`no_residual_process` 为 true 且 `protocol_handler_changed` 为 false 即干净。无会话文件收尾时 `had_session` 为 false，此时 `protocol_handler_changed` 与 `other_instances_still_running` 为 null——没有基线，未比较。证据已在 `--evidence-dir`。再核对一遍日常客户端两份配置的 sha256 与启动前备份一致。
+干净的判据是结果里的 `clean`：`no_residual_process` 为 true 且 `protocol_handler_changed` 不为 true（POO-596 起 `ok` 只表示命令执行完成，不再当「干净」用）。`no_residual_process` 一律取「收尾后复扫」的结果：同实例号在别的实例根下还活着、或进程收不掉时，它会以 pid＋完整命令行＋归属列进 `residual_processes` 并退出 1，不再回「已清理干净」的假成功；其他工作树归属的同号实例列进 `reported`（退出不变 0）。旅程脚本（apps-refactor 系列）重启的实例同样收得到：四个正当启动点都会向实例目录写台账 `run/instance.json`。无会话文件收尾时 `had_session` 为 false，此时 `protocol_handler_changed` 与 `other_instances_still_running` 为 null——没有基线，未比较。证据已在 `--evidence-dir`。再核对一遍日常客户端两份配置的 sha256 与启动前备份一致。
+
+本机全清点（只读先看清单）：
+
+```
+bun apps/electron/e2e/live-admin/launch.ts stop --all --dry-run
+bun apps/electron/e2e/live-admin/launch.ts stop --all
+```
+
+`--all` 默认只收本工作树归属的实例，`dev` / `packaged` / 其他工作树 / 归属不明只报不收——清单里每一项都点名（类别、归属、命令行），收不干净的用 `residual_processes` 如实列出。多会话机器上同一工作树的并行会话实例无法互相区分，放行前先核对清单里的 `instance_dir` / `started_by` / `started_at`。
 
 协议处理器变了的恢复办法：重启一次日常客户端（LaunchServices 会重新登记）；启动命令的包装入口已拦掉协议注册，正常流程不会发生。
 
