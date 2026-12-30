@@ -33,7 +33,7 @@ GitHub 不可用（Actions 排队遥遥无期、组织预算拦私有仓、断�
    `git config --global credential.https://cnb.cool.helper ''`
    `git config --global --add credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'`
    （或改用命名远端＋一次性 `-c`——脚本默认路径，推荐。2026-12-30 已实测该链路可用：`git credential fill` 经 helper 取回 token。）
-4. **自检（零远端写入）**：`bun scripts/release-gate-cnb.ts --dry-run`——打印将执行的 push/认领/轮询/树绑定命令＋期望树哈希。
+4. **自检（零远端写入）**：`bun scripts/release-gate-cnb.ts --dry-run`——打印将执行的 push/认领/轮询/树绑定命令＋期望树哈希。本仓尚未配 cnb 远端时**退出码仍 0**，只打印一行「dry-run 仅本地自检」提示（启用步骤未完成不该与「计划有误」混码）；真跑前先完成步骤 3。
 5. **真跑**：`bun scripts/release-gate-cnb.ts --branch <分支名> [--sha <40位>]`——直推 CNB（push 事件自动触发构建）→`get-build-logs` 认领→轮询→四字段＋树哈希结论行。
 
 ## 用法要点
@@ -41,7 +41,7 @@ GitHub 不可用（Actions 排队遥遥无期、组织预算拦私有仓、断�
 - **分支键**：`.cnb.yml` 配置在 `dev` 与 `gate/*` 两个分支键下（CNB checkout 只取触发分支，门禁与被测提交必须在同一条分支线上）。直推分支名必须匹配其中一个键；冒烟/补轮用 `gate/<名字>`。
 - **只推不触发（审查定案）**：push 到匹配分支自动触发构建；脚本不再走 `start-build`/api 触发——同一推送会产生 push＋api 两条构建抢同一把锁，后到的排队 30 分钟后假红。脚本直推后用 `cnb build get-build-logs --sha <40位> --sourceRef <分支>` 认领该构建拿构建号，再轮询 `get-build-status`。**重跑同一提交**：push 无内容变化不产生新构建，认领会取同一 sha 的旧构建并直接报其终态（不是新跑的结果）——需要重跑请换提交，或在 CNB 构建页手动重建。
 - **出口码**（POO-621 契约）：绿=0、红=1、失联/等待超时/本地设置缺失=2（失联面四字段总结论用「失联」与 green/red 区分，与 POO-622 同词；凭据或仓库缺失另打一次性启用指引）。
-- **结论行带树哈希**：期望提交树 vs 构建提交树（POO-622 树绑定口径），结论只对树负责。`get-build-status` 的 data 只有 status/pipelinesStatus（2026-12-30 实测无 sha），终态后按构建号再查 `get-build-logs --sn` 读构建提交号、本地 `git cat-file` 换算树比对；拿不到构建树时结论行写「构建树=(未核对)」且退出 2，绝不放行 GREEN。轮询预算 360 分钟（盖住流水线段预算合计 330 分钟；锁过期 21600 秒同口径）。
+- **结论行带树哈希**：期望提交树 vs 构建提交树（POO-622 树绑定口径），结论只对树负责。`get-build-status` 的 data 只有 status/pipelinesStatus（2026-12-30 实测无 sha），终态后按构建号再查 `get-build-logs --sn` 读构建提交号、本地 `git cat-file` 换算树比对；拿不到构建树时结论行写「构建树=(未核对)」且退出 2，绝不放行 GREEN——**构建本身红时查不到提交号仍报红退出 1**（树核对只在成功路径强制）。轮询预算 360 分钟（盖住流水线段预算合计 330 分钟；锁过期 21600 秒同口径）。
 - **四字段汇总**：`gate-summary.ts` 同款格式（失联轮由脚本本地格式化为「总结论=失联」，gate-summary.ts 是共享文件只认 green/red）；三段全量日志由流水线 `cat` 进 CNB 构建日志（构建页 `https://cnb.cool/z-h-ai/polo/-/build/logs/<sn>`；段被超时杀掉时由 endStages 保底段补 cat）——容器销毁后工作区文件不可恢复，证据只在构建日志里。
 
 ## 结论标注口径
@@ -52,7 +52,7 @@ GitHub 不可用（Actions 排队遥遥无期、组织预算拦私有仓、断�
 ## 现状与待验证（2026-12-30 实现期，如实记录）
 
 - **已实证**：`z-h-ai` 组存在（仅 polo-admin，Private）；登录态与凭据 helper 链路可用；触发脚本 dry-run 全链计划与树哈希输出正确；凭据缺失/仓库缺失路径打指引退出 2 不崩；`.cnb.yml` YAML 结构与定向 tsc 通过。2026-12-30 实测并据实修正（审查修复轮）：`cnb status` 未登录时退出码是 0（登录判定＝退出码 0 且 stdout 不含「未登录」）；`get-build-status` 的 data 只有 status/pipelinesStatus（无 sha，树绑定改走 `get-build-logs --sn`）；cnb CLI 不在 PATH 时 ENOENT 裸抛（执行器归一 127、顶层兜底打指引退出 2）；`pipelinesStatus[*].stages` 带阶段名与状态（失败清单列到阶段级）。
-- **流水线未实测**：建仓被 10025 高风险门禁拦（只能用户亲自），无仓可推可触发。启用（第 2 步）完成后，首跑按第 5 步执行即补上实测；首跑应关注：`node:22-bookworm-slim` 镜像拉取、apt/npm/PyPI 三源可达性、三段时长（首跑 gate-cache 空桶全量）、`gate/*` 通配分支键是否被 CNB 识别（不识别则把键改为直推分支名字面量）、origin/dev 预取是否真取到（`updates-static-deploy.test.ts` 无条件读 origin/dev，install-deps 段已前置 `git fetch origin dev:refs/remotes/origin/dev || true` 失败只告警——首跑要核对 toolchain 段打印的 `git remote -v`／`git branch -r` 取证，预取没成则该单测会红）、心跳与 endStages 是否按预期工作（三个 gate 段每 60 秒心跳行；endStages 汇总在段失败时也执行）。降级取证的确切报错已记入 POO-623 卡与实现期汇报。
+- **流水线未实测**：建仓被 10025 高风险门禁拦（只能用户亲自），无仓可推可触发。启用（第 2 步）完成后，首跑按第 5 步执行即补上实测；首跑应关注：`node:22-bookworm-slim` 镜像拉取、apt/npm/PyPI 三源可达性、三段时长（首跑 gate-cache 空桶全量）、`gate/*` 通配分支键是否被 CNB 识别（不识别则把键改为直推分支名字面量）、origin/dev 预取是否真取到（`updates-static-deploy.test.ts` 无条件读 origin/dev，install-deps 段已前置 `git fetch origin dev:refs/remotes/origin/dev || true` 失败只告警——首跑要核对 toolchain 段打印的 `git remote -v`／`git branch -r` 取证，预取没成则该单测会红）、心跳与 endStages 是否按预期工作（三个 gate 段每 60 秒心跳行；endStages 汇总在段失败时也执行）、**阶段明细一致性三项**：判定段 summary 的阶段状态与构建状态是否一致（构建红时应看到 summary:error——脚本据此区分「测试真红」与「段没跑完的失联」）、end-evidence 是否出现在阶段明细里（endStages 段在明细里的形态待取证）、endStages 内能否看到工作区文件（rc／gate-dumped 哨兵／gate-*.log 的可见性决定保底倾倒是否有效）。降级取证的确切报错已记入 POO-623 卡与实现期汇报。
 
 ## 边界
 
