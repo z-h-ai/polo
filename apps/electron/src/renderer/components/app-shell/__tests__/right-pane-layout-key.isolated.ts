@@ -189,6 +189,41 @@ mock.module('@polo-ai/ui', () => {
     // barrel — link-time stubs only (no report fires in this suite).
     loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
     pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
+    // POO-585 (v0.124.0): the pane graph's viewer-chrome chain (FilePreviewPane /
+    // RightSidebarPane / BrowserAreaNavRow) names these barrel exports; this
+    // suite's POO-450-era stub predates them. Hooks resolve to the「outside a
+    // tabbed host」null path (the pre-POO-585 rendering); the host-side registry
+    // is a no-op object matching the real one's initial state (zero caps, full
+    // layout) so BrowserAreaChrome's layout ladder never reads undefined.
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => {},
+    useViewerChromeMenuActions: () => {},
+    useViewerChromeZoom: () => {},
+    ViewerChromePortal: NullComponent,
+    ViewerChromeOutlet: NullComponent,
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    createViewerChromeRegistry: () => {
+      // Snapshot getters must return STABLE references (useSyncExternalStore
+      // compares with Object.is — a fresh literal per call loops forever; the
+      // real registry caches these fields the same way).
+      const zeroCaps = { marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }
+      const fullLayout = { showSource: true, showToggles: true, showPageTotal: true, zoomForm: 'full', markerForm: 'full', editToggleForm: 'full', showSaveStatus: true, syncChipCompact: false }
+      const noMenuActions: unknown[] = []
+      return {
+        setOutlet: () => {},
+        setWidth: () => {},
+        setCaps: () => {},
+        setLayout: () => {},
+        requestZoom: () => {},
+        publishMenuActions: () => {},
+        subscribe: () => () => {},
+        getCaps: () => zeroCaps,
+        getLayout: () => fullLayout,
+        getZoomRequest: () => null,
+        getMenuActions: () => noMenuActions,
+      }
+    },
   }
 })
 

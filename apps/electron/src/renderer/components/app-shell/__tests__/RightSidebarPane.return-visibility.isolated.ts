@@ -117,6 +117,7 @@ mock.module('@polo-ai/ui', () => {
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   const passthrough = (tag: string) => ({ children, content }: any) => createElement(tag, null, children ?? content ?? null)
+  const NullStubComponent = () => null
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
     CodeBlock: passthrough('pre'),
@@ -154,6 +155,40 @@ mock.module('@polo-ai/ui', () => {
     isPreviewableFileName: () => true,
     legacyOfficeKind: () => null, // POO-449 (U10): the graph imports it (FileTabContent).
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
+    // POO-585 (v0.124.0): the pane graph's viewer-chrome chain (FilePreviewPane /
+    // RightSidebarPane / BrowserAreaNavRow) names these barrel exports; this
+    // suite's POO-450-era stub predates them. Hooks resolve to the「outside a
+    // tabbed host」null path (the pre-POO-585 rendering); the host-side registry
+    // is a no-op object matching the real one's initial state (zero caps, full
+    // layout) so the nav row's layout ladder never reads undefined. Snapshot
+    // getters return STABLE references — useSyncExternalStore compares with
+    // Object.is, a fresh literal per call would loop forever.
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => {},
+    useViewerChromeMenuActions: () => {},
+    useViewerChromeZoom: () => {},
+    ViewerChromePortal: NullStubComponent,
+    ViewerChromeOutlet: NullStubComponent,
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    createViewerChromeRegistry: () => {
+      const zeroCaps = { marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false }
+      const fullLayout = { showSource: true, showToggles: true, showPageTotal: true, zoomForm: 'full', markerForm: 'full', editToggleForm: 'full', showSaveStatus: true, syncChipCompact: false }
+      const noMenuActions: unknown[] = []
+      return {
+        setOutlet: () => {},
+        setWidth: () => {},
+        setCaps: () => {},
+        setLayout: () => {},
+        requestZoom: () => {},
+        publishMenuActions: () => {},
+        subscribe: () => () => {},
+        getCaps: () => zeroCaps,
+        getLayout: () => fullLayout,
+        getZoomRequest: () => null,
+        getMenuActions: () => noMenuActions,
+      }
+    },
   }
 })
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
