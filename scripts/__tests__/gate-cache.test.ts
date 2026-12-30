@@ -359,7 +359,8 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(laneRecord(sandbox.root, fpB, 'journeys').status).toBe('green')
   })
 
-  it('GATE-08: 指纹不可用→缓存层禁用三泳道全跑（绝不假跳）；CLI 空/非法指纹 exit 2 拒绝查询与记录', { timeout: 90_000 }, () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('GATE-08: 指纹不可用→缓存层禁用三泳道全跑（绝不假跳）；CLI 空/非法指纹 exit 2 拒绝查询与记录', { timeout: 90_000 }, () => {
     const sandbox = makeSandbox('empty-fp')
     // git 不可用（.git 不可读）→ fingerprint 失败 → 缓存层禁用，全跑
     chmodSync(join(sandbox.root, '.git'), 0o000)
@@ -439,7 +440,8 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(run3.stdout.match(/SKIPPED \(cached green/g)?.length).toBe(2)
   })
 
-  it('GATE-10: 缓存目录不可写→回落 mktemp 全跑，汇总行日志真实存在', { timeout: 90_000 }, () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('GATE-10: 缓存目录不可写→回落 mktemp 全跑，汇总行日志真实存在', { timeout: 90_000 }, () => {
     const sandbox = makeSandbox('unwritable-cache')
     mkdirSync(join(sandbox.root, '.gate-cache'))
     chmodSync(join(sandbox.root, '.gate-cache'), 0o555)
@@ -571,7 +573,8 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(readFileSync(directedLogPath, 'utf8')).toContain('总结论=red')
   })
 
-  it('GATE-12: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶；禁用分支 mktemp 目录退出清理', { timeout: 180_000 }, () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('GATE-12: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶；禁用分支 mktemp 目录退出清理', { timeout: 180_000 }, () => {
     const sandbox = makeSandbox('keep-clamp')
     const bucketNames = (): string[] =>
       readdirSync(join(sandbox.root, '.gate-cache')).filter((name) => /^[0-9a-f]{24}$/.test(name))

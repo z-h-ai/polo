@@ -607,7 +607,8 @@ describe('files RPC attachment storage boundary · real SessionManager', () => {
     }
   })
 
-  it('reports a mkdir failure as an omitted errno/syscall summary (POO-255, portable)', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('reports a mkdir failure as an omitted errno/syscall summary (POO-255, portable)', async () => {
     if (process.platform === 'win32') return
     const { tmpRoot, seedSession, store } = setupRealSessionManager()
     const sessionId = 'session-diag-mkdir'

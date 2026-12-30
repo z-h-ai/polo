@@ -350,7 +350,8 @@ describe('replaceIdentityTreeAtomically（POO-588 回采用；任何失败路径
     }
   }
 
-  test('copy 中途抛错：暂存目录清掉、目标内容不变、无 .tmp 残留（整份凭据副本不再遗在夹具同层）', () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  test.skipIf(process.getuid?.() === 0)('copy 中途抛错：暂存目录清掉、目标内容不变、无 .tmp 残留（整份凭据副本不再遗在夹具同层）', () => {
     const root = rootOf('replace-copy-fails')
     const dest = makeDest(root, 'dest-original')
     const src = join(root, 'src-tree')

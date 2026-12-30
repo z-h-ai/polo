@@ -438,7 +438,8 @@ describe('原子写与并发', () => {
 });
 
 describe('卡 C 审查回归（P1）：读结果不可变', () => {
-  it('写失败不留幻影：只读目录使第二次沉淀抛错 → 恢复后读视图与磁盘一致、重试成功', () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('写失败不留幻影：只读目录使第二次沉淀抛错 → 恢复后读视图与磁盘一致、重试成功', () => {
     const scope = { accountId: 'acc-err', productSpaceId: 'ps-err', workspaceId: 'ws-err' };
     expect(saveDeposit(depositInput({ scope, title: '任务甲' })).status).toBe('created');
     const dir = join(personalLibraryFilePath(scope), '..');

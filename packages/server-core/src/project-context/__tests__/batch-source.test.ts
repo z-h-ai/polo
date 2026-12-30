@@ -197,7 +197,14 @@ describe("scanFolderBatch", () => {
       ok: false,
       failure: "not_a_directory",
     })
-    // An unreadable directory surfaces as read_failed.
+  })
+
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 0o000 对 root 不生效，
+  // 「不可读目录 → read_failed」语义在 root 下不可构造——拆成独立用例显式跳过
+  // （darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)("reports an unreadable directory as read_failed", async () => {
+    const base = await mkdtemp(join(tmpdir(), "poo210-sealed-"))
+    cleanups.push(base)
     const sealed = join(base, "sealed")
     await mkdir(sealed)
     await writeFile(join(sealed, "inner.md"), "x")

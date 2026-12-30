@@ -89,7 +89,8 @@ describe('device identity', () => {
     expect(headers[ADMIN_DEVICE_NAME_HEADER_NAME]).not.toMatch(/([0-9a-f]{2}:){5}[0-9a-f]{2}/i)
   })
 
-  it('does not cache the identity when the persist fails, and retries on the next call', () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('does not cache the identity when the persist fails, and retries on the next call', () => {
     // POO-314 review F3: a failed write must not wedge this process on an
     // identity that exists nowhere but memory — the next call retries.
     const filePath = join(configDir, 'device-identity.json')

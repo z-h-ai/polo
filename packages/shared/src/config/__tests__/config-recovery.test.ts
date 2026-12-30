@@ -502,7 +502,8 @@ describe('config recovery (POO-579 U2)', () => {
   // POO-579 review 4: an unreadable last-good copy is a TRANSIENT failure —
   // the copy must survive so the next boot can still self-rescue from it,
   // and recovery must fall through to anchor claiming.
-  it('an unreadable (chmod 000) last-good copy is kept, not deleted; anchor claiming takes over', () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('an unreadable (chmod 000) last-good copy is kept, not deleted; anchor claiming takes over', () => {
     const { configDir } = makeConfigDir()
     const workspaceRoot = makeWorkspaceRoot(configDir, 'proj')
     const workspaceId = 'aaaaaa10-0000-4000-8000-000000000010'
