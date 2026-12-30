@@ -465,6 +465,23 @@ describe('tag binding guard (P1-5)', () => {
     expect(evaluateTagBinding(evidence, metadata).allowed).toBe(true)
     await rm(root, { recursive: true, force: true })
   })
+
+  it('mode 甲 check subprocess gets the 150s budget (cloud-gate ls-remote retry ≈93s, POO-622 复审 P2)', async () => {
+    // 60s 会把「读得到但慢」的云门核对（3×30s ls-remote 超时＋退避 sleep）错杀
+    // 成超时；钉住子进程预算＝150s（单数字，缘由见 collectTagBindingEvidence）。
+    const root = await tempRoot()
+    let checkTimeoutMs: number | undefined
+    const exec: LaneExec = async (command, args, options) => {
+      if (command === 'bun' && args.includes('scripts/release-lane-check.ts')) {
+        checkTimeoutMs = options?.timeoutMs
+      }
+      return ok
+    }
+    const evidence = await collectTagBindingEvidence(root, metadata, exec, 'github-draft')
+    expect(checkTimeoutMs).toBe(150_000)
+    expect(evidence.laneCheckExitCode).toBe(0)
+    await rm(root, { recursive: true, force: true })
+  })
 })
 
 describe('package and signing-audit validation', () => {
