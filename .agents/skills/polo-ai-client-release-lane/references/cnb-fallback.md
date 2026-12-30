@@ -65,12 +65,12 @@
 
 - **端点与凭据**：`GET https://api.cnb.cool/z-h-ai/polo/-/build/logs`，`Authorization: Bearer <CNB_TOKEN>`＋`Accept: application/vnd.cnb.api+json`；令牌＝只读 `repo-cnb-history:r` 单权限（构建历史记录自带 sha 与 status，r3.2 权限定稿）。**本机令牌文件 `~/.config/polo-release/cnb-token` 权限必须 600**；回退传输＝cnb CLI 登录态。
 - **event=push 是信任链承重件**：CNB `POST start-build` 允许对任意 sha 附带 config 造构建，本机登录态若含 trigger 权限即可给没跑过测试的树造 success；平台强制此类构建的 event 以 `api_trigger` 开头——**event≠push 的记录一律不作证**（查询参数与客户端复滤双保险，钉测防放宽）。
-- **翻页与预算**：不传 createTime/endTime（用接口默认最近 30 天，避开按天与时区边界）；翻页封顶 10 页×100 条、单请求 15s、总预算 60s（落在本机甲模式子进程 150s 预算内）；**封顶截断按不可达处理**（fail-closed，绝不拿半份历史判绿）。
+- **翻页与预算**：不传 createTime/endTime（用接口默认最近 30 天，避开按天与时区边界）；翻页终止＝响应顶层 `hasMore!==true`（真网实测字段）；单请求 15s、总预算 60s（落在本机甲模式子进程 150s 预算内）；预算超时按不可达处理（fail-closed，绝不拿半份历史判绿）。
 - **判定**：本地算 tag 树 → 逐条 success 记录在被测检出里 `git rev-parse <sha>^{tree}`（对象缺失的记录不作证跳过）→ 任一树与 tag 树相等即放行（结论行带作证记录 sha/sn）；全部不中＝拒绝。**契约细节（端点参数名/响应字段/翻页参数）待真网二次取证**——首跑实证已覆盖认领链（sn/sha/sourceRef/event/status 形状），判据查询体（release-lane-check.ts）的真网调用尚未发生过，切换 enforce+cnb 前先对 shadow 轮次做一次真网取证核对。
 - **三态指引各不同**（读取顺序不变：总闸→三态→backend→核对；off 不读 backend）：
   - 未配 CNB_TOKEN：shadow 只 notice 不拦；enforce 单独拒绝＋配 token 指引（`CNB_TOKEN_NEXT_STEP`，与「重跑轮次」分开）。
   - 查不到绿证（含 30 天默认窗内没有 event=push 的 success 树等）：enforce 拒绝＋「换提交重跑 CNB 轮次（空提交即可，树不变；同 sha 重推不产生新构建，需换提交或页面重建）」；shadow 只 notice。
-  - 接口不可达/封顶截断：enforce 拒绝＋「重跑本 job」（沿 `CLOUD_GATE_UNREADABLE` 口径——这是「读不到」不是「没绿」）；shadow 只 notice。
+  - 接口不可达/预算超时：enforce 拒绝＋「重跑本 job」（沿 `CLOUD_GATE_UNREADABLE` 口径——这是「读不到」不是「没绿」）；shadow 只 notice。
 
 ## 现状与待验证（2026-12-30 实现期，如实记录）
 
