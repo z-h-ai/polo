@@ -74,7 +74,13 @@ export interface GateRunView {
   /** gh run view --json 附加字段：认领键核对（attach 与认领路统一比对）用。 */
   headSha?: string
   headBranch?: string
-  jobs?: Array<{ name: string; conclusion: string | null; status: string }>
+  jobs?: Array<{
+    name: string
+    conclusion: string | null
+    status: string
+    /** gh run view --json jobs 自带 steps——一致性闸失败的归因（N3）读这里。 */
+    steps?: Array<{ name: string; conclusion: string | null; status: string }>
+  }>
 }
 
 /** Parse `gh run list --json …` output; anything unparseable throws (读不到就停). */
@@ -103,13 +109,16 @@ export interface ClaimKey {
   excludeIds?: number[]
 }
 
-function pickGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunListItem | null {
+function pickGateRun(runs: GateRunListItem[], key: ClaimKey, requireInFlight = false): GateRunListItem | null {
   let best: GateRunListItem | null = null
   for (const run of runs) {
     if (run.headSha !== key.expectedSha) continue
     if (run.headBranch !== key.headBranch) continue
     if (key.event !== 'any' && run.event !== key.event) continue
     if (key.excludeIds?.includes(run.databaseId)) continue
+    // 回退段只认在途 run（复核 N1）：陈旧终态 run——两天前的 cancelled、
+    // 重派发未排除干净的旧 run——绝不认领，它们的结论不属于这一次门禁。
+    if (requireInFlight && run.status === 'completed') continue
     const createdAt = Date.parse(run.createdAt)
     if (Number.isNaN(createdAt)) continue
     if (createdAt < key.notBeforeMs || createdAt > key.notAfterMs) continue
@@ -120,14 +129,15 @@ function pickGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunListItem | 
 
 /**
  * 认领（复核修订）：sha＋分支匹配优先——先按认领窗挑最新同键 run（databaseId
- * 最大＝创建最晚）；窗内无命中则回退 adopt 该键最新 run（event 不限、不设窗），
- * 认领窗只决定首选，不让同一次门禁的 run 失联。排除名单两段都生效（重派发后
- * 不认回旧 startup_failure）。
+ * 最大＝创建最晚）；窗内无命中则回退 adopt 该键最新「在途」run（event 不限、
+ * 不设窗、status 非 completed），认领窗只决定首选，在途的同一次门禁 run 不失联；
+ * 陈旧终态 run 绝不回退认领（它们的结论不属于这一次门禁）。排除名单两段都生效
+ * （重派发后不认回旧 startup_failure）。
  */
 export function claimGateRun(runs: GateRunListItem[], key: ClaimKey): GateRunListItem | null {
   return (
     pickGateRun(runs, key)
-    ?? pickGateRun(runs, { ...key, event: 'any', notBeforeMs: 0, notAfterMs: Number.MAX_SAFE_INTEGER })
+    ?? pickGateRun(runs, { ...key, event: 'any', notBeforeMs: 0, notAfterMs: Number.MAX_SAFE_INTEGER }, true)
   )
 }
 
@@ -151,6 +161,17 @@ export function markerJobConclusion(view: GateRunView): string | null {
 export function portableJobConclusion(view: GateRunView): string | null {
   const job = view.jobs?.find((j) => j.name === 'portable')
   return job ? job.conclusion : null
+}
+
+/**
+ * 一致性闸失败归因（复核 N3）：macos job 的失败步是「Dispatch consistency
+ * gate」（release-gate.yml 的 step 名）＝派发提交号与分支头不一致——这不是
+ * 门禁红（测试没跑、跑的不是认领的提交），出口按失联类 escalate 并指引对
+ * 最新头重派发；双轨不得记成云端红。
+ */
+export function dispatchConsistencyGateFailed(view: GateRunView): boolean {
+  const macos = view.jobs?.find((j) => j.name === 'macos')
+  return !!macos?.steps?.some((step) => step.name.startsWith('Dispatch consistency gate') && step.conclusion === 'failure')
 }
 
 export type GateExitAction =
@@ -177,10 +198,20 @@ export function exitActionFor(view: GateRunView, macosConclusion: string | null,
     const runId = view.url.split('/').pop() ?? '<runId>'
     return {
       kind: 'escalate',
-      message: `macos job 绿，但 marker job 结论=${marker ?? '读不到'}：gate-green 标记未确认已推，不能按绿发车（出口 0 需两个事实都成立）。重跑标记 job：gh run rerun ${runId} --failed --job <marker>；仍失败则上报`,
+      message: `macos job 绿，但 marker job 结论=${marker ?? '读不到'}：gate-green 标记未确认已推，不能按绿发车（出口 0 需两个事实都成立）。重跑：gh run rerun ${runId} --failed（只重跑失败 job＝marker）；仍失败则上报`,
     }
   }
-  if (macosConclusion === 'failure') return { kind: 'red' }
+  if (macosConclusion === 'failure') {
+    // 一致性闸失败不是门禁红（复核 N3）：派发提交号与分支头不一致，测的根本不是
+    // 认领的那个提交——escalate 给重派发指引，不算 Q5 真红，双轨不记假云端红。
+    if (dispatchConsistencyGateFailed(view)) {
+      return {
+        kind: 'escalate',
+        message: 'macos job 的失败步是派发入参一致性闸：派发提交号与分支头不一致（gate 期间分支前移）。不算门禁红（Q5），双轨不记云端红；对最新头重派发：bun scripts/release-gate-cloud.ts run --ref <发布分支> --expected-sha <最新40位头提交>',
+      }
+    }
+    return { kind: 'red' }
+  }
   if (view.conclusion === 'cancelled' && newerSameKeyRunExists) {
     return { kind: 'adopt-newest', message: `run 被新 run 取代（并发排队语义），改认领最新同键 run 续等` }
   }
@@ -358,10 +389,16 @@ async function runCommand(argv: string[]): Promise<void> {
 
     // 认领键核对（attach 与认领路统一比对）：view 报出的 sha/分支必须与
     // --expected-sha/--ref 一致，不等即出口 2——附在别人的 run 上等待是空等。
-    if (view.headSha !== undefined && view.headSha !== '' && view.headSha.toLowerCase() !== expectedSha) {
+    // 字段缺失同样按读不到处理（出口 2），不跳过核对（复核 N3g）。
+    const viewHeadSha = view.headSha?.trim().toLowerCase() ?? ''
+    const viewHeadBranch = view.headBranch?.trim() ?? ''
+    if (viewHeadSha === '' || viewHeadBranch === '') {
+      failLostContact(logFile, 'claim-key-unreadable', `run ${claimedId} 的视图缺 headSha/headBranch 字段（读不到就停，不跳过认领键核对）`, view.url, expectedSha)
+    }
+    if (viewHeadSha !== expectedSha) {
       failLostContact(logFile, 'claim-mismatch', `run ${claimedId} 的 headSha=${view.headSha} ≠ --expected-sha ${expectedSha}（认领键不符，不猜、不等）`, view.url, expectedSha)
     }
-    if (view.headBranch !== undefined && view.headBranch !== '' && view.headBranch !== branch) {
+    if (viewHeadBranch !== branch) {
       failLostContact(logFile, 'claim-mismatch', `run ${claimedId} 的 headBranch=${view.headBranch} ≠ --ref ${branch}（认领键不符，不猜、不等）`, view.url, expectedSha)
     }
 

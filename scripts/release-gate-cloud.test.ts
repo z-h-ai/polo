@@ -3,6 +3,7 @@ import {
   CLAIM_CLOCK_SKEW_MS,
   DEFAULT_BUDGET_MINUTES,
   claimGateRun,
+  dispatchConsistencyGateFailed,
   exitActionFor,
   macosJobConclusion,
   markerJobConclusion,
@@ -93,12 +94,24 @@ describe('claimGateRun (认领键：sha＋分支优先，窗只是首选；窗�
     expect(claimed?.databaseId).toBe(9)
   })
 
-  it('falls back to adopting the newest same-key run when nothing is inside the window', () => {
-    // 窗外（两天前）的 run 不是 null：回退 adopt 该键最新 run（认领窗不制造失联）。
-    const stale = run({ databaseId: 7, createdAt: '2026-12-28T00:00:00Z' })
-    expect(claimGateRun([stale], key())?.databaseId).toBe(7)
-    const stalePair = [run({ databaseId: 6, createdAt: '2026-12-28T00:00:00Z' }), run({ databaseId: 7, createdAt: '2026-12-28T01:00:00Z' })]
-    expect(claimGateRun(stalePair, key())?.databaseId).toBe(7)
+  it('falls back to adopting the newest IN-FLIGHT same-key run when nothing is inside the window', () => {
+    // 窗外的在途 run 不是 null：回退 adopt 该键最新「在途」run（认领窗不制造失联）。
+    const staleInFlight = run({ databaseId: 7, status: 'in_progress', conclusion: null, createdAt: '2026-12-28T00:00:00Z' })
+    expect(claimGateRun([staleInFlight], key())?.databaseId).toBe(7)
+    const pair = [
+      run({ databaseId: 6, status: 'queued', conclusion: null, createdAt: '2026-12-28T00:00:00Z' }),
+      run({ databaseId: 7, status: 'in_progress', conclusion: null, createdAt: '2026-12-28T01:00:00Z' }),
+    ]
+    expect(claimGateRun(pair, key())?.databaseId).toBe(7)
+  })
+
+  it('never falls back to a stale terminal run (复核 N1：两天前的 cancelled、漏排除的旧 run)', () => {
+    // 回退段只认 status !== 'completed'：陈旧终态 run 的结论不属于这次门禁，绝不认领。
+    const oldCancelled = run({ databaseId: 8, conclusion: 'cancelled', createdAt: '2026-12-28T00:00:00Z' })
+    const oldSuccess = run({ databaseId: 9, createdAt: '2026-12-28T05:00:00Z' })
+    expect(claimGateRun([oldCancelled, oldSuccess], key())).toBeNull()
+    // 对照：窗内命中时终态 run 照常可认领（窗内完成的就是这次门禁）。
+    expect(claimGateRun([run({ databaseId: 2 })], key())?.databaseId).toBe(2)
   })
 
   it('never claims other branches or other shas, even via the fallback', () => {
@@ -142,6 +155,54 @@ describe('job conclusions (r2.1 第 1 条：按 job 名读 macos，ubuntu 只记
   })
 })
 
+describe('dispatchConsistencyGateFailed (复核 N3：一致性闸失败不是门禁红)', () => {
+  const consistencySteps = [
+    { name: 'Checkout (full history)', conclusion: 'success', status: 'completed' },
+    { name: 'Dispatch consistency gate (expected_sha == dispatched head)', conclusion: 'failure', status: 'completed' },
+  ]
+
+  it('macos failing at the consistency gate escalates with re-dispatch guidance, never Q5 red', () => {
+    const view = viewWithJobs({
+      conclusion: 'failure',
+      jobs: [{ name: 'macos', conclusion: 'failure', status: 'completed', steps: consistencySteps }],
+    })
+    expect(dispatchConsistencyGateFailed(view)).toBe(true)
+    const action = exitActionFor(view, 'failure', 60_000, false)
+    expect(action.kind).toBe('escalate')
+    if (action.kind === 'escalate') {
+      expect(action.message).toContain('一致性闸')
+      expect(action.message).toContain('对最新头重派发')
+      expect(action.message).toContain('双轨不记云端红')
+    }
+  })
+
+  it('macos failing at a real gate segment stays red (真红必须处理)', () => {
+    const view = viewWithJobs({
+      conclusion: 'failure',
+      jobs: [{
+        name: 'macos',
+        conclusion: 'failure',
+        status: 'completed',
+        steps: [{ name: 'Gate segment 2/3: test-lanes (same command as release-gate.sh)', conclusion: 'failure', status: 'completed' }],
+      }],
+    })
+    expect(dispatchConsistencyGateFailed(view)).toBe(false)
+    expect(exitActionFor(view, 'failure', 60_000, false).kind).toBe('red')
+  })
+
+  it('only the macos job counts (portable consistency failure stays record-only)', () => {
+    const view = viewWithJobs({
+      jobs: [
+        { name: 'portable', conclusion: 'failure', status: 'completed', steps: consistencySteps },
+        { name: 'macos', conclusion: 'success', status: 'completed' },
+        { name: 'marker', conclusion: 'success', status: 'completed' },
+      ],
+    })
+    expect(dispatchConsistencyGateFailed(view)).toBe(false)
+    expect(exitActionFor(view, 'success', 60_000, false).kind).toBe('green')
+  })
+})
+
 describe('exitActionFor (出口 0/1/2 与出口 2 的分动作)', () => {
   const base = viewWithJobs()
   const budgetLeft = 60_000
@@ -172,7 +233,9 @@ describe('exitActionFor (出口 0/1/2 与出口 2 的分动作)', () => {
     expect(action.kind).toBe('escalate')
     if (action.kind === 'escalate') {
       expect(action.message).toContain('marker job 结论=failure')
-      expect(action.message).toContain('gh run rerun 42 --failed --job <marker>')
+      // 复核 P3f：gh run rerun --job 要数字 job id，提示只给 --failed（只重跑失败 job＝marker）。
+      expect(action.message).toContain('gh run rerun 42 --failed')
+      expect(action.message).not.toContain('--job')
     }
     // marker job 缺失（读不到结论）同样不放行。
     const markerMissing = viewWithJobs({ jobs: [{ name: 'macos', conclusion: 'success', status: 'completed' }] })
