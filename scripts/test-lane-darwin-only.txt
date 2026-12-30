@@ -26,12 +26,14 @@ packages/shared/src/agent/core/__tests__/pre-tool-use-turn-memory.isolated.ts # 
 packages/shared/src/agent/core/__tests__/pre-tool-use-turn-lifecycle.isolated.ts # POO-425 授权模型（2 条 turn lifecycle；run cnb-76e-1kb47pr8l 实录 2 fail）
 packages/shared/src/agent/__tests__/permission-presentation-metadata.isolated.ts # POO-425 授权模型（17 条 attended app-folder card；run cnb-76e-1kb47pr8l 实录 17 fail）
 #   macOS 快捷键族：断言 ⌘（meta）加速器表，linux 键位表不同→null
-apps/electron/src/main/__tests__/menu-webview-shortcuts.isolated.ts # macOS ⌘ 快捷键决策 J（9 条；run cnb-76e-1kb47pr8l 实录 9 fail，meta 键位）
+apps/electron/src/main/__tests__/menu-webview-shortcuts.isolated.ts # macOS ⌘ 快捷键决策 J（9 条 mac 专属菜单接线；run cnb-76e-1kb47pr8l 实录 9 fail，meta 键位；同文件另 16 条平台中立随本条目剔除，POO-628 fix4 注明）
 apps/electron/src/main/__tests__/browser-pane-manager.shortcuts.isolated.ts # macOS ⌘ 快捷键页面分发（6 条；run cnb-76e-1kb47pr8l 实录 6 fail，meta 键位）
-#   DMG 自动安装：osascript 提权＋macOS 安装语义
-apps/electron/src/main/dmg-auto-install/__tests__/dmg-auto-install.isolated.ts # DMG 安装器（15 条：osascript 提权/ps 信号链/mac 安装链；run cnb-76e-1kb47pr8l 实录 15 fail）
+#   DMG 自动安装：整文件条目已撤出（POO-628 fix4，审查 P2-7）——r3 实录 7 条红
+#   已在测试层用例级 skipIf（3 条 TARGET=/Applications/Polo AI.app 真实机路径
+#   依赖 skipIf(!existsSync(target))＋4 条 root 下权限位失效 skipIf(uid===0)），
+#   其余 100+ 条平台中立照跑，不再占整文件剔除。
 #   登录项：macOS API（login item）
-apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.isolated.ts # 登录项/配置读取爆炸注入（login item＝macOS API；run cnb-76e-1kb47pr8l 实录 login item exploded）
+apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.isolated.ts # 测试缺陷（mock 注入错误：login item/config 读取爆炸注入未按平台收口，产品 API 本身平台感知）——二次归因后修测试或维持守卫（run cnb-76e-1kb47pr8l 实录 login item exploded；POO-628 fix4 如实口径）
 #
 # —— 待 Linux 实跑归因（红因可疑：Linux 测试缺陷／GHA 环境泄漏／负载抖动；不进守卫，CNB 首轮实跑后逐条归因再定去留）——
 #   packages/server-core/src/project-context/__tests__/line-text.test.ts                    两个 run 均「重试后通过」＝负载抖动（评审实录）
