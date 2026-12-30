@@ -1345,6 +1345,9 @@ export function FreeFormInput({
     onSelect: handleMentionSelect,
     // Use workspace slug (not UUID) for SDK skill qualification
     workspaceId: workspaceSlug,
+    // POO-618 P2-5: same source as the menu's onOpenWorkingDirectory below —
+    // the start face's tail row exists only when the badge can actually open.
+    canOpenWorkingDirectory: !!onWorkingDirectoryChange,
   })
 
   // POO-618 定案 Q2 — the zero-content non-project start: the generic `@`
@@ -1907,6 +1910,19 @@ export function FreeFormInput({
     // craft:submit-input all pass through this single gate.
     if (submitGate && !submitGate()) return false
 
+    // POO-618 P0-1: a send is a commit — every floating panel closes in the
+    // SAME beat as the draft clears (asset popover, generic @, slash, #, $,
+    // 「+」 menu/drawer). The refused paths above (empty draft, disabled,
+    // submitGate rejection, disableSend) keep the panels: the user is still
+    // composing. Enter/⌘Enter/click/programmatic sends all ride this path.
+    assetMention.close()
+    inlineMention.close()
+    inlineSlash.close()
+    inlineLabel.close()
+    inlineSkill.close()
+    setPlusMenuOpen(false)
+    if (compactMode) setPlusDrawerOpen(false)
+
     // Parse all @mentions (skills, sources, folders). POO-306 D3: the skill
     // slugs include the project callable skills the composer can insert, so
     // a picked `$` / 「+」 mention rides THIS message.
@@ -1961,7 +1977,7 @@ export function FreeFormInput({
     })
 
     return true
-  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue])
+  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue, assetMention, inlineMention, inlineSlash, inlineLabel, inlineSkill, compactMode])
 
   // Listen for craft:submit-input events (simulate pressing the Send button)
   React.useEffect(() => {
@@ -2011,10 +2027,17 @@ export function FreeFormInput({
 
     // Don't submit when mention menu is open AND has visible content
     if (inlineMention.isOpen) {
-      // POO-618 Q6: the router reads the FILTERED row count (same source the
-      // menu renders with) — with zero rows Enter/Tab/arrows are no longer
-      // dead keys, they fall through to the send gate.
-      const hasVisibleContent = inlineMention.filteredCount > 0
+      // POO-618 P2-6: a Tab with the menu open never moves focus out of the
+      // composer — with rows the menu's listener picks the highlighted row,
+      // without them the key is swallowed here (it used to escape through the
+      // zero-row fall-through and blur the draft).
+      if (e.key === 'Tab') e.preventDefault()
+      // POO-618 Q6 + P2-5: the router reads the FILTERED row count (same
+      // source the menu renders with) and the start face's tail row — with
+      // zero rows and no tail, Enter/Tab/arrows fall through to the send
+      // gate (POO-618 定案 Q6: a no-result Enter sends); with the tail they
+      // belong to the menu's own listener (Enter/Tab raise the badge).
+      const hasVisibleContent = inlineMention.filteredCount > 0 || inlineMention.selectableTail
       if (!modifierEnter && hasVisibleContent && (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         // These keys are handled by the InlineMentionMenu component
         return
@@ -2923,6 +2946,9 @@ export function FreeFormInput({
               sessionFolderPath={sessionFolderPath}
               isEmptySession={false}
               workspaceId={workspaceId}
+              // P1-4: the compact drawer opens through the same controlled
+              // signal as the desktop badge — the `@` start face's tail row.
+              openSignal={workingDirectoryOpenSignal}
             />
           )}
           </div>
