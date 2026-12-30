@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "polo",
-  "updated": "2026-12-28",
+  "updated": "2026-12-30",
   "environments": {
     "note": "客户端不直连固定地址：服务端地址来自隔离配置目录里 config.json 的 adminUrl，由启动命令的 --admin-url 写入",
     "staging_admin_url": "https://staging.admin.z-h-ai.com/"
@@ -92,11 +92,6 @@
       "item": "打包版（安装包、已安装的测试构建）上没有仓内的自动登录配方：browser-login-real 依赖 launch.ts 的会话文件与 openExternal 护栏；过往各线靠 /tmp 里的临时脚本",
       "blocks": ["packaged-app-login"],
       "until": "立卡补打包版登录入口（同样走密码预登录 + 批准）"
-    },
-    {
-      "item": "连接器授权窗的飞书网页登录态不随身份夹具播种：登录态在实例 user-data 的 Partitions/connector-auth，launch 重建实例即清空，验「连接流程」本身时每次都要重新登录（有登录态时不需要扫码）",
-      "blocks": ["connector-connect-flow"],
-      "until": "立卡做 connector-auth 分区的夹具播种与回采（同 POO-546 身份夹具的做法）"
     }
   ]
 }

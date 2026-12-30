@@ -10,7 +10,7 @@
 4. **staging 账号与配置**：脚本第 4 项恒验验收账号——档案里的 enterprise、personal 档各登录一次 staging，登不上 → blocked 并指名档案与归因（401/403 账号或密码、429 限流、5xx 服务端）；传了 `--require-model` 才追加模型点亮检测（开放模型、空间 AI 服务、额度三项齐备才算点亮，配方见 `staging-admin-verification.md` 第 2 节）。点亮失败→停+一句话报告缺什么。假服务验收（`launch --fake-admin`）预检加 `--fake-admin` 跳过本项。
 5. **端口与隔离**：实例号（`POLO_AI_INSTANCE`）与 CDP 端口要空闲；`lsof -iTCP:<port> -sTCP:LISTEN` 查占用。被占时报告占用者（进程名+启动时间），等人裁决，不 kill 他方进程（本机多次发现并行会话的验收实例挂着）。
 6. **open-external 拦截接线（POO-544）**：`scripts/e2e-preflight.ts` 第 6 项静态断言候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 含 `shell.openExternal` 拦截与 wrapper config 的 `open_external_log` 接线；任一缺失 → blocked（旧候选树不起跑）。手工复核：`grep -n "shell.openExternal" apps/electron/e2e/live-admin/launch.ts`。
-7. **连接器身份夹具保活（POO-546）**：`scripts/e2e-preflight.ts` 第 7 项自动保活连接器身份夹具（无夹具/无 `lark-cli`/已失效都只提示不阻塞）；用法与采集见 SKILL.md 第 3 节「连接器身份夹具」。
+7. **连接器夹具验活与保活（POO-546/POO-588）**：`scripts/e2e-preflight.ts` 第 7 项自动保活连接器身份夹具（无夹具/无 `lark-cli`/已失效都只提示不阻塞），并一并验活授权窗登录态夹具 `<夹具根>/feishu/auth-partition/`（只读 Cookies 有效期，缺失/有效/过期/读不出都 pass）；用法与采集见 SKILL.md 第 3 节「连接器夹具」。
 8. **验收浏览器入口（POO-547）**：`scripts/e2e-preflight.ts` 第 8 项自动跑（解析 Chrome for Testing、sweep 清遗留、list-unmanaged 提醒）；手工复核 `bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve`（打印二进制与版本，缺则安装）。
 
 ## 2. CDP 连接方式
@@ -38,7 +38,7 @@
 - 探针自己会出错（选择器过期、正则漏 oklch、testid 改名）——先截图核对再判产品问题。
 - React 受控输入直接 `input.value = v` 再派 `input` 事件，表单读不到新值（提交的还是旧值）——要用原生 setter：`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v)` 再派发 `input` 事件（2026-12-28 飞书线实证；正因为这条，登录才不要走填表单）。
 - 首页应用卡、页签这类按钮 `el.click()` 不触发，要完整的 `mousedown → mouseup → click` 鼠标事件序列（2026-12-28 飞书线实证）。
-- 连接器授权窗是同一 Electron 进程里的独立页面目标：`Target.getTargets` 里按标题（如「连接飞书 · Polo」）找到它再附着，官方页面上的按钮由 CDP 代点（见 SKILL.md 第 3 节「连接流程本身怎么验」）。
+- 连接器授权窗是同一 Electron 进程里的独立页面目标：`Target.getTargets` 里按标题（如「连接飞书 · Polo」）找到它再附着，官方页面上的按钮由 CDP 代点（见 SKILL.md 第 3 节「连接流程本身怎么验」）。授权窗的网页登录态有一份夹具：采集（人工登录一次后 `launch.ts stop` 自动回采）与播种（`--seed-connectors`）的口径见 SKILL.md 第 3 节「连接器夹具」②，夹具分区在 `<夹具根>/feishu/auth-partition/`。
 
 ## 4. 登录（全自动）与卡住时的自救
 
