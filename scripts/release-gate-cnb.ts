@@ -1,25 +1,33 @@
 #!/usr/bin/env bun
 
-// POO-623 — CNB 备援测试段触发器（GitHub 不可用时的显式选择，不自动切）。
+// POO-623 — CNB 备援测试段直推＋认领＋轮询器（GitHub 不可用时的显式选择，不自动切）。
 //
-// 链路：本地 git 直推 CNB 远端（不经 GitHub）→ `cnb build start-build`
-// （--sha 钉提交号，--sync false 拿构建号）→ 轮询 `cnb build get-build-status`
-// 到终态 → 四字段汇总（scripts/gate-summary.ts 同款格式）＋结论行带树哈希
-// （与 POO-622 树绑定口径一致：期望提交树 vs 构建提交树，不一致=红）。
+// 链路（只推不触发，POO-623 审查定案）：本地 git 直推 CNB 命名远端 cnb
+// （不经 GitHub）→ push 事件自动触发 .cnb.yml 构建 → `cnb build
+// get-build-logs --sha <sha> --sourceRef <分支>` 认领该构建拿构建号 →
+// 轮询 `cnb build get-build-status` 到终态 → 四字段汇总＋结论行带树哈希。
+// 不走 start-build/api 触发：同一推送会同时产生 push 构建与 api 构建，
+// 两条构建抢同一把锁（先到先占），后到的排队 30 分钟后假红。
 //
-// 流水线本体在 .cnb.yml（dev 与 gate/* 两个分支键，push 与 api_trigger_gate
-// 双触发）；本脚本只负责「推上去＋触发＋等结论」。分支键必须与直推分支名
-// 一致（CNB checkout 只取触发分支），所以主用 dev，冒烟/补轮走 gate/*。
+// 树绑定（POO-622 口径）：get-build-status 的 data 只有 status/pipelinesStatus
+// （2026-12-30 实测无 sha），终态后改调 `get-build-logs --sn <构建号>` 读
+// 构建提交号，本地 git cat-file 换算树与期望树比对；拿不到构建树时结论行
+// 写「构建树=(未核对)」且退出 2，绝不放行 GREEN。
+//
+// 流水线本体在 .cnb.yml（dev 与 gate/* 两个分支键，只有 push 事件）；本
+// 脚本只负责「推上去＋认领＋等结论」。分支键必须与直推分支名一致（CNB
+// checkout 只取触发分支），所以主用 dev，冒烟/补轮走 gate/*。
 //
 // 出口码（POO-621 派发契约）：绿=0；红=1；失联/等待超时/本地设置缺失=2
-// （凭据或仓库缺失时打一次性启用指引后退出，绝不臆造凭据）。
+// （四字段 verdict 用 lost 区分失联面；凭据或仓库缺失时打一次性启用指引
+// 后退出，绝不臆造凭据）。
 //
 // 凭据边界：git 推送经 cnb CLI 的 credential helper（`git -c
-// credential.helper='!<cnb> git-credential' push`，一次性 -c，不写仓库
-// 配置）；token 只存在于 cnb CLI 本地登录态，不落盘、不进日志。
+// credential.helper='!<cnb> git-credential' push cnb …`，一次性 -c，不写
+// 仓库配置）；token 只存在于 cnb CLI 本地登录态，不落盘、不进日志。
 //
 // 安全边界（硬性）：缺省只读不动远端——--dry-run 打印将要执行的命令＋树
-// 哈希后退出；真实触发必须显式不带 --dry-run。本脚本不做任何 GitHub 操作。
+// 哈希后退出；真实推送必须显式不带 --dry-run。本脚本不做任何 GitHub 操作。
 //
 // 用法：
 //   bun scripts/release-gate-cnb.ts --dry-run          # 只打印计划（零远端写入）
@@ -27,7 +35,7 @@
 //   bun scripts/release-gate-cnb.ts --branch gate/poo623-smoke --sha <40位>
 //   选项：--repo z-h-ai/polo --git-url https://cnb.cool/z-h-ai/polo.git
 //        --cnb-cli <路径>（缺省 $CNB_CLI 或 PATH 上的 cnb）
-//        --timeout-mins 150 --poll-secs 30 --force --title "..."
+//        --timeout-mins 360 --poll-secs 30 --force --title "..."
 
 import { parseArgs } from 'node:util'
 import { formatGateSummary } from './gate-summary'
@@ -37,14 +45,19 @@ import { formatGateSummary } from './gate-summary'
 // ---------------------------------------------------------------------------
 
 export const CNB_REPO = 'z-h-ai/polo'
-export const CNB_EVENT = 'api_trigger_gate'
 export const CNB_GIT_URL = 'https://cnb.cool/z-h-ai/polo.git'
-export const DEFAULT_BRANCH = 'dev'
-/** POO-621：云门等待预算 150 分钟，CNB 备援沿用同一口径。 */
-export const DEFAULT_TIMEOUT_MINS = 150
+/** git 推送用的命名远端（启用指引第 3 步：git remote add cnb <CNB_GIT_URL>）。 */
+export const CNB_REMOTE = 'cnb'
+/**
+ * 轮询等待预算。流水线段预算合计 330 分钟（toolchain 20 + install 30 +
+ * validate 30 + lanes 150 + isolated 90 + summary 10），预算必须盖住它。
+ */
+export const DEFAULT_TIMEOUT_MINS = 360
 export const DEFAULT_POLL_SECS = 30
+/** push 事件构建登记有延迟，认领（get-build-logs 按 sha+分支查询）预算。 */
+export const CLAIM_BUDGET_SECS = 300
 /** 结论行固定带的标注：CNB 无 mac 机器，测试段结论不覆盖 mac 专属段。 */
-export const MAC_COVERAGE_NOTE = '不含macOS段'
+export const MAC_COVERAGE_NOTE = '不含 macOS 段，mac 结论未覆盖'
 
 export type BuildStatus = 'success' | 'failure' | 'cancel' | 'running' | 'unknown'
 export type GateVerdict = 'GREEN' | 'RED' | 'LOST'
@@ -71,10 +84,18 @@ export function assertFullSha(sha: string): string {
   return sha.toLowerCase()
 }
 
-/** git 直推命令（不经 GitHub）：一次性 -c 挂 cnb credential helper，token 不落仓库配置。 */
+/** 分支必须落在已配置流水线的分支键上（dev 或 gate/*），否则 CNB 不会跑。 */
+export function assertGateBranch(branch: string): string {
+  if (branch === 'dev' || branch.startsWith('gate/')) return branch
+  throw new Error(
+    `分支 ${branch} 不在流水线分支键上（只认 dev 或 gate/*，见 .cnb.yml）；用 --branch 指定合法分支`,
+  )
+}
+
+/** git 直推命令（不经 GitHub）：命名远端 + 一次性 -c 挂 cnb credential helper，token 不落仓库配置。 */
 export function buildPushArgs(opts: {
   cnbCli: string
-  gitUrl: string
+  remote: string
   branch: string
   sha: string
   force?: boolean
@@ -85,38 +106,30 @@ export function buildPushArgs(opts: {
     `credential.helper=!${opts.cnbCli} git-credential`,
     'push',
     ...(opts.force ? ['--force'] : []),
-    opts.gitUrl,
+    opts.remote,
     `${opts.sha}:refs/heads/${opts.branch}`,
   ]
 }
 
-/** 触发命令：--sha 钉提交号，--sync false 立即拿构建号再轮询。 */
-export function buildStartBuildArgs(opts: {
-  cnbCli: string
-  repo: string
-  branch: string
-  sha: string
-  event?: string
-  title?: string
-}): string[] {
+/** 认领命令：push 事件自动触发的构建按提交号＋触发分支查（拿构建号）。 */
+export function buildClaimArgs(opts: { cnbCli: string; repo: string; branch: string; sha: string }): string[] {
   return [
     opts.cnbCli,
     'build',
-    'start-build',
+    'get-build-logs',
     '-v',
     '--repo',
     opts.repo,
-    '--branch',
-    opts.branch,
-    '--event',
-    opts.event ?? CNB_EVENT,
     '--sha',
     opts.sha,
-    '--title',
-    opts.title ?? `CNB 备援测试段门禁 ${opts.sha.slice(0, 7)} ${opts.branch}`,
-    '--sync',
-    'false',
+    '--sourceRef',
+    opts.branch,
   ]
+}
+
+/** 终态后按构建号再查一次：get-build-status 不带提交号（实测），从这里读构建 sha。 */
+export function buildLogsBySnArgs(opts: { cnbCli: string; repo: string; sn: string }): string[] {
+  return [opts.cnbCli, 'build', 'get-build-logs', '-v', '--repo', opts.repo, '--sn', opts.sn]
 }
 
 export function buildPollArgs(opts: { cnbCli: string; repo: string; sn: string }): string[] {
@@ -124,35 +137,68 @@ export function buildPollArgs(opts: { cnbCli: string; repo: string; sn: string }
 }
 
 /**
- * 从 start-build 输出抽构建号与链接。CLI 的 -v 输出是 JSON；解析失败再退
- * 正则（构建号形如 cnb-4fe-1kb34dr64）。抽不到返回空对象（由调用方按失联
- * 处理）。
+ * get-build-logs 输出 → {sn, url, sha}。CLI 的 -v 输出是 JSON，构建列表在
+ * data（数组）或 data.data[0]（实测形状）；解析失败退正则（构建号形如
+ * cnb-4fe-1kb34dr64）。抽不到返回空对象（由调用方按失联处理）。
  */
-export function parseStartBuildOutput(text: string): { sn?: string; url?: string } {
-  const fromJson = parseLooseJson(text)
-  if (fromJson) {
-    const data = (fromJson.data ?? fromJson) as Record<string, unknown>
-    const sn = str(data.sn) ?? str(data.buildSn) ?? str(data.buildNumber)
-    const url =
-      str(data.buildLogUrl) ?? str(data.url) ?? str(data.webUrl) ?? str(data.link) ?? undefined
-    if (sn || url) return { sn, url }
+export function parseBuildLogsOutput(text: string): { sn?: string; url?: string; sha?: string } {
+  for (const item of extractBuildItems(text)) {
+    const sn = str(item.sn) ?? str(item.buildSn) ?? str(item.buildNumber)
+    const sha = str(item.sha) ?? str(item.commitSha) ?? str(item.commitId)
+    const url = str(item.buildLogUrl) ?? str(item.webUrl) ?? str(item.url) ?? str(item.link)
+    if (sn || sha || url) return { sn, url, sha }
   }
   const snMatch = text.match(/\b(cnb-[0-9a-zA-Z]+-[0-9a-zA-Z]+)\b/)
+  const shaMatch = text.match(/\b([0-9a-f]{40})\b/i)
   const urlMatch = text.match(/https?:\/\/[^\s"']+/)
-  return { sn: snMatch?.[1], url: urlMatch?.[0] }
+  return { sn: snMatch?.[1], url: urlMatch?.[0], sha: shaMatch?.[1]?.toLowerCase() }
 }
 
+/** 从 get-build-logs 的各形状（data 数组 / data.data / data.list）抽出构建记录。 */
+function extractBuildItems(text: string): Array<Record<string, unknown>> {
+  const top = parseLooseJson(text)
+  if (!top) return []
+  const seen = new Set<unknown>()
+  const queue: unknown[] = [top.data, top]
+  while (queue.length > 0) {
+    const cur = queue.shift()
+    if (cur == null || typeof cur !== 'object' || seen.has(cur)) continue
+    seen.add(cur)
+    if (Array.isArray(cur)) {
+      const records = cur.filter(isRecord)
+      if (records.length > 0) return records
+      continue
+    }
+    for (const key of ['data', 'list', 'items', 'logs', 'builds']) {
+      const inner = (cur as Record<string, unknown>)[key]
+      if (inner != null && typeof inner === 'object') queue.push(inner)
+    }
+  }
+  return isRecord(top) ? [top] : []
+}
+
+export interface StageStatusInfo {
+  name: string
+  status: string
+}
+export interface PipelineStatusInfo {
+  name: string
+  status: string
+  /** 阶段级明细（pipelinesStatus[*].stages，实测有阶段名与状态）；失败清单列到阶段级。 */
+  stages: StageStatusInfo[]
+}
 export interface BuildStatusReport {
   status: BuildStatus
   /** 构建提交号（响应里带才填；用于树哈希二次比对） */
   sha?: string
-  /** 逐流水线（名，状态）摘录；失败清单用 */
-  pipelines: Array<{ name: string; status: string }>
+  /** 逐流水线（名，状态，阶段明细）摘录；失败清单用 */
+  pipelines: PipelineStatusInfo[]
 }
 
 /**
  * get-build-status -v 输出 → 构建状态。注意顶层 JSON 的 status 是 HTTP
- * 码（200），构建状态在 data.status —— 绝不能拿顶层值当结论。
+ * 码（200），构建状态在 data.status —— 绝不能拿顶层值当结论；data 里没有
+ * 提交号（实测），树绑定走 get-build-logs --sn。
  */
 export function parseBuildStatusJson(text: string): BuildStatusReport {
   const top = parseLooseJson(text)
@@ -163,19 +209,56 @@ export function parseBuildStatusJson(text: string): BuildStatusReport {
     const m = text.match(/^\s{2,}status:\s*(\S+)\s*$/m)
     return { status: normalizeBuildStatus(m?.[1] ?? ''), pipelines: [] }
   }
-  const pipelinesRaw = (data.pipelinesStatus ?? {}) as Record<
-    string,
-    { name?: unknown; status?: unknown }
-  >
+  const pipelinesRaw = (data.pipelinesStatus ?? {}) as Record<string, Record<string, unknown>>
   const pipelines = Object.values(pipelinesRaw).map((p) => ({
     name: str(p.name) ?? '(unknown)',
     status: str(p.status) ?? '(unknown)',
+    stages: extractStages(p.stages),
   }))
   return {
     status: normalizeBuildStatus(str(data.status) ?? ''),
     sha: str(data.sha),
     pipelines,
   }
+}
+
+/**
+ * pipelinesStatus[*].stages → 阶段级（名，状态）明细。兼容数组与键值对象
+ * （值为对象 {name,status} 或直接是状态字符串）两种形状。
+ */
+export function extractStages(raw: unknown): StageStatusInfo[] {
+  if (Array.isArray(raw)) {
+    return raw.filter(isRecord).map((s) => ({
+      name: str(s.name) ?? '(unknown)',
+      status: str(s.status) ?? '(unknown)',
+    }))
+  }
+  if (isRecord(raw)) {
+    return Object.entries(raw).map(([key, v]) =>
+      isRecord(v)
+        ? { name: str(v.name) ?? key, status: str(v.status) ?? '(unknown)' }
+        : { name: key, status: str(v) ?? '(unknown)' },
+    )
+  }
+  return []
+}
+
+/** 失败清单：阶段级优先（pipeline/stage:status），无阶段明细再退流水线级。 */
+export function buildFailureEntries(report: BuildStatusReport): string[] {
+  const entries: string[] = []
+  for (const p of report.pipelines) {
+    const failedStages = p.stages.filter((s) => !isPassStatus(s.status))
+    if (failedStages.length > 0) {
+      entries.push(...failedStages.map((s) => `${p.name}/${s.name}:${s.status}`))
+    } else if (!isPassStatus(p.status)) {
+      entries.push(`${p.name}:${p.status}`)
+    }
+  }
+  return entries
+}
+
+function isPassStatus(raw: string): boolean {
+  return ['success', 'skipped'].includes(raw.trim().toLowerCase())
 }
 
 export function normalizeBuildStatus(raw: string): BuildStatus {
@@ -200,7 +283,69 @@ export function statusToVerdict(status: BuildStatus): GateVerdict {
   return 'LOST'
 }
 
-/** 结论行：四字段汇总之后单起一行，带树哈希与 mac 覆盖标注（POO-622 口径）。 */
+/**
+ * cnb status 的登录判定。实测（2026-12-30）：未登录时退出码是 0，靠
+ * stdout 里的「未登录」字样区分——所以判定＝退出码为 0 且不含「未登录」。
+ */
+export function isCnbLoggedIn(res: ExecResult): boolean {
+  return res.code === 0 && !res.stdout.includes('未登录')
+}
+
+export type RepoLookupKind = 'ok' | 'unauthorized' | 'notFound' | 'error'
+
+/**
+ * repositories get-by-id 的失败分类：401＝未登录（给登录指引），404＝仓库
+ * 缺失（给建仓指引），其余按仓库不可见处理。
+ */
+export function classifyRepoLookup(res: ExecResult): RepoLookupKind {
+  if (res.code === 0) return 'ok'
+  const text = `${res.stdout}\n${res.stderr}`
+  if (/\b401\b/.test(text) || /未登录|unauthorized|not\s*logged\s*in/i.test(text)) return 'unauthorized'
+  if (/\b404\b/.test(text) || /not\s*found/i.test(text)) return 'notFound'
+  return 'error'
+}
+
+/**
+ * git remote -v 输出 → 远端（名，fetch 地址）清单。行形状：
+ * `name<TAB>url (fetch)`。
+ */
+export function parseGitRemoteList(text: string): Array<{ name: string; url: string }> {
+  const out: Array<{ name: string; url: string }> = []
+  for (const line of text.split('\n')) {
+    const m = line.match(/^(\S+)\t(\S+)\s+\(fetch\)$/)
+    if (m) out.push({ name: m[1] as string, url: m[2] as string })
+  }
+  return out
+}
+
+/** 找指向 CNB 主机的远端：优先命名远端 cnb，其次任意指向该主机的远端。 */
+export function resolveCnbRemote(
+  remoteListText: string,
+  host: string,
+): { name: string; url: string } | undefined {
+  const remotes = parseGitRemoteList(remoteListText)
+  return (
+    remotes.find((r) => r.name === CNB_REMOTE && r.url.includes(host)) ??
+    remotes.find((r) => r.url.includes(host))
+  )
+}
+
+/** git cat-file commit 输出 → 顶层 tree 行的树哈希。 */
+export function parseCommitTree(commitObjectText: string): string | undefined {
+  const m = commitObjectText.match(/^tree ([0-9a-f]{40})$/im)
+  return m?.[1]?.toLowerCase()
+}
+
+/** 四字段汇总的失联形态：出口 2 时 verdict 用 lost（与 green/red 可区分）；
+ * gate-summary.ts 是共享文件只认 green/red，失联行在脚本内本地格式化，
+ * 四段形状（总结论/数字/失败清单/日志）保持一致。 */
+export function formatLostSummary(opts: { failures: string[]; logPath: string }): string {
+  const failures = opts.failures.length > 0 ? opts.failures.join(',') : '无'
+  return [`总结论=lost`, `段=CNB测试段 失联`, `失败=${failures}`, `日志=${opts.logPath}`].join(' | ')
+}
+
+/** 结论行：四字段汇总之后单起一行，带树哈希与 mac 覆盖标注（POO-622 口径）。
+ * 构建树只在核对过后才填——拿不到时不把期望树冒充构建树，写 (未核对)。 */
 export function buildConclusionLine(opts: {
   verdict: GateVerdict
   expectedTree: string
@@ -209,8 +354,8 @@ export function buildConclusionLine(opts: {
   sn?: string
   url?: string
 }): string {
-  const builtSha = opts.builtSha ?? '(响应未带，按 --sha 钉定)'
-  const builtTree = opts.builtTree ?? opts.expectedTree
+  const builtSha = opts.builtSha ?? '(响应未带)'
+  const builtTree = opts.builtTree ?? '(未核对)'
   const sn = opts.sn ? ` sn=${opts.sn}` : ''
   const url = opts.url ? ` 日志=${opts.url}` : ''
   return (
@@ -231,6 +376,7 @@ export function buildConclusionLine(opts: {
 export function enableGuide(opts: {
   authMissing?: boolean
   repoMissing?: boolean
+  remoteMissing?: boolean
   pushFailed?: boolean
   cli: string
   repo: string
@@ -239,6 +385,7 @@ export function enableGuide(opts: {
   const reasons: string[] = []
   if (opts.authMissing) reasons.push('cnb CLI 未登录或不可用')
   if (opts.repoMissing) reasons.push(`CNB 仓库 ${opts.repo} 不存在或不可见`)
+  if (opts.remoteMissing) reasons.push(`本仓 git 远端没有指向 ${hostOf(opts.gitUrl)} 的远端（缺 cnb 命名远端）`)
   if (opts.pushFailed) reasons.push('git 直推被拒（凭据或权限）')
   const head = `CNB 备援尚未启用（${reasons.join('；') || '原因不明'}）。一次性启用步骤（只需一次，本脚本不代填凭据）：`
   const lines = [
@@ -248,13 +395,24 @@ export function enableGuide(opts: {
     `     errcode 10025「only supported by the user in person」＋缺 group-resource:rw 作用域）：`,
     `     在 ${opts.repo.split('/')[0]} 组下建 ${opts.repo.split('/')[1]}，可见性 Private（参照 polo-admin 先例），`,
     `     描述建议：「polo 业务仓的 CNB 备援镜像（测试段流水线用），源仓库在 GitHub z-h-ai/polo」`,
-    `  3. git 凭据走 cnb CLI credential helper（本脚本按一次性 -c 携带，不写仓库配置；`,
-    `     要持久化可自行：git config --global credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'）`,
+    `  3. 加命名远端＋配凭据（脚本按命名远端 ${CNB_REMOTE} 推送，凭据按一次性 -c 携带，不写仓库配置）：`,
+    `     git remote add ${CNB_REMOTE} ${opts.gitUrl}`,
+    `     要持久化可自行：git config --global credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'`,
+    `     （若已有 osxkeychain 等全局 helper，需先 git config --global --unset-all credential.https://cnb.cool.helper`,
+    `      再设，或改用命名远端＋一次性 -c——脚本默认路径，推荐）`,
     `  4. 自检（零远端写入）：bun scripts/release-gate-cnb.ts --dry-run`,
     `  5. 真跑：bun scripts/release-gate-cnb.ts --branch <分支名> [--sha <40位提交号>]`,
     `  背景与分工：.agents/skills/polo-ai-client-release-lane/references/cnb-fallback.md`,
   ]
   return lines.join('\n')
+}
+
+function hostOf(gitUrl: string): string {
+  try {
+    return new URL(gitUrl).host
+  } catch {
+    return 'cnb.cool'
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -263,6 +421,10 @@ export function enableGuide(opts: {
 
 function str(v: unknown): string | undefined {
   return typeof v === 'string' && v.length > 0 ? v : undefined
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
 /** 输出里可能混有非 JSON 行；取第一个能整体解析成对象的子串。 */
@@ -310,11 +472,23 @@ export interface RunDeps {
 
 export const defaultDeps: RunDeps = {
   exec: async (cmd, opts) => {
-    const proc = Bun.spawn(cmd, {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      ...(opts?.timeoutMs ? { timeout: opts.timeoutMs } : {}),
-    })
+    let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+    try {
+      proc = Bun.spawn(cmd, {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        ...(opts?.timeoutMs ? { timeout: opts.timeoutMs } : {}),
+      })
+    } catch (error) {
+      // spawn 异常（ENOENT 等）归一为 127：顶层不炸栈，按本地设置缺失走
+      // 指引＋退出 2（2026-12-30 实测：ENOENT 直接抛异常，无此归一时是
+      // 无指引的栈＋退出码 1）。
+      return {
+        code: 127,
+        stdout: '',
+        stderr: `spawn 失败（按命令不存在处理）：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
     const [stdout, stderr] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -331,18 +505,18 @@ export const defaultDeps: RunDeps = {
 // ---------------------------------------------------------------------------
 
 const USAGE = `用法：bun scripts/release-gate-cnb.ts [选项]
-  --branch <名>          推送与触发的分支（缺省当前分支；须与 .cnb.yml 分支键匹配：dev 或 gate/*）
+  --branch <名>          直推的分支（缺省当前分支；须与 .cnb.yml 分支键匹配：dev 或 gate/*）
   --sha <40位>           钉住的提交号（缺省当前 HEAD）
   --repo <路径>          CNB 仓库（缺省 ${CNB_REPO}）
-  --git-url <url>        CNB git 远端（缺省 ${CNB_GIT_URL}）
+  --git-url <url>        CNB git 远端（缺省 ${CNB_GIT_URL}；推送用命名远端，本值用于校验远端主机）
   --cnb-cli <路径>       cnb CLI（缺省 $CNB_CLI 或 PATH 上的 cnb）
-  --title <文本>         构建标题
-  --timeout-mins <n>     轮询预算（缺省 ${DEFAULT_TIMEOUT_MINS}，POO-621 口径）
+  --title <文本>         （保留参数，当前链路不触发构建，仅留兼容）
+  --timeout-mins <n>     轮询预算（缺省 ${DEFAULT_TIMEOUT_MINS}，盖住流水线段预算合计 330 分钟）
   --poll-secs <n>        轮询间隔（缺省 ${DEFAULT_POLL_SECS}）
   --force                git push --force（非快进时用，缺省关）
   --dry-run              只打印计划与树哈希，零远端写入
   --help                 本说明
-出口码：绿=0 红=1 失联/本地设置缺失=2`
+出口码：绿=0 红=1 失联/本地设置缺失=2（失联面四字段 verdict=lost）`
 
 interface ResolvedOptions {
   branch?: string
@@ -405,6 +579,13 @@ async function git(
   return res.stdout.trim()
 }
 
+/** 本地换算提交树（git cat-file）；拿不到返回 undefined（树未核对面）。 */
+async function commitTree(deps: RunDeps, sha: string): Promise<string | undefined> {
+  const res = await deps.exec(['git', 'cat-file', 'commit', sha], { timeoutMs: 15_000 })
+  if (res.code !== 0) return undefined
+  return parseCommitTree(res.stdout)
+}
+
 /**
  * 主流程。返回出口码；所有本地设置/凭据问题走 2＋启用指引，绝不臆造凭据。
  */
@@ -426,14 +607,26 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     deps.log(error instanceof Error ? error.message : String(error))
     return 2
   }
-  let branch: string
+
+  // 分支：优先 --branch；否则取当前分支——读取失败直接报错，绝不静默回落
+  // dev（推错分支＝流水线不跑或跑错线）。
+  let branch: string | undefined
   try {
     branch = opts.branch ?? (await git(deps, ['rev-parse', '--abbrev-ref', 'HEAD']))
-  } catch {
-    branch = DEFAULT_BRANCH
+  } catch (error) {
+    deps.log(
+      `无法确定当前分支（${error instanceof Error ? error.message : String(error)}）；请用 --branch 显式指定（须为 dev 或 gate/*）`,
+    )
+    return 2
   }
   if (!branch || branch === 'HEAD') {
     deps.log('当前在分离 HEAD 上，请用 --branch 显式指定分支（须与 .cnb.yml 分支键匹配：dev 或 gate/*）')
+    return 2
+  }
+  try {
+    branch = assertGateBranch(branch)
+  } catch (error) {
+    deps.log(error instanceof Error ? error.message : String(error))
     return 2
   }
 
@@ -445,20 +638,15 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     return 2
   }
 
-  const pushArgs = buildPushArgs({ cnbCli, gitUrl: opts.gitUrl, branch, sha, force: opts.force })
-  const startArgs = buildStartBuildArgs({
-    cnbCli,
-    repo: opts.repo,
-    branch,
-    sha,
-    title: opts.title,
-  })
+  const pushArgs = buildPushArgs({ cnbCli, remote: CNB_REMOTE, branch, sha, force: opts.force })
+  const claimArgs = buildClaimArgs({ cnbCli, repo: opts.repo, branch, sha })
 
   if (opts.dryRun) {
     deps.log('dry-run：以下命令将被执行（本次未写任何远端）：')
     deps.log(`  ${pushArgs.join(' ')}`)
-    deps.log(`  ${startArgs.join(' ')}`)
+    deps.log(`  认领：${claimArgs.join(' ')}（push 事件自动触发构建后按 sha+分支认领，预算 ${CLAIM_BUDGET_SECS}s）`)
     deps.log(`  轮询：${['<cnb>', 'build', 'get-build-status', '-v', '--repo', opts.repo, '--sn', '<sn>'].join(' ')}（每 ${opts.pollSecs}s，至多 ${opts.timeoutMins}m）`)
+    deps.log(`  树绑定：终态后 ${['<cnb>', 'build', 'get-build-logs', '-v', '--repo', opts.repo, '--sn', '<sn>'].join(' ')} 读构建提交号 → git cat-file 换算树比对`)
     deps.log(`期望树=${expectedTree}（提交 ${sha}，分支 ${branch}）→ 结论行带该树哈希`)
     return 0
   }
@@ -466,7 +654,7 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   // —— 以下为真实路径 ——
 
   const status = await deps.exec([cnbCli, 'status'], { timeoutMs: 15_000 })
-  if (status.code !== 0) {
+  if (!isCnbLoggedIn(status)) {
     deps.log(
       enableGuide({
         authMissing: true,
@@ -480,10 +668,29 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   const repoInfo = await deps.exec([cnbCli, 'repositories', 'get-by-id', '--repo', opts.repo], {
     timeoutMs: 30_000,
   })
-  if (repoInfo.code !== 0) {
+  const repoKind = classifyRepoLookup(repoInfo)
+  if (repoKind !== 'ok') {
+    if (repoKind === 'error') {
+      deps.log(`仓库查询失败（退出码 ${repoInfo.code}）：${(repoInfo.stderr || repoInfo.stdout).trim().slice(-500)}`)
+    }
+    deps.log(
+      enableGuide(
+        repoKind === 'unauthorized'
+          ? { authMissing: true, cli: cnbCli, repo: opts.repo, gitUrl: opts.gitUrl }
+          : { repoMissing: true, cli: cnbCli, repo: opts.repo, gitUrl: opts.gitUrl },
+      ),
+    )
+    return 2
+  }
+
+  // 推送目标必须是命名远端：cnb CLI 的 git-credential 按 host 出凭据，URL
+  // 形式的临时远端在 polo 仓（origin→github.com）下会查不到 cnb.cool 凭据。
+  const remoteList = await git(deps, ['remote', '-v'])
+  const remote = resolveCnbRemote(remoteList, hostOf(opts.gitUrl))
+  if (!remote) {
     deps.log(
       enableGuide({
-        repoMissing: true,
+        remoteMissing: true,
         cli: cnbCli,
         repo: opts.repo,
         gitUrl: opts.gitUrl,
@@ -491,9 +698,10 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     )
     return 2
   }
+  const pushArgsRemote = buildPushArgs({ cnbCli, remote: remote.name, branch, sha, force: opts.force })
 
   // 首推是全量历史（本仓 pack 约 880MB），给足 60 分钟；后续为增量。
-  const push = await deps.exec(pushArgs, { timeoutMs: 3_600_000 })
+  const push = await deps.exec(pushArgsRemote, { timeoutMs: 3_600_000 })
   if (push.code !== 0) {
     deps.log(`git 直推 CNB 失败（退出码 ${push.code}）：${push.stderr.trim().slice(-2000)}`)
     deps.log(
@@ -501,21 +709,32 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     )
     return 2
   }
-  deps.log(`已直推 ${sha.slice(0, 7)} → ${opts.gitUrl} 分支 ${branch}`)
+  deps.log(`已直推 ${sha.slice(0, 7)} → ${remote.url}（远端 ${remote.name}）分支 ${branch}；push 事件将自动触发构建`)
 
-  const start = await deps.exec(startArgs, { timeoutMs: 60_000 })
-  if (start.code !== 0) {
-    deps.log(`start-build 失败（退出码 ${start.code}）：${(start.stderr || start.stdout).trim().slice(-2000)}`)
-    return 2
+  // 认领：push 构建的登记有延迟，容忍重试到预算为止。
+  const claimDeadline = deps.now() + CLAIM_BUDGET_SECS * 1_000
+  let claimed: { sn?: string; url?: string } = {}
+  while (deps.now() < claimDeadline) {
+    const res = await deps.exec(claimArgs, { timeoutMs: 30_000 })
+    if (res.code === 0) {
+      const parsed = parseBuildLogsOutput(res.stdout)
+      if (parsed.sn) {
+        claimed = parsed
+        break
+      }
+    }
+    await deps.sleep(opts.pollSecs * 1_000)
   }
-  const started = parseStartBuildOutput(start.stdout)
-  const sn = started.sn
+  const sn = claimed.sn
   if (!sn) {
-    deps.log(`start-build 未返回构建号（失联类），原始输出：${start.stdout.trim().slice(-2000)}`)
+    deps.log(`认领构建失败（push 事件可能未触发流水线，预算 ${CLAIM_BUDGET_SECS}s 内未查到构建）`)
+    const logPath = `https://cnb.cool/${opts.repo}/-/builds`
+    deps.log(formatLostSummary({ failures: ['构建未认领（无 sn）'], logPath }))
+    deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, url: logPath }))
     return 2
   }
-  const url = started.url ?? `https://cnb.cool/${opts.repo}/-/build/logs/${sn}`
-  deps.log(`构建已触发 sn=${sn} 日志=${url}`)
+  const url = claimed.url ?? `https://cnb.cool/${opts.repo}/-/build/logs/${sn}`
+  deps.log(`已认领构建 sn=${sn} 日志=${url}`)
 
   // 轮询到终态；连读失败（网络抖动等）容忍 3 次以内。
   const deadline = deps.now() + opts.timeoutMins * 60_000
@@ -529,24 +748,8 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
       consecutiveErrors++
       if (consecutiveErrors > 3) {
         deps.log(`连续 ${consecutiveErrors} 次轮询失败，按失联处理：${res.stderr.trim().slice(-500)}`)
-        deps.log(
-          formatGateSummary({
-            verdict: 'red',
-            counts: 'CNB测试段 失联',
-            countsKey: '段',
-            failures: [`轮询不可达 sn=${sn}`],
-            failuresKey: '失败',
-            logPath: url,
-          }),
-        )
-        deps.log(
-          buildConclusionLine({
-            verdict: 'LOST',
-            expectedTree,
-            sn,
-            url,
-          }),
-        )
+        deps.log(formatLostSummary({ failures: [`轮询不可达 sn=${sn}`], logPath: url }))
+        deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, sn, url }))
         return 2
       }
       await deps.sleep(opts.pollSecs * 1_000)
@@ -565,61 +768,67 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     // 超时或取消：失联类，停下等（POO-621 失联政策）。
     const terminal = report?.status === 'cancel' ? '被取消' : `等待超时（${opts.timeoutMins} 分钟）`
     deps.log(`CNB 构建 ${sn} ${terminal}`)
-    deps.log(
-      formatGateSummary({
-        verdict: 'red',
-        counts: 'CNB测试段 失联',
-        countsKey: '段',
-        failures: [terminal],
-        failuresKey: '失败',
-        logPath: url,
-      }),
-    )
+    deps.log(formatLostSummary({ failures: [terminal], logPath: url }))
     deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, sn, url }))
     return 2
   }
 
-  // 树绑定（POO-622 口径）：构建响应带 sha 时核对构建树 == 期望树。
-  let builtTree = expectedTree
-  let mismatch = false
-  if (report.sha) {
-    try {
-      builtTree = await git(deps, ['rev-parse', `${report.sha}^{tree}`])
-      mismatch = builtTree !== expectedTree
-    } catch {
-      // 本地没有该提交对象（例如 --sha 与推送分支不一致的异常路径）——记失联面
-      mismatch = true
-      builtTree = '(本地无该提交对象，树不可比)'
-    }
+  // 树绑定（POO-622 口径）：get-build-status 的 data 只有 status/pipelinesStatus
+  // （实测无 sha），终态后按 sn 再查一次 get-build-logs 读构建提交号，本地
+  // 换算树与期望树比对；拿不到＝未核对，退出 2 不放行 GREEN。
+  let builtSha: string | undefined
+  try {
+    const logsRes = await deps.exec(buildLogsBySnArgs({ cnbCli, repo: opts.repo, sn }), {
+      timeoutMs: 30_000,
+    })
+    if (logsRes.code === 0) builtSha = parseBuildLogsOutput(logsRes.stdout).sha
+  } catch {
+    builtSha = undefined
   }
+  const builtTree = builtSha ? await commitTree(deps, builtSha) : undefined
+
+  if (!builtSha || !builtTree) {
+    deps.log('构建树未核对（构建提交号或本地对象不可得）——不放行 GREEN')
+    deps.log(formatLostSummary({ failures: ['构建树未核对'], logPath: url }))
+    deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, builtSha, sn, url }))
+    return 2
+  }
+  const mismatch = builtTree !== expectedTree
   const verdict: GateVerdict = mismatch ? 'RED' : statusToVerdict(report.status)
   const exitCode = mismatch ? 1 : verdictExitCode(report.status)
 
-  const failedPipelines = report.pipelines
-    .filter((p) => !['success', 'skipped'].includes(p.status.toLowerCase()))
-    .map((p) => `${p.name}:${p.status}`)
+  const failureEntries =
+    verdict === 'GREEN'
+      ? []
+      : mismatch
+        ? [`树不匹配 期望=${expectedTree} 构建=${builtTree}`]
+        : buildFailureEntries(report).length > 0
+          ? buildFailureEntries(report)
+          : [`build-status=${report.status}`]
   deps.log(
-    formatGateSummary({
-      verdict: verdict === 'GREEN' ? 'green' : 'red',
-      counts: `CNB测试段 ${verdict === 'GREEN' ? '3段流水线绿' : '红'}`,
-      countsKey: '段',
-      failures:
-        verdict === 'GREEN'
-          ? []
-          : mismatch
-            ? [`树不匹配 期望=${expectedTree} 构建=${builtTree}`]
-            : failedPipelines.length > 0
-              ? failedPipelines
-              : [`build-status=${report.status}`],
-      failuresKey: '失败',
-      logPath: url,
-    }),
+    verdict === 'GREEN'
+      ? formatGateSummary({
+          verdict: 'green',
+          counts: `CNB测试段 ${report.pipelines.length || 3}段流水线绿`,
+          countsKey: '段',
+          failures: [],
+          failuresKey: '失败',
+          logPath: url,
+        })
+      : formatGateSummary({
+          verdict: 'red',
+          counts: 'CNB测试段 红',
+          countsKey: '段',
+          failures: failureEntries,
+          failuresKey: '失败',
+          logPath: url,
+        }),
   )
   deps.log(
     buildConclusionLine({
       verdict,
       expectedTree,
-      builtSha: report.sha,
+      builtSha,
       builtTree,
       sn,
       url,
@@ -638,6 +847,15 @@ if (import.meta.main) {
     console.log(USAGE)
     process.exit(0)
   }
-  const code = await run(argv)
+  let code: number
+  try {
+    code = await run(argv)
+  } catch (error) {
+    // 顶层兜底：任何未预期异常按本地设置缺失处理——打指引退出 2，不炸栈
+    // （2026-12-30 实测：ENOENT 裸抛是无指引栈＋退出码 1）。
+    console.log(`运行异常（按本地设置缺失处理）：${error instanceof Error ? error.message : String(error)}`)
+    console.log(enableGuide({ authMissing: true, cli: resolveCnbCli(), repo: CNB_REPO, gitUrl: CNB_GIT_URL }))
+    code = 2
+  }
   process.exit(code)
 }

@@ -1,85 +1,113 @@
-// POO-623 — release-gate-cnb.ts 的契约测试（GCB-02：dry-run 契约面）。
+// POO-623 — release-gate-cnb.ts 的契约测试。
 //
-// 只覆盖纯逻辑与注入 exec 的干跑：命令构造、CNB 输出解析、树哈希绑定、
-// 四字段与结论行、启用指引、凭据缺失路径不崩——零网络零真实 cnb。
+// 纯逻辑零网络：命令构造、CNB 输出解析（按实测响应形状）、树绑定、四字段
+// 与结论行、启用指引；run() 真实路径用注入 exec 的按子命令分发 mock 走
+// 端到端（出口码 0/1/2 各有覆盖）。默认执行器对缺失二进制的归一（127）用
+// 真实 spawn 验证——同样零网络。
 
 import { describe, expect, it } from 'bun:test'
 import {
+  buildClaimArgs,
   buildConclusionLine,
+  buildFailureEntries,
+  buildLogsBySnArgs,
   buildPollArgs,
   buildPushArgs,
-  buildStartBuildArgs,
-  CNB_EVENT,
   CNB_GIT_URL,
   CNB_REPO,
-  DEFAULT_BRANCH,
-  MAC_COVERAGE_NOTE,
+  CLAIM_BUDGET_SECS,
+  DEFAULT_TIMEOUT_MINS,
   type Exec,
+  type ExecResult,
+  extractStages,
+  MAC_COVERAGE_NOTE,
   type RunDeps,
   assertFullSha,
+  assertGateBranch,
+  classifyRepoLookup,
+  defaultDeps,
   enableGuide,
+  formatLostSummary,
+  isCnbLoggedIn,
   normalizeBuildStatus,
+  parseBuildLogsOutput,
   parseBuildStatusJson,
-  parseStartBuildOutput,
+  parseCommitTree,
+  parseGitRemoteList,
   resolveCnbCli,
+  resolveCnbRemote,
   run,
   statusToVerdict,
   verdictExitCode,
 } from './release-gate-cnb'
 
 const sha = 'a'.repeat(40)
-const otherSha = 'b'.repeat(40)
+const builtSha = 'b'.repeat(40)
 const tree = 'c'.repeat(40)
+const otherTree = 'd'.repeat(40)
+const sn = 'cnb-4fe-1kb34dr64'
+const buildUrl = `https://cnb.cool/z-h-ai/polo/-/build/logs/${sn}`
 
 // ---------------------------------------------------------------------------
 // 命令构造
 // ---------------------------------------------------------------------------
 
 describe('command builders', () => {
-  it('push argv carries one-shot cnb credential helper and the pinned sha refspec', () => {
+  it('push argv targets the named remote with a one-shot cnb credential helper', () => {
     const argv = buildPushArgs({
       cnbCli: '/opt/tools/bin/cnb',
-      gitUrl: CNB_GIT_URL,
+      remote: 'cnb',
       branch: 'gate/poo623-smoke',
       sha,
     })
     expect(argv[0]).toBe('git')
     expect(argv).toContain('-c')
-    expect(argv).toContain("credential.helper=!/opt/tools/bin/cnb git-credential")
-    expect(argv).toContain(CNB_GIT_URL)
+    expect(argv).toContain('credential.helper=!/opt/tools/bin/cnb git-credential')
+    // 推送目标是命名远端（cnb CLI 的 git-credential 按 host 出凭据；URL 形式
+    // 的临时远端在 origin→github.com 的仓里查不到 cnb.cool 凭据）。
+    expect(argv).toContain('cnb')
+    expect(argv).not.toContain(CNB_GIT_URL)
     expect(argv).toContain(`${sha}:refs/heads/gate/poo623-smoke`)
     expect(argv).not.toContain('--force')
   })
 
   it('push argv adds --force only when asked', () => {
-    const argv = buildPushArgs({
-      cnbCli: 'cnb',
-      gitUrl: CNB_GIT_URL,
-      branch: 'dev',
-      sha,
-      force: true,
-    })
+    const argv = buildPushArgs({ cnbCli: 'cnb', remote: 'cnb', branch: 'dev', sha, force: true })
     expect(argv).toContain('--force')
   })
 
-  it('start-build argv pins the commit sha and the api_trigger event', () => {
-    const argv = buildStartBuildArgs({
-      cnbCli: 'cnb',
-      repo: CNB_REPO,
-      branch: 'dev',
+  it('claim argv queries the pushed build by sha and sourceRef', () => {
+    const argv = buildClaimArgs({ cnbCli: 'cnb', repo: CNB_REPO, branch: 'dev', sha })
+    expect(argv).toEqual([
+      'cnb',
+      'build',
+      'get-build-logs',
+      '-v',
+      '--repo',
+      CNB_REPO,
+      '--sha',
       sha,
-    })
-    expect(argv).toContain('start-build')
-    expect(argv).toContain('--repo')
-    expect(argv[argv.indexOf('--repo') + 1]).toBe(CNB_REPO)
-    expect(argv[argv.indexOf('--event') + 1]).toBe(CNB_EVENT)
-    expect(argv).toContain('--sha')
-    expect(argv[argv.indexOf('--sha') + 1]).toBe(sha)
-    expect(argv[argv.indexOf('--sync') + 1]).toBe('false')
+      '--sourceRef',
+      'dev',
+    ])
+  })
+
+  it('logs-by-sn argv re-reads the build record by sn', () => {
+    const argv = buildLogsBySnArgs({ cnbCli: 'cnb', repo: CNB_REPO, sn })
+    expect(argv).toEqual([
+      'cnb',
+      'build',
+      'get-build-logs',
+      '-v',
+      '--repo',
+      CNB_REPO,
+      '--sn',
+      sn,
+    ])
   })
 
   it('poll argv queries build status by sn', () => {
-    const argv = buildPollArgs({ cnbCli: 'cnb', repo: CNB_REPO, sn: 'cnb-4fe-1kb34dr64' })
+    const argv = buildPollArgs({ cnbCli: 'cnb', repo: CNB_REPO, sn })
     expect(argv).toEqual([
       'cnb',
       'build',
@@ -88,13 +116,32 @@ describe('command builders', () => {
       '--repo',
       CNB_REPO,
       '--sn',
-      'cnb-4fe-1kb34dr64',
+      sn,
     ])
   })
 })
 
 // ---------------------------------------------------------------------------
-// CNB 输出解析（格式取自 polo-admin 真实响应的形状）
+// 分支校验与预算（P2-7 / P2-8）
+// ---------------------------------------------------------------------------
+
+describe('branch gate and budgets', () => {
+  it('accepts only dev or gate/* branches', () => {
+    expect(assertGateBranch('dev')).toBe('dev')
+    expect(assertGateBranch('gate/poo623-smoke')).toBe('gate/poo623-smoke')
+    expect(() => assertGateBranch('main')).toThrow('gate/*')
+    expect(() => assertGateBranch('gatefoo')).toThrow('gate/*')
+  })
+
+  it('poll budget covers the pipeline segment budget (>=360 minutes)', () => {
+    // 流水线段预算合计 330 分钟（20+30+30+150+90+10），轮询预算必须盖住。
+    expect(DEFAULT_TIMEOUT_MINS).toBeGreaterThanOrEqual(360)
+    expect(CLAIM_BUDGET_SECS).toBeGreaterThan(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// CNB 输出解析（形状取自 2026-12-30 实测响应）
 // ---------------------------------------------------------------------------
 
 const STATUS_JSON_RUNNING = JSON.stringify({
@@ -104,11 +151,12 @@ const STATUS_JSON_RUNNING = JSON.stringify({
   data: {
     status: 'pending',
     pipelinesStatus: {
-      'cnb-4fe-1kb34dr64-001': {
-        id: 'cnb-4fe-1kb34dr64-001',
+      [`${sn}-001`]: {
+        id: `${sn}-001`,
         name: 'test-gates',
         status: 'running',
         duration: 0,
+        // 实测：get-build-status 的 data 只有 status/pipelinesStatus，无 sha。
       },
     },
   },
@@ -124,28 +172,43 @@ const STATUS_JSON_SUCCESS = JSON.stringify({
   },
 })
 
-const STATUS_JSON_FAILURE = JSON.stringify({
+/** 实测形状：pipelinesStatus[*].stages 带阶段名与状态（键值对象，值为状态字符串）。 */
+const STATUS_JSON_FAILURE_WITH_STAGES = JSON.stringify({
   status: 200,
   data: {
     status: 'error',
     pipelinesStatus: {
-      'cnb-x-001': { id: 'cnb-x-001', name: 'gate-test-lanes', status: 'error' },
-      'cnb-x-002': { id: 'cnb-x-002', name: 'summary', status: 'success' },
+      'cnb-x-001': {
+        id: 'cnb-x-001',
+        name: 'test-gates',
+        status: 'error',
+        stages: { 'gate-validate-ci': 'success', 'gate-test-lanes': 'error', summary: 'skipped' },
+      },
     },
   },
+})
+
+/** get-build-logs 实测形状：data.data[0] 带构建号与提交号。 */
+const LOGS_JSON_BY_SN = JSON.stringify({
+  status: 200,
+  data: { data: [{ sn, sha: builtSha, buildLogUrl: buildUrl, status: 'success' }] },
 })
 
 describe('cnb output parsing', () => {
   it('parses build status from -v JSON without confusing the HTTP status line', () => {
     const report = parseBuildStatusJson(STATUS_JSON_RUNNING)
     expect(report.status).toBe('running')
-    expect(report.pipelines).toEqual([{ name: 'test-gates', status: 'running' }])
+    expect(report.pipelines).toEqual([
+      { name: 'test-gates', status: 'running', stages: [] },
+    ])
+    expect(report.sha).toBeUndefined()
     expect(parseBuildStatusJson(STATUS_JSON_SUCCESS).status).toBe('success')
-    const failed = parseBuildStatusJson(STATUS_JSON_FAILURE)
+    const failed = parseBuildStatusJson(STATUS_JSON_FAILURE_WITH_STAGES)
     expect(failed.status).toBe('failure')
-    expect(failed.pipelines).toEqual([
+    expect(failed.pipelines[0]?.stages).toEqual([
+      { name: 'gate-validate-ci', status: 'success' },
       { name: 'gate-test-lanes', status: 'error' },
-      { name: 'summary', status: 'success' },
+      { name: 'summary', status: 'skipped' },
     ])
   })
 
@@ -167,54 +230,149 @@ describe('cnb output parsing', () => {
     expect(statusToVerdict('cancel')).toBe('LOST')
   })
 
-  it('extracts sn and url from a JSON start-build response', () => {
-    const parsed = parseStartBuildOutput(
-      JSON.stringify({ status: 200, data: { sn: 'cnb-abc-123', buildLogUrl: 'https://cnb.cool/z-h-ai/polo/-/build/logs/cnb-abc-123' } }),
+  it('extracts sn/url/sha from get-build-logs responses (data.data[0] and data array shapes)', () => {
+    const fromDataData = parseBuildLogsOutput(LOGS_JSON_BY_SN)
+    expect(fromDataData).toEqual({ sn, url: buildUrl, sha: builtSha })
+    const fromDataArray = parseBuildLogsOutput(
+      JSON.stringify({ status: 200, data: [{ sn: 'cnb-abc-123', sha: builtSha }] }),
     )
-    expect(parsed.sn).toBe('cnb-abc-123')
-    expect(parsed.url).toBe('https://cnb.cool/z-h-ai/polo/-/build/logs/cnb-abc-123')
+    expect(fromDataArray.sn).toBe('cnb-abc-123')
+    expect(fromDataArray.sha).toBe(builtSha)
+    expect(parseBuildLogsOutput(JSON.stringify({ status: 200, data: { data: [{}] } })).sn).toBeUndefined()
   })
 
-  it('falls back to regexes when start-build prints plain text', () => {
-    const parsed = parseStartBuildOutput('构建已提交 sn: cnb-abc-123\nhttps://cnb.cool/z-h-ai/polo/-/build/logs/cnb-abc-123')
-    expect(parsed.sn).toBe('cnb-abc-123')
+  it('falls back to regexes when get-build-logs prints plain text', () => {
+    const parsed = parseBuildLogsOutput(`构建 sn: ${sn}\nhttps://cnb.cool/z-h-ai/polo/-/build/logs/${sn}\n${builtSha}`)
+    expect(parsed.sn).toBe(sn)
     expect(parsed.url).toContain('https://cnb.cool/')
-    expect(parseStartBuildOutput('nothing here').sn).toBeUndefined()
+    expect(parsed.sha).toBe(builtSha)
+    expect(parseBuildLogsOutput('nothing here').sn).toBeUndefined()
+  })
+
+  it('lists failures at stage level, falling back to pipeline level', () => {
+    const withStages = parseBuildStatusJson(STATUS_JSON_FAILURE_WITH_STAGES)
+    expect(buildFailureEntries(withStages)).toEqual(['test-gates/gate-test-lanes:error'])
+    const withoutStages = parseBuildStatusJson(
+      JSON.stringify({
+        status: 200,
+        data: {
+          status: 'error',
+          pipelinesStatus: {
+            'cnb-x-001': { id: 'cnb-x-001', name: 'gate-isolated', status: 'error' },
+            'cnb-x-002': { id: 'cnb-x-002', name: 'summary', status: 'success' },
+          },
+        },
+      }),
+    )
+    expect(buildFailureEntries(withoutStages)).toEqual(['gate-isolated:error'])
+  })
+
+  it('extracts stage details from array and object-of-strings shapes', () => {
+    expect(
+      extractStages([{ name: 'toolchain', status: 'success' }, { name: 'lanes', status: 'error' }]),
+    ).toEqual([
+      { name: 'toolchain', status: 'success' },
+      { name: 'lanes', status: 'error' },
+    ])
+    expect(extractStages({ a: 'success', b: 'error' })).toEqual([
+      { name: 'a', status: 'success' },
+      { name: 'b', status: 'error' },
+    ])
+    expect(extractStages(undefined)).toEqual([])
   })
 })
 
 // ---------------------------------------------------------------------------
-// 结论行与树绑定（POO-622 口径）
+// CLI 真实行为（2026-12-30 实测）：登录判定 / 401 vs 404 / cat-file 换算树
 // ---------------------------------------------------------------------------
 
-describe('conclusion line and tree binding', () => {
-  it('carries both expected and built trees plus the mac coverage note', () => {
+describe('cnb cli real behaviors', () => {
+  it('treats "exit 0 but stdout says 未登录" as logged out', () => {
+    expect(isCnbLoggedIn({ code: 0, stdout: '已登录 z-h-ai', stderr: '' })).toBe(true)
+    expect(isCnbLoggedIn({ code: 0, stdout: '未登录，请先执行 cnb login', stderr: '' })).toBe(false)
+    expect(isCnbLoggedIn({ code: 127, stdout: '', stderr: 'spawn 失败' })).toBe(false)
+  })
+
+  it('classifies get-by-id failures: 401=unauthorized, 404=notFound, others=error', () => {
+    expect(classifyRepoLookup({ code: 0, stdout: 'ok', stderr: '' })).toBe('ok')
+    expect(classifyRepoLookup({ code: 1, stdout: '{"status":401,"data":null}', stderr: '' })).toBe('unauthorized')
+    expect(classifyRepoLookup({ code: 1, stdout: '', stderr: 'repo not found (404)' })).toBe('notFound')
+    expect(classifyRepoLookup({ code: 7, stdout: '', stderr: 'connection reset' })).toBe('error')
+  })
+
+  it('parses the tree line out of git cat-file commit output', () => {
+    expect(parseCommitTree(`tree ${otherTree}\nparent 1111111111111111111111111111111111111111\nauthor x\n`)).toBe(otherTree)
+    expect(parseCommitTree('no tree here')).toBeUndefined()
+  })
+
+  it('resolves the cnb remote from git remote -v, preferring the named cnb remote', () => {
+    const list = parseGitRemoteList(
+      `origin\thttps://github.com/z-h-ai/polo.git (fetch)\ncnb\thttps://cnb.cool/z-h-ai/polo.git (fetch)\norigin\thttps://github.com/z-h-ai/polo.git (push)`,
+    )
+    expect(list).toEqual([
+      { name: 'origin', url: 'https://github.com/z-h-ai/polo.git' },
+      { name: 'cnb', url: 'https://cnb.cool/z-h-ai/polo.git' },
+    ])
+    expect(resolveCnbRemote(list.map((r) => `${r.name}\t${r.url} (fetch)`).join('\n'), 'cnb.cool')).toEqual({
+      name: 'cnb',
+      url: CNB_GIT_URL,
+    })
+    // 没有 cnb 命名远端但另有指向 cnb.cool 的远端：退而用它。
+    expect(
+      resolveCnbRemote('backup\thttps://cnb.cool/z-h-ai/polo.git (fetch)', 'cnb.cool')?.name,
+    ).toBe('backup')
+    expect(resolveCnbRemote('origin\thttps://github.com/z-h-ai/polo.git (fetch)', 'cnb.cool')).toBeUndefined()
+  })
+
+  it('normalizes a missing binary to exit code 127 (real spawn, no network)', async () => {
+    const res = await defaultDeps.exec(['poo623-definitely-missing-binary'])
+    expect(res.code).toBe(127)
+    expect(res.stderr).toContain('spawn 失败')
+    expect(res.stdout).toBe('')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 四字段与结论行（POO-622 口径）
+// ---------------------------------------------------------------------------
+
+describe('four-field summary and conclusion line', () => {
+  it('keeps the mac coverage note unified with the doc wording', () => {
+    expect(MAC_COVERAGE_NOTE).toBe('不含 macOS 段，mac 结论未覆盖')
+  })
+
+  it('carries both verified trees plus the mac coverage note', () => {
     const line = buildConclusionLine({
       verdict: 'GREEN',
       expectedTree: tree,
-      builtSha: sha,
+      builtSha: builtSha,
       builtTree: tree,
-      sn: 'cnb-abc-123',
-      url: 'https://cnb.cool/z-h-ai/polo/-/build/logs/cnb-abc-123',
+      sn,
+      url: buildUrl,
     })
     expect(line).toContain(`期望树=${tree}`)
     expect(line).toContain(`构建树=${tree}`)
     expect(line).toContain('CNB_GATE GREEN')
     expect(line).toContain(MAC_COVERAGE_NOTE)
-    expect(line).toContain('sn=cnb-abc-123')
+    expect(line).toContain(`sn=${sn}`)
   })
 
-  it('flags a tree mismatch as RED regardless of build status', () => {
-    // run() 的 mismatch 分支：构建树 ≠ 期望树 → RED＋退出码 1。
-    // 这里对结论行的 RED 形态做纯断言。
-    const line = buildConclusionLine({
-      verdict: 'RED',
-      expectedTree: tree,
-      builtSha: otherSha,
-      builtTree: 'd'.repeat(40),
-    })
-    expect(line).toContain('CNB_GATE RED')
-    expect(line).toContain(`构建树=${'d'.repeat(40)}`)
+  it('never prints the expected tree as the built tree when unverified', () => {
+    const line = buildConclusionLine({ verdict: 'LOST', expectedTree: tree })
+    expect(line).toContain('构建树=(未核对)')
+    expect(line).toContain('构建=(响应未带)')
+    expect(line).toContain('CNB_GATE LOST')
+    // 期望树字段只出现一次（不冒充构建树）。
+    expect(line.match(new RegExp(tree, 'g'))).toHaveLength(1)
+  })
+
+  it('formats the lost four-field line so exit-2 is distinguishable from green/red', () => {
+    const line = formatLostSummary({ failures: ['轮询不可达'], logPath: buildUrl })
+    expect(line).toContain('总结论=lost')
+    expect(line).toContain('段=CNB测试段 失联')
+    expect(line).toContain('失败=轮询不可达')
+    expect(line).toContain(`日志=${buildUrl}`)
+    expect(formatLostSummary({ failures: [], logPath: 'x' })).toContain('失败=无')
   })
 })
 
@@ -223,7 +381,7 @@ describe('conclusion line and tree binding', () => {
 // ---------------------------------------------------------------------------
 
 describe('enable guide', () => {
-  it('lists login, web-UI repo creation, credential helper and dry-run steps', () => {
+  it('lists login, web-UI repo creation, named remote, credential helper and dry-run steps', () => {
     const guide = enableGuide({ authMissing: true, cli: 'cnb', repo: CNB_REPO, gitUrl: CNB_GIT_URL })
     expect(guide).toContain('cnb status')
     // 建仓实测（2026-12-30 errcode 10025）：CLI 建仓被高风险门禁拦，指引必须
@@ -232,7 +390,12 @@ describe('enable guide', () => {
     expect(guide).toContain('10025')
     expect(guide).toContain('Private')
     expect(guide).not.toContain('repositories create-repo')
+    // P1-1：凭据链要求 cnb 命名远端（polo 仓 origin→github.com，仅靠
+    // helper 查不到 cnb.cool 凭据）。
+    expect(guide).toContain(`git remote add cnb ${CNB_GIT_URL}`)
     expect(guide).toContain('git-credential')
+    // P3-13：全局 helper 追加优先级问题要写明。
+    expect(guide).toContain('--unset-all')
     expect(guide).toContain('--dry-run')
     // 指引不携带任何 token 形状的字符串。
     expect(guide).not.toMatch(/token\s*[:=]\s*\S+/i)
@@ -242,6 +405,12 @@ describe('enable guide', () => {
     const guide = enableGuide({ repoMissing: true, cli: 'cnb', repo: CNB_REPO, gitUrl: CNB_GIT_URL })
     expect(guide).toContain(CNB_REPO)
     expect(guide).toContain('不存在或不可见')
+  })
+
+  it('names the missing cnb remote for the remote-missing path', () => {
+    const guide = enableGuide({ remoteMissing: true, cli: 'cnb', repo: CNB_REPO, gitUrl: CNB_GIT_URL })
+    expect(guide).toContain('缺 cnb 命名远端')
+    expect(guide).toContain('cnb.cool')
   })
 })
 
@@ -265,44 +434,82 @@ describe('small parts', () => {
     expect(() => assertFullSha('abc')).toThrow('40 位')
     expect(() => assertFullSha(`${sha}extra`)).toThrow('40 位')
   })
-
-  it('keeps the default branch on the direct-push line', () => {
-    expect(DEFAULT_BRANCH).toBe('dev')
-  })
 })
 
 // ---------------------------------------------------------------------------
-// dry-run 与凭据缺失路径（注入 exec 的干跑，零网络）
+// run() 真实路径（按子命令分发的注入 mock；出口码 0/1/2 端到端）
 // ---------------------------------------------------------------------------
 
-function fakeDeps(scripted: Array<Record<string, unknown>>): {
+type Handler = (cmd: string[]) => ExecResult
+interface Route {
+  match: (cmd: string[]) => boolean
+  handler: Handler
+}
+
+function j(cmd: string[]): string {
+  return cmd.join(' ')
+}
+const isRevParseHead = (c: string[]) => j(c) === 'git rev-parse HEAD'
+const isRevParseAbbrev = (c: string[]) => j(c) === 'git rev-parse --abbrev-ref HEAD'
+const isRevParseTree = (c: string[]) => c[1] === 'rev-parse' && (c[2] ?? '').endsWith('^{tree}')
+const isRemoteV = (c: string[]) => j(c) === 'git remote -v'
+const isPush = (c: string[]) => c[0] === 'git' && c.includes('push')
+const isCatFile = (c: string[]) => c[1] === 'cat-file' && c[2] === 'commit'
+const isCnbStatus = (c: string[]) => j(c) === 'cnb status'
+const isGetById = (c: string[]) => j(c).startsWith('cnb repositories get-by-id')
+const isClaim = (c: string[]) => j(c).startsWith('cnb build get-build-logs') && c.includes('--sha')
+const isLogsBySn = (c: string[]) => j(c).startsWith('cnb build get-build-logs') && c.includes('--sn')
+const isPoll = (c: string[]) => j(c).startsWith('cnb build get-build-status')
+
+function ok(stdout = ''): ExecResult {
+  return { code: 0, stdout, stderr: '' }
+}
+
+const LOGIN_OK = ok('已登录 z-h-ai')
+const REPO_OK = ok(JSON.stringify({ status: 200, data: { path: CNB_REPO } }))
+const REMOTE_WITH_CNB = `origin\thttps://github.com/z-h-ai/polo.git (fetch)\ncnb\t${CNB_GIT_URL} (fetch)`
+
+function routerDeps(routes: Route[]): {
   deps: RunDeps
   calls: string[][]
   lines: string[]
 } {
   const calls: string[][] = []
   const lines: string[] = []
+  let clock = 0
   const exec: Exec = async (cmd) => {
     calls.push(cmd)
-    const next = scripted.shift() ?? { code: 0, stdout: '', stderr: '' }
-    return {
-      code: (next.code as number) ?? 0,
-      stdout: (next.stdout as string) ?? '',
-      stderr: (next.stderr as string) ?? '',
-    }
+    const route = routes.find((r) => r.match(cmd))
+    if (!route) throw new Error(`unexpected exec: ${j(cmd)}`)
+    return route.handler(cmd)
   }
   return {
-    deps: { exec, sleep: async () => {}, now: () => Date.now(), log: (l) => lines.push(l) },
+    deps: {
+      exec,
+      // sleep 推进假时钟：等待超时用例靠它走完预算，测试瞬时完成。
+      sleep: async (ms) => {
+        clock += ms
+      },
+      now: () => clock,
+      log: (l) => lines.push(l),
+    },
     calls,
     lines,
   }
 }
 
+function claimJson(buildSn: string, commitSha: string | undefined): string {
+  return JSON.stringify({
+    status: 200,
+    data: { data: [{ sn: buildSn, ...(commitSha ? { sha: commitSha } : {}), buildLogUrl: buildUrl }] },
+  })
+}
+
 describe('run() dry-run contract', () => {
   it('only runs local read-only git queries and never touches cnb or the remote', async () => {
-    const { deps, calls, lines } = fakeDeps([
-      { code: 0, stdout: `${sha}\n` }, // git rev-parse HEAD
-      { code: 0, stdout: `${tree}\n` }, // git rev-parse sha^{tree}
+    const { deps, calls, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
     ])
     const code = await run(['--dry-run', '--branch', 'gate/poo623-smoke'], deps)
     expect(code).toBe(0)
@@ -311,43 +518,267 @@ describe('run() dry-run contract', () => {
       expect(cmd[0]).toBe('git')
       expect(cmd).not.toContain('push')
     }
-    expect(lines.join('\n')).toContain('未写任何远端')
-    expect(lines.join('\n')).toContain(`期望树=${tree}`)
-    expect(lines.join('\n')).toContain(`--sha ${sha}`)
+    const out = lines.join('\n')
+    expect(out).toContain('未写任何远端')
+    expect(out).toContain(`期望树=${tree}`)
+    expect(out).toContain(`--sha ${sha}`)
+    // 新机制进计划：命名远端推送、get-build-logs 认领、树绑定说明。
+    expect(out).toContain('get-build-logs')
+    expect(out).toContain('cnb')
+    expect(out).not.toContain('start-build')
   })
 
-  it('exits 2 with the guide when cnb is not logged in, without pushing', async () => {
-    const { deps, calls, lines } = fakeDeps([
-      { code: 0, stdout: `${sha}\n` },
-      { code: 0, stdout: 'dev\n' },
-      { code: 0, stdout: `${tree}\n` },
-      { code: 1, stdout: '', stderr: 'not logged in' }, // cnb status
+  it('exits 2 with usage help on unknown flags', async () => {
+    const { deps, lines } = routerDeps([])
+    const code = await run(['--no-such-flag'], deps)
+    expect(code).toBe(2)
+    expect(lines.join('\n')).toContain('用法')
+  })
+})
+
+describe('run() real path: enablement failures exit 2 with the guide', () => {
+  it('treats "cnb status exits 0 but 未登录" as logged out, without pushing', async () => {
+    const { deps, calls, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => ok('未登录，请先 cnb login') }, // 实测行为：退出码 0
     ])
     const code = await run([], deps)
     expect(code).toBe(2)
     expect(lines.join('\n')).toContain('CNB 备援尚未启用')
     expect(lines.join('\n')).toContain('cnb login')
     expect(calls.some((cmd) => cmd.includes('push'))).toBe(false)
-    expect(calls.some((cmd) => cmd.includes('start-build'))).toBe(false)
+    expect(calls.some((cmd) => isClaim(cmd))).toBe(false)
   })
 
-  it('exits 2 with the guide when the CNB repo is missing', async () => {
-    const { deps, lines } = fakeDeps([
-      { code: 0, stdout: `${sha}\n` },
-      { code: 0, stdout: 'dev\n' },
-      { code: 0, stdout: `${tree}\n` },
-      { code: 0, stdout: 'ok' }, // cnb status
-      { code: 1, stdout: '', stderr: '404' }, // get-by-id
+  it('exits 2 with the guide when the cnb binary is missing (127)', async () => {
+    const { deps, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => ({ code: 127, stdout: '', stderr: 'spawn 失败' }) },
+    ])
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    expect(lines.join('\n')).toContain('CNB 备援尚未启用')
+    expect(lines.join('\n')).toContain('cnb login')
+  })
+
+  it('exits 2 with the login guide on get-by-id 401', async () => {
+    const { deps, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => ({ code: 1, stdout: '{"status":401,"data":null}', stderr: '' }) },
+    ])
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    expect(lines.join('\n')).toContain('未登录或不可用')
+  })
+
+  it('exits 2 with the repo guide on get-by-id 404', async () => {
+    const { deps, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => ({ code: 1, stdout: '', stderr: '{"status":404}' }) },
     ])
     const code = await run([], deps)
     expect(code).toBe(2)
     expect(lines.join('\n')).toContain(`${CNB_REPO} 不存在或不可见`)
   })
 
-  it('exits 2 with usage help on unknown flags', async () => {
-    const { deps, lines } = fakeDeps([])
-    const code = await run(['--no-such-flag'], deps)
+  it('exits 2 with the guide when no remote points at cnb.cool', async () => {
+    const { deps, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => REPO_OK },
+      { match: isRemoteV, handler: () => ok('origin\thttps://github.com/z-h-ai/polo.git (fetch)') },
+    ])
+    const code = await run([], deps)
     expect(code).toBe(2)
-    expect(lines.join('\n')).toContain('用法')
+    const out = lines.join('\n')
+    expect(out).toContain('缺 cnb 命名远端')
+    expect(out).toContain(`git remote add cnb ${CNB_GIT_URL}`)
+  })
+
+  it('exits 2 with the guide when the push is rejected', async () => {
+    const { deps, calls, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => REPO_OK },
+      { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
+      { match: isPush, handler: () => ({ code: 1, stdout: '', stderr: '! [rejected] dev -> dev' }) },
+    ])
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    expect(lines.join('\n')).toContain('直推被拒')
+    // 推送走命名远端 cnb，且仍是一次性 -c credential helper。
+    const push = calls.find(isPush)
+    expect(push).toContain('cnb')
+    expect(push?.some((a) => a.startsWith('credential.helper=!'))).toBe(true)
+    expect(calls.some(isClaim)).toBe(false)
+  })
+})
+
+describe('run() real path: branch validation', () => {
+  it('rejects branches outside dev|gate/* with exit 2', async () => {
+    const { deps, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+    ])
+    const code = await run(['--branch', 'main'], deps)
+    expect(code).toBe(2)
+    expect(lines.join('\n')).toContain('不在流水线分支键上')
+  })
+
+  it('errors out instead of silently falling back to dev when the branch is unreadable', async () => {
+    const { deps, calls, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ({ code: 128, stdout: '', stderr: 'fatal' }) },
+    ])
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    expect(lines.join('\n')).toContain('无法确定当前分支')
+    // 不存在静默 dev 回落：既无 push 也无后续 cnb 调用。
+    expect(calls.some(isPush)).toBe(false)
+    expect(calls.some(isCnbStatus)).toBe(false)
+  })
+})
+
+describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
+  function happyPathRoutes(overrides: {
+    poll: () => ExecResult
+    logsBySn?: () => ExecResult
+    catFile?: (cmd: string[]) => ExecResult
+  }): Route[] {
+    return [
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('dev\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => REPO_OK },
+      { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
+      { match: isPush, handler: () => ok() },
+      { match: isClaim, handler: () => ok(claimJson(sn, builtSha)) },
+      { match: isPoll, handler: overrides.poll },
+      {
+        match: isLogsBySn,
+        handler: overrides.logsBySn ?? (() => ok(claimJson(sn, builtSha))),
+      },
+      {
+        match: isCatFile,
+        handler: overrides.catFile ?? (() => ok(`tree ${tree}\nparent 1111111111111111111111111111111111111111\n`)),
+      },
+    ]
+  }
+
+  it('goes green when the poll succeeds and the built tree matches (exit 0)', async () => {
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_SUCCESS),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(0)
+    const out = lines.join('\n')
+    expect(out).toContain('总结论=green')
+    expect(out).toContain('CNB_GATE GREEN')
+    // 树绑定走真实核对路径：结论行的构建树来自 cat-file 换算，不再是期望树冒充。
+    expect(out).toContain(`构建树=${tree}`)
+    expect(out).toContain(`构建=${builtSha}`)
+    expect(out).toContain(MAC_COVERAGE_NOTE)
+  })
+
+  it('goes red with stage-level failures when the poll fails (exit 1)', async () => {
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_FAILURE_WITH_STAGES),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(1)
+    const out = lines.join('\n')
+    expect(out).toContain('总结论=red')
+    expect(out).toContain('CNB_GATE RED')
+    // P2-10：失败清单列到阶段级。
+    expect(out).toContain('test-gates/gate-test-lanes:error')
+  })
+
+  it('goes red on a tree mismatch even when the build succeeded (exit 1)', async () => {
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_SUCCESS),
+        catFile: () => ok(`tree ${otherTree}\n`),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(1)
+    const out = lines.join('\n')
+    expect(out).toContain('CNB_GATE RED')
+    expect(out).toContain(`树不匹配 期望=${tree} 构建=${otherTree}`)
+  })
+
+  it('refuses GREEN when the built tree cannot be verified (exit 2, lost)', async () => {
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_SUCCESS),
+        logsBySn: () => ok(claimJson(sn, undefined)), // 响应不带 sha（容错面）
+        catFile: () => ({ code: 128, stdout: '', stderr: 'not a valid object' }),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('构建树未核对')
+    expect(out).toContain('总结论=lost')
+    expect(out).toContain('构建树=(未核对)')
+    expect(out).not.toContain('CNB_GATE GREEN')
+  })
+
+  it('converts repeated poll failures into lost (exit 2)', async () => {
+    let polls = 0
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => {
+          polls++
+          return { code: 1, stdout: '', stderr: 'network unreachable' }
+        },
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    expect(polls).toBe(4) // 容忍 3 次以内，第 4 次判失联
+    const out = lines.join('\n')
+    expect(out).toContain('总结论=lost')
+    expect(out).toContain('轮询不可达')
+    expect(out).toContain('CNB_GATE LOST')
+    expect(out).toContain('构建树=(未核对)')
+  })
+
+  it('reports lost on poll timeout within the budget (exit 2)', async () => {
+    let polls = 0
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => {
+          polls++
+          return ok(STATUS_JSON_RUNNING)
+        },
+      }),
+    )
+    const code = await run(['--timeout-mins', '1', '--poll-secs', '30'], deps)
+    expect(code).toBe(2)
+    expect(polls).toBe(2) // sleep 推进假时钟：第 3 轮已越界
+    const out = lines.join('\n')
+    expect(out).toContain('总结论=lost')
+    expect(out).toContain('等待超时（1 分钟）')
   })
 })
