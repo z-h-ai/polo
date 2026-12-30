@@ -116,8 +116,10 @@ case "$BUDGET_SECS" in
     BUDGET_SECS=5400 ;;
 esac
 PER_TEST_TIMEOUT_MS="${FAST_TEST_PER_TEST_TIMEOUT_MS:-30000}"
+# 0[0-9]*：前导零形态（00/000）同样拒绝——bun 把 --timeout=0 当无上限，`00`
+# 会穿透 `0` 分支＝静默关掉单测试超时（2026-12-30 审查实证）。
 case "$PER_TEST_TIMEOUT_MS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_PER_TEST_TIMEOUT_MS='$PER_TEST_TIMEOUT_MS' 不是正整数，回落 30000" >&2
     PER_TEST_TIMEOUT_MS=30000 ;;
 esac

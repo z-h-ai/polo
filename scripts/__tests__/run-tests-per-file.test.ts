@@ -430,8 +430,12 @@ describe('POO-595 每文件独立进程执行器', () => {
     () => {
       // 缺省零变化钉：不设 FAST_TEST_PER_TEST_TIMEOUT_MS 时，spawn 出的命令与
       // POO-629 之前的硬编码逐字相同（`test --isolate --timeout=30000 <path>`）。
+      // 显式传空串钉闭父环境：runExecutor 透传 ...process.env，父进程若带着该
+      // 旋钮（慢机自己设了 90000 跑门禁），缺省子用例必红。空串经脚本的
+      // `${VAR:-30000}` 视同未设，落回 30000（对真实脚本验证：命令仍
+      // `--timeout=30000`，2026-12-30 审查实证）。
       const def = makeSandbox('per-test-timeout-default')
-      const defRes = runExecutor(def, 'ok1.test.ts\n')
+      const defRes = runExecutor(def, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: '' })
       expect(defRes.status).toBe(0)
       expect(defRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
 
@@ -448,6 +452,18 @@ describe('POO-595 每文件独立进程执行器', () => {
       expect(badRes.stderr).toContain('FAST_TEST_PER_TEST_TIMEOUT_MS')
       expect(badRes.stderr).toContain('回落 30000')
       expect(badRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+
+      // 0 与前导零形态（00）一并回落 30000（POO-629 审查 P3-4）：bun 把
+      // --timeout=0 当无上限＝静默关掉单测试超时，`00`/`000` 会穿透 `0` 分支，
+      // 校验按 0[0-9]* 拒掉（沿 PFR-04 对 JOBS 测 0 的先例）。
+      for (const zero of ['0', '00'] as const) {
+        const zeroSandbox = makeSandbox(`per-test-timeout-zero-${zero}`)
+        const zeroRes = runExecutor(zeroSandbox, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: zero })
+        expect(zeroRes.status).toBe(0)
+        expect(zeroRes.stderr).toContain(`FAST_TEST_PER_TEST_TIMEOUT_MS='${zero}'`)
+        expect(zeroRes.stderr).toContain('回落 30000')
+        expect(zeroRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
+      }
     },
     { timeout: 60_000 },
   )
