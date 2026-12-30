@@ -298,3 +298,77 @@ describe('useFlatPanelKeyboard — Shift+Enter 换行（POO-619 COR-03）', () =
     expect(runs).toEqual([])
   })
 })
+
+// ============================================================================
+// POO-620 PSH-02 — 悬停不抢键盘高亮：↑↓/Enter 之后的短窗口内，鼠标静止在行上
+// 不回写 onHoverIndex（键盘导航期间高亮不被悬停位置抢走）；窗口过期后鼠标移动
+// 恢复正常悬停。纯鼠标移动（无前置键盘）永远照常回写。
+// ============================================================================
+describe('FlatPanel — 悬停不抢键盘高亮（POO-620 PSH-02）', () => {
+  const twoRows = [itemRow('row-0', '第一行'), itemRow('row-1', '第二行')]
+
+  function renderHoverPanel(onHoverIndex: (index: number) => void) {
+    render(createElement(I18nextProvider, { i18n },
+      createElement(flat.FlatPanel, {
+        sections: [{ id: 'skills', title: '技能', rows: twoRows }],
+        selectedIndex: 0,
+        onHoverIndex,
+      } as never),
+    ))
+  }
+
+  it('pure mouse movement (no recent keyboard) still writes the hover back', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.mouseEnter(screen.getByTestId('row-0'))
+    expect(hovered).toEqual([0])
+  })
+
+  it('mouseenter inside the post-ArrowDown window does NOT write the hover back', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    // The keyboard walk marks the window; the mouse sits still on row-1.
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    fireEvent.mouseEnter(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+    // A second hover during the window is still deferred.
+    fireEvent.mouseEnter(screen.getByTestId('row-0'))
+    expect(hovered).toEqual([])
+  })
+
+  it('Enter also marks the keyboard window (the pick beat must not be stolen)', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.keyDown(document, { key: 'Enter' })
+    fireEvent.mouseEnter(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+  })
+
+  it('ArrowUp marks the window too; IME-composing keys do not', () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.keyDown(document, { key: 'ArrowUp' })
+    fireEvent.mouseEnter(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+
+    cleanup()
+    const hoveredB: number[] = []
+    renderHoverPanel((index) => hoveredB.push(index))
+    // IME composition keys belong to the input method — never a nav beat.
+    fireEvent.keyDown(document, { key: 'ArrowDown', isComposing: true })
+    fireEvent.mouseEnter(screen.getByTestId('row-1'))
+    expect(hoveredB).toEqual([1])
+  })
+
+  it('after the window expires a real mouse move restores hover-following', async () => {
+    const hovered: number[] = []
+    renderHoverPanel((index) => hovered.push(index))
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    fireEvent.mouseEnter(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([])
+    // Wait out FLAT_KEYBOARD_HOVER_SUPPRESS_MS, then the mouse move applies.
+    await new Promise((resolve) => setTimeout(resolve, flat.FLAT_KEYBOARD_HOVER_SUPPRESS_MS + 50))
+    fireEvent.mouseEnter(screen.getByTestId('row-1'))
+    expect(hovered).toEqual([1])
+  })
+})

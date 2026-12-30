@@ -904,6 +904,17 @@ export function FreeFormInput({
   // Track last caret position for focus restoration (e.g., after permission mode popover closes)
   const lastCaretPositionRef = React.useRef<number | null>(null)
 
+  // POO-620 PSH-01 — the open composer float reports its highlighted row
+  // (listbox id + option id) here; the editor div points at both through
+  // aria-controls / aria-activedescendant so screen readers follow the
+  // highlight while the caret stays in the input. Null whenever no float is
+  // open (each float reports null on close) → no attributes on the editor.
+  const [composerAriaActive, setComposerAriaActive] = React.useState<{ listId: string; optionId: string } | null>(null)
+  const handleComposerActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string } | null) => setComposerAriaActive(active),
+    [],
+  )
+
   // Listen for craft:insert-text events (generic mechanism for inserting text into input)
   // Used by components that want to pre-fill the input with text.
   // POO-567 review P1-4: `mode: 'if-empty'` — the plan card's revise prefill.
@@ -2509,6 +2520,8 @@ export function FreeFormInput({
           composerWidth={composerWidth}
           basePath={workingDirectory}
           onOpenWorkingDirectory={onWorkingDirectoryChange ? openWorkingDirectoryFromMentionMenu : undefined}
+          listId="composer-mention-list"
+          onActiveOptionChange={handleComposerActiveOptionChange}
         />
 
         {/* POO-196: @ project-asset mention popover (project sessions only) —
@@ -2521,6 +2534,8 @@ export function FreeFormInput({
           onOpenLibrary={onOpenProjectFilesView}
           composerRef={containerRef}
           composerWidth={composerWidth}
+          listId="composer-asset-list"
+          onActiveOptionChange={handleComposerActiveOptionChange}
         />
 
         {/* POO-402 U3: the inline `$` skill panel (project composer only —
@@ -2622,6 +2637,8 @@ export function FreeFormInput({
           onSelectState={handleInlineStateSelect}
           composerRef={containerRef}
           composerWidth={composerWidth}
+          listId="composer-label-list"
+          onActiveOptionChange={handleComposerActiveOptionChange}
         />
 
         {/* Controlled EditPopover for "Add New Label" — opens when user selects
@@ -2841,6 +2858,11 @@ export function FreeFormInput({
           style={{ maxHeight: inputMaxHeight }}
           data-tutorial="chat-input"
           spellCheck={spellCheck}
+          // POO-620 PSH-01 — the editor stays the single focus point; the open
+          // float's highlighted row rides aria-activedescendant (and the list
+          // via aria-controls) so screen readers announce highlight moves.
+          aria-controls={composerAriaActive?.listId}
+          aria-activedescendant={composerAriaActive?.optionId}
         />
         )}
 

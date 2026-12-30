@@ -45,6 +45,10 @@ function Harness(props: {
   caretRect?: DOMRect | null
   /** POO-619: the container rect the stubbed editor reports (anchor fallback). */
   containerRect?: DOMRect
+  /** POO-620 PSH-01: the composer's listbox id wiring (absent elsewhere). */
+  listId?: string
+  /** POO-620 PSH-01: captures the highlighted-row reports. */
+  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
 }) {
   const inputRef = useRef<MentionInputElement | null>(null)
   const [applied, setApplied] = useState({ value: '', cursor: 0 })
@@ -109,6 +113,11 @@ function Harness(props: {
       state,
       onChoose: props.onPick,
       onOpenLibrary: props.onOpenLibrary,
+      // POO-620 PSH-01: the composer wires these; the harness captures the
+      // reports when the test passes an id (undefined → panel without ids,
+      // the pre-POO-620 shape all other tests ride).
+      listId: props.listId,
+      onActiveOptionChange: props.onActiveOptionChange,
     }),
   )
 }
@@ -170,6 +179,10 @@ function mountHarness(options: {
   caretRect?: DOMRect | null
   /** POO-619: stubbed container rect (anchor fallback). */
   containerRect?: DOMRect
+  /** POO-620 PSH-01: the composer's listbox id wiring. */
+  listId?: string
+  /** POO-620 PSH-01: captures the highlighted-row reports. */
+  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
 }) {
   const calls: string[] = []
   const applied: Array<{ value: string; cursor: number }> = []
@@ -194,6 +207,8 @@ function mountHarness(options: {
       onOpenLibrary: options.onOpenLibrary,
       caretRect: options.caretRect,
       containerRect: options.containerRect,
+      listId: options.listId,
+      onActiveOptionChange: options.onActiveOptionChange,
     }),
   ))
   return { calls, applied, picks, handles, view }
@@ -688,5 +703,60 @@ describe('AssetMentionPopover POO-619 — the caret anchor uses the shared resol
     // refuses to anchor (the old hand-copied fallback would have "anchored"
     // to rect.top + 20 regardless).
     expect(handles.state!.position).toEqual({ x: 0, y: 0 })
+  })
+})
+
+// ============================================================================
+// POO-620 PSH-01 — the composer-asset float reports its highlighted row so
+// the editor's aria-activedescendant can point at it (DOM semantic chain:
+// reported id → real [role="option"][aria-selected="true"] in the listbox).
+// ============================================================================
+describe('AssetMentionPopover — aria 接线（POO-620 PSH-01）', () => {
+  it('reports the highlighted row while open and null when closed', async () => {
+    const reported: Array<{ listId: string; optionId: string } | null> = []
+    mountHarness({
+      listId: 'composer-asset-list',
+      onActiveOptionChange: (active) => reported.push(active),
+    })
+    type('@spec')
+    await screen.findByTestId('pc-mention-option-asset-1')
+
+    // Open with two selectable rows: the editor's descendant pointer target
+    // exists, is an option, and carries the highlight.
+    expect(reported[reported.length - 1]).toEqual({ listId: 'composer-asset-list', optionId: 'composer-asset-list-opt-0' })
+    const list = document.getElementById('composer-asset-list')
+    expect(list).toBeTruthy()
+    expect(list!.getAttribute('role')).toBe('listbox')
+    const row = document.getElementById('composer-asset-list-opt-0')
+    expect(row).toBeTruthy()
+    expect(row!.getAttribute('role')).toBe('option')
+    expect(row!.getAttribute('aria-selected')).toBe('true')
+
+    // ↓ moves the highlight; the report follows.
+    fireEvent.click(screen.getByTestId('key-down'))
+    expect(reported[reported.length - 1]).toEqual({ listId: 'composer-asset-list', optionId: 'composer-asset-list-opt-1' })
+    expect(document.getElementById('composer-asset-list-opt-1')!.getAttribute('aria-selected')).toBe('true')
+    expect(document.getElementById('composer-asset-list-opt-0')!.getAttribute('aria-selected')).toBe('false')
+
+    // Esc closes → null (no dangling descendant on the editor).
+    fireEvent.click(screen.getByTestId('key-esc'))
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+    expect(reported[reported.length - 1]).toBeNull()
+  })
+
+  it('the status faces (no options) report null — nothing points at a missing row', async () => {
+    const reported: Array<{ listId: string; optionId: string } | null> = []
+    mountHarness({
+      listId: 'composer-asset-list',
+      onActiveOptionChange: (active) => reported.push(active),
+      response: { degraded: false, hits: [] },
+    })
+    type('@nothing')
+    await act(async () => { await sleep(340) })
+    // The zero-hit face renders (no option rows exist)…
+    expect(screen.getByTestId('pc-mention-popover')).toBeTruthy()
+    expect(document.getElementById('composer-asset-list-opt-0')).toBeNull()
+    // …and the report stays null (no dangling descendant).
+    expect(reported[reported.length - 1]).toBeNull()
   })
 })

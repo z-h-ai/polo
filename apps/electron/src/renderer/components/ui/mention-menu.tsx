@@ -84,6 +84,19 @@ export interface InlineMentionMenuProps {
    * open signal (no global DOM queries).
    */
   onOpenWorkingDirectory?: () => void
+  /**
+   * POO-620 PSH-01 — DOM id for this menu's FlatPanel listbox; the composer
+   * input points at it through aria-controls and at the highlighted row
+   * through aria-activedescendant. Omit on non-composer surfaces.
+   */
+  listId?: string
+  /**
+   * POO-620 PSH-01 — reports the highlighted row's DOM id while the menu is
+   * open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``), null
+   * when closed or nothing is selectable. The host feeds it to the composer
+   * input's aria-activedescendant so screen readers follow the highlight.
+   */
+  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
 }
 
 // ============================================================================
@@ -328,6 +341,8 @@ export function InlineMentionMenu({
   composerWidth,
   basePath,
   onOpenWorkingDirectory,
+  listId,
+  onActiveOptionChange,
 }: InlineMentionMenuProps) {
   const { t } = useTranslation()
   const menuRef = React.useRef<HTMLDivElement>(null)
@@ -350,6 +365,17 @@ export function InlineMentionMenu({
   // host. The keyboard listener must cover it, or Enter over the face is a
   // dead key / falls through to the send gate.
   const hasSelectableTail = !filter && !basePath && !!onOpenWorkingDirectory
+
+  // POO-620 PSH-01 — keep the composer's aria-activedescendant on the row the
+  // keyboard highlight sits on (and clear it when the menu closes or nothing
+  // is selectable). Only fires when the host wired `listId`.
+  React.useEffect(() => {
+    if (!open || !listId || (flatItems.length === 0 && !hasSelectableTail)) {
+      onActiveOptionChange?.(null)
+      return
+    }
+    onActiveOptionChange?.({ listId, optionId: `${listId}-opt-${selectedIndex}` })
+  }, [open, listId, selectedIndex, flatItems.length, hasSelectableTail, onActiveOptionChange])
 
   // Keyboard navigation
   // Don't attach listener when nothing is selectable — allows Enter to
@@ -578,6 +604,7 @@ export function InlineMentionMenu({
           onHoverIndex={setSelectedIndex}
           footer={filter === '' ? <FlatFooter /> : undefined}
           listMaxHeight={panelPos.listMax}
+          listId={listId}
         />
       </div>
     </ViewportPortal>

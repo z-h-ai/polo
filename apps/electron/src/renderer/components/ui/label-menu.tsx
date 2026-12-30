@@ -61,6 +61,19 @@ export interface InlineLabelMenuProps {
   composerRef?: React.RefObject<HTMLElement | null>
   /** POO-397 规则 01 — the composer container's live width. */
   composerWidth?: number
+  /**
+   * POO-620 PSH-01 — DOM id for this menu's FlatPanel listbox; the composer
+   * input points at it through aria-controls and at the highlighted row
+   * through aria-activedescendant. Omit on non-composer surfaces.
+   */
+  listId?: string
+  /**
+   * POO-620 PSH-01 — reports the highlighted row's DOM id while the menu is
+   * open with selectable rows (`` `${listId}-opt-${selectedIndex}` ``), null
+   * when closed or nothing is selectable. The host feeds it to the composer
+   * input's aria-activedescendant so screen readers follow the highlight.
+   */
+  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
 }
 
 // ============================================================================
@@ -123,6 +136,8 @@ export function InlineLabelMenu({
   onSelectState,
   composerRef,
   composerWidth,
+  listId,
+  onActiveOptionChange,
 }: InlineLabelMenuProps) {
   const menuRef = React.useRef<HTMLDivElement>(null)
   const listRef = React.useRef<HTMLDivElement>(null)
@@ -140,6 +155,17 @@ export function InlineLabelMenu({
 
   // When no items exist at all but onAddLabel is provided, show the "Add New Label" row
   const showAddLabel = totalItemCount === 0 && !!onAddLabel
+
+  // POO-620 PSH-01 — keep the composer's aria-activedescendant on the row the
+  // keyboard highlight sits on (and clear it when the menu closes or nothing
+  // is selectable). Only fires when the host wired `listId`.
+  React.useEffect(() => {
+    if (!open || !listId || (totalItemCount === 0 && !showAddLabel)) {
+      onActiveOptionChange?.(null)
+      return
+    }
+    onActiveOptionChange?.({ listId, optionId: `${listId}-opt-${selectedIndex}` })
+  }, [open, listId, selectedIndex, totalItemCount, showAddLabel, onActiveOptionChange])
 
   // Reset selection when filter changes
   React.useEffect(() => {
@@ -350,6 +376,7 @@ export function InlineLabelMenu({
           onHoverIndex={setSelectedIndex}
           footer={filter === '' ? <FlatFooter /> : undefined}
           listMaxHeight={panelPos.listMax}
+          listId={listId}
         />
       </div>
     </ViewportPortal>
