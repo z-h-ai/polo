@@ -124,9 +124,15 @@ export function judgeRounds(rounds: DualTrackRound[]): JudgeReport {
     const judgement = judgeRound(round)
     return { index, sha: round.sha, counts: judgement.counts, reason: judgement.reason }
   })
+  // 连续轮次按 sha＋树哈希去重（复核修订）：同一次内容重复记录的轮（同一轮记
+  // 三次）只算一轮——去重跳过不断链，凑不满 3 就不可切。
   let streak = 0
+  let lastCountedKey: string | null = null
   for (let i = perRound.length - 1; i >= 0; i--) {
     if (!perRound[i]!.counts) break
+    const key = `${rounds[i]!.sha}#${rounds[i]!.tree}`
+    if (key === lastCountedKey) continue
+    lastCountedKey = key
     streak++
   }
   return {
@@ -137,24 +143,24 @@ export function judgeRounds(rounds: DualTrackRound[]): JudgeReport {
   }
 }
 
-function readSide(args: string[], side: 'cloud' | 'local'): SideRecord {
-  const verdict = args.find((a) => a === `--${side}-verdict`)
-  const flag = (name: string): string | undefined => {
-    const i = args.indexOf(`--${side}-${name}`)
-    return i >= 0 ? args[i + 1] : undefined
-  }
-  const verdictValue = (verdict ? args[args.indexOf(verdict) + 1] : undefined) ?? 'absent'
+function readSide(values: Record<string, string | undefined>, side: 'cloud' | 'local'): SideRecord {
+  // 读 parseArgs 的 values（strict 模式拒未知旗标，`--cloud-verdict=green` 等号
+  // 写法与空格写法同路）——不再手工扫原始 argv（等号写法此前会静默丢成 absent）。
+  const verdictValue = values[`${side}-verdict`] ?? 'absent'
   if (!VERDICTS.includes(verdictValue as SideVerdict)) {
     throw new Error(`--${side}-verdict 只认 ${VERDICTS.join('|')}，收到：${verdictValue}`)
   }
+  const redList = (values[`${side}-red-list`] ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item !== '')
+  const log = values[`${side}-log`]
+  const runUrl = values[`${side}-run-url`]
   return {
     verdict: verdictValue as SideVerdict,
-    red_list: (flag('red-list') ?? '')
-      .split(',')
-      .map((item) => item.trim())
-      .filter((item) => item !== ''),
-    ...(flag('log') ? { log: flag('log') } : {}),
-    ...(flag('run-url') ? { run_url: flag('run-url') } : {}),
+    red_list: redList,
+    ...(log ? { log } : {}),
+    ...(runUrl ? { run_url: runUrl } : {}),
   }
 }
 
@@ -206,9 +212,8 @@ function recordCommand(argv: string[]): void {
   const tree = (values.tree ?? '').trim().toLowerCase()
   if (!SHA_PATTERN.test(sha)) throw new Error('--sha 必须是 40 位十六进制提交号')
   if (!SHA_PATTERN.test(tree)) throw new Error('--tree 必须是 40 位十六进制树哈希（git rev-parse <提交>^{tree}）')
-  const cloud = readSide(argv, 'cloud')
-  const local = readSide(argv, 'local')
-  // readSide 从原始 argv 解析，缺省 verdict 未显式给时按 absent（无双轨数据）。
+  const cloud = readSide(values, 'cloud')
+  const local = readSide(values, 'local')
   const round: DualTrackRound = {
     recorded_at: new Date().toISOString(),
     sha,
@@ -217,6 +222,13 @@ function recordCommand(argv: string[]): void {
     cloud,
     local,
     attributions: parseAttributions(values),
+  }
+  // 记录自洽（复核修订）：verdict=green 则 red_list 必须为空——绿带红名单是
+  // 自相矛盾的记录，会让 judge 的归因分支对绿轮空转。
+  for (const [side, record] of [['cloud', round.cloud], ['local', round.local]] as const) {
+    if (record.verdict === 'green' && record.red_list.length > 0) {
+      throw new Error(`${side} verdict=green 时 red_list 必须为空（绿没有红名单），收到 ${record.red_list.length} 条：${record.red_list.join('、')}`)
+    }
   }
   mkdirSync(dirname(values.rounds!), { recursive: true })
   appendFileSync(values.rounds!, `${JSON.stringify(round)}\n`)

@@ -1,3 +1,7 @@
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
 import { judgeRound, judgeRounds, parseRounds, type DualTrackRound } from './gate-dual-track'
 
@@ -99,5 +103,129 @@ describe('judgeRounds (连续 3 轮算数 → 可切)', () => {
     const report = judgeRounds([round({ sha: '1'.repeat(40) }), round({ sha: '2'.repeat(40) })])
     expect(report.streak).toBe(2)
     expect(report.switchable).toBe(false)
+  })
+
+  it('consecutive rounds are deduped by sha+tree: the same round recorded thrice is one round (复核修订)', () => {
+    // 同一轮记三次不可凑 3：去重跳过不断链，streak 只算 1。
+    const sameTree = 'c'.repeat(40)
+    const thrice = [round({ tree: sameTree }), round({ tree: sameTree }), round({ tree: sameTree })]
+    expect(judgeRounds(thrice).streak).toBe(1)
+    expect(judgeRounds(thrice).switchable).toBe(false)
+    // [A, A, B] → 2 轮；[A, B, B, C] → 3 轮（中间的重复不断链）。
+    const aThenB = [round({ tree: sameTree }), round({ tree: sameTree }), round({ tree: 'd'.repeat(40) })]
+    expect(judgeRounds(aThenB).streak).toBe(2)
+    const sandwich = [
+      round({ tree: sameTree }),
+      round({ tree: 'd'.repeat(40) }),
+      round({ tree: 'd'.repeat(40) }),
+      round({ tree: 'e'.repeat(40) }),
+    ]
+    expect(judgeRounds(sandwich).streak).toBe(3)
+    // 不同内容但 sha 相同也按树区分：同 sha 不同树＝两轮。
+    expect(judgeRounds([round({ sha: 'f'.repeat(40), tree: '1'.repeat(40) }), round({ sha: 'f'.repeat(40), tree: '2'.repeat(40) })]).streak).toBe(2)
+  })
+
+  it('a duplicate round that does not count still breaks the chain', () => {
+    const sameTree = 'c'.repeat(40)
+    const chain = [
+      round({ tree: sameTree }),
+      round({ tree: sameTree, cloud: { verdict: 'red' as const, red_list: ['x'] } }),
+    ]
+    const report = judgeRounds(chain)
+    expect(report.streak).toBe(0)
+    expect(report.switchable).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-622 复审补钉——record/judge 的 CLI 层（参数解析、文件 IO）：readSide 读
+// parseArgs 的 values（等号写法不再静默丢成 absent）、green 带红名单拒绝、
+// rounds 文件真实写读。
+// ---------------------------------------------------------------------------
+describe('gate-dual-track CLI', () => {
+  const script = join(import.meta.dir, 'gate-dual-track.ts')
+  const sha40 = 'a'.repeat(40)
+  const tree40 = 'b'.repeat(40)
+
+  function runCli(args: string[]) {
+    const result = spawnSync('bun', [script, ...args], { encoding: 'utf8' })
+    return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
+  }
+
+  it('record writes a parseable round, including --cloud-verdict=green equals form', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo622-dual-track-cli-'))
+    const roundsPath = join(dir, 'nested', 'rounds.jsonl')
+    try {
+      // 等号写法＋空格写法混用：等号此前会被手工 argv 扫描静默丢成 absent。
+      const result = runCli([
+        'record',
+        '--sha', sha40,
+        '--tree', tree40,
+        '--cloud-verdict=green',
+        '--cloud-log', '/tmp/cloud.log',
+        '--cloud-run-url', 'https://example.invalid/runs/1',
+        '--local-verdict', 'red',
+        '--local-red-list', 'apps/a.test.ts:超时, apps/b.test.ts:超时',
+        '--local-log', '/tmp/local.log',
+        '--attribution', JSON.stringify([{ test: 'apps/a.test.ts:超时', evidence: '三条证据链', side: 'local' }]),
+        '--round-label', 'r1',
+        '--rounds', roundsPath,
+      ])
+      expect(result.status).toBe(0)
+      expect(result.stdout).toContain('recorded')
+      const rounds = parseRounds(readFileSync(roundsPath, 'utf8'))
+      expect(rounds).toHaveLength(1)
+      expect(rounds[0]!.cloud.verdict).toBe('green')
+      expect(rounds[0]!.cloud.log).toBe('/tmp/cloud.log')
+      expect(rounds[0]!.cloud.run_url).toBe('https://example.invalid/runs/1')
+      expect(rounds[0]!.local.verdict).toBe('red')
+      expect(rounds[0]!.local.red_list).toEqual(['apps/a.test.ts:超时', 'apps/b.test.ts:超时'])
+      expect(rounds[0]!.round_label).toBe('r1')
+      expect(rounds[0]!.attributions).toHaveLength(1)
+      // judge 读同一份文件：1 轮 < 3 → 不可切（exit 1），输出带逐轮判定与连续数。
+      const judged = runCli(['judge', '--rounds', roundsPath])
+      expect(judged.status).toBe(1)
+      expect(judged.stdout).toContain('judge: 1 轮记录')
+      expect(judged.stdout).toContain('未归因')
+      expect(judged.stdout).toContain('连续算数轮数=0')
+      expect(judged.stdout).toContain('不可切')
+      // --out 落盘判定文本。
+      const outPath = join(dir, 'judge.txt')
+      runCli(['judge', '--rounds', roundsPath, '--out', outPath])
+      expect(readFileSync(outPath, 'utf8')).toContain('连续算数轮数=0')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('record refuses green verdicts that carry a red list (记录自洽)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo622-dual-track-cli-'))
+    const roundsPath = join(dir, 'rounds.jsonl')
+    try {
+      const result = runCli([
+        'record', '--sha', sha40, '--tree', tree40,
+        '--cloud-verdict', 'green', '--cloud-red-list', 'apps/x.test.ts:红',
+        '--local-verdict', 'green',
+        '--rounds', roundsPath,
+      ])
+      expect(result.status).toBe(2)
+      expect(result.stderr).toContain('cloud verdict=green 时 red_list 必须为空')
+      expect(result.stderr).toContain('apps/x.test.ts:红')
+      // 拒绝时不得落盘半条记录。
+      expect(() => readFileSync(roundsPath, 'utf8')).toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('record rejects malformed sha/tree and unknown verdicts (strict parse)', () => {
+    const badSha = runCli(['record', '--sha', 'short', '--tree', tree40, '--rounds', join(tmpdir(), 'unused.jsonl')])
+    expect(badSha.status).toBe(2)
+    expect(badSha.stderr).toContain('--sha 必须')
+    const badVerdict = runCli(['record', '--sha', sha40, '--tree', tree40, '--cloud-verdict', 'pass', '--rounds', join(tmpdir(), 'unused.jsonl')])
+    expect(badVerdict.status).toBe(2)
+    expect(badVerdict.stderr).toContain('只认 green|red|absent')
+    const unknownFlag = runCli(['record', '--sha', sha40, '--tree', tree40, '--cloud-verdict', 'green', '--wat', 'x', '--rounds', join(tmpdir(), 'unused.jsonl')])
+    expect(unknownFlag.status).toBe(2)
   })
 })
