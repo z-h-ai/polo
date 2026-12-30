@@ -13,7 +13,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 **绿单（自主执行，无需请示）**
 
-- 起停隔离验收客户端、CDP 驱动、截图与证据采集、清场（只清自己起的实例与进程）；验收实例永不向系统浏览器 openExternal（wrapper 录制不真开，记录在实例 run/open-external.jsonl）。
+- 起停隔离验收客户端、CDP 驱动、截图与证据采集、清场（只清自己起的实例与进程）；验收实例永不向系统浏览器 openExternal（wrapper 录制不真开，记录在实例 run/open-external.jsonl）。打包形态例外：没有 wrapper，打包登录会把授权页真开进默认浏览器一次（系统侧记录、`guard='none'`，见 client-driving.md §8）。
 - **验收账号登录**：staging 验收账号登录由工具全自动完成（§3），不请用户登录、不改用手填网页表单、不另建账号绕过；连接器授权页上的创建/选应用/同意/授权由 Agent 用 CDP 代点，登录态还在就不扫码（§3「连接器身份夹具」）。
 - staging polo-admin 数据库只读查询（计费/账本/收据/在途数核查）。
 - staging AI 服务配置点亮与调整：算力控制平面草稿→check→重认证激活、开放模型增补、空间投递、礼品额度批条——用本机存档运营凭据走正规流程（配方 `references/staging-admin-verification.md`）。
@@ -59,11 +59,12 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 本机已建档案：`~/.polo-acceptance/` 下 `accounts.json`（enterprise/personal 两档）为主；另有 obs358-local、obs358-staging、production 三个专用档案文件。存档路径可用环境变量 `POLO_ACCEPTANCE_ACCOUNTS_FILE` 覆盖。格式：`{ "schema_version": 1, "accounts": { "enterprise": { "identifier": "…", "password": "…" }, … } }`；文件权限必须 0600。
 - 取法：启动/登录命令的 `--account <档案名>`。密码只在进程内使用，不进命令行、不进日志、不进证据文件。
 - **登录是 Agent 的事，不找用户。** 客户端自 v0.73.0（POO-401，2026-12-16 上线）起只有「浏览器授权登录」，密码/短信表单已下线——登录卡上找不到密码选择器不是故障，别再去找。真实地址实例一条命令全自动：`launch.ts` 起实例后跑 `login.ts --account <档案> --instance <N> --instance-root <根> --evidence-dir <目录>`，它内部就是 `browser-login-real.ts` 的 approve 场景（验收浏览器里用档案密码预登录 → 打开客户端给的授权页 → 点批准；实例已登录时直接返回成功）。要 deny 场景或单独的登录证据时直接用 `browser-login-real.ts --scenario approve|deny`。`login.ts --manual` 才等真人在浏览器里确认——验收不加这个参数。
+- **打包形态（dist 直跑副本 / 隔离安装目录副本）用 `apps/electron/e2e/live-admin/packaged-login.ts` 一条命令**：起打包实例 → 等调试端口 → 登录 → 落证据 → 收尾，`--app auto --account <档案> --instance <N> --evidence-dir <目录>`；`launch.ts`/`login.ts` 这条链接不了打包实例（没有会话文件）。护栏档位不同（`guard='none'`，授权页真开一次）与收尾/归属口径见 `references/client-driving.md` §8。
 - **登录卡住先按错误码自救**（对照表见 `references/client-driving.md` §4）。三件事不要做：自己写驱动去填网页登录表单（那个页面短信、密码两个表单并存，默认露出的是短信表单——2026-12-28 飞书线因此误判「验收账号登不上」并另建了账号，原账号其实完好）、为绕过登录临时建号、拿运营超管账号顶替。账号真的失效（预检第 4 项 401/403）属环境事故：取证后修档案或重建验收账号并写回档案（staging 写入属绿单），全程不需要用户登录。
 - 生产账号档案走同一条浏览器授权链；但生产地址不作为验收目标（第 2 节），碰生产属红单，非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
 - staging 验收账号的在途名额可能被未结算 run 占用，表现为间歇 409（POLO_IN_FLIGHT_LIMIT）或 Service Error 假打断验收（POO-526/501 两次实证）；起跑前先查该账号的在途 run 与结算状态（配方见 `references/staging-admin-verification.md` §3）。
-- **起实例只走 `launch.ts`**（第 4 节的三项隔离、协议注册拦截、openExternal 录制都在它的 wrapper 里）。手写一行 `require(dist/main.cjs)` 的 wrapper 起实例，三道护栏全没有：Chromium 档案落到开发态共用的默认目录、协议处理器可能被改、登录确认页会真开进用户日常浏览器（2026-12-28 飞书线实证）。需要保留登录态重启实例：`launch.ts stop`（不带 `--purge`）保留实例目录，再用实例目录里现成的 `run/launch-wrapper.cjs` 原样重拉（`launch.ts launch` 会重建整个实例目录，不能当重启用）；不要自己另起。
+- **起实例只走 `launch.ts`**（第 4 节的三项隔离、协议注册拦截、openExternal 录制都在它的 wrapper 里）。手写一行 `require(dist/main.cjs)` 的 wrapper 起实例，三道护栏全没有：Chromium 档案落到开发态共用的默认目录、协议处理器可能被改、登录确认页会真开进用户日常浏览器（2026-12-28 飞书线实证）。需要保留登录态重启实例：`launch.ts stop`（不带 `--purge`）保留实例目录，再用实例目录里现成的 `run/launch-wrapper.cjs` 原样重拉（`launch.ts launch` 会重建整个实例目录，不能当重启用）；不要自己另起。打包形态不走这条链：dist 副本 / 隔离安装目录副本用 `packaged-login.ts`（上一条）——它自带同款隔离 env、实例归属核对与收尾，但同样没有 wrapper，授权页真开一次。
 
 ### 连接器身份夹具（连接器「已连接」状态免扫码）
 
@@ -92,7 +93,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 ### 验收浏览器纪律
 
-1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开——主进程与 preload 双进程 patch（preload 侧经 `run/guard-preload.cjs` 注入，CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着），openExternal 造成的浏览器新页为零（记录在 `<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`；已知局限：`shell.openPath` 打开本地文件——如右键「默认应用打开」.html——可落到默认浏览器，不在本护栏内，当前无 journey 触发）。journey 断言录制记录（browser-login-real approve/deny 都在点「开始」后轮询等同 URL 记录、deny 收尾另断言本次新增恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
+1. 验收实例的 `shell.openExternal` 由 launch wrapper 录制不真开（dev 链；打包形态没有 wrapper，授权页真开一次由系统侧记录，见 client-driving.md §8）——主进程与 preload 双进程 patch（preload 侧经 `run/guard-preload.cjs` 注入，CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着），openExternal 造成的浏览器新页为零（记录在 `<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`；已知局限：`shell.openPath` 打开本地文件——如右键「默认应用打开」.html——可落到默认浏览器，不在本护栏内，当前无 journey 触发）。journey 断言录制记录（browser-login-real approve/deny 都在点「开始」后轮询等同 URL 记录、deny 收尾另断言本次新增恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
 2. 浏览器腿一律走验收浏览器入口启动 Chrome for Testing（`apps/electron/e2e/live-admin/acceptance-browser.ts`：一次性 user-data-dir，用完由入口正常关闭并删目录，回执 browser.json 记录浏览器与版本）；不借用用户的 Chrome 程序（/Applications/Google Chrome.app），不把验收页开进用户日常浏览器。
 3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：匹配器只认 staging.admin.z-h-ai.com 的确认页（只关 staging 验收遗留页，不动其他页），默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
 4. Chrome for Testing 实机三坑（POO-547 实证）：持久身份目录导航会挂起——入口已默认 `--incognito`；读用户钥匙串会弹系统密码框——入口已改假钥匙串；旅程收尾关闭浏览器时，地址以 `/json/version` 返回的端点为准，不硬编码端口。
@@ -144,7 +145,7 @@ staging 库只读查询、AI 服务配置点亮、计费核验、兑换码、真
 
 ## 9. 驱动真实客户端（入口）
 
-CDP 连接方式、webview guest target、手写驱动的用法坑、登录选择器与登录卡住时的自救对照表、预检八项的具体查法、验收浏览器入口用法：`references/client-driving.md`。
+CDP 连接方式、webview guest target、手写驱动的用法坑、登录选择器与登录卡住时的自救对照表、预检八项的具体查法、验收浏览器入口用法、打包版登录配方与错误码：`references/client-driving.md`。
 
 ## 10. 证据与回执（入口）
 
