@@ -128,6 +128,24 @@
   font-size: 13px;
 }
 
+/* Raw HTML source nodes (POO-585 U5): the inert code-style display of the
+   original markup — scripts/handlers show as text, never execute. */
+.tiptap-editor .raw-html-source {
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tiptap-editor .raw-html-source > code {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0 0.25rem;
+  border-radius: 0.25rem;
+  background: color-mix(in oklch, var(--foreground) 4%, transparent);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
 /* Code blocks */
 .tiptap-editor .tiptap-prose pre {
   margin: 0.5rem 0;

@@ -67,9 +67,18 @@ export const QUIET_MARKER_CMD_Z: Scenario = {
     if (engineAvailable) {
       // Full branch: quiet marker counts 1, real ⌘Z really restores.
       await ctx.until(async () => (await domCount(ctx, '[data-testid="file-editor-quiet-marker"]')) > 0)
-      const label = await domText(ctx, '[data-testid="file-editor-quiet-marker-label"]')
+      // POO-585 (plan §2.3): inside the tabbed host the layout ladder may ask
+      // for the COMPACT marker (badge + bare count). The FULL localized text
+      // then lives only on the accessible name (aria-label/title, UEV-15's
+      // same discipline); the visible label span carries the bare count.
+      const aria = await ctx.js<string | null>(`document.querySelector('[data-testid="file-editor-quiet-marker"]')?.getAttribute('aria-label') ?? null`)
       const want = await translate(ctx, 'fileEditor.quiet.label', { count: 1 })
-      ctx.check('quiet marker counts the single office change', label === want, { label, want })
+      const visibleLabel = await domText(ctx, '[data-testid="file-editor-quiet-marker-label"]')
+      ctx.check(
+        'quiet marker counts the single office change (aria = full 文案; visible = full 文案或紧凑计数)',
+        aria === want && visibleLabel !== null && visibleLabel.length > 0,
+        { aria, want, visibleLabel },
+      )
       ctx.check('result card opened for the applied office edit', await domCount(ctx, '[data-testid="file-editor-ai-result-card"]') > 0, await domCount(ctx, '[data-testid="file-editor-ai-result-card"]'))
 
       const beforeUndo = ctx.fileEditCalls().filter(c => c.request.includes('undo')).length

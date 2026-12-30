@@ -8,14 +8,15 @@
  *   sibling node AFTER the read-only address box (POO-323 moved it out of
  *   the address box; BrowserAreaNavRow renders it; U4a review m12: the file
  *   tab has exactly ONE 「⋯」, this one). POO-304 (D11 / FP-22) recomposes it per
- *   sub-state and eats the WHOLE tab:
+ *   sub-state and eats the WHOLE tab; POO-585 (plan §1-⑩) regroups it —
+ *   ① open/OS → ② project/entry → ③ history/source, separators in U10:
  *     · fact entry   = 「查看这条事实」 (POO-328 D11: renamed from 「在事实页
  *       打开」 — the facts page merged into the files page, so the jump lands
  *       there with the type filter on 事实)
- *     · project file = 「在文件页中显示」 + (once BOUND to its local copy)
- *       「用默认应用打开」「在 Finder 中显示」「复制路径」
- *     · local file   = 「用默认应用打开」「在 Finder 中显示」「复制路径」
- *       (+ 「查看源码」 for browser-rendered documents, after the three)
+ *     · project file = (once BOUND to its local copy) the OS trio, then
+ *       「在文件页中显示」
+ *     · local file   = the OS trio, 「保存到资料库」, 「历史版本」
+ *       (+ 「查看源码」 for browser-rendered documents, last)
  *     · missing      = 「复制路径」 (POO-304 U2 review P2-UI: the final
  *       `final-q4-a-*` 定案图 keeps the ⋯ on the missing tab's address line)
  *   The jump items are dispatched by the renderer as
@@ -141,29 +142,66 @@ const HISTORY_VERSIONS: FileTabMenuItem = { id: 'history-versions', i18nKey: 'fi
  * 裁决 3); a `missing` tab = 「复制路径」 only (its face carries the
  * session folder).
  */
+/**
+ * POO-585 (plan §1-⑩): the action menu is now GROUPED —
+ * ① open/OS (用默认应用打开 · 在 Finder 中显示 · 复制路径),
+ * ② project/entry (在文件页中显示 · 保存到资料库 / 查看这条事实),
+ * ③ history/source (历史版本 · 查看源码). `FileTabMenu` renders the group
+ * boundaries as separators (U10); `groupFileTabMenuItems` is the grouping
+ * this module's own order is written against.
+ */
 export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'file'>): FileTabMenuItem[] {
   const state = tab.file?.state
   if (state === 'missing') return [COPY_PATH]
   if (state === 'entry') return [SHOW_IN_FACTS_PAGE]
   if (state === 'project') {
+    // The OS trio acts on the LOCAL COPY — absent until U3 binds it, and it
+    // comes FIRST (group ①), the files-page jump second (group ②).
+    // POO-450 (裁决 3): NO history-versions item — project tabs never show
+    // LOCAL history; their version records stay the existing surface.
     return [
-      SHOW_IN_FILES_PAGE,
-      // The OS trio acts on the LOCAL COPY — absent until U3 binds it.
-      // POO-450 (裁决 3): NO history-versions item — project tabs never show
-      // LOCAL history; their version records stay the existing surface.
       ...(isFileTabUnboundReference(tab.url) ? [] : [OPEN_DEFAULT_APP, REVEAL_IN_FOLDER, COPY_PATH]),
+      SHOW_IN_FILES_PAGE,
     ]
   }
   const rendered = isFileTabRenderedDocument(tab.url)
   return [
-    UPLOAD_TO_PROJECT_FILES,
+    // ① the OS trio first
     OPEN_DEFAULT_APP,
     REVEAL_IN_FOLDER,
     COPY_PATH,
-    ...(rendered ? [VIEW_SOURCE] : []),
+    // ② the project action (upload this local file into the library)
+    UPLOAD_TO_PROJECT_FILES,
+    // ③ history, then view source for browser-rendered documents
     HISTORY_VERSIONS,
+    ...(rendered ? [VIEW_SOURCE] : []),
   ]
 }
+
+/**
+ * POO-585 (plan §1-⑩): partition the flat action list into the menu's visual
+ * groups, in canonical order ① open/OS → ② project/entry → ③ history/source.
+ * Stable: items keep their relative order inside each group; empty groups are
+ * omitted (the consumer renders one separator between consecutive groups);
+ * ids outside the known groups keep their production place as a trailing
+ * extra group (never dropped).
+ */
+export function groupFileTabMenuItems(items: FileTabMenuItem[]): FileTabMenuItem[][] {
+  const buckets: FileTabMenuItem[][] = [[], [], [], []]
+  const groupOfId = new Map<FileTabMenuItemId, number>()
+  ACTION_MENU_GROUP_IDS.forEach((ids, group) => {
+    for (const id of ids) groupOfId.set(id, group)
+  })
+  for (const item of items) buckets[groupOfId.get(item.id) ?? buckets.length - 1].push(item)
+  return buckets.filter((bucket) => bucket.length > 0)
+}
+
+/** The canonical action-menu groups (POO-585 plan §1-⑩); group index = separator rank. */
+const ACTION_MENU_GROUP_IDS: readonly FileTabMenuItemId[][] = [
+  ['open-default-app', 'reveal-in-folder', 'copy-path'],
+  ['show-in-files-page', 'upload-to-project-files', 'show-in-facts-page'],
+  ['history-versions', 'view-source'],
+]
 
 /**
  * POO-304 (D11): the reveal reference behind the jump items — the renderer

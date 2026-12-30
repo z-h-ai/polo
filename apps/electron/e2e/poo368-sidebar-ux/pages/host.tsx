@@ -108,6 +108,10 @@ const shellValue = {
     pendingPermissions: new Map(),
     pendingCredentials: new Map(),
     pendingQuestions: new Map(),
+    // POO-565 made this REQUIRED on AppShellContextType (usePendingPlanModeRequest
+    // reads it unguarded) — the fixture predates the field and crashed the host
+    // page at ChatPage mount (crash predates POO-585; suite unblock only).
+    pendingPlanModeRequests: new Map(),
     getDraft: () => '',
     getDraftAttachmentRefs: () => [],
     hydrateDraftAttachments: async () => [],

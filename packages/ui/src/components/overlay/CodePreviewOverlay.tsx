@@ -9,23 +9,46 @@
  * POO-449 U9: the non-embedded (modal/fullscreen) modes additionally carry
  * the merged ZoomControl — CSS `zoom` applies to the wrapper AROUND the
  * ContentFrame; the embedded right-sidebar viewer does NOT zoom.
+ *
+ * POO-585 (plan §1-⑩): inside a tabbed host (`useViewerChrome()` non-null,
+ * embedded) the header is suppressed by PreviewOverlay and the 「全部复制」
+ * entry is PUBLISHED into the host's merged 「⋯」 menu instead (same
+ * clipboard helper, so the feedback semantics do not change). Outside a
+ * host (null) every path is byte-identical to POO-449.
  */
 
 import * as React from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BookOpen, PenLine } from 'lucide-react'
 import { PreviewOverlay } from './PreviewOverlay'
 import { ContentFrame } from './ContentFrame'
 import { CopyButton } from './CopyButton'
 import { ZoomControl } from './ZoomControl'
+import { useViewerChromeCapabilities, useViewerChromeMenuActions, type ViewerChromeCapabilities, type ViewerChromeMenuAction } from './viewer-chrome'
 import { ShikiCodeViewer } from '../code-viewer/ShikiCodeViewer'
+import { copyTextWithFeedback } from '../../lib/clipboard'
 import { computeFitShrinkZoom } from '../../lib/zoom-fit'
 
 /** U9 zoom bounds and −/+ step — same shape as OfficePreview's rule. */
 const CODE_ZOOM_MIN = 0.25
 const CODE_ZOOM_MAX = 4
 const CODE_ZOOM_FACTOR = 1.2
+
+/**
+ * POO-585 (plan §2.1): the read-only embedded code viewer offers the row
+ * nothing but the published menu action — no marker, toggles, page nav,
+ * zoom or edit chips — so the host's budget reserves no control width.
+ */
+const CODE_EMBEDDED_CHROME_CAPS: ViewerChromeCapabilities = {
+  marker: false,
+  toggleCount: 0,
+  toggleLabeled: false,
+  pageNav: false,
+  zoom: false,
+  editChips: false,
+  editToggle: false,
+}
 
 export interface CodePreviewOverlayProps {
   /** Whether the overlay is visible */
@@ -75,6 +98,21 @@ export function CodePreviewOverlay({
   command,
 }: CodePreviewOverlayProps) {
   const { t } = useTranslation()
+
+  // POO-585 (plan §1-⑩): inside a tabbed host the copy button teleports into
+  // the merged 「⋯」 menu (the header itself is suppressed by PreviewOverlay);
+  // outside a host the hook pair no-ops and the header button stays. Review
+  // P2-3: the publishing requires `embedded` — a MODAL overlay mounted inside
+  // a tabbed host's provider (embedded=false) must leave the tab's registry
+  // (caps + published menu) exactly as the tab's own viewer wrote it.
+  const copyAllActions = useMemo<ViewerChromeMenuAction[]>(() => [{
+    id: 'copy-all',
+    i18nKey: 'common.copyAll',
+    icon: 'copy',
+    run: () => { void copyTextWithFeedback(content) },
+  }], [content])
+  useViewerChromeCapabilities(CODE_EMBEDDED_CHROME_CAPS, embedded === true)
+  useViewerChromeMenuActions(copyAllActions, embedded === true)
 
   // POO-449 U9: fullscreen preview zoom. Default 100%; a reopen resets it;
   // fit-width only shrinks an actual overflow (same rule as Office).

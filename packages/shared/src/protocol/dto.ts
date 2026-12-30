@@ -1683,6 +1683,20 @@ export interface BrowserAreaShortcutNudgePayload {
   sessionId: string
 }
 
+/**
+ * POO-585 (plan §2.4): a zoom shortcut fired on a `kind:'file-html'` tab that
+ * hosts a BUILT-IN VIEWER (not a rendered document — `polo-file://` URLs keep
+ * the existing setTabZoom page-view behavior). Same dual-id broadcast shape
+ * as the shortcut nudge, plus the action; the viewer host routes it through
+ * the viewer chrome registry (`registry.requestZoom(action)`).
+ */
+export interface BrowserAreaZoomNudgePayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+  action: 'zoomIn' | 'zoomOut' | 'zoomReset'
+}
+
 /** POO-265 U7: one findInPage result (webContents `found-in-page`). */
 export interface BrowserPaneFindResultPayload {
   /** The tab (BrowserPaneManager instance) the search ran on. */

@@ -4,6 +4,10 @@
  * around the ContentFrame, presets jump to a scale, and a reopen (isOpen
  * false→true while the component stays mounted) resets to 100%.
  *
+ * POO-585 (U8): inside a tabbed host (embedded + ViewerChrome registry) the
+ * overlay publishes zero row caps — no zoom budget is reserved for the
+ * read-only embedded code viewer.
+ *
  * Run per-file: `bun test ./packages/ui/src/components/overlay/__tests__/CodePreviewOverlay.zoom.isolated.tsx`
  */
 
@@ -17,6 +21,7 @@ const { createElement } = await import('react')
 const { setupI18n, i18n } = await import('@polo-ai/shared/i18n')
 const { I18nextProvider } = await import('react-i18next')
 const { CodePreviewOverlay } = await import('../CodePreviewOverlay')
+const { createViewerChromeRegistry, ViewerChromeProvider, ViewerChromeOutlet } = await import('../viewer-chrome')
 
 beforeAll(() => {
   setupI18n().changeLanguage('en')
@@ -111,5 +116,33 @@ describe('CodePreviewOverlay zoom (POO-449 U9)', () => {
     expect(screen.getByTestId('viewer-zoom-in').getAttribute('aria-label')).toBe(i18n.t('viewer.zoomIn'))
     expect(screen.getByTestId('viewer-zoom-out').getAttribute('aria-label')).toBe(i18n.t('viewer.zoomOut'))
     expect(screen.getByTestId('viewer-zoom-menu-toggle').getAttribute('aria-label')).toBe(i18n.t('viewer.zoomOptions'))
+  })
+
+  it('POO-585: in a tabbed host the embedded viewer publishes zero caps (no zoom budget)', () => {
+    const registry = createViewerChromeRegistry()
+    render(
+      createElement(I18nextProvider, { i18n },
+        createElement(ViewerChromeProvider, { registry },
+          createElement(ViewerChromeOutlet, { registry }),
+          createElement(CodePreviewOverlay, {
+            isOpen: true,
+            embedded: true,
+            onClose: () => {},
+            content: 'const a = 1\n',
+            filePath: '/tmp/project/sample.ts',
+          }),
+        ),
+      ),
+    )
+    expect(screen.queryByTestId('viewer-zoom')).toBeNull()
+    expect(registry.getCaps()).toEqual({
+      marker: false,
+      toggleCount: 0,
+      toggleLabeled: false,
+      pageNav: false,
+      zoom: false,
+      editChips: false,
+      editToggle: false,
+    })
   })
 })

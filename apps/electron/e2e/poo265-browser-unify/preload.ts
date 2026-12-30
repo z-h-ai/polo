@@ -53,7 +53,14 @@ const stubMethods = [
   // fixture stubs it like every other non-browser surface.
   // U6U7-r1 seam gap 2: the file tab's OS actions in the standalone window
   // (carrierPlatformActions) ride the platform bridges — record them.
-  'openFile', 'showInFolder',
+  // BROWSER-02's missing-file leg (POO-304 era): the sandbox viewer reads the
+  // path through electronAPI.readFile — the fixture RESOLVES (empty) instead
+  // of rejecting, because the product deliberately logs a failed read to the
+  // console (POO-304 D1: the error face is localized, the Node prose goes to
+  // the console) and this harness fails a scenario on ANY host-page console
+  // error. The leg's contract (viewer present, zero toasts) does not read the
+  // content.
+  'openFile', 'showInFolder', 'readFile', 'readFileDataUrl', 'readFileBinary',
   'getAutoCapitalisation', 'setAutoCapitalisation', 'getSendMessageKey', 'setSendMessageKey',
   'getSpellCheck', 'setSpellCheck', 'readPreferences', 'writePreferences',
   'getPendingPlanExecution', 'getHomeRecentApps', 'setHomeRecentApps',

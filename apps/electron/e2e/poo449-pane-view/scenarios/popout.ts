@@ -63,7 +63,10 @@ export const POPOUT_CARRIER: Scenario = {
     await openFileTab(ctx, pptxPath)
     await openFileTab(ctx, codePath)
     await ctx.until(async () => (await paneProbe(ctx)).contentFile)
-    await waitFor(ctx, '[data-testid="code-preview-copy"]')
+    // POO-585: the code viewer's copy button teleported into the ⋯ menu
+    // (the header is suppressed in the tabbed host) — the viewer's own mount
+    // signal is its zoom wrapper, not the (menu-resident) copy testid.
+    await waitFor(ctx, '[data-testid="overlay-zoom-wrapper"]')
 
     // Pop out; the carrier mirrors the tab set.
     await popOut(ctx)
@@ -78,21 +81,30 @@ export const POPOUT_CARRIER: Scenario = {
     await ctx.until(async () => (await carrierInputValue(ctx, '[data-testid="pdf-page-input"]')) === 2, 8000)
     ctx.check('UEV-13：carrier 内翻页生效（页码 = 2）', (await carrierInputValue(ctx, '[data-testid="pdf-page-input"]')) === 2, null)
 
-    const canvasWidthBefore = (await carrierEval<{ width: number } | null>(ctx, `(() => {
+    // The zoom baseline must be the SETTLED fit-width canvas — a fresh carrier
+    // tab switch can still be mid-render (首跑修正, UEV-05's stableCanvasRect
+    // discipline): wait for a non-zero width that repeats on a second sample.
+    const carrierCanvasWidth = async (): Promise<number> =>
+      (await carrierEval<{ width: number } | null>(ctx, `(() => {
       const el = document.querySelector('[data-testid="pdf-viewer"] canvas')
       if (!el) return null
       const r = el.getBoundingClientRect()
       return { width: Math.round(r.width) }
     })()`))?.width ?? 0
+    await ctx.until(async () => {
+      const a = await carrierCanvasWidth()
+      if (a <= 0) return false
+      await new Promise(r => setTimeout(r, 200))
+      return (await carrierCanvasWidth()) === a
+    }, 15000)
+    const canvasWidthBefore = await carrierCanvasWidth()
     ctx.check('UEV-13 步骤：carrier 内点击缩放 −', await carrierClick(ctx, '[data-testid="viewer-zoom-out"]'), null)
-    await new Promise(r => setTimeout(r, 400))
-    const canvasWidthAfter = (await carrierEval<{ width: number } | null>(ctx, `(() => {
-      const el = document.querySelector('[data-testid="pdf-viewer"] canvas')
-      if (!el) return null
-      const r = el.getBoundingClientRect()
-      return { width: Math.round(r.width) }
-    })()`))?.width ?? 0
-    ctx.check('UEV-13：carrier 内缩放 − 生效（画布变小）', canvasWidthAfter < canvasWidthBefore, { canvasWidthBefore, canvasWidthAfter })
+    await ctx.until(async () => {
+      const w = await carrierCanvasWidth()
+      return w > 0 && w < canvasWidthBefore
+    }, 8000)
+    const canvasWidthAfter = await carrierCanvasWidth()
+    ctx.check('UEV-13：carrier 内缩放 − 生效（画布变小）', canvasWidthAfter > 0 && canvasWidthAfter < canvasWidthBefore, { canvasWidthBefore, canvasWidthAfter })
 
     // ── PPT ⌘F inside the carrier (REAL input to the carrier webContents) ─
     ctx.check('UEV-13 步骤：carrier 内切到 PPT 页签', await carrierActivateTab(ctx, FIXTURE_PPTX), null)
@@ -105,9 +117,14 @@ export const POPOUT_CARRIER: Scenario = {
     ctx.check('UEV-13：carrier 内 ⌘F 打开 PPT 搜索面板', (await carrierCount(ctx, '[data-testid="office-search-panel"]')) === 1, null)
 
     // ── code copy inside the carrier ──────────────────────────────────────
+    // POO-585: the copy rides the ⋯ menu's published 「全部复制」 item (it
+    // keeps the code-preview-copy testid but only exists while the menu is
+    // open) — open the carrier's ⋯ first, then click the item.
     ctx.check('UEV-13 步骤：carrier 内切到代码页签', await carrierActivateTab(ctx, FIXTURE_TS), null)
+    await ctx.until(async () => (await carrierCount(ctx, '[data-testid="browser-area-file-menu"]')) === 1, 15000)
+    ctx.check('UEV-13 步骤：carrier 内点击 ⋯ 菜单', await carrierClick(ctx, '[data-testid="browser-area-file-menu"]'), null)
     await ctx.until(async () => (await carrierCount(ctx, '[data-testid="code-preview-copy"]')) === 1, 15000)
-    ctx.check('UEV-13 步骤：carrier 内点击复制', await carrierClick(ctx, '[data-testid="code-preview-copy"]'), null)
+    ctx.check('UEV-13 步骤：carrier 内点击「全部复制」', await carrierClick(ctx, '[data-testid="code-preview-copy"]'), null)
     const expected = readFileSync(codePath, 'utf8')
     await ctx.until(async () =>
       (await carrierEval<string | null>(ctx, `navigator.clipboard.readText().then(t => t).catch(() => null)`)) === expected, 8000)

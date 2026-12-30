@@ -1000,6 +1000,12 @@ export const RPC_CHANNELS = {
     // the area (right pane or the U6 carrier). { to: 'all' }, dual-id filter.
     FIND_REQUESTED: 'browser-area:find-requested',
     FOCUS_ADDRESS: 'browser-area:focus-address',
+    // POO-585 (plan §1-③/§2.4): a zoom shortcut fired on a file tab that is a
+    // BUILT-IN VIEWER (not a rendered document) — Main's setTabZoom acts on a
+    // hidden about:blank page view and would be a no-op, so Main instead
+    // nudges the viewer host with the action; the viewer chrome registry
+    // routes it to the live viewer (no new invoke face).
+    ZOOM_REQUESTED: 'browser-area:zoom-requested',
     STATE_CHANGED: 'browser-area:state-changed',
     REMOVED: 'browser-area:removed',
     /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */

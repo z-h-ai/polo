@@ -28,6 +28,17 @@ import { ChevronLeft, ChevronRight, FileText, ListTree, RotateCw } from 'lucide-
 import { FullscreenOverlayBaseHeader } from '../overlay/FullscreenOverlayBaseHeader'
 import { OverlayErrorBanner } from '../overlay/OverlayErrorBanner'
 import { ZoomControl } from '../overlay/ZoomControl'
+// POO-585 (plan §1-②): the tabbed host's second chrome row — null registry
+// keeps this viewer's own header, a registry portals the controls into the row.
+import {
+  ViewerChromePortal,
+  useViewerChrome,
+  useViewerChromeCapabilities,
+  useViewerChromeLayout,
+  useViewerChromeZoom,
+  type ViewerChromeCapabilities,
+  type ViewerChromeZoomRequest,
+} from '../overlay/viewer-chrome'
 import { truncateFileSelectionText, useOptionalFileEditorViewerContext } from '../file-editor'
 import { useViewerViewState, useUpdateViewerViewState } from '../../context/viewer-state'
 import { flattenPdfOutline, computeActiveOutlineIndices, type PdfOutlineEntry } from './pdf-outline'
@@ -47,6 +58,9 @@ import { ensurePdfjsWorker } from './pdfjs-setup'
 import { cn } from '../../lib/utils'
 import 'react-pdf/dist/Page/AnnotationLayer.css'
 import 'react-pdf/dist/Page/TextLayer.css'
+// POO-585 (plan §1-⑧): the scoped un-clamp that lets this viewer's canvas
+// render past the container width (the chat-side global clamps stay global).
+import './pdf-paged-viewer.css'
 
 ensurePdfjsWorker()
 
@@ -117,6 +131,13 @@ export function PdfPagedViewer({
   const selectionEnabled = !!editorContext && editorContext.selectionAllowed
   const editorContextRef = useRef(editorContext)
   editorContextRef.current = editorContext
+
+  // ── POO-585 (U6): the tabbed host's second-row chrome ──────────────────
+  // null registry (chat overlays, standalone panes) → the self header below
+  // renders exactly as before; a registry → the header is NOT rendered and
+  // its controls portal into the host's second row instead.
+  const viewerChrome = useViewerChrome()
+  const chromeLayout = useViewerChromeLayout()
 
   // ── persisted viewer state (restore on mount, write on change) ────────
   const savedState = useViewerViewState()
@@ -406,6 +427,16 @@ export function PdfPagedViewer({
     }))
   }, [])
 
+  // ── POO-585 (U6): Main's zoom nudges drive the SAME step functions as the
+  // pointer paths (plan §1-③); the hook never replays pre-mount requests.
+  // 复原 = fit-width (the viewer's default, plan §1-③).
+  const handleChromeZoom = useCallback((request: ViewerChromeZoomRequest) => {
+    if (request.action === 'zoomIn') stepZoom(1)
+    else if (request.action === 'zoomOut') stepZoom(-1)
+    else setZoomMode('fit-width')
+  }, [stepZoom, setZoomMode])
+  useViewerChromeZoom(handleChromeZoom)
+
   // ── TOC ────────────────────────────────────────────────────────────────
   const tocAvailable = outline.length > 0
   const tocWide = containerSize.width >= TOC_WIDE_MIN_WIDTH
@@ -416,6 +447,35 @@ export function PdfPagedViewer({
     () => computeActiveOutlineIndices(outline, pageNumber),
     [outline, pageNumber],
   )
+
+  // ── POO-585 (U6): chrome caps + layout-driven forms ────────────────────
+  // The outline toggle is this viewer's one toggle (labeled chip); the quiet
+  // assistant marker rides `headerExtra` and keeps rendering INSIDE the row.
+  // POO-585 复查 fix (caps ping-pong): the caps memo must NOT depend on the
+  // `headerExtra` ELEMENT — callers render `<AiQuietMarker />` inline, a new
+  // element identity on every parent render, and the parent is itself a
+  // layout subscriber; every render then re-ran this effect (cleanup
+  // publishes ZERO caps → emit → subscribers re-render → new element → setup
+  // republishes → emit …) up to React's nested-update limit (#185). The caps
+  // VALUES only ever depended on the marker's PRESENCE — depend on that
+  // primitive instead.
+  const markerPresent = headerExtra != null
+  const chromeCaps = useMemo<ViewerChromeCapabilities>(() => ({
+    marker: markerPresent,
+    toggleCount: tocAvailable ? 1 : 0,
+    toggleLabeled: tocAvailable,
+    pageNav: true,
+    zoom: true,
+    editChips: false,
+    editToggle: false,
+  }), [markerPresent, tocAvailable])
+  useViewerChromeCapabilities(chromeCaps)
+
+  // The host's layout ladder decides the row's forms; the self thresholds
+  // above stay for the null-registry path ONLY (plan §1-⑦).
+  const chromeShowToggles = chromeLayout?.showToggles ?? true
+  const chromeShowPageTotal = chromeLayout?.showPageTotal ?? true
+  const chromeZoomForm = chromeLayout?.zoomForm ?? 'full'
 
   const zoomControl = (
     <ZoomControl
@@ -428,8 +488,8 @@ export function PdfPagedViewer({
       onPreset={(percent) => setZoom({ mode: 'manual', scale: clampPdfScale(percent / 100) })}
       minScale={PDF_ZOOM_MIN}
       maxScale={PDF_ZOOM_MAX}
-      compact={containerSize.width > 0 && containerSize.width < ZOOM_COMPACT_MAX_WIDTH}
-      mini={zoomMini}
+      compact={viewerChrome ? chromeZoomForm !== 'full' : containerSize.width > 0 && containerSize.width < ZOOM_COMPACT_MAX_WIDTH}
+      mini={viewerChrome ? chromeZoomForm === 'mini' : zoomMini}
     />
   )
 
@@ -470,8 +530,10 @@ export function PdfPagedViewer({
         className="h-7 w-9 min-w-0 bg-transparent text-center text-[12px] tabular-nums outline-none"
       />
       {/* Review P1-2 ②-1: the pill-narrow tier drops the total (the input's
-          aria-label above still carries the full 「N / M」 for assistive tech). */}
-      {!pillNarrow && (
+          aria-label above still carries the full 「N / M」 for assistive tech).
+          POO-585 (U6): inside a tabbed host the HOST's ladder decides (§2.3
+          stage 2) instead of the self threshold. */}
+      {(viewerChrome ? chromeShowPageTotal : !pillNarrow) && (
         <span
           data-testid="pdf-page-total"
           className="select-none pr-1 text-[12px] tabular-nums text-muted-foreground"
@@ -531,6 +593,23 @@ export function PdfPagedViewer({
     </nav>
   )
 
+  // The TOC toggle: the labeled chip in BOTH modes (self header child / row-2
+  // control); in a tabbed host the ladder's stage 4 can hide it.
+  const tocToggle = tocAvailable && (
+    <button
+      type="button"
+      data-testid="pdf-toc-toggle"
+      aria-label={t('viewer.pdf.tocToggle')}
+      title={t('viewer.pdf.tocToggle')}
+      aria-pressed={tocOpen}
+      onClick={() => setTocOpen((open) => !open)}
+      className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-[6px] bg-background px-2.5 font-sans text-[14px] font-medium text-foreground/70 shadow-minimal transition-opacity hover:opacity-80 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <ListTree className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      <span className="truncate">{t('viewer.pdf.tocToggle')}</span>
+    </button>
+  )
+
   return (
     <div
       data-testid="pdf-viewer"
@@ -538,35 +617,34 @@ export function PdfPagedViewer({
       onKeyDown={handleViewerKeyDown}
       className="flex h-full min-h-0 w-full flex-col bg-background outline-none"
     >
-      <FullscreenOverlayBaseHeader
-        embedded
-        onClose={onClose}
-        typeBadge={{ icon: FileText, label: 'PDF', variant: 'orange' }}
-        filePath={filePath}
-        badgeTitle={badgeTitle}
-        headerActions={(
-          <div className="flex shrink-0 items-center gap-2">
-            {headerExtra}
-            {pageNav}
-            {zoomControl}
-          </div>
-        )}
-      >
-        {tocAvailable && (
-          <button
-            type="button"
-            data-testid="pdf-toc-toggle"
-            aria-label={t('viewer.pdf.tocToggle')}
-            title={t('viewer.pdf.tocToggle')}
-            aria-pressed={tocOpen}
-            onClick={() => setTocOpen((open) => !open)}
-            className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-[6px] bg-background px-2.5 font-sans text-[14px] font-medium text-foreground/70 shadow-minimal transition-opacity hover:opacity-80 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ListTree className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className="truncate">{t('viewer.pdf.tocToggle')}</span>
-          </button>
-        )}
-      </FullscreenOverlayBaseHeader>
+      {viewerChrome ? (
+        // POO-585 (plan §1-②): a tabbed host carries the chrome — the header
+        // is NOT rendered; the controls teleport into the second row's outlet
+        // (the outlet owns the gap). The quiet marker stays INSIDE the row.
+        <ViewerChromePortal>
+          {headerExtra}
+          {tocAvailable && chromeShowToggles ? tocToggle : null}
+          {pageNav}
+          {zoomControl}
+        </ViewerChromePortal>
+      ) : (
+        <FullscreenOverlayBaseHeader
+          embedded
+          onClose={onClose}
+          typeBadge={{ icon: FileText, label: 'PDF', variant: 'orange' }}
+          filePath={filePath}
+          badgeTitle={badgeTitle}
+          headerActions={(
+            <div className="flex shrink-0 items-center gap-2">
+              {headerExtra}
+              {pageNav}
+              {zoomControl}
+            </div>
+          )}
+        >
+          {tocToggle}
+        </FullscreenOverlayBaseHeader>
+      )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {tocAvailable && tocOpen && tocWide && (
@@ -578,8 +656,13 @@ export function PdfPagedViewer({
           </aside>
         )}
 
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
-          <div className="flex min-h-full flex-col items-center p-4">
+        <div ref={scrollRef} className="pdf-paged-viewer-scroll min-h-0 flex-1 overflow-auto">
+          {/* POO-585 (plan review P1-2): once the canvas is un-clamped it can
+              outgrow the container — `w-max min-w-full` keeps the wrapper at
+              container width when content is narrower (centering unchanged)
+              and at content width when wider, so the LEFT edge stays
+              reachable by scrolling instead of overflowing left-unreachable. */}
+          <div className="flex min-h-full w-max min-w-full flex-col items-center p-4">
             {error ? (
               <div className="flex w-full flex-col items-center gap-3 py-6">
                 <OverlayErrorBanner
