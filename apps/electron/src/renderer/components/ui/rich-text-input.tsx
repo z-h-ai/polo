@@ -593,22 +593,22 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       },
       getBoundingClientRect: () => divRef.current?.getBoundingClientRect() ?? new DOMRect(),
       getCaretRect: () => {
+        const element = divRef.current
         const selection = window.getSelection()
-        if (!selection || selection.rangeCount === 0) return null
+        if (!element || !selection || selection.rangeCount === 0) return null
         const range = selection.getRangeAt(0)
+        // POO-619 COR-01: the global selection may belong to ANOTHER surface
+        // (a popover input, another composer) — measuring it would anchor this
+        // editor's float to a foreign caret. Only this editor's selection counts.
+        if (!element.contains(range.startContainer)) return null
         const rect = range.getBoundingClientRect()
-        // If rect has zero dimensions (collapsed selection at line start), use a fallback
+        // A zero rect means nothing was measured (collapsed selection on a
+        // never-laid-out node). Return null — the float anchors fall back to
+        // the container. POO-619 COR-01: the old "insert a temporary ZWS span
+        // and remove it" probing is gone — it mutated live DOM to take a
+        // measurement and could fire mutations inside a foreign subtree.
         if (rect.width === 0 && rect.height === 0 && rect.x === 0 && rect.y === 0) {
-          // Insert a temporary span to measure position
-          const span = document.createElement('span')
-          span.textContent = '\u200B' // Zero-width space
-          range.insertNode(span)
-          const spanRect = span.getBoundingClientRect()
-          span.remove()
-          // Restore selection
-          selection.removeAllRanges()
-          selection.addRange(range)
-          return spanRect
+          return null
         }
         return rect
       },

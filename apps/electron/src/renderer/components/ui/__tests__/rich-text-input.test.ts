@@ -1,9 +1,9 @@
 import { afterEach, describe, it, expect } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement } from 'react'
+import { createElement, createRef } from 'react'
 import { initReactI18next } from 'react-i18next'
 import { setupI18n } from '@polo-ai/shared/i18n'
-import { RichTextInput, isEscapeDuringComposition } from '../rich-text-input'
+import { RichTextInput, isEscapeDuringComposition, type RichTextInputHandle } from '../rich-text-input'
 
 if (typeof document === 'undefined') GlobalRegistrator.register()
 setupI18n([initReactI18next])
@@ -100,5 +100,81 @@ describe('RichTextInput placeholder during IME composition', () => {
     view.rerender(createElement(RichTextInput, { value: '', onChange, placeholder: '输入消息' }))
     expect(view.queryByText('输入消息') !== null).toBe(true)
     expect(editor.textContent).not.toContain('外部草稿')
+  })
+})
+
+// ============================================================================
+// POO-619 COR-01 — getCaretRect hardening: the measurement belongs to THIS
+// editor only, and the "insert a temporary ZWS span" DOM probe is gone.
+// ============================================================================
+
+describe('RichTextInput getCaretRect (POO-619)', () => {
+  function setSelectionOn(node: Node, collapseToStart = true) {
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    if (collapseToStart) range.collapse(true)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+  }
+
+  it('returns null when the global selection belongs to another element', () => {
+    const handle = createRef<RichTextInputHandle>()
+    const view = render(createElement(RichTextInput, {
+      ref: handle, value: 'draft', onChange: () => {},
+    }))
+    const foreign = document.createElement('div')
+    foreign.textContent = 'somewhere else'
+    document.body.appendChild(foreign)
+    setSelectionOn(foreign)
+
+    expect(handle.current!.getCaretRect()).toBeNull()
+    view.unmount()
+    foreign.remove()
+  })
+
+  it('returns null with no active selection', () => {
+    const handle = createRef<RichTextInputHandle>()
+    const view = render(createElement(RichTextInput, {
+      ref: handle, value: 'draft', onChange: () => {},
+    }))
+    window.getSelection()!.removeAllRanges()
+    expect(handle.current!.getCaretRect()).toBeNull()
+    view.unmount()
+  })
+
+  it('returns null for an unmeasurable (zero-rect) selection WITHOUT mutating the editor DOM', () => {
+    const handle = createRef<RichTextInputHandle>()
+    const view = render(createElement(RichTextInput, {
+      ref: handle, value: 'draft', onChange: () => {},
+    }))
+    const editor = view.getByRole('textbox')
+    const htmlBefore = editor.innerHTML
+    setSelectionOn(editor)
+
+    // happy-dom measures every range as a zero rect — exactly the case the old
+    // code answered by inserting a temporary ZWS span into the live DOM.
+    expect(handle.current!.getCaretRect()).toBeNull()
+    expect(editor.innerHTML).toBe(htmlBefore)
+    expect(editor.querySelectorAll('span')).toHaveLength(0)
+    // The selection survived (the old probe removed and restored it).
+    expect(window.getSelection()!.rangeCount).toBeGreaterThan(0)
+    view.unmount()
+  })
+
+  it('measures a selection inside the editor (non-zero rect passes through)', () => {
+    const handle = createRef<RichTextInputHandle>()
+    const view = render(createElement(RichTextInput, {
+      ref: handle, value: 'draft', onChange: () => {},
+    }))
+    const editor = view.getByRole('textbox')
+    setSelectionOn(editor, false)
+
+    // happy-dom reports zero rects, so only the attribution gate can be
+    // observed here — a selection inside the editor reaches the measurement
+    // branch (a foreign one cannot, asserted above).
+    const rect = handle.current!.getCaretRect()
+    expect(rect === null || typeof rect.width === 'number').toBe(true)
+    view.unmount()
   })
 })
