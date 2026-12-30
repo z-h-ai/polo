@@ -115,8 +115,11 @@ export function applySeedConnectorIdentities(instanceDir: string, plan: SeedPlan
   const target = join(instanceDir, 'config', 'connectors')
   // 父目录不能依赖复制顺序：readdir 在 Linux 上可能把 symlink/文件条目排在任何
   // 目录条目之前，此时 target 尚未被 copyIdentityTree 建出，symlinkSync/copyFile
-  // 直接 ENOENT（POO-628：CNB run cnb-2bo-1kb41jlt4 双实录）。
-  mkdirSync(target, { recursive: true })
+  // 直接 ENOENT（POO-628：CNB run cnb-2bo-1kb41jlt4 双实录）。凭据目录固定
+  // 0700（recursive 的 mode 会被 umask 影响，沿 writeMergedAccountRecord 的
+  // 显式 chmod 惯例兜住；审查 P1-1：无账号记录布局此前漏兜 0755）。
+  mkdirSync(target, { recursive: true, mode: 0o700 })
+  chmodSync(target, 0o700)
   for (const platform of plan.platforms) {
     const connectorsDir = join(plan.identitiesDir, platform, 'config', 'connectors')
     for (const entry of readdirSync(connectorsDir, { withFileTypes: true })) {

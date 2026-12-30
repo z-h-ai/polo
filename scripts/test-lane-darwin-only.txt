@@ -16,7 +16,6 @@ packages/shared/src/agent/__tests__/claude-delegate.test.ts # POO-425 授权模�
 packages/shared/src/agent/core/__tests__/local-access-scope-whole-machine.test.ts # POO-425 授权模型：~/Library、~/Library/Containers/com.apple.mail、~/Library/Mail 等 darwin 目录语义（内容逐用例钉死，内容实证）
 packages/shared/src/agent/core/__tests__/local-access-scope.test.ts # POO-425 授权模型：/System/Volumes/Data/Users 等 darwin 卷路径语义（内容实证）
 scripts/local-release-lane.test.ts # 本机发版链＝macOS 发版语义：security find-identity -v -p codesigning 钥匙串解析、Developer ID/公证凭据面（内容实证；Linux 无 security 工具）
-infra/updates-static/PoloCaddyfile.test.ts # 需 docker 环境：caddy 校验经 docker 跑（run cnb-0vb-1kb45b5qn 实录 Executable not found: docker，services:[docker] 未把 CLI 带进 runner 容器；darwin 有 docker 照跑）
 # —— CNB r3 isolated 段新增（run cnb-76e-1kb47pr8l，Linux 首次真跑暴露）——
 #   POO-425 授权模型族：目录学按 activePlatform=process.platform 门控（local-access-scope.ts:519），
 #   darwin 的 app-data 目录（~/Library/Containers 等）在 Linux 不生效→决策 prompt 变 allow；
@@ -57,19 +56,21 @@ apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.
 #   packages/server-core/src/handlers/rpc/files.extract-document-text.worker.test.ts        1800ms/1000ms 预算
 #
 # —— CNB r2 首跑归因实测（2026-12-30，run cnb-2bo-1kb41jlt4／cnb-olc-1kb3uqsm0；POO-628 归因循环）——
-#   34 文件红名单三分处置结果：Linux 测试缺陷修测试 18（root 权限语义 15＋平台显式化 4，
-#   已修：it.skipIf(root)／stat|statx 分支／POSIX 夹具／mtime 回拨）、环境 10（其中 7 项已由
-#   .cnb.yml 环境补齐「已解」：ELECTRON_MIRROR 翻正解 5 个 import-electron 测试、procps 解
-#   launch 家族、lsof 解 archive＋PF-06、pyyaml 解 updates-static-deploy、services:docker 解
-#   PoloCaddyfile、worker 预算 linux 分支 3000ms；SentryCLI 等 0 项新增）、真 mac 语义新增 0
-#   （首批守卫已剔净）、真回归上报 1（connector symlink 父目录，已授权修复）、待复核 4
-#   （callback-server/useSessionSearch/host-completion-policy/publish-electron-release，
-#   本地 linux+root 容器两轮全绿无法复现，待 CNB 构建页摘录二次归因）。
+#   34 文件红名单三分处置结果：Linux 测试缺陷修测试 19（root 权限语义 15＋平台显式化 4，
+#   已修：it.skipIf(root)／stat|statx 分支／POSIX 夹具／mtime 回拨）、环境 10（其中 9 项已由
+#   .cnb.yml 环境补齐＋测试层 skipIf「已解」：ELECTRON_MIRROR 翻正解 5 个 import-electron
+#   测试、procps 解 launch 家族、lsof 解 archive＋PF-06、pyyaml 解 updates-static-deploy、
+#   zip/unzip 解 build-common-bun-archive、测试层 skipIf(docker) 解 PoloCaddyfile、worker
+#   预算 elapsed<3000 覆盖 CNB 实测；SentryCLI 等 0 项新增）、真 mac 语义新增 9（CNB r3
+#   isolated 段：POO-425 授权模型 ×5＋⌘ 快捷键 ×2＋DMG 安装器＋登录项，见下）、
+#   真回归上报 1（connector symlink 父目录，已授权修复）、待复核 4
+#   （callback-server／host-completion-policy／publish-electron-release/useSessionSearch，
+#   本地 linux+root 容器多轮无法复现，待 CNB 构建页摘录二次归因）。
 # —— CNB r3 环境补齐后收尾（run cnb-0vb-1kb45b5qn）——isolated 561 红＝bun 1.3.10
 #   把裸相对路径当过滤器（缺 ./ 前缀，run-isolated spawn 已修）；electron 5 文件红＝
 #   --ignore-scripts 跳过 postinstall（install-deps 已显式补跑 install.js＋
-#   ELECTRON_MIRROR=npmmirror）；PoloCaddyfile 入本清单（services:[docker] 实测未把
-#   CLI 带进 runner 容器）；launch 家族已由 procps 解、archive＋PF-06 由 lsof 解、
+#   ELECTRON_MIRROR=npmmirror）；PoloCaddyfile 测试层 skipIf(docker 不可用) 不入本清单
+#   （非 mac 语义，准入纯度不变）；launch 家族已由 procps 解、archive＋PF-06 由 lsof 解、
 #   updates-static-deploy 由 pyyaml＋CNB 侧 dev 预取解、build-common-bun-archive 由
 #   zip 解；canonical-skills-managed-filter 与 release-lane-check 为负载/网络抖动
 #   （三连 retry ok 实录，重试机制兜底，不动）；callback-server／host-completion-

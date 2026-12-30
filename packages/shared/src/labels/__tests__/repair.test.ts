@@ -164,7 +164,7 @@ describe('repairLegacyLabelIds', () => {
     expect(body[2]).toBe('{"type":"assistant","content":"trunca');
   });
 
-  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→可读/可写」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
   it.skipIf(process.getuid?.() === 0)('LREPAIR-02: on a session write failure rolls back rewritten sessions, leaves config, converges on retry', () => {
     seedLegacyWorkspace();
     const personalFile = join(root, PERSONAL_FILE);

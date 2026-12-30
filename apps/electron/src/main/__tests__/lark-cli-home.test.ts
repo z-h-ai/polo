@@ -124,7 +124,7 @@ describe('resolveLarkCliHome', () => {
     expect(plan).toEqual({ home: realHome, usedAlias: false, realHome })
   })
 
-// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→仍可写/可读」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
   test.skipIf(process.getuid?.() === 0)('临时根不可写 → LarkCliHomeError（code alias_unavailable）且不留半成品', () => {
     const root = makeTestRoot()
     const readOnly = join(root, 'read-only')

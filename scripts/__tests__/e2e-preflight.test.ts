@@ -942,8 +942,6 @@ describe('POO-494 e2e-preflight', () => {
     // package.json 同理
     const worktree2 = makeGreenWorktree(root, 'wt2')
     utimesSync(join(worktree2, 'apps/electron/dist/main.cjs'), backdate, backdate)
-    utimesSync(join(worktree2, 'packages/messaging-whatsapp-worker/dist/worker.cjs'), backdate, backdate)
-    utimesSync(join(worktree2, 'packages/messaging-wechat-worker/dist/worker.cjs'), backdate, backdate)
     writeFileSync(join(worktree2, 'apps/electron/package.json'), '{"main":"dist/entry.cjs"}\n')
     expect(inspectBuildFreshness(worktree2).fresh).toBe(false)
     expect(inspectBuildFreshness(worktree2).newerSources.join(' ')).toContain('package.json')

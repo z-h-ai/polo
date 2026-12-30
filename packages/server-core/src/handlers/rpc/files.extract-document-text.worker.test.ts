@@ -31,6 +31,11 @@
  * The REAL 27MB+ xlsx measurement belongs to device-level e2e (main session),
  * not to this suite.
  *
+ * CNB 校准注记（POO-628）：CNB linux runner（8c 容器）实测 terminate 往返
+ * 2009/2011ms（run cnb-2bo-1kb41jlt4／cnb-olc-1kb3uqsm0）——现全平台
+ * elapsed<3000 上限覆盖之（历史上曾短暂引入 darwin/linux 平台分支，合并
+ * POO-629 重设计时静默丢弃；功能上 3000＞实测已够用）。
+ *
  * Run per-file:
  * `bun test ./packages/server-core/src/handlers/rpc/files.extract-document-text.worker.test.ts`
  */

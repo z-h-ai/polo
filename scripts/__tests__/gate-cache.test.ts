@@ -360,7 +360,9 @@ describe('POO-494 门禁分层与结果复用', () => {
   })
 
   // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
-  it.skipIf(process.getuid?.() === 0)('GATE-08: 指纹不可用→缓存层禁用三泳道全跑（绝不假跳）；CLI 空/非法指纹 exit 2 拒绝查询与记录', { timeout: 90_000 }, () => {
+  // 审查 P2-3 拆分：chmod（.git 不可读）半段在 root 下不可构造 → skipIf；
+  // CLI 平台中立断言（空/非法/陈旧指纹拒绝）独立保留。
+  it.skipIf(process.getuid?.() === 0)('GATE-08a: git 不可读→指纹不可用→缓存层禁用三泳道全跑（绝不假跳）', { timeout: 90_000 }, () => {
     const sandbox = makeSandbox('empty-fp')
     // git 不可用（.git 不可读）→ fingerprint 失败 → 缓存层禁用，全跑
     chmodSync(join(sandbox.root, '.git'), 0o000)
@@ -379,6 +381,10 @@ describe('POO-494 门禁分层与结果复用', () => {
     } finally {
       chmodSync(join(sandbox.root, '.git'), 0o755)
     }
+  })
+
+  it('GATE-08b: CLI 平台中立断言——非 git 目录指纹非零退出；空/非法/陈旧指纹 exit 2 拒绝查询与记录', () => {
+    const sandbox = makeSandbox('empty-fp-cli')
 
     // CLI：非 git 目录 fingerprint 非零退出且 stdout 为空
     const nonGit = mkdtempSync(join(tmpdir(), 'poo494-nongit-'))
@@ -574,7 +580,9 @@ describe('POO-494 门禁分层与结果复用', () => {
   })
 
   // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
-  it.skipIf(process.getuid?.() === 0)('GATE-12: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶；禁用分支 mktemp 目录退出清理', { timeout: 180_000 }, () => {
+  // 审查 P2-3 拆分：KEEP 钳制半段平台中立保留；禁用分支（chmod .git 不可读）
+  // 半段在 root 下不可构造 → skipIf。
+  it('GATE-12a: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶', { timeout: 180_000 }, () => {
     const sandbox = makeSandbox('keep-clamp')
     const bucketNames = (): string[] =>
       readdirSync(join(sandbox.root, '.gate-cache')).filter((name) => /^[0-9a-f]{24}$/.test(name))
@@ -597,7 +605,10 @@ describe('POO-494 门禁分层与结果复用', () => {
     const newestFp = computeFingerprint(sandbox.root)
     expect(runLanes(sandbox.root, sandbox.script, {}, { GATE_CACHE_KEEP: '0' }).status).toBe(0)
     expect(bucketNames()).toEqual([newestFp])
+  })
 
+  it.skipIf(process.getuid?.() === 0)('GATE-12b: 禁用分支 mktemp 目录退出清理（chmod .git 不可读半段）', { timeout: 180_000 }, () => {
+    const sandbox = makeSandbox('keep-clamp-cleanup')
     // 缓存禁用分支的 mktemp 残留清扫：24h 前的历史目录被清，本次目录保留
     // （汇总行「日志=<路径>」承诺真实存在——GATE-10 契约）
     chmodSync(join(sandbox.root, '.git'), 0o000)

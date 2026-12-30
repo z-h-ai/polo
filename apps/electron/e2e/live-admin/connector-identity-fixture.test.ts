@@ -184,9 +184,13 @@ describe('seedConnectorIdentities', () => {
     const copied = join(instanceDir, 'config', 'connectors', 'link.json')
     expect(lstatSync(copied).isSymbolicLink()).toBe(true)
     expect(readlinkSync(copied)).toBe(outside)
+    // 凭据目录权限钉（审查 P1-1）：无账号记录布局下 target 由入口 mkdir 建，
+    // 必须是 0700（0700→0755 曾是本修复的回归）。
+    expect(modeOf(join(instanceDir, 'config', 'connectors'))).toBe(0o700)
   })
 
   test('readdir 顺序无关：connectors 下只有 symlink 条目（无目录条目先行）也照样落（POO-628：CNB run cnb-2bo-1kb41jlt4 上 Linux readdir 把链接排前，父目录未建即 ENOENT symlink）', () => {
+    const modeOf = (p: string): number => statSync(p).mode & 0o777
     const root = rootOf('symlink-order')
     const shared = join(root, 'connector-identities')
     const connectorsDir = join(shared, 'feishu', 'config', 'connectors')
@@ -367,7 +371,7 @@ describe('replaceIdentityTreeAtomically（POO-588 回采用；任何失败路径
     }
   }
 
-// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→仍可写/可读」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
   test.skipIf(process.getuid?.() === 0)('copy 中途抛错：暂存目录清掉、目标内容不变、无 .tmp 残留（整份凭据副本不再遗在夹具同层）', () => {
     const root = rootOf('replace-copy-fails')
     const dest = makeDest(root, 'dest-original')

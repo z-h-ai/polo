@@ -761,7 +761,7 @@ describe('R24: denied-recovery transaction (no cross-scope laundering)', () => {
     ])
   }
 
-// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「不可写→出错」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→可读写/可读」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
   it.skipIf(process.getuid?.() === 0)('P1 denied A → P2 fresh-A persist fails → B succeeds: disk A stays denied, cache unpublishable', () => {
     // P1: durable deny A.
     seedScopes()

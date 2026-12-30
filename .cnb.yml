@@ -23,8 +23,7 @@
 #    trustedDependencies 的 postinstall 有三个下载源全经 GitHub 系域名
 #    （electron → github.com 经 @electron/get；@vscode/ripgrep → api.github.com
 #    且无跳过开关；@sentry/cli → downloads.sentry-cdn.com，有跳过开关
-#    SENTRYCLI_SKIP_DOWNLOAD=1，仍写入 env 作双保险，electron 的
-#    ELECTRON_SKIP_BINARY_DOWNLOAD=1 同理）。替代：--ignore-scripts 跳过全部
+#    SENTRYCLI_SKIP_DOWNLOAD=1，仍写入 env 作双保险）。替代：--ignore-scripts 跳过全部
 #    postinstall；依赖源 registry.npmmirror.com（bun.lock 无 resolved/tarball
 #    字段，换源不影响 frozen-lockfile；已核无 GitHub tarball 源）。
 # 2. 系统 ripgrep（apt 装）—— 断链：@vscode/ripgrep 的二进制 postinstall 走
@@ -124,6 +123,7 @@
             # 一起跳过，ELECTRON_MIRROR 没机会生效——显式补跑其安装脚本（读环境
             # ELECTRON_MIRROR 走 npmmirror，dist 校验失败即红 fail-closed）
             ( cd node_modules/electron && node install.js )
+            # （原断链头注的 SKIP 语义由本步替代）
             # updates-static-deploy.test.ts 无条件读 origin/dev，浅检出必红——预取失败只告警不红
             git fetch origin dev:refs/remotes/origin/dev || echo "[warn] origin/dev 预取失败（不挡门禁，记入首跑关注清单）"
         - name: gate-validate-ci
@@ -297,6 +297,7 @@
             # 一起跳过，ELECTRON_MIRROR 没机会生效——显式补跑其安装脚本（读环境
             # ELECTRON_MIRROR 走 npmmirror，dist 校验失败即红 fail-closed）
             ( cd node_modules/electron && node install.js )
+            # （原断链头注的 SKIP 语义由本步替代）
             git fetch origin dev:refs/remotes/origin/dev || echo "[warn] origin/dev 预取失败（不挡门禁，记入首跑关注清单）"
         - name: gate-validate-ci
           timeout: 30m

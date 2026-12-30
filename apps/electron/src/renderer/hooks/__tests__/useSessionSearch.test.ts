@@ -17,7 +17,7 @@ describe('computeCollapsedPagination', () => {
   // 分组键＝本地零点的 ISO 串（startOfDay），随进程时区变化——用例里的折叠键
   // 统一按同源 startOfDay 动态构造，不再钉死字面 UTC 键（CNB runner
   // TZ=Asia/Shanghai 实录红，POO-628 run cnb-0vb-1kb45b5qn）。
-  const absentKey = startOfDay(new Date(Date.parse('2026-03-05T10:00:00.000Z'))).toISOString()
+  const realKey = startOfDay(new Date(Date.parse('2026-03-05T10:00:00.000Z'))).toISOString()
   it('does not hide items when current view has only one group and that group is collapsed', () => {
     const sessions = [
       makeSession('s1'),
@@ -27,7 +27,7 @@ describe('computeCollapsedPagination', () => {
     const result = computeCollapsedPagination(
       sessions,
       50,
-      new Set([absentKey]),
+      new Set([realKey]),
       'date'
     )
 
