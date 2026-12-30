@@ -10,9 +10,11 @@
  * - <-> → ↔ (left-right arrow)
  * - => → ⇒ (double right arrow)
  * - <=> → ⇔ (double bidirectional arrow)
- * - -- → – (en-dash)
  * - ... → … (ellipsis)
- * - != → ≠ (not equal)
+ *
+ * POO-619 COR-05 定案: `--` (en-dash) and `!=` (≠) were REMOVED on purpose —
+ * they kept rewriting CLI/technical drafts (`git log --oneline `, `a != b`).
+ * No settings gate: not worth a door for two rules.
  */
 
 interface Replacement {
@@ -34,8 +36,6 @@ const REPLACEMENTS: Replacement[] = [
   { pattern: '->', replacement: '→' },
   { pattern: '<-', replacement: '←' },
   { pattern: '=>', replacement: '⇒' },
-  { pattern: '--', replacement: '–' },
-  { pattern: '!=', replacement: '≠' },
 ]
 
 interface SmartTypographyResult {
