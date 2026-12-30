@@ -77,9 +77,8 @@ const PLUS_PANEL_SELECTOR = '[data-testid="composer-plus-panel"]'
 const SET_WORKING_DIR_ROW_SELECTOR = '[data-testid="inline-mention-set-working-dir"]'
 const VIEW_ALL_SELECTOR = '[data-testid="pc-mention-empty-view-all"]'
 const POPOVER_WRAPPER_SELECTOR = '[data-radix-popper-content-wrapper]'
-const PROJECT_TAB_HEADER_SELECTOR = '[data-testid="pc-tab-sidebar-header"]'
+const PROJECT_TAB_HEADER_SELECTOR = '[data-testid="project-tab-sidebar-header"]'
 const FILES_TAB_SELECTOR = '[data-testid="pc-tab-files"]'
-const MESSAGES_TAB_SELECTOR = '[data-testid="pc-tab-messages"]'
 const LIBRARY_SELECTOR = '[data-testid="pc-library"]'
 const HOME_HUB_SELECTOR = '[data-testid="home-app-hub"]'
 const HOME_TAB_SELECTOR = '[data-testid="topbar-home-tab"]'
@@ -826,7 +825,7 @@ async function enterProjectCardByName(main: CdpSession, name: string, timeoutMs 
   }
   const inProject = await pollFor(() => evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(PROJECT_TAB_HEADER_SELECTOR)}))`).catch(() => false), 30000, 500)
   if (!inProject) {
-    throw new LiveAdminError('PROJECT_SESSION_NOT_REACHED', '点项目卡后 30 秒内没有出现项目页签侧栏（pc-tab-sidebar-header）', 1)
+    throw new LiveAdminError('PROJECT_SESSION_NOT_REACHED', '点项目卡后 30 秒内没有出现项目页签侧栏（project-tab-sidebar-header）', 1)
   }
   await sleep(1000)
 }
@@ -1240,8 +1239,13 @@ async function scenarioCM03(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
     code: exitStep.ok ? undefined : 'FILES_VIEW_NOT_OPENED',
     screenshot: shotExit,
   })
-  // 收尾：回消息页签（尽力，失败不影响场景判定——reset 夹具能兜住）。
-  await clickSelector(main, MESSAGES_TAB_SELECTOR, 10000).catch(() => undefined)
+  // 收尾：回消息视图（尽力，失败不影响场景判定——本构建桌面条是单颗「文件」开关钮
+  // （POO-328，pc-tab-files 点击切换），没有 pc-tab-messages；再点一次即回消息默认视图）。
+  const stillFiles = await evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(LIBRARY_SELECTOR)}))`).catch(() => false)
+  if (stillFiles) {
+    await clickSelector(main, FILES_TAB_SELECTOR, 10000).catch(() => undefined)
+    await pollFor(async () => ((await evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(LIBRARY_SELECTOR)}))`).catch(() => true)) ? null : true), 10000, 400)
+  }
   await sleep(600)
 }
 
