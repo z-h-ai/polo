@@ -548,6 +548,10 @@ export function InlineSlashCommand({
           break
         case 'Enter':
         case 'Tab':
+          // POO-618 Q5 (useFlatPanelKeyboard L4 同款): modifier combos belong
+          // to app/system shortcuts (⌘Enter sends) — never a row pick, and
+          // the composer's released ⌘Enter must not be swallowed here.
+          if (e.metaKey || e.ctrlKey || e.altKey) return
           e.preventDefault()
           if (flatItems[selectedIndex]) {
             handleSelect(flatItems[selectedIndex])
