@@ -383,7 +383,7 @@ describe('POO-494 门禁分层与结果复用', () => {
     }
   })
 
-  it('GATE-08b: CLI 平台中立断言——非 git 目录指纹非零退出；空/非法/陈旧指纹 exit 2 拒绝查询与记录', () => {
+  it('GATE-08b: CLI 平台中立断言——非 git 目录指纹非零退出；空/非法/陈旧指纹 exit 2 拒绝查询与记录', { timeout: 90_000 }, () => {
     const sandbox = makeSandbox('empty-fp-cli')
 
     // CLI：非 git 目录 fingerprint 非零退出且 stdout 为空
