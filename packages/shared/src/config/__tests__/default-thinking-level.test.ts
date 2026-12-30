@@ -115,6 +115,9 @@ describe('default thinking level storage', () => {
     expect(output).toBe('medium')
   })
 
+  // 用例预算 20s（POO-590/592 同款）：每档位两次 runEval 子进程 spawn，串联
+  // 12+ 个 bun 子进程在共享开发机高负载下超默认 5s（门禁 7509ms 假红）——
+  // 纯预算放宽、断言与等待语义不变（单文件复跑恒绿）。
   it('supports every thinking level', () => {
     const { configDir } = setupWorkspaceConfigDir()
     for (const level of THINKING_LEVEL_IDS) {
@@ -122,7 +125,7 @@ describe('default thinking level storage', () => {
       const output = runEval(configDir, "console.log(String(getDefaultThinkingLevel()))")
       expect(output).toBe(level)
     }
-  })
+  }, 20_000)
 
   it('migrates legacy "think" value to "medium"', () => {
     const { configDir, configPath } = setupWorkspaceConfigDir()
