@@ -7,7 +7,7 @@ import { RichTextInput, isEscapeDuringComposition, type RichTextInputHandle } fr
 
 if (typeof document === 'undefined') GlobalRegistrator.register()
 setupI18n([initReactI18next])
-const { render, fireEvent, cleanup } = await import('@testing-library/react')
+const { render, fireEvent, cleanup, act } = await import('@testing-library/react')
 afterEach(cleanup)
 
 describe('isEscapeDuringComposition', () => {
@@ -231,4 +231,45 @@ describe('RichTextInput onInput forwards inputType (POO-619)', () => {
     expect(inputs[1]).toEqual({ value: 'hi ', caret: 3, inputType: 'historyUndo' })
     view.unmount()
   })
+})
+
+// ============================================================================
+// POO-620 — 打磨项回归：defaultParagraphSeparator 每文档一次（不再随 focus 重
+// 放）；占位符可见时照常轮换（PSH-03 可见行为零变化的守护面）。
+// ============================================================================
+describe('RichTextInput defaultParagraphSeparator — one application per document (POO-620)', () => {
+  it('focuses fire the global command once, not once per focus', () => {
+    const calls: string[][] = []
+    const owner = document as unknown as { execCommand?: (command: string, ui?: boolean, value?: string) => boolean }
+    const original = owner.execCommand
+    owner.execCommand = (command, ui, value) => { calls.push([command, String(ui), String(value)]); return true }
+    try {
+      const view = render(createElement(RichTextInput, { value: '', onChange: () => {} }))
+      const editor = view.getByRole('textbox')
+      fireEvent.focus(editor)
+      fireEvent.blur(editor)
+      fireEvent.focus(editor)
+      expect(calls).toEqual([['defaultParagraphSeparator', 'false', 'br']])
+      view.unmount()
+    } finally {
+      if (original === undefined) delete owner.execCommand
+      else owner.execCommand = original
+    }
+  })
+})
+
+describe('RichTextInput placeholder rotation — visible placeholder still rotates (POO-620 PSH-03)', () => {
+  it('swaps to the next placeholder after the interval while the input is empty', async () => {
+    const view = render(createElement(RichTextInput, {
+      value: '', onChange: () => {},
+      placeholder: ['轮播甲', '轮播乙'],
+    }))
+    // The first placeholder shows immediately.
+    expect(view.getByText('轮播甲')).toBeTruthy()
+    // One rotation period + the 300ms fade — the second placeholder shows.
+    // The wait rides act() so the interval's state updates stay contained.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5600)) })
+    expect(view.getByText('轮播乙')).toBeTruthy()
+    view.unmount()
+  }, 12000)
 })

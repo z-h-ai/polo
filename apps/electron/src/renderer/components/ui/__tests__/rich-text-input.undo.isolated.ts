@@ -130,6 +130,19 @@ function installExecCommandStub(getEditor: () => HTMLElement | null) {
       } finally {
         restoring = false
       }
+      // Chromium fact #3 (POO-620 W2 review): undoing an execCommand edit
+      // RESTORES the replaced text as a SELECTED range — the caret does not
+      // come back collapsed. The stub selects the restored content (the
+      // faithful per-span model would select just the replaced span; the
+      // collapse-under-test only needs "non-collapsed range owned by this
+      // editor"). Without this, the collapse in handleInput is unobservable.
+      const restoredSelection = window.getSelection()
+      if (restoredSelection) {
+        const restoredRange = document.createRange()
+        restoredRange.selectNodeContents(editor)
+        restoredSelection.removeAllRanges()
+        restoredSelection.addRange(restoredRange)
+      }
       // Chromium fires an input event with the history inputType.
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'historyUndo' }))
       return true
@@ -514,5 +527,66 @@ describe('POO-619 COR-04 — small transforms keep ⌘Z working (applyLocalTextE
     expect(applied).toBe(false)
     expect(stub.undoStack).toHaveLength(0)
     expect(box.textContent).toBe('hi ')
+  })
+
+  // POO-620 (W2 review fix) — Chromium restores the replaced text SELECTED
+  // after undo; left selected, the next keystroke REPLACES the restored text.
+  // The history frame must collapse the selection to the restored range's
+  // end, so typing after ⌘Z appends and the restored text survives.
+  it('⌘Z collapses the post-undo selected range — the next keystroke appends, not replaces', async () => {
+    const changes: string[] = []
+    editor = renderControlledEditor(changes)
+    const box = screen.getByRole('textbox') as HTMLElement
+    act(() => { box.focus() })
+    setModelCaret(box, 2)
+
+    act(() => {
+      editor.handle.current!.applyLocalTextEdit({ start: 0, end: 1, replacement: 'H', caret: 2 })
+    })
+    expect(editor.handle.current!.getRenderedInput().value).toBe('Hi ')
+
+    await act(async () => {
+      document.execCommand('undo', false)
+    })
+    // The restored text is NOT selected anymore: the history frame collapsed
+    // the selection to the restored range's end…
+    const selection = window.getSelection()!
+    expect(selection.rangeCount).toBe(1)
+    expect(selection.getRangeAt(0).collapsed).toBe(true)
+    // …and the caret sits after the restored content (the stub models the
+    // restored range as the whole content, so the collapsed caret lands at
+    // the content's end — model position 3 of 'hi ').
+    expect(editor.handle.current!.getRenderedInput().selectionStart).toBe(3)
+    // The behavior that motivated the fix: typing now APPENDS — the restored
+    // text is not wiped by a replacement.
+    setModelCaretAtEnd(box)
+    act(() => {
+      document.execCommand('insertText', false, 'x')
+    })
+    expect(editor.handle.current!.getRenderedInput().value).toBe('hi x')
+    expect(changes[changes.length - 1]).toBe('hi x')
+  })
+
+  it('a plain-typing ⌘Z also ends collapsed at the restored end (undo chain intact)', async () => {
+    const changes: string[] = []
+    editor = renderControlledEditor(changes, 'a')
+    const box = screen.getByRole('textbox') as HTMLElement
+    act(() => { box.focus() })
+    setModelCaret(box, 1)
+    act(() => {
+      document.execCommand('insertText', false, 'b')
+    })
+    expect(editor.handle.current!.getRenderedInput().value).toBe('ab')
+
+    // No span-selection modeling here: place a COLLAPSED caret before the
+    // history frame — the collapse must be a no-op for it.
+    setModelCaret(box, 1)
+    await act(async () => {
+      document.execCommand('undo', false)
+    })
+    const selection = window.getSelection()!
+    expect(selection.rangeCount).toBe(1)
+    expect(selection.getRangeAt(0).collapsed).toBe(true)
+    expect(editor.handle.current!.getRenderedInput().value).toBe('a')
   })
 })

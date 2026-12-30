@@ -9,9 +9,6 @@ export { StructuredInput } from './StructuredInput'
 export { PermissionRequest } from './structured/PermissionRequest'
 export { QuestionRequest } from './structured/QuestionRequest'
 
-// Hooks
-export { useAutoGrow } from './useAutoGrow'
-
 // Types
 export type {
   InputMode,
