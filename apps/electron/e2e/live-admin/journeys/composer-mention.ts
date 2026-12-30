@@ -869,6 +869,14 @@ async function startPlainSession(main: CdpSession): Promise<void> {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     })()`).catch(() => false)
+    if (!buttonVisible) {
+      // 左栏 rail 收起时新建会话按钮不可见：先点表头的侧栏开关（client-driving 配方）。
+      const toggled = await clickTextButtonLocal(main, '切换侧栏', 8000)
+      if (toggled === null) {
+        await clickSelector(main, '[data-testid="navigator-sidebar-toggle"]', 8000).catch(() => undefined)
+      }
+      await sleep(800)
+    }
     try {
       if (buttonVisible) {
         await clickSelector(main, NEW_CHAT_SELECTOR, 20000)
@@ -1250,17 +1258,23 @@ async function scenarioCM03(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
   const shotEmpty = await shootAcc(ctx, acc, '01-empty-face')
   const lastPopover = await readAssetPopover(main)
   const envRestricted = !emptyStep.ok && lastPopover.open && lastPopover.face === 'results' && lastPopover.rows > 0
-  pushStep(acc, {
-    name: 'empty-face',
-    passed: emptyStep.ok,
-    status: emptyStep.ok ? 'passed' : envRestricted ? 'skipped' : 'failed',
-    code: emptyStep.ok ? undefined : envRestricted ? 'ENVIRONMENT_RESTRICTED' : 'EMPTY_FACE_MISSING',
-    note: envRestricted ? '模糊检索命中旧资料，空态脸 UI 构造不出；空库项目可覆盖（环境受限记录型）' : undefined,
-    screenshot: shotEmpty,
-    observed: emptyStep.ok
-      ? { face: (emptyStep.value as AssetPopoverReading).face, status_rows: (emptyStep.value as AssetPopoverReading).status_rows, view_all_text: (emptyStep.value as AssetPopoverReading).view_all_text }
-      : { note: emptyStep.error, face: lastPopover.face, rows: lastPopover.rows },
-  })
+  if (envRestricted && acc.steps.length > 0) {
+    // runStep 已落失败记录：环境受限时原地改成 SKIP（不重复推一条，避免失败记录压过 SKIP）。
+    const last = acc.steps[acc.steps.length - 1]
+    if (last && last.name === 'empty-face' && last.status === 'failed') {
+      last.status = 'skipped'
+      last.code = 'ENVIRONMENT_RESTRICTED'
+      last.note = `模糊检索命中旧资料（${lastPopover.rows} 行），空态脸 UI 构造不出；空库项目可覆盖（环境受限记录型）`
+    }
+  } else if (emptyStep.ok) {
+    pushStep(acc, {
+      name: 'empty-face',
+      passed: true,
+      status: 'passed',
+      screenshot: shotEmpty,
+      observed: { face: (emptyStep.value as AssetPopoverReading).face, status_rows: (emptyStep.value as AssetPopoverReading).status_rows, view_all_text: (emptyStep.value as AssetPopoverReading).view_all_text },
+    })
+  }
 
   // 记录型 SKIP：这三条的触发条件环境构造不了（失败脸要搜索请求失败注入；准备中脸
   // 要货架应答恰有 processing 文件的瞬时窗口；空态脸在非空库+模糊检索下打不出）。
@@ -1441,7 +1455,7 @@ async function cm06Leg(
   acc.currentStep = `cm06-${leg.key}-open`
   const openStep = await runStep(acc, ctx, main, `cm06-${leg.key}-open`, async () => {
     // 等上一条消息的轮次走完再发（排队发送不上屏成气泡，截图实证过：回复已中断/排队态）。
-    await waitComposerIdle(main, 180000)
+    await waitComposerIdle(main, 480000)
     await leg.open()
     const opened = await pollFor(async () => ((await readPanels(main))[leg.key as keyof PanelsReading] ? true : null), 8000, 250)
     if (!opened) {
@@ -1733,23 +1747,34 @@ async function scenarioCM09(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
     await tapKey(main, KEY_ENTER_SHIFT)
     await sleep(400)
     const popover = await readAssetPopover(main)
-    if (!popover.open) throw new CdpError('Shift+Enter 后弹层关了（应保持开着）')
     const text = await composerTextOf(main)
     const hasNewline = text.includes('\n')
     const insertedToken = /\[(skill|source|file|folder):/.test(text)
     if (!hasNewline) throw new CdpError(`编辑器没有换行（text=${JSON.stringify(text).slice(0, 80)}）`)
     if (insertedToken) throw new CdpError('有行被选中（编辑器出现了引用记号）——Shift+Enter 被当成选中')
+    if (!popover.open) {
+      // 换行进了、没有选中，但弹层关了：换行的 \n 按共享触发规则（空白结束 @query）
+      // 使查询失效，弹层随之关闭——与 Plan 的「菜单仍在」预期相悖，如实记 FAIL 供裁决。
+      throw new CdpError(`Shift+Enter 后弹层关了（换行已插入 text=${JSON.stringify(text).slice(0, 80)}；\\n 按触发规则结束 @query 使弹层关闭——与 Plan「菜单仍在」相悖）`)
+    }
     return { text: JSON.stringify(text).slice(0, 80), rows: popover.rows }
   })
   const shot = await shootAcc(ctx, acc, '01-shift-enter')
-  pushStep(acc, {
-    name: 'shift-enter',
-    passed: step.ok,
-    status: step.ok ? 'passed' : 'failed',
-    code: step.ok ? undefined : 'SHIFT_ENTER_BROKEN',
-    screenshot: shot,
-    observed: step.ok ? (step.value as { text: string; rows: number }) : { note: step.error },
-  })
+  if (step.ok) {
+    pushStep(acc, {
+      name: 'shift-enter',
+      passed: true,
+      status: 'passed',
+      screenshot: shot,
+      observed: step.value as { text: string; rows: number },
+    })
+  } else {
+    // 失败记录由 runStep 落（note 已含机制与 Plan 相悖点）；这里只补裁决提示进最后一条。
+    const last = acc.steps[acc.steps.length - 1]
+    if (last && last.name === 'shift-enter' && !last.note) {
+      last.note = '换行与不误选两条已满足；弹层未保持——Plan「菜单仍在」与产品触发规则（空白结束 @query）相悖，待裁决'
+    }
+  }
 }
 
 /** CM-10 撤销：技能行成徽章 → ⌘Z 回 @ 文本态 → 再输入正常（无技能则 SKIP）。 */
