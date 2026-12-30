@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {"meta": {"case_id": "ACC-CLIENT-COMPOSER-MENTION-01", "title": "输入框 @ 提及族：货架、打字筛选、三脸出口、无结果直发、六面板 ⌘Enter 放行、中文触发、邮箱不弹、Shift+Enter、撤销、读屏语义链", "source_card": "POO-620", "scenario_ids": ["CM-01", "CM-02", "CM-03", "CM-04", "CM-05", "CM-06", "CM-07", "CM-08", "CM-09", "CM-10", "CM-11"], "journey": "composer-mention", "tiers": ["core-journey"], "pages": ["chat/composer"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "via": "run"}
+  ]
+}
