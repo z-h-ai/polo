@@ -427,6 +427,12 @@ const harnessState: {
    * the B4 variant holds the reply 1.2s past the decision return so the
    * route-registration-before-reply ordering becomes assertable. */
   holdTurnMs: number
+  /** P2-B (复审修复): ONE-SHOT fast-turn flag for the NEXT fake turn — the
+   * turn's text_complete + complete fire SYNCHRONOUSLY inside sendMessage,
+   * before the promise resolves. Only a DECISION-TIME route registration
+   * (onLanded 先于回合) can have the route in place when those events fan
+   * out; the held variant cannot discriminate that. */
+  syncTurn: boolean
   /** P2-7: the orchestrator's recorded log lines (the C1 bounce assertion
    * greps them the way a real client log is grepped). */
   orchestratorLog: string[]
@@ -443,6 +449,7 @@ const harnessState: {
   judgeScript: [],
   openAuthWindows: [],
   holdTurnMs: 0,
+  syncTurn: false,
   orchestratorLog: [],
 }
 
@@ -485,8 +492,32 @@ const harnessSessionManager: Record<string, unknown> = {
     // the SAME entry the production event sink uses. The gateway then fans
     // the reply out through the session's delivery routes → the REAL lark
     // BridgedAdapter → sendBotText → the fake CLI's im-send.
+    const gateway = harnessState.gateway
     harnessState.turnSeq += 1
     const reply = `PI-FIXTURE-REPLY#${harnessState.turnSeq}:${sessionId}`
+    const emitTurn = (live: ShimSession): void => {
+      live.replies.push(reply)
+      live.lastMessageAt = Date.now()
+      appendSessionLine(live.file, { role: 'assistant', content: reply, at: Date.now(), fakePi: true })
+      gateway?.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
+        type: 'text_complete', sessionId, text: reply, isIntermediate: false, timestamp: Date.now(),
+      })
+      gateway?.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
+        type: 'complete', sessionId, hasUnread: true,
+      })
+    }
+    // P2-B (复审修复): the FAST variant — the turn's events fire
+    // SYNCHRONOUSLY inside sendMessage, BEFORE the promise resolves. A
+    // route that was not registered at DECISION time (onLanded, which runs
+    // before sendMessage) cannot exist yet → the reply hits the zero-target
+    // branch and the delivery assertion below turns red. This is the
+    // onLanded discriminator the held variant (1200ms) cannot be.
+    if (harnessState.syncTurn) {
+      harnessState.syncTurn = false
+      const live = harnessState.sessions.get(sessionId)
+      if (live) emitTurn(live)
+      return
+    }
     // P2-7: a scenario-held variant (holdTurnMs, one-shot) delays the reply
     // PAST the front desk's decision return — the route must already be
     // registered when the late reply fans out.
@@ -494,17 +525,8 @@ const harnessSessionManager: Record<string, unknown> = {
     harnessState.holdTurnMs = 0
     setTimeout(() => {
       const live = harnessState.sessions.get(sessionId)
-      const gateway = harnessState.gateway
-      if (!live || !gateway) return
-      live.replies.push(reply)
-      live.lastMessageAt = Date.now()
-      appendSessionLine(live.file, { role: 'assistant', content: reply, at: Date.now(), fakePi: true })
-      gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
-        type: 'text_complete', sessionId, text: reply, isIntermediate: false, timestamp: Date.now(),
-      })
-      gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'all' }, {
-        type: 'complete', sessionId, hasUnread: true,
-      })
+      if (!live) return
+      emitTurn(live)
     }, turnDelay)
   },
 }
@@ -1008,6 +1030,46 @@ async function journeyMain() {
     check('B1', 'B1: scenario ran to completion', false, { error: String(err) })
   }
 
+  /* ── B1 快回合变体（P2-B 复审修复）: onLanded 的判别力 ──
+   * B4 msg1 的 held 变体（1200ms）判别不了 onLanded——只要登记发生在回合
+   * 回复之前（决策时或发送时都行）就必胜。快回合变体让夹具 sendMessage 在
+   * 返回前同步发 text_complete + complete（零延迟）：只有决策时登记
+   * （onLanded 先于回合）能让路由就位——删掉 onLanded 这条送达断言变红
+   * （零目标分支 → 静默无投递）。挂进 B1（纯规则层数字落位，不加判案）。 */
+  try {
+    seedPendingAsk('快回合这句也要回', [
+      { kind: 'new', projectId: 'proj-default' },
+      { kind: 'new', projectId: 'proj-ops' },
+    ])
+    const guidanceBefore = harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length
+    const createdBefore = harnessState.createdSessions.length
+    harnessState.syncTurn = true
+    injectInbound('om-b1-fast', '2')
+    await until(() => harnessState.createdSessions.length > createdBefore, 20000)
+    const fastLandings = harnessState.createdSessions.slice(createdBefore)
+    const sFast = fastLandings.find(e => e.projectId === 'proj-ops')?.sessionId
+    check('B1', 'B1 快回合: answering 「2」 landed the pick session (sync variant armed)',
+      fastLandings.length === 1 && Boolean(sFast), { landings: fastLandings })
+    if (!sFast) throw new Error('B1 fast: no landing session')
+
+    const fastMarker = await untilReplies(sFast, 1)
+    const fastSend = await untilLarkSend(fastMarker)
+    check('B1', 'B1 快回合: the ZERO-delay reply still delivered (onLanded 决策时登记必胜)',
+      fastSend.channelId === OWNER_ID, { marker: fastMarker, send: fastSend })
+    // The CLI logs its invocation a beat behind the spy (B1 parity).
+    await until(() => readCliCalls().some(l => l.includes('im-send') && l.includes(fastMarker)), 15000)
+    check('B1', 'B1 快回合: the fake CLI logged the fast reply send (end-to-end evidence)',
+      readCliCalls().some(l => l.includes('im-send') && l.includes(fastMarker)), { marker: fastMarker })
+    // A REGISTERED in-chat turn must never wake the zero-target guidance —
+    // the fast shape is exactly the ①A race, survived by onLanded.
+    check('B1', 'B1 快回合: the registered in-chat turn fired NO guidance line (①A 兜底未触达)',
+      harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length === guidanceBefore,
+      { after: harnessState.larkSends.filter(s => s.text === UNBOUND_GUIDANCE).length, before: guidanceBefore })
+    await captureHost('B1', 'b1-01-fast-turn')
+  } catch (err) {
+    check('B1', 'B1 快回合: scenario ran to completion', false, { error: String(err) })
+  }
+
   /* ── B2: 换话题新建 → 第二会话 + 原话入会话 ── */
   try {
     // The rules layer only matches the BARE gesture; 「换个话题 + 内容」 goes
@@ -1083,7 +1145,10 @@ async function journeyMain() {
     const b3ReplyCount = harnessState.sessions.get(s3)?.replies.length ?? 0
     harnessState.holdTurnMs = 1200
     injectInbound('om-b4-continue', '继续刚才那个')
-    await until(() => harnessState.gateway!.deliveryRoutesFor(s3).length >= 1, 5000)
+    // P3-d (复审修复): the route wait rides a 20s budget (same relax as
+    // 1e59f2e7d — a loaded dev machine must not turn the wait red; the
+    // assertion below is unchanged).
+    await until(() => harnessState.gateway!.deliveryRoutesFor(s3).length >= 1, 20000)
     check('B4', 'B4 msg1: the landing route registered BEFORE the held reply (决策先归，onLanded 先于回合)',
       harnessState.gateway!.deliveryRoutesFor(s3).length >= 1,
       { routes: harnessState.gateway!.deliveryRoutesFor(s3), holdTurnMs: 1200 })

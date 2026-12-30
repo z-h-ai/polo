@@ -103,6 +103,12 @@ export interface FeishuChannelOrchestratorConfig {
     registerExternalAdapter(workspaceId: string, adapter: unknown): Promise<void>
     unregisterExternalAdapter(workspaceId: string, platform: PlatformType): Promise<void>
     restorePlatform(workspaceId: string, platform: PlatformType): Promise<void>
+    /**
+     * P2-A (复审修复): the adapter-slot reader for the bounce's identity
+     * gate — the concrete registry exposes it (handlers/connectors.ts reads
+     * it the same optional-structural way); doubles may omit it.
+     */
+    getAdapterFor?(workspaceId: string, platform: PlatformType): unknown | undefined
   }
   /** The Feishu driver (ctx resolution + owner identity). */
   driver: FeishuConnectorDriver
@@ -164,7 +170,12 @@ export class FeishuChannelOrchestrator {
   private readonly restoreInFlight = new Map<string, Promise<void>>()
   /** POO-578 审查修复 (P1-3): one bounce per instance key at a time — same
    * restoreInFlight pattern; the bounce's consumer.stop + daemon stop awaits
-   * are a long window a second reconnect trigger must not double-run. */
+   * are a long window a second reconnect trigger must not double-run.
+   * P3-c (复审, 注释不改行为): the dedup's narrow window — after the run
+   * settles and the finally clears this entry — is benign: a further trigger
+   * still carries the PRE-bounce channel ref, which the doBounce stale-watch
+   * guard (`channels.get(key) !== channel`) no-ops; only the restarted
+   * channel's own watch may bounce again. */
   private readonly bounceInFlight = new Map<string, Promise<void>>()
 
   /** POO-513 U6 交接: workspaceId → the space whose card owns the channel. */
@@ -450,15 +461,13 @@ export class FeishuChannelOrchestrator {
       workspaceId: channel.workspaceId,
     })
     await channel.consumer.stop().catch(() => {})
-    await config.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
-    await stopFeishuEventDaemon(channel.ctx).catch(() => {})
-    // P1-3 (审查修复): the stops above are a LONG await window (the consumer
-    // stop alone budgets ≥3s). Same recheck as doRestoreChannel's post-
-    // preflight guard: (a) no channel re-appeared meanwhile (startChannel's
-    // adoptChannel would silently overwrite it), (b) the row is still
-    // connected AND the scope is still the ACTIVE space — a user disconnect
-    // or a scope switch inside the window would otherwise orphan the freshly
-    // started chain. Any miss abandons the bounce (logged, no start).
+    // P2-A (复审修复): the consumer stop is a LONG await window (≥3s) during
+    // which doRestoreChannel may start a fresh channel — adoptChannel sets
+    // this key and registers a NEW adapter BEFORE the bounce resumes. The
+    // channel_present recheck therefore moved HERE, BEFORE the destructive
+    // teardown: the old post-teardown placement let this bounce's
+    // unconditional unregister rip the fresh channel's adapter out (outbound
+    // dead, row still 'connected').
     if (this.channels.has(key)) {
       config.logger?.warn('feishu bus bounce abandoned — a channel re-appeared mid-flight', {
         event: 'feishu_channel_bounce_abandoned',
@@ -467,6 +476,31 @@ export class FeishuChannelOrchestrator {
       })
       return
     }
+    // P2-A: the identity gate — the slot may only be torn down while it
+    // holds OUR adapter. An EMPTY slot is fine (the unregister is a no-op
+    // there; a concurrent teardown path already removed it); a DIFFERENT
+    // adapter means another chain (e.g. a manual restore after a user
+    // disconnect in the window) owns lark — the bounce neither unregisters
+    // it nor stops the daemon (`event stop` rides the shared home env and
+    // would kill the NEW registrant's daemon). Same recheck discipline as
+    // doRestoreChannel's post-preflight guard continues below: (b) the row
+    // is still connected AND the scope is still the ACTIVE space — a user
+    // disconnect or a scope switch inside the window would otherwise orphan
+    // the freshly started chain. Any miss abandons the bounce (logged, no
+    // start).
+    const slotAdapter = config.registry.getAdapterFor?.(channel.workspaceId, 'lark')
+    if (slotAdapter !== undefined && slotAdapter !== channel.adapter) {
+      config.logger?.warn('feishu bus bounce abandoned — the lark adapter slot is owned by another chain', {
+        event: 'feishu_channel_bounce_abandoned',
+        workspaceId: channel.workspaceId,
+        reason: 'adapter_superseded',
+      })
+      return
+    }
+    await config.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
+    // P2-A: the daemon stop rides the same gate — only while this channel is
+    // still the registrant of the slot it shares the home with.
+    await stopFeishuEventDaemon(channel.ctx).catch(() => {})
     const activeSpace = getRuntimeActiveProductSpace()
     if (!activeSpace || activeSpace !== channel.scope.productSpaceId) {
       config.logger?.warn('feishu bus bounce abandoned — scope is no longer the active space', {
