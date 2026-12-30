@@ -1,6 +1,7 @@
 {
   "version": 1,
   "enabled": true,
+  "cloud_gate": "off",
   "auto_deploy": false,
   "online_version": [
     "bash",
@@ -26,9 +27,21 @@
     ".agents/skills/*/tools/source-baseline/**"
   ],
   "artifact_urls": [
-    ["curl", "-fsSI", "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-arm64.dmg"],
-    ["curl", "-fsSI", "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-x64.AppImage"],
-    ["curl", "-fsSI", "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-x64.exe"]
+    [
+      "curl",
+      "-fsSI",
+      "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-arm64.dmg"
+    ],
+    [
+      "curl",
+      "-fsSI",
+      "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-x64.AppImage"
+    ],
+    [
+      "curl",
+      "-fsSI",
+      "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-x64.exe"
+    ]
   ],
   "watch_timeout_minutes": 90,
   "watch_poll_seconds": 60,
@@ -56,5 +69,8 @@
     "--resolve-online"
   ],
   "disk_min_free_gb": 70,
-  "notes_check_confirmed_distortion_tags": ["v0.92.0", "v0.93.0"]
+  "notes_check_confirmed_distortion_tags": [
+    "v0.92.0",
+    "v0.93.0"
+  ]
 }

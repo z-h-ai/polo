@@ -17,6 +17,12 @@ export const RELEASE_LANE_REF = 'refs/release/lane'
 export const DEFAULT_LANE_REMOTE = 'origin'
 export const LANE_CONFIG_PATH = resolve(import.meta.dir, '..', '.release-lane.json')
 
+// POO-622 — 云门（POO-621 评审修订 r2/r2.1）：绿标记与用户放行载体的引用面。
+// 绿标记是轻量引用（读取方 fetch 后用 git 算树哈希，避开 annotated 双行坑）；
+// override 指向一个标注提交（放行人/理由/期望树写在提交说明里）。
+export const GATE_GREEN_REF_GLOB = 'refs/release/gate-green/*'
+export const GATE_OVERRIDE_REF_PREFIX = 'refs/release/gate-override/'
+
 const COMMIT_PATTERN = /^[a-f0-9]{40}$/
 // `git ls-remote` on a flaky network: bounded and retried. Only the transport
 // is retried; the verdict itself does not depend on the attempt.
@@ -110,6 +116,155 @@ export function isLaneEnabled(configPath: string = LANE_CONFIG_PATH): boolean {
   }
 }
 
+// ── POO-622 云门三态（off|shadow|enforce）────────────────────────────────────
+// 语义（同步进 .release-lane.json.keys.md）：缺失（无文件或键缺失）＝ off＝现状；
+// 非法值＝报错拒绝（fail-closed，不静默）。shadow＝只记录；enforce＝发布流水线
+// preflight 以 git 读取核对「tag 提交树哈希 == 某 gate-green 标记指向提交的树哈希」。
+
+export type CloudGateMode = 'off' | 'shadow' | 'enforce'
+
+export function readCloudGateMode(configPath: string = LANE_CONFIG_PATH): CloudGateMode {
+  if (!existsSync(configPath)) return 'off'
+  let config: { cloud_gate?: unknown } | null
+  try {
+    config = JSON.parse(readFileSync(configPath, 'utf8')) as { cloud_gate?: unknown } | null
+  } catch (error) {
+    throw new Error(`读不了 .release-lane.json（${configPath}），cloud_gate 按「读不到就停」拒绝核对：${error instanceof Error ? error.message : String(error)}`)
+  }
+  const value = config?.cloud_gate
+  if (value === undefined) return 'off'
+  if (value === 'off' || value === 'shadow' || value === 'enforce') return value
+  throw new Error(`cloud_gate 非法值 ${JSON.stringify(value)}（只认 off|shadow|enforce；缺失=off；非法值拒绝，不静默）`)
+}
+
+/** Parse `git ls-remote <remote> 'refs/release/gate-green/*'` output（多行）。 */
+export function parseGateGreenRefs(lsRemoteOutput: string): Array<{ ref: string; sha: string }> {
+  const refs: Array<{ ref: string; sha: string }> = []
+  const lines = lsRemoteOutput
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+  for (const line of lines) {
+    const [sha, ref] = line.split(/\s+/)
+    if (!sha || !ref || !COMMIT_PATTERN.test(sha) || !ref.startsWith('refs/release/gate-green/')) {
+      throw new Error(`读不到合法的云门绿标记列表（git ls-remote 输出无法解析：${line}）`)
+    }
+    refs.push({ ref, sha })
+  }
+  return refs
+}
+
+/**
+ * override 标注提交的说明格式（逐字段一行；缺任一字段视为无效）：
+ *   approver: <放行人>
+ *   reason: <理由>
+ *   expected-tree: <40位树哈希>
+ */
+export function parseGateOverrideMessage(message: string): { approver: string; reason: string; expectedTree: string } | null {
+  let approver = ''
+  let reason = ''
+  let expectedTree = ''
+  for (const line of message.split('\n')) {
+    const match = /^(approver|reason|expected-tree)\s*:\s*(.*)\s*$/i.exec(line)
+    if (!match) continue
+    const key = match[1]!.toLowerCase()
+    const value = match[2]!.trim()
+    if (key === 'approver') approver = value
+    else if (key === 'reason') reason = value
+    else expectedTree = value.toLowerCase()
+  }
+  if (approver === '' || reason === '' || !COMMIT_PATTERN.test(expectedTree)) return null
+  return { approver, reason, expectedTree }
+}
+
+export interface CloudGateMarker {
+  ref: string
+  /** 标记指向提交的树哈希；null＝对象读不到（分支已删等，忽略并在输出提示）。 */
+  tree: string | null
+  note?: string
+}
+
+export interface CloudGateOverride {
+  ref: string
+  approver: string
+  reason: string
+  expectedTree: string
+}
+
+export interface CloudGateEvaluateInput {
+  tag: string
+  tagTree: string
+  markers: CloudGateMarker[]
+  override: CloudGateOverride | null
+}
+
+export type CloudGateVerdict =
+  | { ok: true; via: 'gate-green' | 'gate-override'; message: string }
+  | {
+      ok: false
+      reason: 'no-marker' | 'tree-mismatch' | 'override-invalid' | 'override-tree-mismatch'
+      message: string
+    }
+
+/**
+ * Pure decision（POO-621 评审修订 r2 第 1 条）：树等才放行——发号器把发布分支
+ * squash 进 main 再打 tag、热修 no-ff 合并，提交号必然不等，只有内容一致
+ * （树哈希相等）才证明「这份内容跑过云门」。绿标记未中时再看 override：
+ * 用户明说放行的载体，标注内容如实回显；期望树与当前 tag 树不一致仍拒绝。
+ */
+export function evaluateCloudGate(input: CloudGateEvaluateInput): CloudGateVerdict {
+  const matched = input.markers.find((marker) => marker.tree !== null && marker.tree === input.tagTree)
+  if (matched) {
+    return {
+      ok: true,
+      via: 'gate-green',
+      message: `云门绿标记 ${matched.ref} 的树 ${matched.tree} == tag ${input.tag} 提交的树：这份内容跑过云门`,
+    }
+  }
+  if (input.override) {
+    if (input.override.expectedTree === input.tagTree) {
+      return {
+        ok: true,
+        via: 'gate-override',
+        message: `云门未过，按 gate-override 放行（${input.override.ref}）：放行人=${input.override.approver}；理由=${input.override.reason}；期望树=${input.override.expectedTree}（与 tag ${input.tag} 的树一致）`,
+      }
+    }
+    return {
+      ok: false,
+      reason: 'override-tree-mismatch',
+      message: `gate-override（${input.override.ref}，放行人=${input.override.approver}；理由=${input.override.reason}）的期望树 ${input.override.expectedTree} ≠ tag ${input.tag} 提交的树 ${input.tagTree}：override 是为另一次内容开的，不能挪用`,
+    }
+  }
+  if (input.markers.length === 0) {
+    return {
+      ok: false,
+      reason: 'no-marker',
+      message: `远端没有任何 ${GATE_GREEN_REF_GLOB} 绿标记：tag ${input.tag} 的内容没有云门绿记录`,
+    }
+  }
+  const known = input.markers.filter((marker) => marker.tree !== null)
+  const missing = input.markers.filter((marker) => marker.tree === null)
+  const markersText = known.map((marker) => `${marker.ref}→${marker.tree}`).join('；')
+  const missingText = missing.length > 0 ? `；另有 ${missing.length} 个标记对象读不到（已忽略）` : ''
+  return {
+    ok: false,
+    reason: 'tree-mismatch',
+    message: `tag ${input.tag} 提交的树 ${input.tagTree} 与全部云门绿标记的树不一致（${markersText}${missingText}）：这份内容没有对最终头跑过云门`,
+  }
+}
+
+/** What a human should do next for each way the cloud gate can refuse a tag. */
+export const CLOUD_GATE_NEXT_STEP: Record<Exclude<CloudGateVerdict, { ok: true }>['reason'], string> = {
+  'no-marker':
+    '先对最终头触发云门并等绿：bun scripts/release-gate-cloud.ts run --ref <发布分支> --expected-sha <40位头提交>；取号前再做树预演 git merge-tree --write-tree main <发布分支>。',
+  'tree-mismatch':
+    '树不一致＝main 已前移或热修回流进了发布分支：先并 main 进发布分支、重跑云门，再收尾；用户明说放行才可推 refs/release/gate-override/<tag>（标注提交含放行人/理由/期望树）。',
+  'override-invalid':
+    'override 标注提交缺字段（approver / reason / expected-tree 各一行），视为无效：重开一个标注完整的 override。',
+  'override-tree-mismatch':
+    '这个 override 是为另一次内容开的：作废它（推 override 前先确认内容）或为本次内容重走云门。',
+}
+
 export type RemoteLaneRead = { ok: true; sha: string } | { ok: false; message: string }
 
 /**
@@ -151,6 +306,35 @@ export function readRemoteLane(
   return { ok: false, message: `读不到远端发号道 ${ref}（git ls-remote ${remote}）：${lastError}` }
 }
 
+export type RemoteRefsRead =
+  | { ok: true; refs: Array<{ ref: string; sha: string }> }
+  | { ok: false; message: string }
+
+/** `git ls-remote <remote> <glob>` 的多行版（云门绿标记列表），重试与超时同 readRemoteLane。 */
+export function listRemoteRefs(
+  remote: string,
+  pattern: string,
+  attempts: number = LS_REMOTE_ATTEMPTS,
+  timeoutMs: number = LS_REMOTE_TIMEOUT_MS,
+): RemoteRefsRead {
+  let lastError = ''
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const lsRemote = Bun.spawnSync(['git', 'ls-remote', remote, pattern], { stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs })
+    if (lsRemote.exitCode === 0) {
+      try {
+        return { ok: true, refs: parseGateGreenRefs(lsRemote.stdout.toString()) }
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const stderr = lsRemote.stderr.toString().trim()
+    const killed = lsRemote.signalCode != null ? String(lsRemote.signalCode) : ''
+    lastError = stderr !== '' ? stderr : killed !== '' ? `${timeoutMs / 1000} 秒内没有返回（按 ${killed} 中止）` : `退出码 ${lsRemote.exitCode ?? '未知'}`
+    if (attempt < attempts) Bun.sleepSync(1000 * attempt)
+  }
+  return { ok: false, message: `读不到远端云门绿标记列表（git ls-remote ${remote} ${pattern}）：${lastError}` }
+}
+
 // GitHub Actions reads `::error::`/`::notice::` and shows them as run
 // annotations; everywhere else the same text goes to the terminal. `%`, `:``
 // and newlines are escaped so a tag name cannot shape the annotation.
@@ -173,6 +357,81 @@ function refuse(message: string, nextStep: string): never {
   process.exit(1)
 }
 
+function refuseCloudGate(message: string, reason: keyof typeof CLOUD_GATE_NEXT_STEP): never {
+  announce('error', '云门树校验未通过', message, CLOUD_GATE_NEXT_STEP[reason])
+  process.exit(1)
+}
+
+interface GitRunResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+function gitRun(args: string[], cwd: string, timeoutMs = 120_000): GitRunResult {
+  const proc = Bun.spawnSync(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs })
+  return { exitCode: proc.exitCode ?? -1, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() }
+}
+
+/**
+ * POO-622 云门核对（cloud_gate 非 off 时在发号道校验通过后执行）。全部走 git 面
+ * （ls-remote / fetch / rev-parse / show），零新增 API 权限——electron-release.yml
+ * preflight 只有 contents: read、checkout 已 fetch-depth: 0，够用（评审实证）。
+ * 读不到就停：tag 提交的树在本地读不到（不该发生，preflight 是全量检出）按拒绝
+ * 处理；标记对象读不到按「忽略并提示」记为 null 树。
+ */
+function cloudGateVerdictForRun(
+  remote: string,
+  tag: string,
+  commit: string,
+  cwd: string,
+): { outcome: 'pass' | 'fail' | 'unreadable'; verdict: CloudGateVerdict | null; message: string } {
+  const tagTreeResult = gitRun(['rev-parse', '--verify', `${commit}^{tree}`], cwd)
+  if (tagTreeResult.exitCode !== 0) {
+    return { outcome: 'unreadable', verdict: null, message: `读不到 tag ${tag} 提交（${commit}）的树哈希（git rev-parse 失败）：${tagTreeResult.stderr.trim()}` }
+  }
+  const tagTree = tagTreeResult.stdout.trim()
+
+  const markers = listRemoteRefs(remote, GATE_GREEN_REF_GLOB)
+  if (!markers.ok) {
+    return { outcome: 'unreadable', verdict: null, message: markers.message }
+  }
+  const markerTrees: CloudGateMarker[] = markers.refs.map(({ ref }) => {
+    // 逐个 fetch（不落持久命名空间，用 FETCH_HEAD 即取即算）；短路径失败＝对象
+    // 缺失（分支已删等），忽略并提示，不硬判。
+    const fetched = gitRun(['fetch', '--force', '--no-tags', remote, ref], cwd)
+    if (fetched.exitCode !== 0) {
+      return { ref, tree: null, note: `fetch 失败（对象可能已删）：${fetched.stderr.trim().split('\n')[0] ?? ''}` }
+    }
+    const tree = gitRun(['rev-parse', '--verify', 'FETCH_HEAD^{tree}'], cwd)
+    if (tree.exitCode !== 0) {
+      return { ref, tree: null, note: `树哈希读不到：${tree.stderr.trim().split('\n')[0] ?? ''}` }
+    }
+    return { ref, tree: tree.stdout.trim() }
+  })
+
+  // override：单引用 ls-remote（轻量引用单行，parseLaneSha 的既有实现适用）。
+  let override: CloudGateOverride | null = null
+  const overrideRef = `${GATE_OVERRIDE_REF_PREFIX}${tag}`
+  const overrideRead = readRemoteLane(remote, overrideRef, 1)
+  if (overrideRead.ok && overrideRead.sha !== '') {
+    const fetched = gitRun(['fetch', '--force', '--no-tags', remote, overrideRef], cwd)
+    const message = fetched.exitCode === 0 ? gitRun(['show', '-s', '--format=%B', 'FETCH_HEAD'], cwd) : null
+    if (message === null || message.exitCode !== 0) {
+      return { outcome: 'unreadable', verdict: null, message: `读不到 gate-override 标注提交的内容（${overrideRef}）：${(message ?? fetched).stderr.trim()}` }
+    }
+    const parsed = parseGateOverrideMessage(message.stdout)
+    if (parsed === null) {
+      const invalidMessage = `gate-override 标注提交（${overrideRef}）缺 approver / reason / expected-tree 字段，视为无效`
+      return { outcome: 'fail', verdict: { ok: false, reason: 'override-invalid', message: invalidMessage }, message: invalidMessage }
+    }
+    override = { ref: overrideRef, ...parsed }
+  }
+
+  const verdict = evaluateCloudGate({ tag, tagTree, markers: markerTrees, override })
+  return { outcome: verdict.ok ? 'pass' : 'fail', verdict, message: verdict.message }
+}
+
 async function runCheck(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -182,12 +441,15 @@ async function runCheck(argv: string[]): Promise<void> {
       remote: { type: 'string', default: DEFAULT_LANE_REMOTE },
       ref: { type: 'string', default: RELEASE_LANE_REF },
       config: { type: 'string', default: LANE_CONFIG_PATH },
+      cwd: { type: 'string', default: process.cwd() },
     },
     strict: true,
   })
   for (const required of ['tag', 'commit'] as const) {
     if (!values[required]) throw new Error(`Missing --${required}`)
   }
+  // 云门三态先读：缺失＝off（现状零变化）；非法值＝报错拒绝（fail-closed，不静默）。
+  const cloudGateMode = readCloudGateMode(values.config)
   if (!isLaneEnabled(values.config)) {
     announce('notice', '发号器已关闭', `${values.config} 的 enabled 不是 true，跳过发号道校验。`)
     return
@@ -209,6 +471,25 @@ async function runCheck(argv: string[]): Promise<void> {
     '发号道校验通过',
     `${values.ref} == ${verdict.commit}，tag ${verdict.tag} 由发号器发出`,
   )
+  if (cloudGateMode === 'off') return
+  // 两层闸分工（POO-621 r2 第 2 条）：主闸在取号前（会话等云门绿再收尾，含树
+  // 预演），这里的机器闸在 preflight——tag 已推后拦纪律违规。
+  const gate = cloudGateVerdictForRun(values.remote!, values.tag!, values.commit!, values.cwd!)
+  if (gate.outcome === 'pass') {
+    announce('notice', '云门树校验通过', gate.message)
+    return
+  }
+  if (gate.outcome === 'unreadable') {
+    // 读不到就停：enforce 拒绝；shadow 不拦但必须如实记录（不静默变绿）。
+    if (cloudGateMode === 'enforce') refuseCloudGate(gate.message, 'tree-mismatch')
+    announce('notice', '云门树校验读不到（shadow 只记录，不拦）', gate.message)
+    return
+  }
+  const reason = gate.verdict && !gate.verdict.ok ? gate.verdict.reason : 'tree-mismatch'
+  if (cloudGateMode === 'enforce') {
+    refuseCloudGate(gate.message, reason)
+  }
+  announce('notice', '云门树校验未过（shadow 只记录，不拦）', gate.message)
 }
 
 if (import.meta.main) {
@@ -216,7 +497,7 @@ if (import.meta.main) {
   try {
     if (command !== 'check') {
       throw new Error(
-        'Usage: bun scripts/release-lane-check.ts check --tag vX.Y.Z --commit <sha> [--remote origin] [--ref refs/release/lane] [--config .release-lane.json]',
+        'Usage: bun scripts/release-lane-check.ts check --tag vX.Y.Z --commit <sha> [--remote origin] [--ref refs/release/lane] [--config .release-lane.json] [--cwd <repo>]',
       )
     }
     await runCheck(argv)
