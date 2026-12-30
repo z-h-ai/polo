@@ -998,7 +998,10 @@ export async function collectTagBindingEvidence(
     const laneCheck = await exec(
       'bun',
       ['scripts/release-lane-check.ts', 'check', '--tag', metadata.tag, '--commit', metadata.commit],
-      { cwd: root, timeoutMs: 60_000 },
+      // 150s：云门（cloud_gate=enforce）在 check 里逐标记读远端（ls-remote 重试
+      // 预算 3×30s 超时＋退避 sleep ≈ 93s，见 release-lane-check.ts），60s 会把
+      // 读得到但慢的核对错杀成超时（POO-622 复审 P2）。
+      { cwd: root, timeoutMs: 150_000 },
     )
     laneCheckExitCode = laneCheck.exitCode
   }
