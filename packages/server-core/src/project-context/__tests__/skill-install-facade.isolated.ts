@@ -457,10 +457,19 @@ describe('POO-331 S2: skill install facade methods', () => {
   })
 
   // Linux 上 tmpdir()＝平铺共享 /tmp：夹具「store 根的 tmp 兄弟目录」天然落在
-  // 产品 home∪temp 允许集内，「store 根之外拒绝」语义不可构造（darwin 因 tmp
-  // 符号链接的路径形状差异碰巧拒，POO-628 run cnb-76e 实录 ok=true）——linux
-  // 显式跳过，darwin 断言保留。
-  it.skipIf(process.platform === 'linux')('POO-332: a path OUTSIDE the allowed store root is still rejected', async () => {
+  // 跳过按 TMPDIR 形状而非平台：扁平 TMPDIR（realpath 自等，无符号链接）下
+  // 产品 home∪temp 允许集天然覆盖 tmp 兄弟目录，「store 根之外拒绝」语义
+  // 不可构造（POO-628 run cnb-76e 实录 ok=true）——任何扁平 TMPDIR 环境
+  // （非 root 也一样）都失败；darwin 因 /var→/private/var 形状差异碰巧拒，
+  // 断言保留。
+  const tmpdirIsFlat = (() => {
+    try {
+      return realpathSync.native(tmpdir()) === tmpdir()
+    } catch {
+      return true
+    }
+  })()
+  it.skipIf(tmpdirIsFlat)('POO-332: a path OUTSIDE the allowed store root is still rejected', async () => {
     const { storeRootReal } = makeSessionStoreRoot()
     const otherRoot = mkdtempSync(join(tmpdir(), 'polo-poo332-other-'))
     sessionStoreRoots.push(otherRoot)
