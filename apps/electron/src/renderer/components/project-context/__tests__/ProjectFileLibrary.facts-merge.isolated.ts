@@ -49,6 +49,22 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
+    // chain names the viewer-chrome barrel exports. This suite never mounts a
+    // tabbed host viewer — the no-viewer stance: the hooks report null (a
+    // viewer outside a host keeps its own header, no portal row) and the
+    // registry is the minimal getLayout-null stub.
+    ViewerChromePortal: () => null,
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => {},
+    createViewerChromeRegistry: () => ({
+      handlers: new Map(),
+      subscribe: () => () => {},
+      getSnapshot: () => 0,
+      getVersion: () => 0,
+      getLayout: () => null,
+    }),
     // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
     // Suspense — stubbed here like the rest of the barrel.
     Spinner: ({ children }: { children?: unknown }) => children ?? null,

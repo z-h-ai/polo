@@ -95,6 +95,56 @@ describe('husky pre-push release lane gate', () => {
     expect(result.stderr).toBe('')
   })
 
+  // POO-622: the cloud gate's green markers are CI-only (the marker job pushes
+  // them); a local push of that prefix is the forge surface and must be blocked.
+  it('rejects a locally pushed gate-green marker and points at the cloud paths (POO-622)', () => {
+    const result = runHook(
+      `refs/release/gate-green/${LOCAL_SHA} ${LOCAL_SHA} refs/release/gate-green/${LOCAL_SHA} ${REMOTE_SHA}\n`,
+    )
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('拒绝推送 refs/release/gate-green/')
+    expect(result.stderr).toContain('只能由云端 release-gate workflow 推')
+    expect(result.stderr).toContain('release-gate-cloud.ts run')
+    expect(result.stderr).toContain('refs/release/gate-override/<tag>')
+  })
+
+  it('rejects deleting a remote gate-green marker too (POO-622)', () => {
+    const result = runHook(
+      `refs/release/gate-green/${LOCAL_SHA} ${REMOTE_SHA} refs/release/gate-green/${LOCAL_SHA} ${LOCAL_SHA}\n`,
+    )
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('拒绝推送 refs/release/gate-green/')
+  })
+
+  it('lets the gate-override prefix through (the explicit release valve, POO-622)', () => {
+    const result = runHook(
+      `refs/release/gate-override/v1.2.3 ${LOCAL_SHA} refs/release/gate-override/v1.2.3 ${REMOTE_SHA}\n`,
+    )
+    expect(result.status).toBe(0)
+    expect(result.stderr).toContain('gate-override')
+  })
+
+  it('cancels the whole push when a gate-green marker rides with branches (POO-622)', () => {
+    const result = runHook(
+      `refs/heads/dev ${LOCAL_SHA} refs/heads/dev ${REMOTE_SHA}\nrefs/release/gate-green/${LOCAL_SHA} ${LOCAL_SHA} refs/release/gate-green/${LOCAL_SHA} ${REMOTE_SHA}\n`,
+    )
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('整个 push 已取消')
+  })
+
+  // 前缀边界（复核补钉）：拦截面只到 `refs/release/gate-green/*` 为止——
+  // gate-greenfoo 是普通引用、refs/heads/release/gate-green 是普通分支，都不拦。
+  it('does not block lookalike prefixes: gate-greenfoo refs and the release/gate-green branch', () => {
+    const result = runHook(
+      [
+        `refs/release/gate-greenfoo/${LOCAL_SHA} ${LOCAL_SHA} refs/release/gate-greenfoo/${LOCAL_SHA} ${REMOTE_SHA}\n`,
+        `refs/heads/release/gate-green ${LOCAL_SHA} refs/heads/release/gate-green ${REMOTE_SHA}\n`,
+      ].join(''),
+    )
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+  })
+
   it('reads the repository switch exactly like the CI gate does', () => {
     // The hook reads the switch from the worktree it is pushing from; the CI
     // gate (and the issuer) read the same file. One spelling table for all of

@@ -40,6 +40,7 @@ import type {
   PmUpdateProjectMemberInput,
   ListPersonalProjectsResponseR4Negotiated,
   ListProjectsResponseR4Negotiated,
+  ListProjectsResponseR5Negotiated,
   PersonalProjectMutationResponse,
   PersonalProjectMutationResponseR4Negotiated,
   PersonalProjectSummary,
@@ -50,7 +51,7 @@ import type {
   RemoveProjectMemberResponse,
   UpdateProjectMemberResponse,
 } from '@polo-ai/shared/protocol'
-import { PM_LOCAL_ERROR_CODES } from '@polo-ai/shared/protocol'
+import { PM_LOCAL_ERROR_CODES, PROJECT_CONTRACT_VERSION_R5 } from '@polo-ai/shared/protocol'
 import type { TrustedAggregateScopeToken } from '../handlers/rpc/trusted-product-space-account'
 import {
   captureTrustedScopeToken,
@@ -438,14 +439,41 @@ function assertPersonalScopeCurrent(scope: ProjectMembersPersonalScope): void {
  * EXCLUDES archived projects from the default list (spec D9); an old backend
  * answers the frozen r1/r3 wire and the r4-negotiated union falls back to it
  * (the renderer reads 「无键即未归档」). The default list stays the archive
- * EXCLUSION surface; the archived rows live behind pm:listArchivedProjects. */
+ * EXCLUSION surface; the archived rows live behind pm:listArchivedProjects.
+ * POO-624 (POL-422 members-summary slice): the negotiation upgrades to r5 —
+ * r5 = r4 + the per-project `members` preview; an r5-aware backend answers
+ * the members summary on every enterprise row. The r5 literal means NOTHING
+ * to an OLDER backend — including an r4-aware one — which answers the
+ * FROZEN r1 wire for it (缺 fileEditPolicy/archivedAt/members); the service
+ * then re-reads with 'r4' so an r4-aware backend still serves its rows and
+ * a backend older than r4 answers r1 again (the shape callers saw before
+ * this slice). The client never depends on the backend's release order
+ * (跨仓双向兼容条款) — only on the contractVersion literal the answer
+ * announces. */
 export async function pmListProjects(
   input: PmListProjectsInputR2,
-): Promise<ListProjectsResponseR4Negotiated | ListPersonalProjectsResponseR4Negotiated> {
+): Promise<ListProjectsResponseR5Negotiated | ListPersonalProjectsResponseR4Negotiated> {
   if ('organizationEnterpriseId' in input) {
     const scope = await requireOrganizationScope(input)
     try {
-      const result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r4')
+      let result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r5')
+      // POO-624 (跨仓双向兼容): the r5 literal is unknown to any pre-r5
+      // backend — including an r4-aware one — and an unknown literal gets
+      // the FROZEN r1 shape (never the backend's newest known shape). A
+      // contractVersion that is not the r5 literal therefore means "this
+      // backend did not understand r5": re-read with 'r4' and return the
+      // second answer (an r4-aware backend → r4 rows with
+      // fileEditPolicy/archivedAt; an even older one → r1 again,
+      // byte-identical to the pre-r5 status quo). The renderer keeps its
+      // memberCount 文字门 for those frozen rows.
+      if (result.contractVersion !== PROJECT_CONTRACT_VERSION_R5) {
+        // Re-prove the trusted scope BEFORE the second read: an account
+        // switch that landed during the FIRST read must not fire a
+        // redundant 'r4' probe against the wrong session. The post-await
+        // CAS below still guards the FINAL answer.
+        assertOrganizationScopeCurrent(scope)
+        result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r4')
+      }
       assertOrganizationScopeCurrent(scope)
       return result
     } catch (error) {

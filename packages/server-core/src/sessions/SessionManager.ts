@@ -23918,7 +23918,25 @@ export class SessionManager implements ISessionManager {
    */
   protected buildFrontDeskCoordinator(): FrontDeskCoordinator {
     if (this.frontDeskCoordinator) return this.frontDeskCoordinator
-    const workspace: Workspace = this.runtimeWorkspace ?? ({ id: 'front-desk', name: 'FrontDesk', rootPath: join(process.cwd(), '.polo-front-desk'), createdAt: Date.now() } as Workspace)
+    // POO-578 真机缺口④ (2026-12-29 实证): the desktop host constructs the
+    // SessionManager WITHOUT a runtime workspace, and the synthetic fallback
+    // below ({ id: 'front-desk' }) is never registered into the workspace
+    // registry — so the front desk's 新开一个 createSession threw
+    // `Workspace front-desk not found`, the gateway fell back to the legacy
+    // chain, and the user's deferred original message was LOST (a bare new
+    // session answered without context). Fall back to the FIRST CONFIGURED
+    // workspace (where every front-desk continue session already lives);
+    // keep the synthetic object only as the last resort.
+    const workspace: Workspace = this.runtimeWorkspace
+      ?? getWorkspaces()[0]
+      ?? ({ id: 'front-desk', name: 'FrontDesk', rootPath: join(process.cwd(), '.polo-front-desk'), createdAt: Date.now() } as Workspace)
+    if (!this.runtimeWorkspace && getWorkspaces().length === 0) {
+      // P2-6 (审查修复): the synthetic last resort is NOT registered in the
+      // workspace registry — the front desk's 新开一个 createSession will
+      // fail against it. Say so (the coordinator builds once, so this warn
+      // is once per process).
+      sessionLog.warn('front-desk fallback synthetic workspace; 新开会话将失败')
+    }
     const messagingDir = join(workspace.rootPath, 'messaging')
     const stateStore = createFrontDeskStateStore(messagingDir)
 

@@ -23,6 +23,50 @@ export interface ProjectVisitRecord {
 }
 
 /**
+ * POO-624 (POL-422 members-summary slice): one member preview row of the
+ * directory — verbatim the r5 wire item (`ProjectMembersSummaryItem`:
+ * accountId / displayName / avatarUrl). `displayName`/`avatarUrl` are
+ * nullable — an unnamed/unpictured member falls back to the client-side
+ * initials block (existing UserAvatar semantics).
+ */
+export interface ProjectDirectoryMember {
+  accountId: string
+  displayName: string | null
+  avatarUrl: string | null
+}
+
+/**
+ * POO-624: read the wire-shaped `members` preview off a project row. A
+ * non-array payload or ANY element failing the shape (accountId must be a
+ * non-empty string, displayName/avatarUrl string or null) answers
+ * `undefined` — fail-closed, the row then simply carries no preview (an
+ * r1/r3/r4 row, or a corrupted one). Duplicate accountIds (a backend hiccup
+ * or a hand-edited cache frame) keep the FIRST occurrence — one account
+ * paints one face. Pure — the caller validates at the wire boundary, never
+ * trusting the union's shape alone.
+ */
+export function projectDirectoryMembersOf(value: unknown): ProjectDirectoryMember[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const members: ProjectDirectoryMember[] = []
+  const seenAccountIds = new Set<string>()
+  for (const item of value) {
+    if (!item || typeof item !== 'object') return undefined
+    const member = item as Record<string, unknown>
+    if (typeof member.accountId !== 'string' || member.accountId.length === 0) return undefined
+    if (member.displayName !== null && typeof member.displayName !== 'string') return undefined
+    if (member.avatarUrl !== null && typeof member.avatarUrl !== 'string') return undefined
+    if (seenAccountIds.has(member.accountId)) continue
+    seenAccountIds.add(member.accountId)
+    members.push({
+      accountId: member.accountId,
+      displayName: member.displayName,
+      avatarUrl: member.avatarUrl,
+    })
+  }
+  return members
+}
+
+/**
  * POO-245 HOME-UI-02…05 — one row of the home project directory, verbatim
  * the projection `pm:listProjects` feeds the cards (name, role, the optional
  * purpose/instructions facts the ENTER path consumes, member count, and the
@@ -52,6 +96,10 @@ export type ProjectDirectoryEntry = {
    * archive slice serves carry no key, and every consumer treats absence as
    * 「未归档」 (spec D9: 后台未上线时一切按未归档处理). */
   archivedAt?: string
+  /** POO-624 (POL-422 r5): the per-project members preview (wire-shaped —
+   * the cache below and the page share it like every other field here).
+   * ABSENT = an r1/r3/r4 row (an older backend, no key at all). */
+  members?: ProjectDirectoryMember[]
 }
 
 const PROJECT_VISIT_STORAGE_PREFIX = 'poo196.projects:visit-order:'
@@ -213,6 +261,10 @@ function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry
       || entry.fileEditPolicy === 'everyone'
       || entry.fileEditPolicy === 'managers')
     && (entry.archivedAt === undefined || typeof entry.archivedAt === 'string')
+    // POO-624: the members preview must be ABSENT (an old cache frame —
+    // pre-r5 — always passes) or pass the wire-shape validation; a
+    // half-shaped array fails the WHOLE cache read closed.
+    && (entry.members === undefined || projectDirectoryMembersOf(entry.members) !== undefined)
 }
 
 /**
@@ -231,7 +283,18 @@ export function readProjectDirectoryCache(accountId: string, productSpaceId: str
     const entries: ProjectDirectoryEntry[] = []
     for (const item of parsed) {
       if (!isProjectDirectoryEntry(item)) return null
-      entries.push(item)
+      // POO-624 review: the guard VALIDATES the members preview, but the raw
+      // frame must not pass through as-is — a hand-edited frame carrying a
+      // duplicate accountId would paint the same face twice. Push the
+      // DEDUPED read instead (first occurrence wins, per the same rule the
+      // wire boundary applies); an old frame without the key stays untouched.
+      if (item.members === undefined) {
+        entries.push(item)
+        continue
+      }
+      const members = projectDirectoryMembersOf(item.members)
+      if (members === undefined) return null
+      entries.push({ ...item, members })
     }
     return entries
   } catch {

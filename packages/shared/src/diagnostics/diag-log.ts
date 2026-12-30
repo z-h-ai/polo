@@ -111,6 +111,10 @@ const EVENT_FIELDS = {
   // `reason` 为 recovery notes 的固定机器码 —— reset-marker |
   // lone-unanchored-data-dir | ambiguous-unanchored-dirs）。
   connector_boot_reset: ['connector', 'reason'],
+  // POO-578 真机缺口①: the bus websocket reconnect bounce — the channel
+  // chain (consumer + daemon) was respawned after a silent post-reconnect
+  // delivery death. Counts only (`reason` is a fixed machine code).
+  connector_channel_bounce: ['connector', 'ok', 'reason'],
   config_recovered: ['source', 'reason'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.

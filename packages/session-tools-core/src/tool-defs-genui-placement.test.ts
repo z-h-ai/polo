@@ -7,12 +7,14 @@ import { validateToolArguments } from '@mariozechner/pi-ai';
 import type { SessionToolContext } from './context.ts';
 import { handleRenderUi } from './handlers/render-ui.ts';
 import {
+  buildToolCatalog,
   GenUIPlacementSchema,
   getToolDefsAsJsonSchema,
   RenderUiSchema,
   RENDER_UI_MAX_PAYLOAD_BYTES,
   TOOL_DESCRIPTIONS,
 } from './tool-defs.ts';
+import { summarizeDescription } from './handlers/load-tools.ts';
 import {
   buildRenderUiJsonSchemaForComponentTypes,
   buildRenderUiSchemaForComponentTypes,
@@ -192,10 +194,47 @@ describe('TOOL_DESCRIPTIONS.render_ui documents the position contract', () => {
   });
 
   it('keeps the pre-existing rules intact', () => {
-    expect(TOOL_DESCRIPTIONS.render_ui).toContain('Render 1-8 interactive UI cards inline in the chat with declarative JSON components.');
+    // POO-592: the first sentence now names the content moment (decide /
+    // choose / confirm / act); the old pin ("Render 1-8 interactive UI cards
+    // inline in the chat with declarative JSON components.") pinned the
+    // pre-POO-592 copy — proven outdated by the red evidence in
+    // .pipeline/baseline-red/poo592-placement-old-pin-red.log.
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain(
+      'Render 1-8 interactive UI cards inline in the chat with declarative JSON components, for moments when the user should decide, choose, confirm or act on data.',
+    );
     expect(TOOL_DESCRIPTIONS.render_ui).toContain('Keep the payload small: skeleton inline, data in files. Payloads over 4096 bytes are rejected.');
     expect(TOOL_DESCRIPTIONS.render_ui).toContain('Give every component a unique stable "id" — reusing an id in a later call updates that card in place.');
     expect(TOOL_DESCRIPTIONS.render_ui).toContain('View-state operations (filter/sort/group, chart legend/range) are handled client-side by the cards; reserve action-buttons for semantic follow-ups that need the model.');
+  });
+
+  it('POO-592 GG-01: the first sentence carries the content-moment trigger and survives summarizeDescription untruncated (≤160 chars)', () => {
+    const summary = summarizeDescription(TOOL_DESCRIPTIONS.render_ui);
+    // Untruncated: the summary IS the full first sentence (no "…" suffix), so
+    // the catalog row, the load_tools result line and the Claude top-level
+    // description all carry the same wording from this one source.
+    expect(summary).toBe(
+      'Render 1-8 interactive UI cards inline in the chat with declarative JSON components, for moments when the user should decide, choose, confirm or act on data.',
+    );
+    expect(summary.length).toBeLessThanOrEqual(160);
+    // No mid-sentence abbreviation that summarizeDescription would treat as a
+    // sentence boundary ("e.g. " etc. would cut the trigger off the catalog row).
+    expect(summary.slice(0, -1)).not.toMatch(/[.!?。](\s|$)/);
+  });
+
+  it('POO-592 GG-01: the two data-display sentences stay in the full description unchanged', () => {
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain('Use this instead of plain text when the answer is actionable or data-dense.');
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain('Prefer datatable/spreadsheet blocks for static display; prefer render_ui when the user should act.');
+  });
+
+  it('POO-592 GG-01: the catalog row for render_ui carries the new trigger; the generate_app row does not regress', () => {
+    const catalog = buildToolCatalog([{ name: 'render_ui', description: TOOL_DESCRIPTIONS.render_ui }]);
+    expect(catalog).toContain(
+      '- render_ui: Render 1-8 interactive UI cards inline in the chat with declarative JSON components, for moments when the user should decide, choose, confirm or act on data.',
+    );
+    const appCatalog = buildToolCatalog([{ name: 'generate_app', description: TOOL_DESCRIPTIONS.generate_app }]);
+    expect(appCatalog).toContain(
+      '- generate_app: Create an app for the user: one self-contained HTML file shown in the conversation.',
+    );
   });
 });
 

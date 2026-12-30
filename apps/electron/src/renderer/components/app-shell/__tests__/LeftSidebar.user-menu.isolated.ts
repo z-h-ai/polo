@@ -72,3 +72,22 @@ describe('LeftSidebar user menu (POO-103 N1 fix)', () => {
     expect(screen.getByTestId('sidebar-user-menu-trigger')).toBeTruthy()
   })
 })
+
+/**
+ * 滚动解耦（左侧导航超屏可滚）：scroll 样式原本挂在 `!isNested && userMenu`
+ * 上，而 AppShell 从不传 userMenu → 整个 nav 永远不滚。现在与 userMenu 无关，
+ * 不传 userMenu 也必须自带 overflow-y-auto；且明确不带 mask-fade-bottom/pb-4
+ * （拍板口径：不加任何「下面还有内容」的提示）。
+ */
+describe('LeftSidebar scroll decoupled from userMenu', () => {
+  it('no userMenu → nav itself scrolls (overflow-y-auto), no mask/pb residue', () => {
+    render(createElement(I18nextProvider, { i18n }, createElement(LeftSidebar, {
+      isCollapsed: false,
+      links,
+    })))
+    const nav = screen.getByRole('navigation')
+    expect(nav.className).toContain('overflow-y-auto')
+    expect(nav.className).not.toContain('mask-fade-bottom')
+    expect(nav.className).not.toContain('pb-4')
+  })
+})

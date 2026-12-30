@@ -1,0 +1,204 @@
+#!/bin/sh
+# POO-578 conversation journey fixture — the FAKE lark-cli the harness injects
+# through the driver's POLO_TEST_LARK_CLI seam. Zero real network, zero real
+# authorization. Same three-stage identity contract as the poo486 fixture
+# (config init exit 0 → auth login chain; auth status decides the stage) plus
+# the MESSAGE channel with a REAL process tree for the C1 bus-kill scenario.
+#
+#   auth status --json → pre-init:  error.not_configured envelope;
+#                        init done, no user id: real envelope, user missing;
+#                        STATE=connected: real envelope, user ready + open_id
+#                        ou_owner_test (the connect outcome's owner).
+#   config init --new  → non-whitelisted verification URL (example.invalid —
+#                        the whitelist must refuse it), then exit 0.
+#   auth login --domain→ non-whitelisted URL-2 + device_code.
+#   auth login --device-code → exchange done marker.
+#
+# POO-513 U8 message channel (poo486 parity):
+#   event consume --dry-run → mode file POO578_LARK_DRYRUN: absent/'ok' →
+#                        {"ok":true}; 'deny' → missing-permission envelope
+#                        with an OFFICIAL whitelisted grant link; 'error' →
+#                        internal error envelope.
+#   event consume       → LONG-RUN: stdin open = alive; emits NDJSON lines
+#                        appended to POO578_LARK_SPOOL (PERSISTENT cursor — a
+#                        restarted consumer does NOT re-deliver old lines).
+#                        POO-578 C1: every consume start spawns a REAL
+#                        `__bus_daemon` child (the stand-in for the event bus
+#                        daemon) and the loop EXITS 1 (transient) when the
+#                        daemon dies — the production restart path then
+#                        respawns a NEW consumer that starts a NEW daemon.
+#   event status --current --json → {"ok":true,"data":{"consumers":1}}.
+#   event stop [--force] → kills the daemon via the HOME pidfile +
+#                        "event-stop:" line in POO578_CLI_LOG.
+#   im +messages-send --as bot --user-id <id> --text - --json → reads the
+#                        STDIN body, logs user-id + body, success envelope.
+# docs +search / +fetch → fixed envelopes.
+
+STATE_FILE="${POO578_LARK_STATE:-}"
+SPOOL_FILE="${POO578_LARK_SPOOL:-}"
+DRYRUN_FILE="${POO578_LARK_DRYRUN:-}"
+CONSUME_MODE_FILE="${POO578_LARK_CONSUME_MODE:-}"
+BUS_LOG="${POO578_LARK_BUS_LOG:-}"
+INIT_MARKER="${HOME}/poo578-cli-init-done"
+if [ -n "${POO578_CLI_LOG:-}" ]; then
+  echo "lark-cli $* home=${HOME}" >> "$POO578_CLI_LOG" 2>/dev/null
+fi
+
+# ── the fake event bus daemon (C1's kill target; a child of THIS consume) ──
+if [ "$1" = "__bus_daemon" ]; then
+  echo "bus-daemon-start pid=$$ home=${HOME} ts=$(date +%s)" >> "$BUS_LOG" 2>/dev/null
+  echo "$$" > "${HOME}/poo578-bus-daemon.pid" 2>/dev/null
+  while :; do
+    sleep 1
+  done
+fi
+
+case "$1 $2 $3" in
+  "config init --new")
+    touch "$INIT_MARKER" 2>/dev/null
+    touch "$HOME/poo578-cli-home-marker" 2>/dev/null
+    echo '{"verification_url":"https://example.invalid/authorize?token=poo578-fixture"}'
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://example.invalid/authorize?user-scope=poo578-fixture","device_code":"fake-dc","expires_in":600}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    touch "$HOME/poo578-cli-exchange-done" 2>/dev/null
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$INIT_MARKER" ]; then
+      echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+    elif [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && grep -q connected "$STATE_FILE" 2>/dev/null; then
+      echo '{"ok":true,"appId":"cli_poo578fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"open_id":"ou_owner_test","user_id":"uid_owner_test"}},"identity":"user"}'
+    else
+      echo '{"ok":true,"appId":"cli_poo578fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
+    fi
+    exit 0
+    ;;
+esac
+
+case "$1 $2" in
+  "docs +search")
+    echo '{"ok":true,"items":[{"title":"POO-578 夹具文档","url":"https://example.invalid/docs/poo578","snippet":"固定信封命中（假 lark-cli，零真实网络）"}]}'
+    exit 0
+    ;;
+  "docs +fetch")
+    echo '{"ok":true,"title":"POO-578 夹具文档","url":"https://example.invalid/docs/poo578","content":"# POO-578 夹具文档\n\n这是假 lark-cli 输出的固定 markdown 正文。"}'
+    exit 0
+    ;;
+esac
+
+# POO-513 U8 — the message channel (with the C1 process-tree additions).
+case "$1 $2" in
+  "event consume")
+    if [ "$6" = "--dry-run" ]; then
+      mode="ok"
+      if [ -n "$DRYRUN_FILE" ] && [ -f "$DRYRUN_FILE" ]; then
+        mode=$(cat "$DRYRUN_FILE" 2>/dev/null)
+      fi
+      case "$mode" in
+        deny)
+          echo '{"ok":false,"error":{"message":"permission denied; open https://open.feishu.cn/grant?code=poo578-im to continue"}}'
+          exit 5
+          ;;
+        error)
+          echo '{"ok":false,"error":{"message":"internal dry-run error"}}'
+          exit 7
+          ;;
+        *)
+          echo '{"ok":true}'
+          exit 0
+          ;;
+      esac
+    fi
+    # Long run. Spawn the bus daemon FIRST (C1's kill target — a real child
+    # process of this consumer), then serve the spool. When the daemon dies
+    # the consumer exits 1 (transient — production restarts with backoff and
+    # the NEW consume start spawns a NEW daemon).
+    if [ -n "${POO578_CLI_LOG:-}" ]; then
+      echo "lark-cli consume-start home=${HOME}" >> "$POO578_CLI_LOG" 2>/dev/null
+    fi
+    "$0" __bus_daemon &
+    bus_pid=$!
+    # The documented CLI readiness line on stderr (N2 seam — harmless here).
+    echo "[event] ready event_key=poo578-fixture" >&2
+    cursor_file="${HOME}/poo578-spool-cursor"
+    if [ ! -f "$cursor_file" ]; then
+      echo 0 > "$cursor_file" 2>/dev/null
+    fi
+    while :; do
+      if [ -n "$CONSUME_MODE_FILE" ] && [ -f "$CONSUME_MODE_FILE" ]; then
+        cmode=$(cat "$CONSUME_MODE_FILE" 2>/dev/null)
+        if [ "$cmode" = "revoked" ]; then
+          echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
+          exit 3
+        fi
+        if [ "$cmode" = "transient" ]; then
+          exit 1
+        fi
+      fi
+      # C1: the bus daemon died → this consumer is deaf → exit transient.
+      if ! kill -0 "$bus_pid" 2>/dev/null; then
+        # P2-7 (审查修复): simulate the REAL SDK's websocket-reconnect
+        # evidence in the daemon's bus.log — the disconnect→connected
+        # sequence with the real `YYYY/MM/DD HH:MM:SS [SDK] …` line format.
+        # The orchestrator's bus-reconnect watch greps exactly this sequence
+        # past its baseline and fires the channel bounce (the C1 assertion).
+        sdk_bus_log="${HOME}/.lark-cli/events/cli_poo578fixture/bus.log"
+        mkdir -p "${HOME}/.lark-cli/events/cli_poo578fixture" 2>/dev/null
+        echo "$(date '+%Y/%m/%d %H:%M:%S') [SDK] disconnected to wss://msg-frontier.feishu.cn/ws/v2?fixture" >> "$sdk_bus_log" 2>/dev/null
+        echo "$(date '+%Y/%m/%d %H:%M:%S') [SDK] connected to wss://msg-frontier.feishu.cn/ws/v2?fixture" >> "$sdk_bus_log" 2>/dev/null
+        if [ -n "${POO578_CLI_LOG:-}" ]; then
+          echo "lark-cli consume-exit: bus daemon pid=${bus_pid} gone" >> "$POO578_CLI_LOG" 2>/dev/null
+        fi
+        exit 1
+      fi
+      if [ -n "$SPOOL_FILE" ] && [ -f "$SPOOL_FILE" ]; then
+        total=$(wc -l < "$SPOOL_FILE" 2>/dev/null | tr -d ' ')
+        [ -z "$total" ] && total=0
+        emitted=$(cat "$cursor_file" 2>/dev/null)
+        [ -z "$emitted" ] && emitted=0
+        while [ "$emitted" -lt "$total" ]; do
+          emitted=$((emitted + 1))
+          sed -n "${emitted}p" "$SPOOL_FILE"
+        done
+        echo "$emitted" > "$cursor_file" 2>/dev/null
+      fi
+      sleep 1
+    done
+    ;;
+  "event status")
+    echo '{"ok":true,"data":{"consumers":1}}'
+    exit 0
+    ;;
+  "event stop")
+    if [ -f "${HOME}/poo578-bus-daemon.pid" ]; then
+      dpid=$(cat "${HOME}/poo578-bus-daemon.pid" 2>/dev/null)
+      if [ -n "$dpid" ]; then
+        kill -9 "$dpid" 2>/dev/null
+      fi
+      rm -f "${HOME}/poo578-bus-daemon.pid" 2>/dev/null
+    fi
+    if [ -n "${POO578_CLI_LOG:-}" ]; then
+      echo "lark-cli event-stop: $*" >> "$POO578_CLI_LOG" 2>/dev/null
+    fi
+    exit 0
+    ;;
+esac
+
+case "$1" in
+  "im")
+    body=$(cat)
+    if [ -n "${POO578_CLI_LOG:-}" ]; then
+      echo "lark-cli im-send: $* body=${body}" >> "$POO578_CLI_LOG" 2>/dev/null
+    fi
+    echo '{"ok":true,"data":{"message_id":"om-fixture-1"}}'
+    exit 0
+    ;;
+esac
+
+echo "poo578 fake lark-cli: unknown args: $*" >&2
+exit 1

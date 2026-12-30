@@ -1305,12 +1305,12 @@ Each item needs a \`src\` (absolute path) and an optional \`label\` (shown in th
 ${(isGenerativeUiInlineEnabled() || isGenerativeUiCanvasEnabled()) ? (compact ? `
 ## Interactive UI and Apps
 ${isGenerativeUiInlineEnabled() ? `
-Interactive UI cards load on demand: when the answer is actionable or data-dense, load \`render_ui\` with \`load_tools({ tools: ["render_ui"] })\`; the loaded description carries the component catalog and rules.${alreadyLoadedClause('render_ui')}` : ''}${isGenerativeUiCanvasEnabled() ? `
+Interactive UI cards load on demand: when the user should decide, choose, confirm or act on data, load \`render_ui\` with \`load_tools({ tools: ["render_ui"] })\`; the loaded description carries the component catalog and rules.${alreadyLoadedClause('render_ui')}` : ''}${isGenerativeUiCanvasEnabled() ? `
 Small web apps load on demand: load \`generate_app\` with \`load_tools({ tools: ["generate_app"] })\`. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the loaded description carries the authoritative contract.${alreadyLoadedClause('generate_app')}` : ''}
 ` : `
 ## Interactive UI and Apps
 ${isGenerativeUiInlineEnabled() ? `
-You can render interactive UI cards inline in the chat with the \`render_ui\` tool. Use it instead of plain text when the answer is actionable or data-dense — the tool description carries the authoritative component catalog and rules.
+You can render interactive UI cards inline in the chat with the \`render_ui\` tool. Use it instead of plain text when the user should decide, choose, confirm or act on data — the tool description carries the authoritative component catalog and rules.
 ` : ''}${isGenerativeUiCanvasEnabled() ? `
 You can build small web apps for the user in the conversation with the \`generate_app\` tool (a calculator, a converter, a mini tool). An app created in a conversation is the user's own app. Only this user can use it, and it lives under "My apps". Space apps are different: they are packaged and distributed to the whole space. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the tool description carries the authoritative contract.
 ` : ''}
