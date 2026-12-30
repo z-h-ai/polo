@@ -392,7 +392,8 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
     expect(screen.getByTestId('pc-mention-popover')).toBeTruthy()
 
     // The exit button jumps to the library and closes the popover.
-    fireEvent.click(screen.getByTestId('pc-mention-empty-retry'))
+    // P3-12: the testid names the ACTION (查看全部资料), not "retry".
+    fireEvent.click(screen.getByTestId('pc-mention-empty-view-all'))
     expect(libraryJumps).toHaveLength(1)
     expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
   })
@@ -463,5 +464,92 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
       expect(consumed).toBe(false)
       expect(picks).toHaveLength(0)
     })
+  })
+
+  // P1-3 — the shelf fires IMMEDIATELY on the bare `@` while typing only
+  // schedules a debounced search (300ms). A shelf response that lands in that
+  // window must be DROPPED, never rendered as if it matched the query the
+  // user is typing (the old seq-only guard passed it: typing does not bump
+  // the sequence — only the search's eventual fire does).
+  it('a shelf response landing after the first keystroke is dropped, never shown as the query results (P1-3)', async () => {
+    const slowShelf = () => new Promise<PcAssetListResponse>((resolve) => {
+      setTimeout(() => resolve(SHELF), 50)
+    })
+    const { handles } = mountHarness({
+      listDefault: slowShelf,
+      response: SEARCH_RESPONSE,
+    })
+
+    type('@')
+    // Type BEFORE the shelf answers (20ms < 50ms): the live query is no
+    // longer empty, the panel must retire the shelf at once.
+    await act(async () => { await sleep(20) })
+    type('@spec')
+    await act(async () => { await sleep(60) })
+
+    // The shelf HAS landed by now (50ms) — and must NOT appear as the
+    // query's results.
+    expect(screen.queryByTestId('pc-mention-option-shelf-1')).toBeNull()
+    expect(screen.queryByTestId('pc-mention-option-shelf-2')).toBeNull()
+    expect(handles.state!.query).toBe('spec')
+    // The panel holds the searching face while the debounced search is in
+    // flight — not "results" over stale shelf rows.
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('searching')
+
+    // The real search lands and takes over.
+    await act(async () => { await sleep(340) })
+    await screen.findByTestId('pc-mention-option-asset-1')
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('results')
+  })
+
+  // P2-7 — a bare `@` distinguishes a CONFIRMED-empty shelf (the shelf
+  // answered with zero assets → the empty face, with the library exit when
+  // wired) from no shelf at all (no listDefault, or the load failed → the
+  // guide face).
+  it('a loaded-but-empty shelf shows the EMPTY face (查看全部资料), not the guide face (P2-7)', async () => {
+    const libraryJumps: number[] = []
+    mountHarness({
+      listDefault: () => Promise.resolve({ assets: [], canManage: false }),
+      onOpenLibrary: () => libraryJumps.push(1),
+    })
+
+    type('@')
+    await act(async () => { await sleep(20) })
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('empty')
+    expect(screen.getByTestId('pc-mention-empty')).toBeTruthy()
+    expect(screen.queryByTestId('pc-mention-guide')).toBeNull()
+    // The exit rides the empty face (pointer-only, P3-12 testid).
+    fireEvent.click(screen.getByTestId('pc-mention-empty-view-all'))
+    expect(libraryJumps).toHaveLength(1)
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+
+  it('a bare @ with NO listDefault wired keeps the guide face (P2-7 control)', async () => {
+    mountHarness({})
+    type('@')
+    await act(async () => { await sleep(20) })
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('guide')
+    expect(screen.getByTestId('pc-mention-guide')).toBeTruthy()
+    expect(screen.queryByTestId('pc-mention-empty')).toBeNull()
+  })
+
+  // P3-9 — the preparing signal belongs to the SHELF answer: a search path
+  // clears it, or the stale preparing row would linger under the query's
+  // results.
+  it('searching after a preparing shelf clears the preparing row (P3-9)', async () => {
+    mountHarness({
+      listDefault: () => Promise.resolve(SHELF),
+      response: SEARCH_RESPONSE,
+    })
+
+    type('@')
+    await screen.findByTestId('pc-mention-option-shelf-1')
+    expect(screen.getByTestId('pc-mention-preparing')).toBeTruthy()
+
+    type('@spec')
+    await act(async () => { await sleep(340) })
+    await screen.findByTestId('pc-mention-option-asset-1')
+    expect(screen.queryByTestId('pc-mention-preparing')).toBeNull()
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('results')
   })
 })

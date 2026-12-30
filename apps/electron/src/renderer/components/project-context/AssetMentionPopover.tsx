@@ -6,7 +6,9 @@ import type { PcAssetListResponse, PcSearchResponseCompat } from '@polo-ai/share
 // in many component-test harnesses; the context module is pure React and
 // safe to load real everywhere (same discipline as the drawer shim).
 import { useRegisterBodyLayer } from '@polo-ai/ui/context'
-import type { MentionInputElement } from '@/components/ui/mention-menu'
+// P2-8: ONE `@` trigger rule everywhere — the constant lives with the generic
+// mention menu and both surfaces match the exact same regex (no drifted copy).
+import { INLINE_MENTION_TRIGGER, type MentionInputElement } from '@/components/ui/mention-menu'
 import { ViewportPortal, useCloseOnViewportResize, clampFloatLeft, clampFloatBottom } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
 import {
@@ -32,8 +34,7 @@ import { clampComposerPanelWidth } from '@/components/ui/composer-panel-geometry
  * Consensus S-11: the popover is the ONE `@` surface in project sessions — it
  * takes the project file group plus the existing skill/source groups as extra
  * sections, so the plain single-token skill/source mention that pre-dates
- * POO-196 stays reachable (D2). Typing a space still hands the caret to the
- * generic multi-word mention menu, exactly as before.
+ * POO-196 stays reachable (D2).
  *
  * POO-618 定案 Q1/Q3 — the bare `@` opens the 资料货架: with an empty query
  * the hook pulls the project's default list (`listDefault`, view 'active',
@@ -178,6 +179,10 @@ export function useAssetMention({
   const [degraded, setDegraded] = React.useState(false)
   const [searchFailed, setSearchFailed] = React.useState(false)
   const [indexPreparing, setIndexPreparing] = React.useState(false)
+  // P2-7: whether the LAST shelf load SUCCEEDED (vs no listDefault wired, or
+  // the load failed). A bare `@` over a confirmed-empty shelf is the empty
+  // face (with the 查看全部资料 exit); without a shelf it stays the guide face.
+  const [shelfLoaded, setShelfLoaded] = React.useState(false)
   const [query, setQuery] = React.useState('')
   const [selectedIndex, setSelectedIndex] = React.useState(0)
   const [position, setPosition] = React.useState({ x: 0, y: 0 })
@@ -186,6 +191,12 @@ export function useAssetMention({
   const triggerStartRef = React.useRef(-1)
   const debounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestSeqRef = React.useRef(0)
+  // P1-3: the LIVE `@query` (not the debounced search's snapshot). The shelf
+  // request fires immediately on the bare `@` while typing only schedules a
+  // debounced search — so a shelf response that lands mid-typing must check
+  // the live query, not just the request sequence, or the stale shelf rows
+  // render as if they matched the query the user is typing.
+  const latestQueryRef = React.useRef('')
 
   const close = React.useCallback(() => {
     setIsOpen(false)
@@ -193,9 +204,11 @@ export function useAssetMention({
     setDegraded(false)
     setSearchFailed(false)
     setIndexPreparing(false)
+    setShelfLoaded(false)
     setQuery('')
     setSelectedIndex(0)
     triggerStartRef.current = -1
+    latestQueryRef.current = ''
     if (debounceRef.current) {
       clearTimeout(debounceRef.current)
       debounceRef.current = null
@@ -230,6 +243,10 @@ export function useAssetMention({
             }]
             : []
         )))
+        // P3-9: the preparing signal belongs to the SHELF answer — a search
+        // path must clear it or the stale preparing row lingers under the
+        // query's results.
+        setIndexPreparing(false)
         setSelectedIndex(0)
       })
       .catch(() => {
@@ -239,6 +256,7 @@ export function useAssetMention({
         setOptions([])
         setDegraded(false)
         setSearchFailed(true)
+        setIndexPreparing(false)
         setSelectedIndex(0)
       })
       .finally(() => {
@@ -250,6 +268,12 @@ export function useAssetMention({
   // SAME options the search fills (recent-first wire order, shelf budget);
   // an in-flight parsing file flips the preparing exit on. Failure is SILENT
   // (定案: 不打扰，用户仍可打字) — back to the guide face, no error surface.
+  //
+  // P1-3: the shelf fires IMMEDIATELY on the bare `@`, while typing only
+  // schedules a debounced search — the request seq alone cannot see "the user
+  // already moved on". Every settle therefore ALSO requires the live query to
+  // still be empty; a response that lands after the first keystroke is
+  // dropped, never rendered as the query's results.
   const runDefaultList = React.useCallback(() => {
     if (!listDefault) return
     const seq = ++requestSeqRef.current
@@ -257,7 +281,7 @@ export function useAssetMention({
     setSearchFailed(false)
     listDefault()
       .then((response) => {
-        if (seq !== requestSeqRef.current) return
+        if (seq !== requestSeqRef.current || latestQueryRef.current !== '') return
         setDegraded(false)
         // The existing per-asset signal — no wire field invented.
         setIndexPreparing(response.assets.some((asset) => asset.current?.processing === 'processing'))
@@ -267,18 +291,22 @@ export function useAssetMention({
           name: asset.name,
           snippet: null,
         })))
+        // P2-7: the shelf answered — a zero-asset shelf is a REAL empty face,
+        // not the guide face.
+        setShelfLoaded(true)
         setSelectedIndex(0)
       })
       .catch(() => {
-        if (seq !== requestSeqRef.current) return
+        if (seq !== requestSeqRef.current || latestQueryRef.current !== '') return
         setOptions([])
         setDegraded(false)
         setIndexPreparing(false)
         setSearchFailed(false)
+        setShelfLoaded(false)
         setSelectedIndex(0)
       })
       .finally(() => {
-        if (seq === requestSeqRef.current) setIsLoading(false)
+        if (seq === requestSeqRef.current && latestQueryRef.current === '') setIsLoading(false)
       })
   }, [listDefault])
 
@@ -290,10 +318,14 @@ export function useAssetMention({
     }
 
     const textBeforeCursor = value.slice(0, cursorPosition)
-    // The project-asset trigger: a trailing `@query` with no whitespace and no
-    // second `@` (plain, typeable queries; the generic skill/source mention
-    // keeps its own multi-word syntax).
-    const atMatch = textBeforeCursor.match(/@([^\s@]{0,128})$/)
+    // P2-8: the SAME shared trigger constant the generic @ menu matches — one
+    // `@` rule everywhere (CJK queries, space ends the query).
+    const atMatch = textBeforeCursor.match(INLINE_MENTION_TRIGGER)
+    // P1-3: the live query updates on EVERY feed — the shelf responses check
+    // it, not the debounced search's snapshot. The PREVIOUS value drives the
+    // empty→non-empty transition below.
+    const prevQuery = latestQueryRef.current
+    latestQueryRef.current = atMatch ? atMatch[1] : ''
     if (!atMatch) {
       if (isOpen) close()
       return false
@@ -337,6 +369,18 @@ export function useAssetMention({
       return true
     }
     if (searchFailed) setSearchFailed(false)
+    if (prevQuery === '') {
+      // P1-3: the empty→non-empty transition retires the shelf AT ONCE — the
+      // rows clear and the searching face holds until the debounced search
+      // lands, so a shelf response in flight can neither render nor hold the
+      // panel (its settle checks the live query and drops). It also gives a
+      // fresh query the searching face instead of a momentary empty flash.
+      setOptions([])
+      setDegraded(false)
+      setIndexPreparing(false)
+      setIsLoading(true)
+      setSelectedIndex(0)
+    }
     debounceRef.current = setTimeout(() => runSearch(nextQuery), PC_MENTION_DEBOUNCE_MS)
     return true
   }, [enabled, inputRef, isOpen, close, runSearch, runDefaultList, listDefault, searchFailed])
@@ -440,7 +484,11 @@ export function useAssetMention({
         : isLoading
           ? 'searching'
           : query.length === 0
-            ? 'guide'
+            // P2-7: a bare `@` distinguishes a CONFIRMED-empty shelf (the
+            // shelf answered with zero assets → empty face + the library
+            // exit) from no shelf at all (no listDefault wired, or the load
+            // failed → the plain guide face, unchanged).
+            ? (listDefault && shelfLoaded ? 'empty' : 'guide')
             : 'empty'
 
   return {
@@ -645,6 +693,9 @@ export function AssetMentionPopover({ state, onChoose, onChooseExtra, onClose, o
           // not keyboard-selectable, so a zero-result Enter still sends).
           retryLabel: t('projectContext.mention.viewAll'),
           retry: onOpenLibrary ? openLibrary : undefined,
+          // P3-12: the exit's action is 查看全部资料, not a retry — the
+          // testid names the action instead of the generic `-retry` suffix.
+          retryTestid: 'pc-mention-empty-view-all',
         }],
       })
     } else if (state.indexPreparing) {
