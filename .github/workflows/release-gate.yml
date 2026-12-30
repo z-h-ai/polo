@@ -9,9 +9,12 @@
 #   - macos job ＝ 挡车判据（现行门禁语义的忠实承接）；
 #   - portable（ubuntu）job ＝ 增量覆盖，continue-on-error: true 只记录不判
 #     （shadow 期只记录；切云后红只通报不自动挡车）；
-#   - marker job ＝ 独立 job、仅在 macos success 时推轻量引用
-#     refs/release/gate-green/<head_sha>（树哈希由读取方 fetch 后用 git 计算；
-#     不用 annotated 引用，避开 ls-remote 双行坑）。仓库写权限只存在于这个 job。
+#   - marker job ＝ 独立 job、仅在 macos success 时按 macos 的 outputs.tested_sha
+#     （dispatch 入参 expected_sha ／ push 的 github.sha，推标记前再断言一次）
+#     推轻量引用 refs/release/gate-green/<head_sha>——marker 只绑实际测过的提交
+#     （树哈希由读取方 fetch 后用 git 计算；不用 annotated 引用，避开 ls-remote
+#     双行坑）。仓库写权限只存在于这个 job；标记不自动清理（清理是带外手动，
+#     见 .release-lane.json.keys.md；增长速率＝每次绿一个，量级可忽略）。
 # 触发/等待与出口码：scripts/release-gate-cloud.ts（认领键＝事件＋
 # head_sha==expected_sha＋head 分支＋派发后时间窗；push 路认领同键）。
 # fetch-depth 必须 0：仓内 updates-static-deploy 测试无条件 `git rev-parse
@@ -65,8 +68,24 @@ jobs:
       - name: Checkout (full history)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+          # 判据输入绑实际测过的提交：dispatch 测 expected_sha，push 测 github.sha。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || github.sha }}
           fetch-depth: 0
+
+      # 派发入参一致性闸（P0）：expected_sha 必须＝派发那一刻分支的头（github.sha）。
+      # 不一致说明派发与认领之间分支又前移了——测的就不是会话认领的那个提交。
+      # 入参经 env 进 shell（不直接内插进脚本，inputs 是派发方可控字符串）。
+      - name: Dispatch consistency gate (expected_sha == dispatched head)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DISPATCHED_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EXPECTED_SHA" != "$DISPATCHED_SHA" ]; then
+            echo "::error::派发入参不一致：inputs.expected_sha=${EXPECTED_SHA} ≠ 派发分支头 github.sha=${DISPATCHED_SHA}。测的不再是会话认领的那个提交，job 终止（请对最新头重派发）。"
+            exit 1
+          fi
+          echo "dispatch 一致性 ok：inputs.expected_sha == github.sha == ${DISPATCHED_SHA}"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -127,6 +146,9 @@ jobs:
       # 末步四字段汇总＋树哈希（与本地门禁同一款四字段格式）。
       - name: Four-field summary and tree hash
         if: always()
+        # round_label 经 env 进 shell（inputs 是派发方可控字符串，不直接内插脚本）。
+        env:
+          ROUND_LABEL: ${{ github.event_name == 'workflow_dispatch' && inputs.round_label || '' }}
         run: |
           tree="$(git rev-parse 'HEAD^{tree}')"
           ok=0
@@ -143,21 +165,49 @@ jobs:
             fi
           done
           if [ -z "$failed" ]; then verdict=green; else verdict=red; fi
-          echo "总结论=$verdict | 段=$ok/3 绿 | 失败=${failed:-无} | 日志=artifact release-gate-logs-${{ github.run_id }}-portable"
+          # round_label 派发入参消费在此（不输出＝静默丢弃）；push 轮没有该入参。
+          echo "总结论=$verdict | 段=$ok/3 绿 | 失败=${failed:-无} | 日志=artifact release-gate-logs-${{ github.run_id }}-portable | 轮=${ROUND_LABEL:-(push 轮无标签)}"
           echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           echo "树哈希=$tree"
           echo "结论权=本 job 是 portable（ubuntu）：只记录不判；挡车判据在 macos job（POO-621 r2.1）"
 
   # ── macos：挡车判据 job（结论权在此）──────────────────────────────────
   macos:
+    # 显式钉住显示名＝id（release-gate-cloud.ts 的 macosJobConclusion 按
+    # j.name === 'macos' 取结论；GHA 无 name 时显示名虽默认等于 id，但显式
+    # 钉住防改名漂移——改显示名会让云门脚本读不到结论而失联）。
+    name: macos
     runs-on: macos-15
     timeout-minutes: 150
+    outputs:
+      tested_sha: ${{ steps.tested_sha.outputs.sha }}
     steps:
       - name: Checkout (full history)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+          # 判据输入绑实际测过的提交：dispatch 测 expected_sha，push 测 github.sha。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || github.sha }}
           fetch-depth: 0
+
+      # 派发入参一致性闸（P0）：expected_sha 必须＝派发那一刻分支的头（github.sha）。
+      # 不一致说明派发与认领之间分支又前移了——测的就不是会话认领的那个提交。
+      # 入参经 env 进 shell（不直接内插进脚本，inputs 是派发方可控字符串）。
+      - name: Dispatch consistency gate (expected_sha == dispatched head)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DISPATCHED_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EXPECTED_SHA" != "$DISPATCHED_SHA" ]; then
+            echo "::error::派发入参不一致：inputs.expected_sha=${EXPECTED_SHA} ≠ 派发分支头 github.sha=${DISPATCHED_SHA}。测的不再是会话认领的那个提交，job 终止（请对最新头重派发）。"
+            exit 1
+          fi
+          echo "dispatch 一致性 ok：inputs.expected_sha == github.sha == ${DISPATCHED_SHA}"
+
+      # marker 只为这个提交立标：记录实际检出的头（＝一致性闸核对过的 expected_sha）。
+      - id: tested_sha
+        name: Record the tested head sha (marker binds to this commit)
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -215,6 +265,9 @@ jobs:
 
       - name: Four-field summary and tree hash
         if: always()
+        # round_label 经 env 进 shell（inputs 是派发方可控字符串，不直接内插脚本）。
+        env:
+          ROUND_LABEL: ${{ github.event_name == 'workflow_dispatch' && inputs.round_label || '' }}
         run: |
           tree="$(git rev-parse 'HEAD^{tree}')"
           ok=0
@@ -231,7 +284,8 @@ jobs:
             fi
           done
           if [ -z "$failed" ]; then verdict=green; else verdict=red; fi
-          echo "总结论=$verdict | 段=$ok/3 绿 | 失败=${failed:-无} | 日志=artifact release-gate-logs-${{ github.run_id }}-macos"
+          # round_label 派发入参消费在此（不输出＝静默丢弃）；push 轮没有该入参。
+          echo "总结论=$verdict | 段=$ok/3 绿 | 失败=${failed:-无} | 日志=artifact release-gate-logs-${{ github.run_id }}-macos | 轮=${ROUND_LABEL:-(push 轮无标签)}"
           echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           echo "树哈希=$tree"
           echo "结论权=本 job 是 macos：挡车判据（绿由 marker job 推 refs/release/gate-green/<head_sha>）"
@@ -245,51 +299,31 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout the gated head (full history)
+      - name: Checkout the tested commit (full history)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+          # P0：marker 只绑 macos 实际测过的提交（outputs.tested_sha），不再按
+          # 分支名检出（分支在等待/排队期间可能前移，检出分支头会立错标）。
+          ref: ${{ needs.macos.outputs.tested_sha }}
           fetch-depth: 0
 
       - name: Push the lightweight gate-green marker
+        env:
+          TESTED_SHA: ${{ needs.macos.outputs.tested_sha }}
         run: |
           head_sha="$(git rev-parse HEAD)"
+          # 推的就是测过的：推之前断言检出的头＝macos 的 tested_sha，不等即终止
+          # （checkout 漂移时宁可没有标记，也不能给没测过的提交立绿标）。
+          if [ "$head_sha" != "$TESTED_SHA" ]; then
+            echo "::error::marker job 检出 HEAD（${head_sha}）≠ macos 实测提交（${TESTED_SHA}）：不推标记，终止。"
+            exit 1
+          fi
           git push origin "HEAD:refs/release/gate-green/${head_sha}"
           echo "gate-green marker: refs/release/gate-green/${head_sha} → ${head_sha}（轻量引用；树哈希由读取方 fetch 后计算）"
 
-      # 清理口径（r2.1 复核采纳项）：保留最近 20 个；不删仍被现存 tag 校验需要的
-      # 标记（recover-draft 重跑校验按树等比对会用到）；指向对象已不存在的标记
-      # （如 smoke 分支已删）忽略并在输出提示，不硬删。
-      - name: Prune old markers (keep latest 20; keep tag-needed; ignore missing objects)
-        run: |
-          git fetch --force --no-tags origin '+refs/release/gate-green/*:refs/release/gate-green/*'
-
-          tree_needed_by_tag() {
-            local marker_tree="$1" tag tag_tree
-            while IFS= read -r tag; do
-              tag_tree="$(git rev-parse "${tag}^{tree}" 2>/dev/null)" || continue
-              [ "$tag_tree" = "$marker_tree" ] && return 0
-            done < <(git for-each-ref --format='%(refname)' 'refs/tags/v*')
-            return 1
-          }
-
-          old_markers="$(git for-each-ref --sort=-committerdate --format='%(refname)' refs/release/gate-green/ | tail -n +21)"
-          if [ -z "$old_markers" ]; then
-            echo "prune: 20 个以内，无需清理"
-            exit 0
-          fi
-          while IFS= read -r ref; do
-            [ -n "$ref" ] || continue
-            tree="$(git rev-parse "${ref}^{tree}" 2>/dev/null)" || {
-              echo "ignore: ${ref} 指向的对象已不存在（分支已删等），不删并提示"
-              continue
-            }
-            if tree_needed_by_tag "$tree"; then
-              echo "keep: ${ref} 仍被现存 tag 的树等校验需要（树 ${tree}）"
-            else
-              git push origin --delete "$ref" && echo "pruned: ${ref}"
-            fi
-          done <<< "$old_markers"
+      # 不自动清理（临时仓已实证按提交时间排序会误清在途旧头）：标记增长速率＝
+      # 每次绿一个，量级可忽略；清理是带外手动动作（一行命令见
+      # .release-lane.json.keys.md 的 cloud_gate 行），由人核对哪些头还在途后再删。
 
   # ── boot-probe：可选启动探针试点（POO-621 r2 第 7 条收窄）──────────────
   boot-probe:
@@ -297,10 +331,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 150
     steps:
-      - name: Checkout the dispatched ref (full history)
+      - name: Checkout the tested commit (full history)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          # 与 macos 同款绑定：探针只对实际测过的提交跑（分支头可能在本轮排队期间前移）。
+          ref: ${{ inputs.expected_sha }}
           fetch-depth: 0
 
       - name: Setup Bun
@@ -327,7 +362,8 @@ jobs:
           echo "bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} ≥ 4 ok"
 
       # dev 档构建未公证 mac 包（electron-dist.ts dev 档跳过公证），产物在
-      # release/mac-arm64/Polo AI.app。
+      # apps/electron/release/mac-arm64/Polo AI.app（electron-builder.yml 的
+      # directories.output=release 相对 apps/electron）。
       - name: Build the unsigned dev mac package
         run: bun run electron:dist:dev:mac
         env:
@@ -340,7 +376,7 @@ jobs:
       # 「干净配置能否上云启动」）。时长记录在输出里供 mac 段定型（Q3）。
       - name: Boot probe (boot02, record duration)
         run: |
-          app="release/mac-arm64/Polo AI.app"
+          app="apps/electron/release/mac-arm64/Polo AI.app"
           [ -d "$app" ] || { echo "::error::未找到打包产物 $app"; exit 1; }
           start="$(date +%s)"
           bash scripts/polo-boot-gate.sh "$app" boot02

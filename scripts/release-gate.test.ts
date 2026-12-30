@@ -154,6 +154,36 @@ describe("release-gate.yml (cloud gate) pins", () => {
     expect(workflow.match(/fetch-depth: 0/g)?.length).toBeGreaterThanOrEqual(4);
   });
 
+  it("binds every checkout to the sha under test, not a branch name (P0: marker tests what macos ran)", () => {
+    // dispatch 测 expected_sha、push 测 github.sha（portable 与 macos 两处判据输入）；
+    // marker 按 needs.macos.outputs.tested_sha 检出；boot-probe 同款绑 expected_sha。
+    expect(workflow.match(/ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.expected_sha \|\| github\.sha \}\}/g)?.length).toBe(2);
+    expect(workflow).toContain("ref: ${{ needs.macos.outputs.tested_sha }}");
+    expect(workflow).toContain("ref: ${{ inputs.expected_sha }}");
+    // expected_sha 必须有消费面（曾经全文件零引用＝marker 按分支名检出会立错标）。
+    expect(workflow.match(/inputs\.expected_sha/g)?.length).toBeGreaterThanOrEqual(5);
+    // 派发入参一致性闸：expected_sha ≠ 派发分支头（github.sha）时 job 失败（两个判据 job 都要）。
+    // 入参经 env 进 shell（inputs 是派发方可控字符串，不直接内插进脚本）。
+    expect(workflow.match(/Dispatch consistency gate/g)?.length).toBe(2);
+    const macosSection = workflow.slice(workflow.indexOf("  macos:"), workflow.indexOf("  marker:"));
+    expect(macosSection).toContain('if [ "$EXPECTED_SHA" != "$DISPATCHED_SHA" ]');
+    expect(workflow.match(/EXPECTED_SHA: \$\{\{ inputs\.expected_sha \}\}/g)?.length).toBe(2);
+    // macos 输出 tested_sha（marker 绑定它的唯一来源）。
+    expect(macosSection).toContain("tested_sha: ${{ steps.tested_sha.outputs.sha }}");
+    expect(macosSection).toContain('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"');
+  });
+
+  it("pins the macos job display name (release-gate-cloud reads j.name === 'macos')", () => {
+    // 显式 name: macos 钉住显示名＝id：脚本按 job 名取挡车结论，改名漂移会让云门读不到结论而失联。
+    const macosSection = workflow.slice(workflow.indexOf("  macos:"), workflow.indexOf("  marker:"));
+    expect(macosSection).toContain("name: macos");
+  });
+
+  it("consumes round_label in the four-field summary line of both jobs (no silent drop)", () => {
+    expect(workflow.match(/\| 轮=\$\{ROUND_LABEL:-\(push 轮无标签\)\}/g)?.length).toBe(2);
+    expect(workflow.match(/ROUND_LABEL: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.round_label \|\| '' \}\}/g)?.length).toBe(2);
+  });
+
   it("keeps ubuntu record-only (continue-on-error) and macos-15 as the blocking verdict", () => {
     // r2.1 第 1 条：portable 只记录不判；挡车判据在 macos（钉 macos-15）。
     expect(workflow).toContain("runs-on: ubuntu-latest");
@@ -182,10 +212,19 @@ describe("release-gate.yml (cloud gate) pins", () => {
     expect(marker).not.toContain("--ancestry-path");
     // 轻量引用（无 annotated 对象）：推 HEAD 直接指提交。
     expect(marker).toContain('git push origin "HEAD:refs/release/gate-green/${head_sha}"');
-    // 清理口径：保留最近 20；tag 校验所需的不删；对象缺失忽略并提示。
-    expect(marker).toContain("tail -n +21");
-    expect(marker).toContain("tree_needed_by_tag");
-    expect(marker).toContain("指向的对象已不存在");
+  });
+
+  it("marker pushes exactly the commit macos tested, and never auto-prunes (review r3)", () => {
+    const marker = workflow.slice(workflow.indexOf("  marker:"));
+    // 「推的就是测过的」：推之前断言检出 HEAD == macos 的 tested_sha，不等即终止。
+    expect(marker).toContain("TESTED_SHA: ${{ needs.macos.outputs.tested_sha }}");
+    expect(marker).toContain('if [ "$head_sha" != "$TESTED_SHA" ]');
+    expect(marker).toContain("≠ macos 实测提交");
+    // 不自动清理（按提交时间排序会误清在途旧头，临时仓已实证）：prune 面整体移除。
+    expect(marker).not.toContain("tail -n +21");
+    expect(marker).not.toContain("tree_needed_by_tag");
+    expect(marker).not.toContain("--delete");
+    expect(workflow).toContain("清理是带外手动动作");
   });
 
   it("keeps write permission scoped to the marker job alone", () => {
@@ -219,6 +258,8 @@ describe("release-gate.yml (cloud gate) pins", () => {
     expect(probe).toContain("runs-on: macos-15");
     expect(probe).toContain('BASH_VERSINFO[0]' );
     expect(probe).toContain("bun run electron:dist:dev:mac");
+    // 产物真实路径（electron-builder output 相对 apps/electron；字面量 $app 不钉）。
+    expect(probe).toContain('app="apps/electron/release/mac-arm64/Polo AI.app"');
     expect(probe).toContain('bash scripts/polo-boot-gate.sh "$app" boot02');
     expect(probe).toContain("共抢 macos-15 池");
     expect(probe).toContain("boot probe duration:");
