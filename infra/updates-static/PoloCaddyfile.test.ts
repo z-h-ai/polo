@@ -1,4 +1,5 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
@@ -16,7 +17,21 @@ async function docker(args: string[]): Promise<string> {
 
 describe('updates-static Caddy cache contract', () => {
   it('revalidates every latest resource, caches only published releases, and hides publisher state', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'polo-updates-caddy-'))
+    // POO-629 review addendum (wow2 colima evidence, 2026-12-30): colima's
+    // volume mounts do NOT resolve the macOS /var → /private/var symlink, so
+    // a RAW-form TMPDIR (`/var/...`) mounts an EMPTY directory into the
+    // container and every request 404s until the poll window is exhausted —
+    // the same machine is green under the `/private/var` TMPDIR form. Resolve
+    // the fixture root to its real path right after mkdtemp: the file writes
+    // and the `-v ${root}` mount below both use the canonical form, making
+    // this test TMPDIR-form agnostic. Form-agnostic is required for
+    // compatibility with POO-535 (claude-delegate.test.ts:941): that suite
+    // by design NEEDS the RAW /var-form TMPDIR (it asserts non-canonical
+    // absolute paths are rewritten to the real boundary), so the wow2 gate
+    // recipe must keep the native TMPDIR. Known-issue (recorded, not fixed
+    // here): POO-535 itself goes latent-red on machines whose TMPDIR is
+    // already canonical — cross-machine candidate card.
+    const root = realpathSync(await mkdtemp(join(tmpdir(), 'polo-updates-caddy-')))
     const latest = join(root, 'electron', 'latest')
     const incoming = join(root, 'electron', '.incoming', '1.0.0')
     const staging = join(root, 'electron', 'releases', '.1.0.0.staging-123')
