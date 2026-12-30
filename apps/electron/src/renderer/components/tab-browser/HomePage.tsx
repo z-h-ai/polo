@@ -13,6 +13,8 @@ import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import { UserAvatar } from '@/components/identity/UserAvatar'
+import { AvatarGroup } from '@/components/ui/avatar-group'
 import type { CatalogApp } from '@polo-ai/shared/admin'
 import { getCatalogAppIdentityKey } from '@polo-ai/shared/admin/catalog-view'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -56,6 +58,7 @@ import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@
 import {
   pinProject,
   projectDirectoryMatchesQuery,
+  projectDirectoryMembersOf,
   readProjectDirectoryCache,
   readProjectPins,
   readProjectVisitCount,
@@ -983,6 +986,12 @@ export function HomePage({ onEnterProject }: {
           // shape — absence (or null) always reads 未归档 (spec D9).
           const rawArchivedAt = (project as { archivedAt?: unknown }).archivedAt
           const archivedAt = typeof rawArchivedAt === 'string' ? rawArchivedAt : undefined
+          // POO-624 (POL-422 r5): the `members` preview rides the r5 rows;
+          // the union's shape alone is not trusted — the value goes through
+          // the fail-closed validator (a non-array or half-shaped payload
+          // reads undefined), so an r1/r3/r4 row (no key) and a corrupted
+          // one land identically: no preview, the card keeps its 文字门.
+          const members = projectDirectoryMembersOf((project as { members?: unknown }).members)
           return {
             id: normalized.id,
             name: normalized.name,
@@ -1000,6 +1009,7 @@ export function HomePage({ onEnterProject }: {
               ? { fileEditPolicy: normalized.fileEditPolicy }
               : {}),
             ...(archivedAt !== undefined ? { archivedAt } : {}),
+            ...(members !== undefined ? { members } : {}),
           }
         })
         setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, entryDecisionAtRead })
@@ -3087,10 +3097,39 @@ export function HomePage({ onEnterProject }: {
             />
           )}
           <div className="flex shrink-0 items-center gap-[12px]">
-            {/* The member fallback (enterprise rows only, and only when the
-            directory actually knows a >1 count — a lone member learns nothing
-            from 「1 位成员」). */}
-            {spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
+            {/* POO-624 (POL-422 r5): the members preview paints the avatar
+            stack here too (size-[22px] faces + the +N badge). One member =
+            one avatar, no badge (the +0 derivation clamps to 0 — the 拍板
+            assumption retires the old 文字门 for rows that carry members). */}
+            {spaceKind !== 'personal' && continueEntry.members?.length ? (
+              <AvatarGroup
+                data-testid="home-continue-members"
+                max={3}
+                overflowCount={Math.max(0, (continueEntry.memberCount ?? continueEntry.members.length) - Math.min(3, continueEntry.members.length))}
+                aria-label={t('home.projects.memberCount', { count: continueEntry.memberCount ?? continueEntry.members.length })}
+                className="shrink-0"
+                badgeClassName="size-[22px] text-[11px]"
+              >
+                {continueEntry.members.map(member => {
+                  const memberLabel = member.displayName ?? t('projectMembers.roster.unnamed')
+                  return (
+                    <UserAvatar
+                      key={member.accountId}
+                      name={memberLabel}
+                      avatarUrl={member.avatarUrl}
+                      userId={member.accountId}
+                      shape="square"
+                      className="size-[22px] shrink-0"
+                      textClassName="text-[11px] font-semibold"
+                      alt={memberLabel}
+                    />
+                  )
+                })}
+              </AvatarGroup>
+            ) : spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
+              /* The member fallback (enterprise rows only, and only when the
+              directory actually knows a >1 count — a lone member learns nothing
+              from 「1 位成员」). */
               <span className="whitespace-nowrap text-[12px] text-muted-foreground">
                 {t('home.projects.memberCount', { count: continueEntry.memberCount })}
               </span>
