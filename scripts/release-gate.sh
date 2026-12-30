@@ -168,7 +168,7 @@ if [ "$IS_MACOS" -eq 1 ]; then
   SANDBOX_PROFILE="$(printf '(version 1)(allow default)(deny file-read* file-write* (subpath "%s"))(allow process-exec (with no-sandbox) (literal "/bin/ps"))' "$REAL_CONFIG_DIR")"
   echo "sandbox (POO-579 U1): sandbox-exec，deny file-read*/file-write* $REAL_CONFIG_DIR"
 
-  # 金丝雀（POO-579 U1 复审条目 7）：各步起跑前，用同一个 profile 故意读一次
+  # 金丝雀（POO-579 U1 复审条目 7）：全部步骤起跑前，用同一个 profile 故意读一次
   # 真实配置目录——必须被沙箱拦下（exit ≠ 0）。拦不住说明沙箱没在工作，
   # 直接 fail-closed；拦住了，这条 deny 就是审计的「可见性锚点」：审计阶段
   # 要求它在 log show 里找得到，找不到同样门禁失败（防「成功但看不见」）。
