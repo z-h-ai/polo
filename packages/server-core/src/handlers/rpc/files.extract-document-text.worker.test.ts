@@ -182,8 +182,14 @@ describe('file:extract-document-text on a REAL worker thread', () => {
 
     expect(result.status).toBe('timeout')
     // terminate() preempted the burn well before the worker's own 2 s loop
-    // would have finished.
-    expect(elapsed).toBeLessThan(1800)
+    // would have finished (the `timeout` status above can only come from the
+    // 300 ms budget firing — a burn that ran to completion would have replied
+    // `late reply` and flipped the status to `ok`).
+    // POO-629: 1800 → 3000 is slow-machine headroom, not a semantics change —
+    // the assertion stays a millisecond-order bound on the budget kill. wow2
+    // measured 2015 ms on a cold machine and GHA ubuntu redded identically
+    // with the same 1800 (2026-12-30 evidence).
+    expect(elapsed).toBeLessThan(3000)
     // No multi-second main-process stall (the in-process era guaranteed ≥2 s).
     expect(maxGap).toBeLessThan(1000)
     // …and the kill was observed on the thread (the exit event fired during
