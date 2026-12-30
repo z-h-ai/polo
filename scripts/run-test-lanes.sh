@@ -175,19 +175,13 @@ LANE3_FILES="$(git ls-files '*.test.ts' '*.test.tsx' \
   | grep -v '^packages/sdk/')"
 
 # POO-628 平台守卫（sweep 面）：非 darwin 平台从 LANE3_FILES 剔除 darwin-only
-# 清单内文件，剔除 N>0 时打印可见标记行（含清单 blob，与双轨轮次记录互证）；
-# darwin 平台零变化。过滤用守卫脚本的纯函数面（-F -x 精确整行，无通配语义）。
+# 清单内文件；darwin 平台零变化。过滤用守卫脚本的纯函数面（-F -x 精确整行，
+# 无通配语义）。可见标记行（跳过数＋清单 blob）由守卫脚本走 stderr 打印
+# （评审 P3：本脚本不再重复打一条）；顶层 stderr 由调用方（release-gate /
+# GHA step 的 `2>&1 | tee`）捕获进泳道日志，stdout 捕获进 LANE3_FILES 互不污染。
 if [ -n "$DARWIN_ENTRIES" ]; then
-  lane3_before="$(printf '%s\n' "$LANE3_FILES" | awk 'NF { n++ } END { print n + 0 }')"
-  # 守卫脚本的标记行走 stderr——本脚本顶层 stderr 由调用方（release-gate /
-  # GHA step 的 `2>&1 | tee`）捕获进泳道日志，stdout 捕获进 LANE3_FILES 互不污染。
   LANE3_FILES="$(printf '%s\n' "$LANE3_FILES" \
     | bash "$GUARD_SCRIPT" filter "$(uname -s)" "$DARWIN_ONLY_MANIFEST" || true)"
-  lane3_after="$(printf '%s\n' "$LANE3_FILES" | awk 'NF { n++ } END { print n + 0 }')"
-  lane3_skipped=$((lane3_before - lane3_after))
-  if [ "$lane3_skipped" -gt 0 ]; then
-    echo "── 已按平台守卫跳过 ${lane3_skipped} 个 darwin-only 文件（清单 blob ${GUARD_BLOB}）"
-  fi
 fi
 
 run_lane() {

@@ -722,6 +722,21 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     if (!remoteReady) {
       deps.log('注：本仓尚未配置指向 cnb.cool 的远端（启用步骤 3：git remote add cnb …）；dry-run 仅本地自检')
     }
+    // POO-628 守卫结论预览（评审 P3：dry-run 也可见，但不拦计划——退出仍 0）。
+    let dryHeadBlob: string | null = null
+    let dryDevBlob: string | null = null
+    try {
+      dryHeadBlob = (await git(deps, ['rev-parse', `${sha}:.cnb.yml`])).trim()
+    } catch {
+      dryHeadBlob = null
+    }
+    try {
+      dryDevBlob = (await git(deps, ['rev-parse', 'origin/dev:.cnb.yml'])).trim()
+    } catch {
+      dryDevBlob = null
+    }
+    const dryGuard = cnbYmlGuardVerdict({ headBlob: dryHeadBlob, devBlob: dryDevBlob })
+    deps.log(`守卫预览：${dryGuard.ok ? 'OK（.cnb.yml 与 origin/dev 一致）' : `将拒推——${dryGuard.message}`}`)
     return 0
   }
 

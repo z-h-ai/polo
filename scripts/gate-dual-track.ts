@@ -33,7 +33,7 @@
 // 连续 3 轮算数（最近 3 轮连续，中间插入不算数的轮即断链）→「可切」。
 
 import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 
@@ -172,15 +172,7 @@ export function filterLocalRedByGuardList(
   return { kept, filtered }
 }
 
-/** 守卫清单解析（与 scripts/test-lane-platform-guard.sh 的 entries 同口径）：剥 # 注释、去空行。 */
-export function loadGuardListEntries(repoRoot: string = resolve(import.meta.dir, '..')): string[] {
-  const path = join(repoRoot, GUARD_LIST_PATH)
-  if (!existsSync(path)) return []
-  return readFileSync(path, 'utf8')
-    .split('\n')
-    .map((line) => line.replace(/#.*/, '').trim())
-    .filter((line) => line !== '')
-}
+
 
 /** Parse the rounds.jsonl content; bad lines throw with their line number (读不到就停). */
 export function parseRounds(content: string): DualTrackRound[] {
@@ -237,19 +229,43 @@ export interface JudgeReport {
 }
 
 export interface JudgeOptions {
-  /** 守卫清单条目（非 darwin 平台被剔除的文件集合）；缺省＝不过滤（darwin 口径）。 */
-  guardEntries?: string[]
+  /**
+   * 各轮守卫清单内容解析（评审 P3：按「该轮 blob 对应的清单」过滤，不是当前
+   * 工作树清单——清单后改不错标旧轮）。gitShow(轮次 sha, 清单路径) 返回清单
+   * 文本或 null（清单不在该提交＝该轮无清单＝不过滤）。缺省＝git show 真调用。
+   */
+  gitShow?: (sha: string, path: string) => string | null
   /** 结论权注记随 backend（POO-628：cnb 主力时判据来源＝release-gate-cnb.ts 结论）。 */
   backend?: CloudGateBackend
 }
 
+/** 各轮守卫清单条目（自己 sha 里的清单；取不到＝该轮无清单＝不过滤）。 */
+function guardEntriesForRound(sha: string, gitShow: (sha: string, path: string) => string | null): string[] {
+  const text = gitShow(sha, GUARD_LIST_PATH)
+  if (text === null) return []
+  return text
+    .split('\n')
+    .map((line) => line.replace(/#.*/, '').trim())
+    .filter((line) => line !== '')
+}
+
+function defaultGitShow(sha: string, path: string): string | null {
+  const proc = spawnSync('git', ['show', `${sha}:${path}`], { stdout: 'pipe', stderr: 'pipe' })
+  return proc.exitCode === 0 ? proc.stdout.toString() : null
+}
+
 export function judgeRounds(rounds: DualTrackRound[], options: JudgeOptions = {}): JudgeReport {
-  const guardEntries = options.guardEntries ?? []
+  const gitShow = options.gitShow ?? defaultGitShow
   const backend: CloudGateBackend = options.backend ?? 'github'
   const perRound = rounds.map((round, index) => {
     // POO-628：比对前按守卫清单口径过滤本机红——清单内文件的红在 CNB 侧被
-    // 守卫跳过，不作为分歧；滤掉几条随 reason 如实打印（不静默）。
-    const { kept, filtered } = filterLocalRedByGuardList(round.local.red_list, guardEntries)
+    // 守卫跳过，不作为分歧；滤掉几条随 reason 如实打印（不静默）。清单口径
+    // 按「该轮 blob 对应的清单内容」（评审 P3：git show <sha>:<清单>，取不到
+    // ＝该轮无清单＝不过滤）。
+    const { kept, filtered } = filterLocalRedByGuardList(
+      round.local.red_list,
+      guardEntriesForRound(round.sha, gitShow),
+    )
     const effective: DualTrackRound =
       filtered.length > 0 ? { ...round, local: { ...round.local, red_list: kept } } : round
     const judgement = judgeRound(effective)
@@ -417,7 +433,7 @@ function judgeCommand(argv: string[]): void {
     process.exit(1)
   }
   const rounds = parseRounds(readFileSync(path, 'utf8'))
-  const report = judgeRounds(rounds, { guardEntries: loadGuardListEntries(), backend: backendValue as CloudGateBackend })
+  const report = judgeRounds(rounds, { backend: backendValue as CloudGateBackend })
   const lines: string[] = []
   lines.push(`judge: ${rounds.length} 轮记录`)
   for (const entry of report.perRound) {

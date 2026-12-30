@@ -139,9 +139,11 @@ while IFS= read -r test_file; do
 done < <(
   # POO-628 平台守卫：find 结果经守卫脚本按平台过滤（非 darwin 剔除清单内
   # 文件＋同款标记行；darwin 原样零变化）。改用 -print 行分隔（原 -print0）：
-  # 过滤面是行式的（清单条目＝仓库相对路径，grep/awk 面语义一致）；仓内
-  # 文件名合法性由 CI「Reject Windows-illegal filenames」把守，换行符进不了
-  # 文件名，行式无歧义。
+  # 过滤面是行式的（清单条目＝仓库相对路径，grep/awk 面语义一致）。行式的
+  # 已知边界＝文件名带换行会被拆行——仓内现实里不存在这类文件名（CI
+  # 「Reject Windows-illegal filenames」拦非法字符；换行符本身不在其拦截面，
+  # 评审 P3 注记：这是「现实里没有」而非「机器把守」）。守卫脚本在匹配前
+  # 统一剥行首 ./（评审 P1：原实现整行精确匹配一条不滤，静默空转）。
   find . \
     \( \
       -path './.git' \
@@ -194,11 +196,14 @@ done
 # 不计入切云判据的连续 3 轮（口径细则见文件头注与发版技能门禁节）。
 guard_note=""
 [ "$(uname -s)" != "Darwin" ] && guard_note="（isolated 段首次 Linux 实跑归因前，本段轮次不计入双轨 3 轮）"
-if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps_fail" -eq 0 ]; then
-  echo "isolated tests: all green ${guard_note}"
-  exit 0
-fi
 ps_suffix=""
 [ "$ps_fail" -ne 0 ] && ps_suffix=", windows powershell step failed"
-echo "isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix) ${guard_note}"
+# 汇总行拼接带条件空格（评审 P3：darwin 上 guard_note 为空串时不再留尾随空格）。
+green_line="isolated tests: all green${guard_note:+ ${guard_note}}"
+failed_line="isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix)${guard_note:+ ${guard_note}}"
+if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps_fail" -eq 0 ]; then
+  echo "$green_line"
+  exit 0
+fi
+echo "$failed_line"
 exit 1

@@ -294,17 +294,29 @@ describe('guardListBlobFor / filterLocalRedByGuardList（POO-628 纯函数）', 
 })
 
 describe('judgeRounds 清单口径与 blob 口径链（POO-628）', () => {
-  const guardEntries = ['apps/guarded.test.ts']
   const sha40 = 'a'.repeat(40)
+  // 评审 P3：清单口径按「该轮 blob 对应的清单内容」解析（gitShow 注入）。
+  const manifestWithGuarded = 'apps/guarded.test.ts # darwin 夹具\n'
   it('清单内本机红不算分歧：无归因也算数；清单外未归因红仍不算数', () => {
     const guardedRed = round({ local: { verdict: 'red', red_list: ['apps/guarded.test.ts::用例'] } })
-    const report = judgeRounds([guardedRed], { guardEntries })
+    const report = judgeRounds([guardedRed], { gitShow: () => manifestWithGuarded })
     expect(report.perRound[0]!.counts).toBe(true)
     expect(report.perRound[0]!.reason).toContain('守卫清单口径滤掉本机红 1 条')
     const foreignRed = round({ local: { verdict: 'red', red_list: ['apps/other.test.ts::用例'] } })
-    const foreign = judgeRounds([foreignRed], { guardEntries })
+    const foreign = judgeRounds([foreignRed], { gitShow: () => manifestWithGuarded })
     expect(foreign.perRound[0]!.counts).toBe(false)
     expect(foreign.perRound[0]!.reason).toContain('未归因')
+  })
+  it('按轮解析：清单在该轮 sha 不存在（gitShow null）＝该轮不过滤（旧轮无清单不误滤）', () => {
+    const guardedRed = round({ local: { verdict: 'red', red_list: ['apps/guarded.test.ts::用例'] } })
+    const noManifest = judgeRounds([guardedRed], { gitShow: () => null })
+    expect(noManifest.perRound[0]!.counts).toBe(false)
+    expect(noManifest.perRound[0]!.reason).toContain('未归因')
+    // 同一红：只对 sha 匹配的那一轮按清单过滤，另一轮（不同 sha、无清单）不滤。
+    const perRound = [guardedRed, round({ sha: 'b'.repeat(40), local: { verdict: 'red', red_list: ['apps/guarded.test.ts::用例'] } })]
+    const report = judgeRounds(perRound, { gitShow: (sha) => (sha === guardedRed.sha ? manifestWithGuarded : null) })
+    expect(report.perRound[0]!.counts).toBe(true)
+    expect(report.perRound[1]!.counts).toBe(false)
   })
   it('连续轮次 blob 不同＝口径变更重新起算；缺失字段（旧轮）与新轮不连算', () => {
     const blob = 'c'.repeat(40)

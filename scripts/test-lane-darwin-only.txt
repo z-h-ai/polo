@@ -11,8 +11,8 @@
 # 泳道输出打印进构建日志，并进双轨轮次记录（口径变更＝重新起算，POO-621 r3.2）。
 apps/electron/e2e/live-admin/acceptance-browser.test.ts # 真 PlistBuddy/Info.plist（CFBundleIdentifier）校验＋Chrome for Testing .app 夹具＋ditto 下载安装族；Linux 上解析即判 ACCEPTANCE_BROWSER_NOT_FOR_TESTING（run 52753817881/52778769130 红名单错误体逐条实证）
 apps/electron/e2e/live-admin/packaged-login.test.ts # 打包登录观测面＝macOS 专属工具链：dscacheutil 主机解析（Linux 无此命令→localhost 解析 0 条红）、lsof 连接差分、Safari/Chrome 进程行夹具（run 52778769130 错误体实证）
-apps/electron/src/main/__tests__/browser-pane-manager.file-tabs.test.ts # POO-265 U9 菜单标签经 getFileManagerName() 平台插值（mac=Finder／Linux=File Manager），断言钉死 'Show in Finder'（run 52778769130 labels 差异实证）
-packages/shared/src/agent/__tests__/claude-delegate.test.ts # POO-425 授权模型路径围栏：macOS /var→/private/var 符号链接别名规范化语义（Linux 的 /tmp 无别名可消灭→写回断言必红；测试注释自证该语义）
+apps/electron/src/main/__tests__/browser-pane-manager.file-tabs.test.ts # 测试缺陷（断言写死 'Show in Finder'，产品代码本身平台感知——getFileManagerName() mac=Finder/Linux=File Manager）待修测试，暂列守卫（run 52778769130 labels 差异实证）
+packages/shared/src/agent/__tests__/claude-delegate.test.ts # POO-425 授权模型路径围栏：macOS /var→/private/var 符号链接别名规范化语义（Linux 的 /tmp 无别名可消灭→写回断言必红；测试注释自证该语义）；置信度较低（仅一条断言依赖 mac tmpdir 别名），r3 点名路径围栏族故保留
 packages/shared/src/agent/core/__tests__/local-access-scope-whole-machine.test.ts # POO-425 授权模型：~/Library、~/Library/Containers/com.apple.mail、~/Library/Mail 等 darwin 目录语义（内容逐用例钉死，内容实证）
 packages/shared/src/agent/core/__tests__/local-access-scope.test.ts # POO-425 授权模型：/System/Volumes/Data/Users 等 darwin 卷路径语义（内容实证）
 scripts/local-release-lane.test.ts # 本机发版链＝macOS 发版语义：security find-identity -v -p codesigning 钥匙串解析、Developer ID/公证凭据面（内容实证；Linux 无 security 工具）
