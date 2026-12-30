@@ -434,7 +434,10 @@ function readRenderedText(element: HTMLElement): string {
  * REPLACES the restored text (实测：⌘Z 后还原的样式/字符呈选中态，接着打字会被
  * 整段替换掉). On a history frame the selection is therefore collapsed to
  * the range's END — where typing continues. Plain-typing undo restores an
- * already-collapsed caret and passes through untouched.
+ * already-collapsed caret and passes through untouched. POO-620 审查口径修正:
+ * this equally covers the NATIVE undo of a plain 选中→删除→⌘Z (no execCommand
+ * involved — Chromium restores the deleted text selected the same way), so
+ * the collapse is a W2-scope superset, not an execCommand-only rule.
  */
 function collapseHistorySelection(element: HTMLElement): void {
   const selection = window.getSelection()
