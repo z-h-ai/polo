@@ -2104,101 +2104,107 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
   const repoRoot = resolveRepoRoot(options.repoRoot, false)
   if (options.all) return stopAllDiscoveredInstances(repoRoot, options)
 
+
   // 单实例（既有语义；POO-596 修三处假成功：推错实例根、session.pid 过期、无会话假服务）。
+  // 两分支各自自含（POO-588 的守卫钉源）：计数 → 回采 → purge → 复扫 → 完整结果 → 证据 → 返回。
   const instance = options.instance ?? INSTANCE_DEFAULT
-  // 与 launch 同一条推导（含 --instance-root）：推回同一实例目录，--purge 才只删它不误删别的；
-  // UNSAFE 的根在删任何东西之前就拒绝。
   const instanceRoot = validateInstanceRoot(options.instanceRoot)
   const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
   const sessionFile = join(instanceDir, 'session.json')
   const wrapperMarker = join(instanceDir, 'run', 'launch-wrapper.cjs')
   const fakeAdminMarker = join(instanceDir, 'run', 'fake-admin-state.json')
 
-  let quitVia: string
-  let hadSession: boolean
-  let handlerChanged: boolean | null
-  let stillRunning: number[] | null
-  let profileDir: string
-  let recapture: ReturnType<typeof recaptureForStop>
-  let openExternalCount: number
-
   if (!existsSync(sessionFile)) {
     // 没有会话文件（实例从未启动，或启动在写会话前被打断）也能收尾：INSTANCE_ALREADY_RUNNING
     // 的 hint 指向 stop，这里不能走不通。仍按标记纪律（B6）：候选只取客户端形态、命令行带本实例
     // 包装入口路径的进程；一个都没有就是 not-running，不算失败。无会话分支也按假服务标记在
     // ps 里找假服务 pid（决定 3：:1507 的假成功点），找到才传 marker（terminateLaunched 的
-    // isOurs 核对）。quit_via 暂记 receipt 值；no_residual_process 一律等复扫（决定 3）。
-    hadSession = false
-    handlerChanged = null
-    stillRunning = null
+    // isOurs 核对）。no_residual_process 一律等复扫（决定 3）。
     const rows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command, wrapperMarker))
-    if (rows.length > 0) {
-      const main = minPidRow(rows)
-      const fakeAdminPid = fakeAdminPidFor(instanceDir)
-      const receipt = await terminateLaunched({
-        pid: main.pid,
-        marker: wrapperMarker,
-        cdp_ws_url: '',
-        debug_port: debugPortOf(main.command),
-        fake_admin_pid: fakeAdminPid,
-        fake_admin_marker: fakeAdminPid !== null ? fakeAdminMarker : null,
-      }, wrapperMarker)
-      quitVia = receipt.quit_via
-    } else {
-      quitVia = 'not-running'
-    }
+    const receipt: TerminateReceipt = rows.length > 0
+      ? await terminateLaunched({
+          pid: minPidRow(rows).pid,
+          marker: wrapperMarker,
+          cdp_ws_url: '',
+          debug_port: debugPortOf(minPidRow(rows).command),
+          fake_admin_pid: fakeAdminPidFor(instanceDir),
+          fake_admin_marker: fakeAdminPidFor(instanceDir) !== null ? fakeAdminMarker : null,
+        }, wrapperMarker)
+      : { quit_via: 'not-running', signaled_pids: [], descendants_cleaned: [], no_residual_process: true }
+    const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
     // 收尾回采（POO-588）：rmSync 之前把实例里还活着的身份采回夹具。没有会话文件就
     // 没有播种根可读，按环境变量解析（与 POO-588 的旧行为一致）。
-    openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
-    recapture = recaptureForStop(instanceDir)
+    const recapture = recaptureForStop(instanceDir)
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
     }
-    profileDir = options.purge ? '(已删除)' : instanceDir
-  } else {
-    const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
-    hadSession = true
-    // 有效 pid 解析（决定 3）：session.pid 过期时（restart 的 spawn→确认窗口最长约 200 秒，
-    // session.json 仍指旧 pid）改用 marker 行里最小的客户端形态 pid——以本实例目录 wrapper
-    // 结尾的客户端形态进程按标记纪律本就属于本实例，不算越界。端口按 R5：换了 pid 就取该行
-    // 命令行里的 --remote-debugging-port=（取不到传 0；真实启动行本来就是
-    // --remote-debugging-port=0），绝不用会话旧端口。
-    const markerRows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command, wrapperMarker))
-    const sessionRow = markerRows.find((r) => r.pid === session.pid) ?? null
-    const effectiveRow = sessionRow ?? (markerRows.length > 0 ? minPidRow(markerRows) : null)
-    const receipt = await terminateLaunched({
-      pid: effectiveRow ? effectiveRow.pid : session.pid,
-      marker: wrapperMarker,
-      cdp_ws_url: sessionRow ? session.cdp_ws_url : '',
-      debug_port: sessionRow ? session.debug_port : (effectiveRow ? debugPortOf(effectiveRow.command) : session.debug_port),
-      fake_admin_pid: session.fake_admin_pid,
-      fake_admin_marker: session.fake_admin_pid ? fakeAdminMarker : null,
-    }, wrapperMarker)
-    quitVia = receipt.quit_via
-
-    const handlerAfter = await readProtocolHandler()
-    handlerChanged = !handlerSame(session.handler_before, handlerAfter)
-
-    stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
-    // 收尾回采（POO-588）：此刻客户端已退出、rmSync 尚未执行；夹具根以播种时
-    // 记进会话文件的为准（旧会话文件回退环境变量）。
-    openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
-    recapture = recaptureForStop(instanceDir, session.connector_identities_dir)
-    if (options.purge) {
-      rmSync(instanceDir, { recursive: true, force: true })
+    const profileDir = options.purge ? '(已删除)' : instanceDir
+    // 复扫为唯一真相（决定 3）：no_residual_process 不再取任何分支的硬编码值；同实例号按归属拆分（R3）。
+    const { residual, reported } = scanSingleInstanceResidual(repoRoot, options, instance, instanceDir)
+    const result: StopResult = {
+      ok: true,
+      scope: 'instance',
+      clean: residual.length === 0 && receipt.quit_via !== 'not-running',
+      instance,
+      quit_via: receipt.quit_via,
+      had_session: false,
+      protocol_handler_changed: null, // 无启动前的快照可比较；包装入口本就拦掉协议注册
+      no_residual_process: residual.length === 0,
+      residual_processes: residual,
+      reported,
+      dry_run: false,
+      other_instances_still_running: null,
+      purged: options.purge,
+      profile_dir: profileDir,
+      open_external_count: openExternalCount,
+      recaptured_connectors: recapture.recapturedConnectors,
+      recaptured_auth_partition: recapture.recapturedAuthPartition,
     }
-    profileDir = options.purge ? '(已删除)' : instanceDir
+    if (options.evidenceDir) {
+      const dir = resolve(options.evidenceDir)
+      assertOutsideRepo(dir, repoRoot, '证据目录')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeFileSync(join(dir, 'stop-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+    }
+    return result
   }
-
-  // 复扫为唯一真相（决定 3）：no_residual_process 不再取任何分支的硬编码值；同实例号按归属拆分（R3）。
-  const { residual, reported } = scanSingleInstanceResidual(repoRoot, options, instance, instanceDir)
+  const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
+  // 有效 pid 解析（决定 3）：session.pid 过期时（restart 的 spawn→确认窗口最长约 200 秒，
+  // session.json 仍指旧 pid）改用 marker 行里最小的客户端形态 pid——以本实例目录 wrapper
+  // 结尾的客户端形态进程按标记纪律本就属于本实例，不算越界。端口按 R5：换了 pid 就取该行
+  // 命令行里的 --remote-debugging-port=（取不到传 0；真实启动行本来就是
+  // --remote-debugging-port=0），绝不用会话旧端口。
+  const markerRows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command, wrapperMarker))
+  const sessionRow = markerRows.find((r) => r.pid === session.pid) ?? null
+  const effectiveRow = sessionRow ?? (markerRows.length > 0 ? minPidRow(markerRows) : null)
+  const receipt = await terminateLaunched({
+    pid: effectiveRow ? effectiveRow.pid : session.pid,
+    marker: wrapperMarker,
+    cdp_ws_url: sessionRow ? session.cdp_ws_url : '',
+    debug_port: sessionRow ? session.debug_port : (effectiveRow ? debugPortOf(effectiveRow.command) : session.debug_port),
+    fake_admin_pid: session.fake_admin_pid,
+    fake_admin_marker: session.fake_admin_pid ? fakeAdminMarker : null,
+  }, wrapperMarker)
+  const handlerAfter = await readProtocolHandler()
+  const handlerChanged = !handlerSame(session.handler_before, handlerAfter)
+  const stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
+  const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
+  // 收尾回采（POO-588）：此刻客户端已退出、rmSync 尚未执行；夹具根以播种时记进
+  // 会话文件的为准（旧会话文件回退环境变量）。
+  const recapture = recaptureForStop(instanceDir, session.connector_identities_dir)
+  if (options.purge) {
+    rmSync(instanceDir, { recursive: true, force: true })
+  }
+  const profileDir = options.purge ? '(已删除)' : instanceDir
+    // 复扫为唯一真相（决定 3）：no_residual_process 不再取任何分支的硬编码值；同实例号按归属拆分（R3）。
+    const { residual, reported } = scanSingleInstanceResidual(repoRoot, options, instance, instanceDir)
   const result: StopResult = {
     ok: true,
     scope: 'instance',
     clean: residual.length === 0 && handlerChanged !== true,
     instance,
-    quit_via: quitVia,
-    had_session: hadSession,
+    quit_via: receipt.quit_via,
+    had_session: true,
     protocol_handler_changed: handlerChanged,
     no_residual_process: residual.length === 0,
     residual_processes: residual,
