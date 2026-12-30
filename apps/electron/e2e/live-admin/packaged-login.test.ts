@@ -38,6 +38,7 @@ import {
   parsePackagedLoginArgs,
   parseProcessRow,
   probeOwnerRecord,
+  probeScreenWithRetry,
   resolveObservedHostIps,
   rebuildableCleanupTargets,
   resolvePackagedApp,
@@ -1035,5 +1036,62 @@ describe('finalizeFailureTeardown（M3/应修 3：失败路径走同一条端口
     } finally {
       rmSync(dirClean, { recursive: true, force: true })
     }
+  })
+})
+
+describe('probeScreenWithRetry（PKGL-02 幂等探测：冷启动渲染窗口内有界重试）', () => {
+  // 真机时序（run-2 PKGL-02 实测）：客户端冷启动后 React 要几百毫秒到几秒才渲染出落点，
+  // 一次性 whichScreen 会把「已登录但还没渲染完」误判成未登录 → 走真 journey 分支
+  // （already_logged_in 恒 false、缺 packaged-login-already-logged-in.png、白起一次验收浏览器）。
+  // 这里注入 probe/sleep/now 只测决策循环，不连真 CDP。
+  function fakeClock() {
+    let t = 0
+    return {
+      now: () => t,
+      sleep: async (ms: number) => { t += ms },
+      elapsed: () => t,
+    }
+  }
+
+  it('已登录但渲染未完：先 other 后 home → 命中 home，且没耗满预算', async () => {
+    const seq = ['other', 'other', 'home']
+    const c = fakeClock()
+    const screen = await probeScreenWithRetry(async () => seq.shift() ?? 'other', { budgetMs: 15000, intervalMs: 500, now: c.now, sleep: c.sleep })
+    expect(screen).toBe('home')
+    expect(seq).toEqual([])
+    expect(c.elapsed()).toBe(1000)
+  })
+
+  it('首轮就 space-select：立即命中，零等待', async () => {
+    const c = fakeClock()
+    const screen = await probeScreenWithRetry(async () => 'space-select', { budgetMs: 15000, intervalMs: 500, now: c.now, sleep: c.sleep })
+    expect(screen).toBe('space-select')
+    expect(c.elapsed()).toBe(0)
+  })
+
+  it('登录卡已出现 = UI 已渲染完且未登录：立即返回 undefined，不等满预算', async () => {
+    const c = fakeClock()
+    const screen = await probeScreenWithRetry(async () => 'login-card', { budgetMs: 15000, intervalMs: 500, now: c.now, sleep: c.sleep })
+    expect(screen).toBeUndefined()
+    expect(c.elapsed()).toBe(0)
+  })
+
+  it('UI 一直没渲染出来：预算用尽按未登录处理，交给 journey 自己的等待与归因', async () => {
+    const c = fakeClock()
+    const screen = await probeScreenWithRetry(async () => 'other', { budgetMs: 1500, intervalMs: 500, now: c.now, sleep: c.sleep })
+    expect(screen).toBeUndefined()
+    expect(c.elapsed()).toBe(1500)
+  })
+
+  it('attach 失败（主窗口还没建）不算终局：异常按 other 继续，下一轮命中', async () => {
+    let n = 0
+    const c = fakeClock()
+    const screen = await probeScreenWithRetry(async () => {
+      n += 1
+      if (n < 3) throw new Error('no target')
+      return 'home'
+    }, { budgetMs: 15000, intervalMs: 500, now: c.now, sleep: c.sleep })
+    expect(screen).toBe('home')
+    expect(n).toBe(3)
   })
 })

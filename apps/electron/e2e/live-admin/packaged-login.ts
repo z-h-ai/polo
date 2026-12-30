@@ -50,13 +50,15 @@ import {
 import {
   attachMainWindow,
   CdpClient,
+  evaluate,
   fetchBrowserWsUrl,
   registerSecret,
   screenshot,
   sleep,
+  type CdpSession,
 } from './cdp.ts'
 import { runBrowserLoginRealJourney, type BrowserLoginRealResult, type BrowserLoginRealScenario } from './browser-login-real.ts'
-import { whichScreen } from './login.ts'
+import { LOGIN_SELECTORS, whichScreen } from './login.ts'
 
 // ------------------------------------------------------------------ 常量
 
@@ -76,6 +78,13 @@ export const PACKAGED_INSTANCE_ROOT_DEFAULT = join(homedir(), 'polo-acceptance-p
 export const UPDATE_HOST = 'updates.polo.z-h-ai.com'
 /** 等调试端口就绪的窗口（polo-boot-gate.sh:45-61 先例是 60s）。 */
 export const BOOT_TIMEOUT_MS = 60000
+
+/**
+ * 幂等探测（PKGL-02）等待 renderer 渲染出落点的预算。已登录冷启动渲染实测秒级，
+ * 15 秒足够宽；未登录路径会在登录卡出现时提前退出，只有 UI 卡死才等满，
+ * 那时 journey 自己还要等登录卡 30 秒并给出 LOGIN_CARD_NOT_REACHED。
+ */
+export const PROBE_SCREEN_BUDGET_MS = 15000
 /** SIGTERM 之后的宽限（超时 SIGKILL）。 */
 export const TERM_WAIT_MS = 5000
 /** 系统侧真开探测的采样间隔。 */
@@ -780,19 +789,57 @@ function readSystemOpenEvents(path: string): SystemOpenEvent[] {
 }
 
 /** 附着主窗口取当前落点（幂等命中检测；失败返回 undefined）。 */
+/**
+ * 幂等探测（PKGL-02）的决策循环。客户端冷启动后 renderer 要几百毫秒到几秒才渲染出落点，
+ * 一次性 whichScreen 会把「已登录但还没渲染完」误判成未登录，误走真 journey 分支
+ * （2026-12-30 run-2 PKGL-02 实测：`already_logged_in` 恒 false、缺
+ * `packaged-login-already-logged-in.png`、白起一次验收浏览器；journey 自己的 settle 轮询
+ * 兜住了结果，所以这条缺陷只污染证据字段，不破坏登录）。轮询到三种终止之一：
+ * - `home`/`space-select`：已登录，幂等命中；
+ * - `'login-card'`：登录卡已出现 = UI 已渲染完且未登录，立即按未登录处理（不白等满预算）；
+ * - 预算用尽：按未登录处理，交给 journey 自己的等待与错误归因。
+ * `probe` 抛错（主窗口还没建、evaluate 还没就绪）不算终局，按 `'other'` 进下一轮。
+ */
+export async function probeScreenWithRetry(
+  probe: () => Promise<'home' | 'space-select' | 'login-card' | 'other'>,
+  options: { budgetMs?: number; intervalMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+): Promise<'home' | 'space-select' | undefined> {
+  const budgetMs = options.budgetMs ?? PROBE_SCREEN_BUDGET_MS
+  const intervalMs = options.intervalMs ?? 500
+  const wait = options.sleep ?? sleep
+  const now = options.now ?? Date.now
+  const deadline = now() + budgetMs
+  for (;;) {
+    const screen = await probe().catch(() => 'other' as const)
+    if (screen === 'home' || screen === 'space-select') return screen
+    if (screen === 'login-card') return undefined
+    if (now() >= deadline) return undefined
+    await wait(intervalMs)
+  }
+}
+
+/** 单轮落点探测：home/space-select 之外再看登录卡出没出现（出现 = 明确未登录）。 */
+async function probeScreenOnce(main: CdpSession): Promise<'home' | 'space-select' | 'login-card' | 'other'> {
+  const screen = await whichScreen(main)
+  if (screen !== 'other') return screen
+  const loginCard = await evaluate<boolean>(
+    main,
+    `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.loginStep)}))`,
+  ).catch(() => false)
+  return loginCard ? 'login-card' : 'other'
+}
+
 async function probeScreen(wsUrl: string): Promise<PackagedLoginResult['screen'] | undefined> {
-  try {
+  // 每轮独立 connect：attach 失败（窗口还没建）交给 probeScreenWithRetry 的下一轮。
+  return probeScreenWithRetry(async () => {
     const cdp = await CdpClient.connect(wsUrl, 5000)
     try {
       const main = await attachMainWindow(cdp, 10000)
-      const screen = await whichScreen(main)
-      return screen === 'other' ? undefined : screen
+      return await probeScreenOnce(main)
     } finally {
       cdp.close()
     }
-  } catch {
-    return undefined
-  }
+  })
 }
 
 /** 真开证据字段：观测到任何系统侧事件就算「真开过」。 */
