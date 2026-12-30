@@ -408,7 +408,7 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(screen.getByTestId('home-continue-card').textContent).toContain('5 位成员')
   })
 
-  it('POO-624 a) r5 members 行：横卡渲染头像堆叠（3 面 + size-[22px] 的 +2 徽标），旧文字门让位', async () => {
+  it('POO-624 a) r5 members 行：横卡渲染头像堆叠（3 圆面 + h-[22px] 胶囊 +2 徽标），旧文字门让位', async () => {
     const twoHoursAgo = Date.now() - 2 * HOUR_MS
     installProjectDirectory([
       projectSummary('pj-continue', '连续项目', {
@@ -443,14 +443,21 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(3)
     // The unnamed member falls back to the shared 未命名成员 label.
     expect(stack.textContent).toContain('未')
-    // The badge is the same height as the faces it sits with (22px).
+    // The badge is a CAPSULE: same height as the faces it sits with, but the
+    // width adapts (min-w floor + padding, never a fixed w) so a +N ≥ 10
+    // badge grows instead of clipping (P3-8 审查修复).
     const badge = Array.from(stack.children).find(child => child.textContent === '+2')
     expect(badge).toBeTruthy()
-    expect(badge!.className).toContain('size-[22px]')
+    expect(badge!.className).toContain('h-[22px]')
+    expect(badge!.className).toContain('min-w-[22px]')
+    expect(badge!.className).toContain('w-auto')
+    expect(badge!.className).toContain('px-[3px]')
     // The stack names the size for screen readers; the frozen 文字门 text is
     // gone from the card face (the stack replaces it).
     expect(stack.getAttribute('aria-label')).toContain('5 位成员')
     expect(screen.getByTestId('home-continue-card').textContent).not.toContain('位成员')
+    // The stack is an accessible GROUP of member faces (P3 审查修复).
+    expect(stack.getAttribute('role')).toBe('group')
   })
 
   it('POO-624 b) memberCount=1 + members 一条：单头像、无徽标（拍板：有 members 即弃旧文字门）', async () => {

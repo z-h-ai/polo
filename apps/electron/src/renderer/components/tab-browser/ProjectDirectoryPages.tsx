@@ -32,8 +32,7 @@ import { useTranslation } from 'react-i18next'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
-import { UserAvatar } from '@/components/identity/UserAvatar'
-import { AvatarGroup } from '@/components/ui/avatar-group'
+import { ProjectMemberAvatarStack } from '@/components/tab-browser/ProjectMemberAvatarStack'
 import type { ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
 import {
   parseArchivedMonthDay,
@@ -272,34 +271,18 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
         <div className="flex min-w-0 items-center gap-[6px]">
           {spaceKind !== 'personal' && entry.members?.length ? (
             // POO-624 (POL-422 r5): the members preview paints the avatar
-            // stack (3 faces + the +N badge; N counts from memberCount when
+            // stack through the SHARED ProjectMemberAvatarStack (3 round
+            // faces + the capsule +N badge; N counts from memberCount when
             // the row carries it). An absent/empty preview (or an unnamed
             // member) degrades to the existing semantics — the 文字门 below
             // and the UserAvatar initials block stay byte-identical.
-            <AvatarGroup
-              data-testid="home-project-members"
-              max={3}
-              overflowCount={Math.max(0, (entry.memberCount ?? entry.members.length) - Math.min(3, entry.members.length))}
-              aria-label={t('home.projects.memberCount', { count: entry.memberCount ?? entry.members.length })}
-              className="shrink-0"
-              badgeClassName="size-[20px] text-[11px]"
-            >
-              {entry.members.map(member => {
-                const memberLabel = member.displayName ?? t('projectMembers.roster.unnamed')
-                return (
-                  <UserAvatar
-                    key={member.accountId}
-                    name={memberLabel}
-                    avatarUrl={member.avatarUrl}
-                    userId={member.accountId}
-                    shape="square"
-                    className="size-[20px] shrink-0"
-                    textClassName="text-[11px] font-semibold"
-                    alt={memberLabel}
-                  />
-                )
-              })}
-            </AvatarGroup>
+            <ProjectMemberAvatarStack
+              testId="home-project-members"
+              members={entry.members}
+              memberCount={entry.memberCount}
+              sizeClass="size-[20px]"
+              badgeClassName="h-[20px] w-auto min-w-[20px] px-[3px] text-[11px]"
+            />
           ) : spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
             <span className="whitespace-nowrap">
               {t('home.projects.memberCount', { count: entry.memberCount })}
