@@ -75,14 +75,19 @@ describe('updates-static Caddy cache contract', () => {
       if (!port) throw new Error('Docker did not expose Caddy port 8080')
       const baseUrl = `http://127.0.0.1:${port}/electron/latest`
       let response: Response | undefined
-      for (let attempt = 0; attempt < 20; attempt += 1) {
+      // POO-595 (2026-12-30): poll budget raised 20×50ms → 120×100ms. Under
+      // ambient CPU contention (Docker resident on the gate machine) the
+      // caddy:2.10-alpine image pull/start exceeded the old 1s poll window and
+      // the readiness check went undefined (gate-blocking flake, GT-RN-05
+      // adjudication); the contract assertions themselves are unchanged.
+      for (let attempt = 0; attempt < 120; attempt += 1) {
         try {
           response = await fetch(`${baseUrl}/release-contract.json`, { method: 'HEAD' })
           if (response.ok) break
         } catch {
-          // Caddy may still be starting.
+          // Caddy may still be starting (or the image is still being pulled).
         }
-        await Bun.sleep(50)
+        await Bun.sleep(100)
       }
       expect(response?.ok).toBe(true)
       const serviceRoot = `http://127.0.0.1:${port}`

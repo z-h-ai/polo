@@ -1153,7 +1153,7 @@ describe('import-assets (P1-6b)', () => {
 })
 
 describe('record shape', () => {
-  it('carries version/commit/mode, per-item validation, win/linux 未真机验证 marker, and bookkeepingDebt', () => {
+  it('carries version/commit/mode, per-item validation, win/linux 未真机验证 marker, mac 未做启动与升级演练 marker, and bookkeepingDebt', () => {
     const validation = evaluateValidation({
       packages: [{ name: 'Polo-AI-x64.exe', target: 'win', exists: true, sizeBytes: 1024, magic: 'mz', listable: true }],
       signingAudits: (['x64', 'arm64'] as const).map(arch => ({
@@ -1181,6 +1181,9 @@ describe('record shape', () => {
     expect(record.validation.publishable).toBe(true)
     expect(record.winLinuxVerified).toBe(false)
     expect(record.winLinuxNote).toContain('未真机验证')
+    // POO-597（裁决 2）：备用链 mac 包两架构同标「未做启动与升级演练」，如实进记录。
+    expect(record.macLaunchUpgradeRehearsed).toBe(false)
+    expect(record.macLaunchNote).toContain('未做启动与升级演练')
     expect(record.bookkeepingDebt).toContain('自定义欠账')
     expect(record.bookkeepingDebt.length).toBeGreaterThan(1)
     expect(record.crossBuiltTargets).toBeUndefined()
