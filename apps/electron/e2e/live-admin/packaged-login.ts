@@ -788,7 +788,6 @@ function readSystemOpenEvents(path: string): SystemOpenEvent[] {
   return events
 }
 
-/** 附着主窗口取当前落点（幂等命中检测；失败返回 undefined）。 */
 /**
  * 幂等探测（PKGL-02）的决策循环。客户端冷启动后 renderer 要几百毫秒到几秒才渲染出落点，
  * 一次性 whichScreen 会把「已登录但还没渲染完」误判成未登录，误走真 journey 分支
@@ -799,9 +798,13 @@ function readSystemOpenEvents(path: string): SystemOpenEvent[] {
  * - `'login-card'`：登录卡已出现 = UI 已渲染完且未登录，立即按未登录处理（不白等满预算）；
  * - 预算用尽：按未登录处理，交给 journey 自己的等待与错误归因。
  * `probe` 抛错（主窗口还没建、evaluate 还没就绪）不算终局，按 `'other'` 进下一轮。
+ *
+ * 预算按墙上时钟算，probe 之前也查一次 deadline（m3）：单次 probe 可能比剩余预算还长
+ * （connect 5s + attach 10s 实测可耗 20s），只在 probe 之后查会把 15s 预算跑成 30s+。
+ * 调 probe 时把剩余预算传给它，让单次 connect/attach 超时跟着剩余预算走。
  */
 export async function probeScreenWithRetry(
-  probe: () => Promise<'home' | 'space-select' | 'login-card' | 'other'>,
+  probe: (remainingMs: number) => Promise<'home' | 'space-select' | 'login-card' | 'other'>,
   options: { budgetMs?: number; intervalMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
 ): Promise<'home' | 'space-select' | undefined> {
   const budgetMs = options.budgetMs ?? PROBE_SCREEN_BUDGET_MS
@@ -810,7 +813,8 @@ export async function probeScreenWithRetry(
   const now = options.now ?? Date.now
   const deadline = now() + budgetMs
   for (;;) {
-    const screen = await probe().catch(() => 'other' as const)
+    if (now() >= deadline) return undefined
+    const screen = await probe(deadline - now()).catch(() => 'other' as const)
     if (screen === 'home' || screen === 'space-select') return screen
     if (screen === 'login-card') return undefined
     if (now() >= deadline) return undefined
@@ -829,12 +833,19 @@ async function probeScreenOnce(main: CdpSession): Promise<'home' | 'space-select
   return loginCard ? 'login-card' : 'other'
 }
 
+/** 附着主窗口取当前落点（幂等命中检测；失败返回 undefined）。 */
 async function probeScreen(wsUrl: string): Promise<PackagedLoginResult['screen'] | undefined> {
   // 每轮独立 connect：attach 失败（窗口还没建）交给 probeScreenWithRetry 的下一轮。
-  return probeScreenWithRetry(async () => {
-    const cdp = await CdpClient.connect(wsUrl, 5000)
+  return probeScreenWithRetry(async (remainingMs) => {
+    // 单次 connect+attach 实测可耗 20s（m3）：按剩余预算推导两段超时，绝不让一次 probe
+    // 把预算整段吃光（15s 预算只够 2 次尝试、且第二次已越界）。connect 先拿一半（上限
+    // 5s），attach 拿剩下的（上限 10s）；剩余不足 2s 时各保底 1s，单次最多超出预算 1s，
+    // 比把最后一次 probe 压到毫秒级、每轮都超时失败更稳。
+    const connectMs = Math.min(5000, Math.max(1000, Math.floor(remainingMs / 2)))
+    const attachMs = Math.min(10000, Math.max(1000, remainingMs - connectMs))
+    const cdp = await CdpClient.connect(wsUrl, connectMs)
     try {
-      const main = await attachMainWindow(cdp, 10000)
+      const main = await attachMainWindow(cdp, attachMs)
       return await probeScreenOnce(main)
     } finally {
       cdp.close()
@@ -849,26 +860,88 @@ export function openExternalRealOpened(events: SystemOpenEvent[]): boolean {
 
 /**
  * 这些 journey 码可能是「客户端连不上 admin」的表现：点开始后拿不到 flow（等待块不出）、
- * 拿不到授权链接、批准后轮询不收敛。凭据类错误（PRE_LOGIN_FAILED 的 401/403）不在此列——
- * 那说明已经连上了 admin，绝不能改判成网络。
+ * 拿不到授权链接、批准后轮询不收敛，以及登录卡根本没渲染出来——幂等重跑的实例带登录态时
+ * admin 不可达会让启动事务的 adminValidate 失败、renderer 不进 onboarding，journey 报
+ * LOGIN_CARD_NOT_REACHED（PKGL-04b 要关的形状，m1b）。
+ * PRE_LOGIN_FAILED 默认是凭据裁决（401/403/429 都说明已经连上了 admin，绝不能改判成网络），
+ * 只有 message 是网络层失败形状（HTTP 0，见 isPreLoginNetworkFailure）才纳入候选。
  */
-const ADMIN_REACHABILITY_CANDIDATE_CODES = new Set(['WAITING_BLOCK_MISSING', 'AUTHORIZE_URL_MISSING', 'LOGIN_TIMEOUT'])
+const ADMIN_REACHABILITY_CANDIDATE_CODES = new Set([
+  'WAITING_BLOCK_MISSING',
+  'AUTHORIZE_URL_MISSING',
+  'LOGIN_TIMEOUT',
+  'LOGIN_CARD_NOT_REACHED',
+])
+
+/**
+ * PRE_LOGIN_FAILED 是否网络层失败（m1a）：browser-login-real.ts 的密码预登录在浏览器侧
+ * fetch 抛错时把状态映射成 0（browser-login-real.ts:508），message 就是
+ * 「密码预登录失败：HTTP 0 …」。`(?![.\d])` 防 `HTTP 0.9`/`HTTP 01` 误命中；401/403/429
+ * 是凭据/限流裁决，这里绝不匹配。
+ */
+function isPreLoginNetworkFailure(journey: Extract<BrowserLoginRealResult, { ok: false }>): boolean {
+  return journey.code === 'PRE_LOGIN_FAILED' && /HTTP 0(?![.\d])/.test(journey.message)
+}
+
+/**
+ * 探测抛错时的错误类别（m4）：类别取自身与 cause 的 name/code（实测 Bun 把连接拒绝报成
+ * `Error` + `code: ConnectionRefused`，无 cause；Node 里网络层失败常是 TypeError('fetch
+ * failed')，真实类别在 cause；TLS 证书错误在 cause 的 code；AbortSignal.timeout 报
+ * TimeoutError）。只拼类别不拼整段 message，归因文案不被超长堆栈污染；取不到类别时归因
+ * 退回「DNS/连接失败」。
+ */
+function describeProbeError(error: unknown): string {
+  const codeOf = (candidate: unknown): string => {
+    const code = (candidate as { code?: unknown } | null)?.code
+    return typeof code === 'string' ? code : ''
+  }
+  if (!(error instanceof Error)) return String(error).slice(0, 120)
+  const cause = (error as { cause?: unknown }).cause
+  const parts = [error.name, codeOf(error), cause instanceof Error ? cause.name : '', codeOf(cause)]
+  return [...new Set(parts.filter(Boolean))].join('/').slice(0, 120)
+}
 
 /**
  * 网络层可达性探测（PKGL-04b）：任何 HTTP 状态（含 4xx/5xx）都算「连上了」；
- * 只有 DNS/连接层抛错才算不可达。默认 5 秒预算，fetchImpl 可注入供单测。
+ * 只有 DNS/连接/TLS 层抛错才算不可达。默认 5 秒预算，fetchImpl 可注入供单测。
+ * signal 必须接 AbortSignal.timeout：不接的话 fetch 永不 resolve 时探测无限挂。
  */
+export async function probeAdminReachability(
+  origin: string,
+  timeoutMs = 5000,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ reachable: boolean; errorKind: string }> {
+  try {
+    await fetchImpl(origin, { signal: AbortSignal.timeout(timeoutMs), redirect: 'manual' })
+    return { reachable: true, errorKind: '' }
+  } catch (error) {
+    // 布尔结论不变（m4）：类别带出去给归因文案，别把 TLS 证书错误写成 DNS/连接失败。
+    return { reachable: false, errorKind: describeProbeError(error) }
+  }
+}
+
+/** 布尔结论版探测（要错误类别时用 probeAdminReachability）。 */
 export async function probeAdminReachable(
   origin: string,
   timeoutMs = 5000,
   fetchImpl: typeof fetch = fetch,
 ): Promise<boolean> {
-  try {
-    await fetchImpl(origin, { signal: AbortSignal.timeout(timeoutMs), redirect: 'manual' })
-    return true
-  } catch {
-    return false
-  }
+  return (await probeAdminReachability(origin, timeoutMs, fetchImpl)).reachable
+}
+
+/**
+ * journey 失败时的两级归因：先探 admin origin 可达性补网络归因（PKGL-04b），再按需把
+ * `--accounts-file` 补进凭据类 hint（PKGL-04a）。成功 journey 返回 null。
+ * 单独收成一个函数是因为 M2 的收窄要在 `journey.ok` 上直接判：在调用点的长函数里隔着
+ * await 与事件读取，间接判收不回 journey 的判别。
+ */
+async function attributeJourneyFailure(
+  journey: BrowserLoginRealResult,
+  adminOrigin: string,
+  accountsFile: string | undefined,
+): Promise<Extract<BrowserLoginRealResult, { ok: false }> | null> {
+  if (journey.ok) return null
+  return attributeAccountsFileHint(await attributeAdminUnreachable(journey, adminOrigin), accountsFile)
 }
 
 /**
@@ -878,26 +951,33 @@ export async function probeAdminReachable(
  * admin 不可达时只报出不带上下文的 journey 码，自救提示也指不到「等 10 秒重跑/查可达性」。
  * journey 失败后主动探一次 admin origin：连不上 → 改报 `ADMIN_ORIGIN_UNREACHABLE` 并给
  * 网络自救提示；连得上 → 保留 journey 原码原文案，不把产品/时序问题误报成网络。
+ * 改判时带全 journey 的证据字段（M1）：screenshots/stderrTail/open_external_recorded 与
+ * journey.message 的排障细节都要保留，不丢证据。
  */
 export async function attributeAdminUnreachable(
   journey: Extract<BrowserLoginRealResult, { ok: false }>,
   adminOrigin: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Extract<BrowserLoginRealResult, { ok: false }>> {
-  if (!ADMIN_REACHABILITY_CANDIDATE_CODES.has(journey.code)) return journey
-  if (await probeAdminReachable(adminOrigin, 5000, fetchImpl)) return journey
+  const candidate = ADMIN_REACHABILITY_CANDIDATE_CODES.has(journey.code) || isPreLoginNetworkFailure(journey)
+  if (!candidate) return journey
+  const probe = await probeAdminReachability(adminOrigin, 5000, fetchImpl)
+  if (probe.reachable) return journey
   return {
+    ...journey,
     code: 'ADMIN_ORIGIN_UNREACHABLE',
-    message: `admin origin ${adminOrigin} 连不上（DNS/连接失败）：${journey.code} 是网络瞬时的表现，不是凭据问题`,
-    hint: '等 10 秒重跑一次（网络瞬时重跑即过）；持续失败则查该主机可达性（VPN/代理/DNS），或核对 --admin-origin 拼写。',
+    message: `admin origin ${adminOrigin} 连不上（${probe.errorKind || 'DNS/连接失败'}）：${journey.code} 是网络瞬时的表现，不是凭据问题。原 journey：${journey.message}`,
+    hint: '等 10 秒重跑一次（网络瞬时重跑即过）；持续失败则查该主机可达性（VPN/代理/DNS），或核对 --admin-origin 拼写；错误类别是证书/TLS（CERT_*、UNABLE_TO_VERIFY_*）时先核对系统代理与证书有效期——系统代理可能只在探测侧可达，别急着判 DNS。',
   }
 }
 
 /**
  * PRE_LOGIN_FAILED 的 hint 是 browser-login-real.ts 的固定文案，指向缺省档案
  * `~/.polo-acceptance/accounts.json`；用了 `--accounts-file` 时指错文件，排查会往缺省档案
- * 上找错密码（run-2 PKGL-04a 实测：错密码临时档案 + 固定 hint）。这里只在确实用了自定义
- * 档案且失败码是凭据类时，把实际档案路径补进 hint。
+ * 上找错密码（run-2 PKGL-04a 实测：错密码临时档案 + 固定 hint）。这里在确实用了自定义
+ * 档案且失败码是凭据类时，把实际档案路径补进 hint。没有「hint 已含该路径就跳过」的守卫
+ * （M3）：缺省 hint 本身含 `accounts.json`，传相对路径 `accounts.json` /
+ * `.polo-acceptance/accounts.json` 时是它的子串，守卫会恰好在要修的场景上跳过替换。
  */
 export function attributeAccountsFileHint(
   journey: Extract<BrowserLoginRealResult, { ok: false }>,
@@ -905,7 +985,6 @@ export function attributeAccountsFileHint(
 ): Extract<BrowserLoginRealResult, { ok: false }> {
   const file = accountsFile?.trim()
   if (!file || journey.code !== 'PRE_LOGIN_FAILED') return journey
-  if (journey.hint?.includes(file)) return journey
   return {
     ...journey,
     hint: `核对 --accounts-file 指向的 ${file} 里该档案的密码与账号状态；429 是限流（等一分钟再试）。`,
@@ -1176,44 +1255,50 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
     // reach admin server` 把 WAITING_BLOCK_MISSING 归因到网络瞬时（client-driving.md §4）；
     // 打包构建关闭 electron-log，这条日志不存在，网络不可达就只剩一个不带上下文的 journey 码
     // （2026-12-30 run-2 实测）。journey 失败后主动探一次 admin origin 补上这一环。
-    const attributedFailure = journey.ok
-      ? null
-      : attributeAccountsFileHint(
-          await attributeAdminUnreachable(journey, adminOrigin),
-          options.accountsFile,
-        )
+    // m5：归因（含 ≤5s 的可达性探测）先发起，与下面的真开事件读取、日志复制并行——
+    // Promise.all 的等价写法：同步落盘的活儿在探测在途时先做完，不串行卡在 journey 结束与
+    // 首次 writeResult 之间（外层超时杀掉 CLI 时盘上会连结果文件都没有）。
+    const attributionPending = attributeJourneyFailure(journey, adminOrigin, options.accountsFile)
 
     // 事件与落点：真开事件复制进证据目录（实例 run/ 收尾会被清）。
     const openEvents = readSystemOpenEvents(systemOpenLogPath)
     if (existsSync(systemOpenLogPath)) {
       try { copyFileSync(systemOpenLogPath, join(evidenceDir, SYSTEM_OPEN_LOG_BASENAME)) } catch { /* 复制失败不挡流程 */ }
     }
+    const attributedFailure = await attributionPending
+    let outcomeFields: { code: string; message: string; hint?: string }
+    let resultScreen: PackagedLoginResult['screen'] | undefined
+    let resultStderrTail = ''
     if (journey.ok) {
-      console.error(`[packaged-login] journey 成功：screen=${journey.screen}，系统侧真开/外联事件 ${openEvents.length} 条`)
+      // M2：收窄必须直接在 journey.ok 上判——经 attributedFailure 间接判收不回 journey 的
+      // 判别（tsc 报 journey.screen 不在并集上）。在收窄分支里固化成常量，跨过归因与事件
+      // 读取之后仍保有收窄。
+      const success = journey
+      console.error(`[packaged-login] journey 成功：screen=${success.screen}，系统侧真开/外联事件 ${openEvents.length} 条`)
+      // approve 场景不会落在登录卡（'login-card' 是 deny 的落点）；类型并集里有它，
+      // 归不到 home/space-select 就按 'other' 记，不硬塞。
+      resultScreen = success.screen === 'login-card' ? 'other' : success.screen
+      outcomeFields = { code: 'OK', message: `登录完成（screen=${resultScreen}）` }
     } else {
+      // 失败分支：journey 已收窄成失败形状；归因理论上有值（同一判别推导），万一为空就落回
+      // 原始 journey，绝不因为归因失败丢掉失败证据。
+      const failure = attributedFailure ?? journey
       console.error(`[packaged-login] journey 失败：code=${journey.code}（${journey.message.slice(0, 200)}）`)
-      if (attributedFailure && attributedFailure.code !== journey.code) {
-        console.error(`[packaged-login] 归因修正：${journey.code} → ${attributedFailure.code}（admin origin 不可达）`)
+      if (failure.code !== journey.code) {
+        console.error(`[packaged-login] 归因修正：${journey.code} → ${failure.code}（admin origin 不可达）`)
       }
+      outcomeFields = {
+        code: failure.code,
+        message: failure.message,
+        ...(failure.hint ? { hint: failure.hint } : {}),
+      }
+      resultStderrTail = failure.stderrTail || stderrTail(clientStderrPath) || ''
     }
-
-    const outcomeFields = attributedFailure
-      ? {
-          code: attributedFailure.code,
-          message: attributedFailure.message,
-          ...(attributedFailure.hint ? { hint: attributedFailure.hint } : {}),
-        }
-      : {
-          code: 'OK' as const,
-          message: `登录完成（screen=${journey.screen}）`,
-        }
 
     const result: PackagedLoginResult = {
       ok: journey.ok,
       ...outcomeFields,
-      // approve 场景不会落在登录卡（'login-card' 是 deny 的落点）；类型并集里有它，
-      // 归不到 home/space-select 就按 'other' 记，不硬塞。
-      ...(journey.ok ? { screen: journey.screen === 'login-card' ? ('other' as const) : journey.screen } : {}),
+      ...(resultScreen ? { screen: resultScreen } : {}),
       account_profile: options.account,
       already_logged_in: journey.ok && preScreen !== undefined,
       guard: 'none',
@@ -1238,7 +1323,7 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
       client_pid: clientPid,
       screenshots: journey.screenshots,
       teardown: { attempted: false, ok: false, client_exited: false, port_closed: false, detail: '尚未收尾' },
-      stderr_tail: journey.ok ? '' : journey.stderrTail || stderrTail(clientStderrPath) || '',
+      stderr_tail: resultStderrTail,
     }
 
     // ---- 收尾（默认路径）：证据先落盘并校验可解析，再停进程。

@@ -11,7 +11,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect, createServer, type Server } from 'node:net'
 
-import { redactSecrets, registerSecret } from './cdp.ts'
+import { redactSecrets, registerSecret, sleep } from './cdp.ts'
 import { loadAccountProfile, LiveAdminError } from './launch.ts'
 import {
   APP_BASENAME,
@@ -1057,11 +1057,36 @@ describe('probeScreenWithRetry（PKGL-02 幂等探测：冷启动渲染窗口内
   }
 
   it('已登录但渲染未完：先 other 后 home → 命中 home，且没耗满预算', async () => {
-    const seq = ['other', 'other', 'home']
+    const seq: Array<'home' | 'space-select' | 'login-card' | 'other'> = ['other', 'other', 'home']
     const c = fakeClock()
     const screen = await probeScreenWithRetry(async () => seq.shift() ?? 'other', { budgetMs: 15000, intervalMs: 500, now: c.now, sleep: c.sleep })
     expect(screen).toBe('home')
     expect(seq).toEqual([])
+    expect(c.elapsed()).toBe(1000)
+  })
+
+  it('probe 收到剩余预算：首轮是完整预算，之后按已耗时间递减（m3）', async () => {
+    const c = fakeClock()
+    const seen: number[] = []
+    const screen = await probeScreenWithRetry(async (remainingMs) => {
+      seen.push(remainingMs)
+      return 'other'
+    }, { budgetMs: 4000, intervalMs: 1000, now: c.now, sleep: c.sleep })
+    expect(screen).toBeUndefined()
+    expect(seen).toEqual([4000, 3000, 2000, 1000])
+    expect(c.elapsed()).toBe(4000)
+  })
+
+  it('预算已用尽时不再发起下一轮 probe：deadline 在 probe 之前也查（m3）', async () => {
+    let calls = 0
+    const c = fakeClock()
+    const screen = await probeScreenWithRetry(async () => {
+      calls += 1
+      return 'other'
+    }, { budgetMs: 1000, intervalMs: 1000, now: c.now, sleep: c.sleep })
+    expect(screen).toBeUndefined()
+    // 旧实现只在 probe 之后查 deadline，同样的预算会跑 2 次（第 2 次已经在预算之外起步）。
+    expect(calls).toBe(1)
     expect(c.elapsed()).toBe(1000)
   })
 
@@ -1103,36 +1128,114 @@ describe('attributeAdminUnreachable / probeAdminReachable（PKGL-04b 网络归�
   // run-2 实证：打包构建关闭 electron-log，§4 表依赖的 stderr
   // `desktopLoginInit failed: Failed to reach admin server` 不存在，admin 不可达时
   // 只报出不带上下文的 journey 码。这里在 journey 失败后主动探 admin origin 补归因。
-  const unreachableFetch = (async () => { throw new Error('getaddrinfo ENOTFOUND') }) as typeof fetch
-  const reachableFetch = (async () => new Response('', { status: 503 })) as typeof fetch
+  const unreachableFetch = (async () => { throw new Error('getaddrinfo ENOTFOUND') }) as unknown as typeof fetch
+  const reachableFetch = (async () => new Response('', { status: 503 })) as unknown as typeof fetch
+  /** journey 失败形状的固定桩（screenshots/stderrTail/open_external_recorded 带非默认值，钉住不丢字段）。 */
+  const failingJourney = (code: string, message: string) => ({
+    ok: false as const,
+    scenario: 'approve' as const,
+    code,
+    message,
+    screenshots: ['/tmp/pkgl-shot.png'] as string[],
+    stderrTail: 'tail-line',
+    open_external_recorded: 7,
+  })
 
   it('probe：任何 HTTP 状态（含 5xx）都算可达，只有网络层抛错算不可达', async () => {
     expect(await probeAdminReachable('https://example.test', 1000, reachableFetch)).toBe(true)
     expect(await probeAdminReachable('https://example.test', 1000, unreachableFetch)).toBe(false)
   })
 
-  it('候选码 + admin 不可达 → 改报 ADMIN_ORIGIN_UNREACHABLE，自救指向等 10 秒重跑/查可达性', async () => {
+  it('probe：预算真的接到 fetch 的 signal 上——永不 resolve 的桩在 20ms 内得出不可达结论', async () => {
+    // 桩永不自行 resolve，只在 signal 中止时 reject（真实 fetch 的行为）。实现若不把
+    // AbortSignal.timeout 接进 fetch，这条会一直挂着，由外层 2s 守卫判失败而不是把整个
+    // 套件挂死（复审复现过不接 signal 时无限挂）。
+    const neverFetch = ((_origin: unknown, init?: { signal?: AbortSignal }) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    })) as unknown as typeof fetch
+    const verdict = await Promise.race([
+      probeAdminReachable('https://example.test', 20, neverFetch).then((reachable) => `verdict:${reachable}`),
+      sleep(2000).then(() => 'hung'),
+    ])
+    expect(verdict).toBe('verdict:false')
+  }, 10000)
+
+  it('候选集各码 + admin 不可达 → 改报 ADMIN_ORIGIN_UNREACHABLE（含 LOGIN_CARD_NOT_REACHED）', async () => {
+    // LOGIN_CARD_NOT_REACHED 是幂等重跑实例带凭据、admin 不可达时启动事务 adminValidate
+    // 失败、renderer 不进 onboarding 的报法（PKGL-04b 要关的形状，m1b）。
+    for (const code of ['WAITING_BLOCK_MISSING', 'AUTHORIZE_URL_MISSING', 'LOGIN_TIMEOUT', 'LOGIN_CARD_NOT_REACHED']) {
+      const attributed = await attributeAdminUnreachable(
+        failingJourney(code, `点开始后拿不到 flow：${code}`),
+        'https://staging-unreachable.poo587.invalid',
+        unreachableFetch,
+      )
+      expect(attributed.code).toBe('ADMIN_ORIGIN_UNREACHABLE')
+    }
+  })
+
+  it('PRE_LOGIN_FAILED 网络层失败（HTTP 0）纳入候选：不可达时改判（m1a）', async () => {
+    // browser-login-real.ts 把浏览器侧 fetch 的网络层抛错映射成 status 0，message 是 `HTTP 0`。
     const attributed = await attributeAdminUnreachable(
-      { ok: false, scenario: 'approve', code: 'WAITING_BLOCK_MISSING', message: '点开始后等待块没有出现', screenshots: [], stderrTail: '', open_external_recorded: 0 },
+      failingJourney('PRE_LOGIN_FAILED', '密码预登录失败：HTTP 0 Failed to fetch（账号 enterprise）'),
       'https://staging-unreachable.poo587.invalid',
       unreachableFetch,
     )
     expect(attributed.code).toBe('ADMIN_ORIGIN_UNREACHABLE')
-    expect(attributed.message).toContain('staging-unreachable.poo587.invalid')
     expect(attributed.message).toContain('不是凭据问题')
+  })
+
+  it('PRE_LOGIN_FAILED 的凭据/限流裁决绝不改判：401/403/429 即使 admin 探测不通也保留原码', async () => {
+    for (const status of [401, 403, 429]) {
+      const journey = failingJourney('PRE_LOGIN_FAILED', `密码预登录失败：HTTP ${status} invalid_credentials`)
+      const attributed = await attributeAdminUnreachable(journey, 'https://staging-unreachable.poo587.invalid', unreachableFetch)
+      expect(attributed).toEqual(journey)
+    }
+  })
+
+  it('HTTP 0 的判定不误伤非零状态码（HTTP 0.9 / HTTP 01 不算网络层失败）', async () => {
+    for (const message of ['密码预登录失败：HTTP 0.9', '密码预登录失败：HTTP 01']) {
+      const journey = failingJourney('PRE_LOGIN_FAILED', message)
+      const attributed = await attributeAdminUnreachable(journey, 'https://staging-unreachable.poo587.invalid', unreachableFetch)
+      expect(attributed).toEqual(journey)
+    }
+  })
+
+  it('改判返回值保留完整 journey 形状：screenshots/stderrTail/open_external_recorded 与原 message 不丢（M1）', async () => {
+    const journey = failingJourney('WAITING_BLOCK_MISSING', '点开始后等待块没有出现')
+    const attributed = await attributeAdminUnreachable(journey, 'https://staging-unreachable.poo587.invalid', unreachableFetch)
+    expect(attributed.code).toBe('ADMIN_ORIGIN_UNREACHABLE')
+    expect(attributed).toMatchObject({ screenshots: journey.screenshots, stderrTail: journey.stderrTail, open_external_recorded: journey.open_external_recorded, ok: false, scenario: 'approve' })
+    expect(attributed.message).toContain(journey.message)
+    expect(attributed.message).toContain('staging-unreachable.poo587.invalid')
     expect(attributed.hint).toContain('等 10 秒重跑')
     expect(attributed.hint).toContain('可达性')
   })
 
+  it('m4：探测抛错的错误类别进归因 message，证书类不再一律写成 DNS/连接失败', async () => {
+    const tlsFetch = (async () => {
+      const error = new TypeError('fetch failed')
+      ;(error as { cause?: unknown }).cause = Object.assign(new Error('self-signed certificate in certificate chain'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
+      throw error
+    }) as unknown as typeof fetch
+    const attributed = await attributeAdminUnreachable(
+      failingJourney('WAITING_BLOCK_MISSING', '点开始后等待块没有出现'),
+      'https://staging-unreachable.poo587.invalid',
+      tlsFetch,
+    )
+    expect(attributed.code).toBe('ADMIN_ORIGIN_UNREACHABLE')
+    expect(attributed.message).toContain('UNABLE_TO_VERIFY_LEAF_SIGNATURE')
+    expect(attributed.hint).toContain('证书')
+  })
+
   it('admin 可达 → 保留 journey 原码原文案（不把产品/时序问题误报成网络）', async () => {
-    const journey = { ok: false as const, scenario: 'approve' as const, code: 'WAITING_BLOCK_MISSING', message: '点开始后等待块没有出现', screenshots: [] as string[], stderrTail: '', open_external_recorded: 0 }
+    const journey = failingJourney('WAITING_BLOCK_MISSING', '点开始后等待块没有出现')
     const attributed = await attributeAdminUnreachable(journey, 'https://staging.admin.z-h-ai.com', reachableFetch)
     expect(attributed).toEqual(journey)
   })
 
-  it('凭据类错误（PRE_LOGIN_FAILED）不在候选集：能报出 401 说明已连上 admin，绝不改判成网络', async () => {
-    const journey = { ok: false as const, scenario: 'approve' as const, code: 'PRE_LOGIN_FAILED', message: '密码预登录失败：HTTP 401 invalid_credentials', screenshots: [] as string[], stderrTail: '', open_external_recorded: 0 }
-    const attributed = await attributeAdminUnreachable(journey, 'https://staging-unreachable.poo587.invalid', unreachableFetch)
+  it('admin 可达时 PRE_LOGIN_FAILED HTTP 0 同样保留原码：可达性优先于形状', async () => {
+    const journey = failingJourney('PRE_LOGIN_FAILED', '密码预登录失败：HTTP 0 Failed to fetch（账号 enterprise）')
+    const attributed = await attributeAdminUnreachable(journey, 'https://staging.admin.z-h-ai.com', reachableFetch)
     expect(attributed).toEqual(journey)
   })
 })
@@ -1152,5 +1255,17 @@ describe('attributeAccountsFileHint（PKGL-04a：--accounts-file 时 hint 指向
     expect(attributeAccountsFileHint(journey, undefined)).toEqual(journey)
     const network = { ...journey, code: 'ADMIN_ORIGIN_UNREACHABLE' }
     expect(attributeAccountsFileHint(network, '/tmp/x.json')).toEqual(network)
+  })
+
+  it('相对路径 --accounts-file（M3）：缺省 hint 含 accounts.json 这个子串，仍必须替换', () => {
+    // M3 的漏洞形状：缺省 hint 是「核对 ~/.polo-acceptance/accounts.json 里…」，相对路径
+    // `accounts.json` / `.polo-acceptance/accounts.json` 都是它的子串——带「已含该路径就跳过」
+    // 守卫时恰好在要修的场景上跳过替换。
+    for (const file of ['accounts.json', '.polo-acceptance/accounts.json']) {
+      const attributed = attributeAccountsFileHint(journey, file)
+      expect(attributed.hint).toContain(`--accounts-file 指向的 ${file}`)
+      expect(attributed.hint).not.toContain('~/.polo-acceptance/accounts.json')
+      expect(attributed.code).toBe('PRE_LOGIN_FAILED')
+    }
   })
 })
