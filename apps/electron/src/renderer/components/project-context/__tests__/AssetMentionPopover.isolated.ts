@@ -48,7 +48,7 @@ function Harness(props: {
   /** POO-620 PSH-01: the composer's listbox id wiring (absent elsewhere). */
   listId?: string
   /** POO-620 PSH-01: captures the highlighted-row reports. */
-  onActiveOptionChange?: (active: { listId: string; optionId: string } | null) => void
+  onActiveOptionChange?: (active: { listId: string; optionId: string | null } | null) => void
 }) {
   const inputRef = useRef<MentionInputElement | null>(null)
   const [applied, setApplied] = useState({ value: '', cursor: 0 })
