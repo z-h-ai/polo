@@ -2091,7 +2091,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     const main = currentMain
 
     const needsProjectPhase = requested.some((id) => PROJECT_PHASE_SCENARIOS.includes(id)) || (requested.includes('CM-06') && cm06RunProjectLegs)
-    const needsPlainPhase = requested.some((id) => PLAIN_PHASE_SCENARIOS.includes(id) || id === 'CM-06')
+    const needsPlainPhase = requested.some((id) => PLAIN_PHASE_SCENARIOS.includes(id)) || (requested.includes('CM-06') && cm06RunGenericLeg)
     let navigationError: string | null = null
 
     // 项目会话段。
@@ -2205,15 +2205,18 @@ async function cmdRun(argv: string[]): Promise<void> {
           if (result.status === 'failed') failed += 1
           if (result.status === 'skipped') skipped += 1
         }
-        if (requested.includes('CM-06') && cm06RunGenericLeg) {
+        if (requested.includes('CM-06')) {
           const acc = pendingCM06Acc ?? makeAcc(ctx, 'CM-06')
-          try {
-            await scenarioCM06GenericLeg(ctx, main, acc)
-          } catch (error) {
-            const message = redactSecrets(error instanceof Error ? error.message : String(error))
-            const shot = await shootAcc(ctx, acc, 'failed-generic-leg').catch(() => null)
-            pushStep(acc, { name: acc.currentStep, passed: false, status: 'failed', code: 'GENERIC_LEG_CRASHED', note: message, screenshot: shot })
+          if (cm06RunGenericLeg) {
+            try {
+              await scenarioCM06GenericLeg(ctx, main, acc)
+            } catch (error) {
+              const message = redactSecrets(error instanceof Error ? error.message : String(error))
+              const shot = await shootAcc(ctx, acc, 'failed-generic-leg').catch(() => null)
+              pushStep(acc, { name: acc.currentStep, passed: false, status: 'failed', code: 'GENERIC_LEG_CRASHED', note: message, screenshot: shot })
+            }
           }
+          // 收尾与腿执行解耦：plus-only（无 generic 腿）也要把项目腿账本落盘。
           const result = buildCM06Result(acc, cm06ExpectedLegs)
           writeScenarioResult(evidenceDir, result)
           statuses.push({ scenario_id: 'CM-06', status: result.status })
