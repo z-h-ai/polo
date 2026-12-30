@@ -362,6 +362,9 @@ describe('evaluateCloudGate (tree equality is the only machine proof)', () => {
       expect(verdict.message).toContain(commit)
       expect(verdict.message).toContain(otherCommit)
       expect(verdict.message).toContain('已忽略')
+      // note 字段真正输出（每条失败原因都随 message 打印，不再静默丢弃）。
+      expect(verdict.message).toContain('对象缺失标记')
+      expect(verdict.message).toContain('fetch 失败（对象可能已删）')
     }
   })
   it('refuses when no marker exists at all', () => {
@@ -455,7 +458,8 @@ describe('release-lane-check CLI cloud gate (POO-622)', () => {
     const result = spawnSync(
       'bun',
       [script, 'check', '--tag', 'v1.2.3', '--commit', tagCommit, '--remote', remote, '--config', config, '--cwd', work],
-      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env } },
+      // POO-579 U1 复审条目 10：密封 env 与其他 runCli 面同款，成对透传隔离变量与守卫标记。
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '', ...env } },
     )
     return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
   }
@@ -556,6 +560,43 @@ describe('release-lane-check CLI cloud gate (POO-622)', () => {
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('缺 approver / reason / expected-tree')
     git(remote, ['update-ref', '-d', 'refs/release/gate-override/v1.2.3'])
+  })
+
+  it('does not read cloud_gate at all when enabled=false — an illegal value stays unreported (总闸先于三态)', () => {
+    // 红钉：把三态读取挪回总闸之前，这个用例就会红（非法值报错 → 出口 1）。
+    writeFileSync(config, JSON.stringify({ version: 1, enabled: false, cloud_gate: 'live' }))
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('发号器已关闭')
+    expect(result.stdout).not.toContain('云门')
+    expect(result.stderr).not.toContain('非法值')
+    rmSync(config)
+  })
+
+  it('off mode still refuses an unreadable config file (除解析失败拒绝外零变化)', () => {
+    // keys.md 的措辞口径：off/缺失对旧现状的唯一偏差＝文件读不了/非法值按
+    // fail-closed 拒绝，不静默放行。
+    writeFileSync(config, '{ "version": 1, ')
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('读不了 .release-lane.json')
+    writeFileSync(config, JSON.stringify({ version: 1, enabled: true, cloud_gate: true }))
+    const illegal = runCli()
+    expect(illegal.status).toBe(1)
+    expect(illegal.stderr).toContain('cloud_gate 非法值')
+    rmSync(config)
+  })
+
+  it('evaluates the green markers before ever reading the override ref (override 只兜底)', () => {
+    // 绿标记命中即放行：即使 override 引用不存在（无 override 可兜底）也通过。
+    setMode('enforce')
+    const squash = commitTreeAtTag('squash equivalent, marker hit, no override anywhere')
+    pushMarker(`refs/release/gate-green/${squash}`, squash)
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('云门树校验通过')
+    expect(result.stdout).toContain(squash)
+    git(remote, ['update-ref', '-d', `refs/release/gate-green/${squash}`])
   })
 })
 

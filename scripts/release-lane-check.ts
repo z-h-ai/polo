@@ -244,8 +244,14 @@ export function evaluateCloudGate(input: CloudGateEvaluateInput): CloudGateVerdi
   }
   const known = input.markers.filter((marker) => marker.tree !== null)
   const missing = input.markers.filter((marker) => marker.tree === null)
-  const markersText = known.map((marker) => `${marker.ref}→${marker.tree}`).join('；')
-  const missingText = missing.length > 0 ? `；另有 ${missing.length} 个标记对象读不到（已忽略）` : ''
+  // 每条读取失败的原因都随 message 打印（note 不再静默丢弃）。
+  const markersText = known
+    .map((marker) => `${marker.ref}→${marker.tree}${marker.note ? `（${marker.note}）` : ''}`)
+    .join('；')
+  const missingText =
+    missing.length > 0
+      ? `；另有 ${missing.length} 个标记对象读不到（已忽略；${missing.map((marker) => `${marker.ref}：${marker.note ?? '原因未记录'}`).join('；')}）`
+      : ''
   return {
     ok: false,
     reason: 'tree-mismatch',
@@ -264,6 +270,9 @@ export const CLOUD_GATE_NEXT_STEP: Record<Exclude<CloudGateVerdict, { ok: true }
   'override-tree-mismatch':
     '这个 override 是为另一次内容开的：作废它（推 override 前先确认内容）或为本次内容重走云门。',
 }
+/** 云门读取面失败（ls-remote / fetch 的网络性失败）的下一步：与发号道同口径。 */
+export const CLOUD_GATE_UNREADABLE_NEXT_STEP =
+  '这是「读不到」不是「没绿」：多半是网络抖动，重跑本 job（Re-run failed jobs），不要改任何东西。'
 
 export type RemoteLaneRead = { ok: true; sha: string } | { ok: false; message: string }
 
@@ -357,8 +366,8 @@ function refuse(message: string, nextStep: string): never {
   process.exit(1)
 }
 
-function refuseCloudGate(message: string, reason: keyof typeof CLOUD_GATE_NEXT_STEP): never {
-  announce('error', '云门树校验未通过', message, CLOUD_GATE_NEXT_STEP[reason])
+function refuseCloudGate(message: string, reason: keyof typeof CLOUD_GATE_NEXT_STEP, nextStep?: string): never {
+  announce('error', '云门树校验未通过', message, nextStep ?? CLOUD_GATE_NEXT_STEP[reason])
   process.exit(1)
 }
 
@@ -374,11 +383,56 @@ function gitRun(args: string[], cwd: string, timeoutMs = 120_000): GitRunResult 
 }
 
 /**
+ * 一次性私有临时命名空间（复核修订）：不用 FETCH_HEAD——IDE 与其他进程的并发
+ * fetch 会改写它，取到别人的对象；临时引用名带 sha 前缀＋pid＋时间戳，进程内
+ * 单调唯一，用完即删。前缀与云门引用面无交集，不会被 pre-push/云门读取误认。
+ */
+function privateFetchRef(sha: string): string {
+  return `refs/poo622-gate-read/${sha.slice(0, 12)}-${process.pid}-${Date.now()}`
+}
+
+/**
+ * 单个绿标记的树解析（复核修订）：ls-remote 已给出 sha，先本地 rev-parse
+ * （preflight 全量检出常已有对象，零 fetch）；本地缺对象才 fetch 进一次性私有
+ * 命名空间。fetch 失败区分归因——远端已无该引用＝对象真缺失，按「忽略并提示」
+ * 记 null 树；其余（网络性）＝fatal，整个核对按 unreadable 停（下一步重跑本
+ * job），失败原因随 note 打印。
+ */
+type MarkerTreeRead = { ref: string; tree: string } | { ref: string; tree: null; note: string; fatal: boolean }
+
+function markerTreeForRef(remote: string, ref: string, sha: string, cwd: string): MarkerTreeRead {
+  const local = gitRun(['rev-parse', '--verify', `${sha}^{tree}`], cwd)
+  if (local.exitCode === 0) {
+    return { ref, tree: local.stdout.trim() }
+  }
+  const tmpRef = privateFetchRef(sha)
+  const fetched = gitRun(['fetch', '--force', '--no-tags', remote, `${ref}:${tmpRef}`], cwd)
+  if (fetched.exitCode !== 0) {
+    const reason = fetched.stderr.trim().split('\n')[0] ?? ''
+    if (/couldn't find remote ref/i.test(fetched.stderr)) {
+      return { ref, tree: null, note: `远端已无该引用（对象缺失，已忽略）：${reason}`, fatal: false }
+    }
+    return { ref, tree: null, note: `fetch 失败（网络性，读不到就停）：${reason}`, fatal: true }
+  }
+  const tree = gitRun(['rev-parse', '--verify', `${tmpRef}^{tree}`], cwd)
+  if (tree.exitCode !== 0) {
+    gitRun(['update-ref', '-d', tmpRef], cwd)
+    return { ref, tree: null, note: `fetch 成功后仍读不到树（读不到就停）：${tree.stderr.trim().split('\n')[0] ?? ''}`, fatal: true }
+  }
+  const result = { ref, tree: tree.stdout.trim() }
+  gitRun(['update-ref', '-d', tmpRef], cwd)
+  return result
+}
+
+/**
  * POO-622 云门核对（cloud_gate 非 off 时在发号道校验通过后执行）。全部走 git 面
  * （ls-remote / fetch / rev-parse / show），零新增 API 权限——electron-release.yml
  * preflight 只有 contents: read、checkout 已 fetch-depth: 0，够用（评审实证）。
- * 读不到就停：tag 提交的树在本地读不到（不该发生，preflight 是全量检出）按拒绝
- * 处理；标记对象读不到按「忽略并提示」记为 null 树。
+ * 读取面（复核修订）：标记先本地解析、缺对象才 fetch 进一次性私有命名空间；
+ * fetch 失败按网络性/对象缺失归因（网络性→unreadable＋「重跑本 job」，对象缺失
+ * →忽略并提示）；每条失败原因随 note 打印；override 只在绿标记未命中时才读
+ * （绿标记命中即放行，override 只兜底，不预读）。读不到就停：tag 提交的树在
+ * 本地读不到（不该发生，preflight 是全量检出）按拒绝处理。
  */
 function cloudGateVerdictForRun(
   remote: string,
@@ -396,36 +450,54 @@ function cloudGateVerdictForRun(
   if (!markers.ok) {
     return { outcome: 'unreadable', verdict: null, message: markers.message }
   }
-  const markerTrees: CloudGateMarker[] = markers.refs.map(({ ref }) => {
-    // 逐个 fetch（不落持久命名空间，用 FETCH_HEAD 即取即算）；短路径失败＝对象
-    // 缺失（分支已删等），忽略并提示，不硬判。
-    const fetched = gitRun(['fetch', '--force', '--no-tags', remote, ref], cwd)
-    if (fetched.exitCode !== 0) {
-      return { ref, tree: null, note: `fetch 失败（对象可能已删）：${fetched.stderr.trim().split('\n')[0] ?? ''}` }
-    }
-    const tree = gitRun(['rev-parse', '--verify', 'FETCH_HEAD^{tree}'], cwd)
-    if (tree.exitCode !== 0) {
-      return { ref, tree: null, note: `树哈希读不到：${tree.stderr.trim().split('\n')[0] ?? ''}` }
-    }
-    return { ref, tree: tree.stdout.trim() }
-  })
+  const markerReads: MarkerTreeRead[] = markers.refs.map(({ ref, sha }) => markerTreeForRef(remote, ref, sha, cwd))
+  const fatal = markerReads.find((read): read is Extract<MarkerTreeRead, { tree: null }> => read.tree === null && read.fatal)
+  if (fatal) {
+    return { outcome: 'unreadable', verdict: null, message: `读不到云门绿标记 ${fatal.ref} 的对象（${fatal.note}）：核对未完成，不能判绿也不能判红` }
+  }
+  const markerTrees: CloudGateMarker[] = markerReads.map((read) =>
+    read.tree === null ? { ref: read.ref, tree: null, note: read.note } : { ref: read.ref, tree: read.tree },
+  )
 
-  // override：单引用 ls-remote（轻量引用单行，parseLaneSha 的既有实现适用）。
+  // 绿标记先行判定（override 只兜底）：树等命中即放行，连 override 引用都不读。
+  const greenOnly = evaluateCloudGate({ tag, tagTree, markers: markerTrees, override: null })
+  if (greenOnly.ok) {
+    return { outcome: 'pass', verdict: greenOnly, message: greenOnly.message }
+  }
+
+  // 绿未中才读 override：单引用 ls-remote（轻量引用单行，parseLaneSha 的既有
+  // 实现适用）；提交本地常不在，缺对象才 fetch 进同一款一次性私有命名空间。
   let override: CloudGateOverride | null = null
   const overrideRef = `${GATE_OVERRIDE_REF_PREFIX}${tag}`
   const overrideRead = readRemoteLane(remote, overrideRef, 1)
   if (overrideRead.ok && overrideRead.sha !== '') {
-    const fetched = gitRun(['fetch', '--force', '--no-tags', remote, overrideRef], cwd)
-    const message = fetched.exitCode === 0 ? gitRun(['show', '-s', '--format=%B', 'FETCH_HEAD'], cwd) : null
-    if (message === null || message.exitCode !== 0) {
-      return { outcome: 'unreadable', verdict: null, message: `读不到 gate-override 标注提交的内容（${overrideRef}）：${(message ?? fetched).stderr.trim()}` }
+    const overrideSha = overrideRead.sha
+    let messageResult: GitRunResult | null = null
+    let fetchErr = ''
+    if (gitRun(['rev-parse', '--verify', `${overrideSha}^{commit}`], cwd).exitCode === 0) {
+      messageResult = gitRun(['show', '-s', '--format=%B', overrideSha], cwd)
+    } else {
+      const tmpRef = privateFetchRef(overrideSha)
+      const fetched = gitRun(['fetch', '--force', '--no-tags', remote, `${overrideRef}:${tmpRef}`], cwd)
+      if (fetched.exitCode !== 0) {
+        fetchErr = fetched.stderr.trim()
+      } else {
+        messageResult = gitRun(['show', '-s', '--format=%B', tmpRef], cwd)
+        gitRun(['update-ref', '-d', tmpRef], cwd)
+      }
     }
-    const parsed = parseGateOverrideMessage(message.stdout)
+    if (messageResult === null || messageResult.exitCode !== 0) {
+      const reason = messageResult === null ? fetchErr : messageResult.stderr.trim()
+      return { outcome: 'unreadable', verdict: null, message: `读不到 gate-override 标注提交的内容（${overrideRef}）：${reason}` }
+    }
+    const parsed = parseGateOverrideMessage(messageResult.stdout)
     if (parsed === null) {
       const invalidMessage = `gate-override 标注提交（${overrideRef}）缺 approver / reason / expected-tree 字段，视为无效`
       return { outcome: 'fail', verdict: { ok: false, reason: 'override-invalid', message: invalidMessage }, message: invalidMessage }
     }
     override = { ref: overrideRef, ...parsed }
+  } else if (!overrideRead.ok) {
+    return { outcome: 'unreadable', verdict: null, message: overrideRead.message }
   }
 
   const verdict = evaluateCloudGate({ tag, tagTree, markers: markerTrees, override })
@@ -481,9 +553,10 @@ async function runCheck(argv: string[]): Promise<void> {
     return
   }
   if (gate.outcome === 'unreadable') {
-    // 读不到就停：enforce 拒绝；shadow 不拦但必须如实记录（不静默变绿）。
-    if (cloudGateMode === 'enforce') refuseCloudGate(gate.message, 'tree-mismatch')
-    announce('notice', '云门树校验读不到（shadow 只记录，不拦）', gate.message)
+    // 读不到就停：enforce 拒绝（下一步＝重跑本 job，与发号道同口径）；shadow
+    // 不拦但必须如实记录（不静默变绿）。
+    if (cloudGateMode === 'enforce') refuseCloudGate(gate.message, 'tree-mismatch', CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    announce('notice', '云门树校验读不到（shadow 只记录，不拦；重跑本 job 再核对）', gate.message)
     return
   }
   const reason = gate.verdict && !gate.verdict.ok ? gate.verdict.reason : 'tree-mismatch'
