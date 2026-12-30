@@ -2,6 +2,7 @@
   "version": 1,
   "enabled": true,
   "cloud_gate": "off",
+  "cloud_gate_backend": "github",
   "auto_deploy": false,
   "online_version": [
     "bash",

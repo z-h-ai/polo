@@ -54,7 +54,7 @@ describe("Electron release workflow boundaries", () => {
       },
       {
         label: "Verify the tag was issued by the release lane issuer",
-        reason: "非只看树即可判：要读远端 refs/release/lane 指针与本 tag 提交的绑定，树内没有该信息",
+        reason: "非只看树即可判：要读远端 refs/release/lane 指针与本 tag 提交的绑定（POO-628 起 backend=cnb 时还要查 CNB 构建历史，经 env CNB_TOKEN——CNB env 只注入两处 lane 校验步骤，不新增 API 面步骤），树内没有该信息",
       },
       {
         label: "Re-run the pre-tag content guard against the tagged tree",
@@ -97,6 +97,38 @@ describe("Electron release workflow boundaries", () => {
       );
     }
     expect(offenders).toEqual([]);
+  });
+
+  // POO-628（r3.2）：CNB_TOKEN 只注入 preflight 与 recover-draft 两处 lane 校验
+  // check 步骤（env 块），不新增步骤、不新增其他 API 面——钉「CNB env 只出现
+  // 在两处 check 步骤」：两处步骤各有 env.CNB_TOKEN 指向 secret，且整个
+  // workflow 文件里 secrets.CNB_TOKEN 恰好出现两次。
+  it("injects CNB_TOKEN into exactly the two lane-issuer check steps and nowhere else (POO-628)", () => {
+    const doc = load(release) as {
+      jobs?: Record<string, { steps?: Array<Record<string, unknown>> }>;
+    };
+    const checkStepNames = [
+      "Verify the tag was issued by the release lane issuer",
+      "Verify the recovery target was issued by the release lane issuer",
+    ];
+    for (const jobName of ["preflight", "recover-draft"]) {
+      const steps = doc.jobs?.[jobName]?.steps ?? [];
+      expect(steps.length).toBeGreaterThan(0);
+      const step = steps.find((s) => checkStepNames.includes(String(s.name)));
+      expect(step).toBeDefined();
+      const env = step?.env as Record<string, string> | undefined;
+      expect(env?.CNB_TOKEN).toBe("${{ secrets.CNB_TOKEN }}");
+    }
+    // 全文件恰好两处（两处 check 步骤的 env 值）——别处再冒出 CNB_TOKEN 即绊线。
+    const occurrences = release.split("secrets.CNB_TOKEN").length - 1;
+    expect(occurrences).toBe(2);
+    // 只加 env 不新增步骤：两处 check 步骤仍然存在且只有这两个名字命中。
+    const allSteps = Object.values(doc.jobs ?? {})
+      .flatMap((job) => job.steps ?? [])
+      .map((s) => String(s.name ?? ""));
+    for (const name of checkStepNames) {
+      expect(allSteps.filter((n) => n === name).length).toBe(1);
+    }
   });
 
   it("pins the pre-tag content guard step between the lane-issuer check and the contract preflight (POO-593 U4)", () => {

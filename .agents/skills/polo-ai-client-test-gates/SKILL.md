@@ -5,7 +5,7 @@ description: polo 客户端仓库「测试与门禁」这一步的规定——�
 
 # polo 测试与门禁
 
-规定「自检」这一步在本仓怎么做：跑多少、怎么跑、结果怎么复用、怎么回报。入口（`AGENTS.md`）只留一句指路，细则都在这里。发布门禁的唯一入口在发版技能（`../polo-ai-client-release-lane/SKILL.md`）。门禁执行地（POO-621/622）：双轨期（`cloud_gate=off|shadow`）照旧——本地 `release-gate.sh` 是唯一挡车入口，云端 release-gate workflow 只记录；切云（`enforce`）后本地门禁停跑，本地只保留触发器（`scripts/release-gate-cloud.ts` 触发并等云端结论），三态语义见 `.release-lane.json.keys.md`。
+规定「自检」这一步在本仓怎么做：跑多少、怎么跑、结果怎么复用、怎么回报。入口（`AGENTS.md`）只留一句指路，细则都在这里。发布门禁的唯一入口在发版技能（`../polo-ai-client-release-lane/SKILL.md`）。门禁执行地与判据后端（POO-621/622/628）：`.release-lane.json` 的 `cloud_gate`×`cloud_gate_backend` 六组合（读取顺序＝总闸→三态→backend→核对，语义见 `.release-lane.json.keys.md`）。双轨期（`cloud_gate=off|shadow`）本地 `release-gate.sh` 是唯一挡车入口，云端只记录；切云（`enforce`）后本地门禁停跑，只保留触发器——`backend=github` 等 GHA release-gate（`scripts/release-gate-cloud.ts`），`backend=cnb` 为 CNB 主力（`scripts/release-gate-cnb.ts`，Linux 跑三泳道＋隔离，`scripts/test-lane-darwin-only.txt` 平台守卫剔除 darwin-only 文件；GHA macos/portable 降为通报面），启用配方见发版技能的 [cnb-fallback.md](../polo-ai-client-release-lane/references/cnb-fallback.md)。
 
 ## 何时用
 
