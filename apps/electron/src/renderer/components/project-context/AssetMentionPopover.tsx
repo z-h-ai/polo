@@ -8,7 +8,7 @@ import type { PcAssetListResponse, PcSearchResponseCompat } from '@polo-ai/share
 import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 // P2-8: ONE `@` trigger rule everywhere — the constant lives with the generic
 // mention menu and both surfaces match the exact same regex (no drifted copy).
-import { INLINE_MENTION_TRIGGER, type MentionInputElement } from '@/components/ui/mention-menu'
+import { INLINE_MENTION_TRIGGER, isValidMentionTrigger, type MentionInputElement } from '@/components/ui/mention-menu'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import { ViewportPortal, useCloseOnViewportResize, clampFloatLeft, clampFloatBottom } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
@@ -332,7 +332,15 @@ export function useAssetMention({
       return false
     }
 
+    // POO-619 COR-02: the SAME validity gate the generic @ menu applies —
+    // the @ must be a real mention trigger (start of input, or preceded by
+    // whitespace/bracket). Without it, typing an email address
+    // (name@example.com) floated the 资料面板 behind every keystroke.
     const triggerStart = textBeforeCursor.length - atMatch[0].length
+    if (!isValidMentionTrigger(textBeforeCursor, triggerStart)) {
+      if (isOpen) close()
+      return false
+    }
     triggerStartRef.current = triggerStart
 
     if (inputRef.current) {

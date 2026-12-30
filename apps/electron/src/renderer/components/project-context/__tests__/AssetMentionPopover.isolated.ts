@@ -565,6 +565,55 @@ describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
 })
 
 /**
+ * POO-619 COR-02 — the asset popover applies the SAME trigger-validity gate
+ * as the generic @ menu (`isValidMentionTrigger`): the @ must start a token
+ * (line start / after whitespace / after an opening bracket). An email
+ * address typed into the composer must never float the 资料面板.
+ */
+describe('AssetMentionPopover POO-619 — email addresses do not trigger the popover (COR-02)', () => {
+  it('typing name@example.com never opens the popover and burns no search', async () => {
+    const { calls } = mountHarness({})
+    for (const text of ['n', 'na', 'name', 'name@', 'name@ex', 'name@example', 'name@example.com']) {
+      type(text)
+      await act(async () => { await sleep(20) })
+      expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+    }
+    await act(async () => { await sleep(340) })
+    expect(calls).toEqual([])
+  })
+
+  it('an @ preceded by a letter does not open the popover', () => {
+    const { handles } = mountHarness({})
+    type(' foo@bar')
+    expect(handles.state!.isOpen).toBe(false)
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+
+  it('an @ preceded by whitespace still opens the popover', async () => {
+    mountHarness({})
+    type('hello @spec')
+    await screen.findByTestId('pc-mention-popover')
+  })
+
+  it('an @ preceded by an opening bracket still opens the popover', async () => {
+    mountHarness({})
+    type('(@spec')
+    await screen.findByTestId('pc-mention-popover')
+  })
+
+  it('a mid-word @ closes a popover the caret later invalidated', () => {
+    const { handles } = mountHarness({})
+    type('@spec')
+    expect(handles.state!.isOpen).toBe(true)
+    // The user moves the caret to the start and types a word before the @:
+    // the trigger is now mid-word and the popover must close.
+    type('name@spec')
+    expect(handles.state!.isOpen).toBe(false)
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+})
+
+/**
  * POO-619 COR-01 — the caret anchor goes through the SHARED resolver
  * (`resolveComposerFloatAnchor`), not a hand-copied fallback. The hook's
  * `position` is the observable: primary = the editor's real caret rect,
