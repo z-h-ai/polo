@@ -4,13 +4,15 @@
 # .agents/skills/polo-ai-client-release-lane/references/cnb-fallback.md）。
 # 只跑测试段三段（与本地门禁逐字同源），不做构建/发布（那归本机备用链
 # POO-589）；mac 专属段不在本流水线——CNB 无 mac 机器，凡引本流水线结论
-# 一律带「不含 macOS 段」标注（标注口径见备援文档）。
+# 一律带「不含 macOS 段，mac 结论未覆盖」标注（标注口径见备援文档）。
 # 结构参照 z-h-ai/polo-admin 的 .cnb.yml（经 T0–T6 试验验证的先例）：
-# 顶级键＝分支（checkout 只取触发分支），事件键 push 与 api_trigger_gate
-# 双触发；api 触发命令：
-#   cnb build start-build --repo z-h-ai/polo --branch <分支> \
-#     --event api_trigger_gate --title "..." --sha <40位提交号> --sync false
-# 门禁与被测提交必须在同一条分支线上（checkout 只 fetch 触发分支），所以
+# 顶级键＝分支（checkout 只取触发分支），事件键只有 push——push 事件自动
+# 触发构建；api_trigger_gate 事件键已按审查定案移除（「只推不触发」）：
+# 同一推送若再走 start-build 会同时产生 push 构建与 api 构建，两条构建抢
+# 同一把锁（先到先占），后到的排队 30 分钟后假红。scripts/release-gate-cnb.ts
+# 直推后用 `cnb build get-build-logs --sha <40位提交号> --sourceRef <分支>`
+# 认领该构建拿构建号，再轮询 get-build-status。
+# 门禁与被测提交必须在同一条分支线上（checkout 只取触发分支），所以
 # 配置放在会直推的分支键下：dev（主线镜像）与 gate/*（冒烟/补轮分支）。
 #
 # 断链依赖策略（POO-621 r2.1 复核补全；逐项＝断链来源 → 替代）：
@@ -41,20 +43,26 @@
 #    registry.npmmirror.com 的 python-build-standalone 镜像），测试包依赖走
 #    UV_DEFAULT_INDEX = aliyun PyPI——这两项已内置，无需在本流水线设置。
 # 6. 证据口径（沿 admin 线教训）：测试证据必须在任务结束前全量打印进构建
-#    日志——容器销毁后工作区文件不可恢复。每段用 set +e 收退出码＋cat 全量
-#    日志；末步四字段汇总（总结论/绿段数/失败清单/日志指引）＋树哈希
-#    （git rev-parse HEAD^{tree}，与 POO-622 树绑定口径一致）。
+#    日志——容器销毁后工作区文件不可恢复。三个 gate 段命令后台跑＋每 60 秒
+#    心跳（照 polo-admin 先例：段零输出 10 分钟可能被 CNB 杀掉且零证据），
+#    结束后倾倒全量日志；rc 文件先写后 cat（日志倾渡中被超时杀掉时退出码
+#    已落盘）。末步四字段汇总（总结论/绿段数/失败清单/日志指引）＋树哈希
+#    （git rev-parse HEAD^{tree}，与 POO-622 树绑定口径一致）放在官方
+#    endStages（成败都执行，证据倾倒与汇总保底）。
 #
-# 段间协议：前四段无论红绿都写 gate-rc-<段>.txt 后 exit 0（保证末步汇总
-# 一定执行）；整体红绿由末步汇总段判定并给出非零退出码。rc 文件缺失＝该段
-# 未跑完（CNB 超时杀段），汇总按红计。
+# 段间协议：三个 gate 段无论红绿都写 gate-rc-<段>.txt 后 exit 0（保证后续
+# 段与 endStages 汇总一定执行）；整体红绿由 endStages 汇总段判定并给出非零
+# 退出码。rc 文件缺失＝该段未跑完（CNB 超时杀段），汇总按红计。
+#
+# 预算：段预算合计 330 分钟（20+30+30+150+90+10），锁过期取 360 分钟
+# （21600 秒）≥ 合计；脚本轮询预算同为 360 分钟（DEFAULT_TIMEOUT_MINS）。
 
 "dev":
   push:
     - name: test-gates
-      lock:                     # 同一时刻只跑一条全量门禁，后到的排队等
+      lock:                     # 只服务 push 构建（只推不触发，无双构建抢锁）
         key: polo-cnb-test-gate
-        expires: 18000
+        expires: 21600          # ≥ 段预算合计 330 分钟（审查 P2-7：原 18000 不够）
         wait: true
         timeout: 1800
       runner:
@@ -85,6 +93,9 @@
               -i https://mirrors.aliyun.com/pypi/simple/ uv
             # bun 与 npm 同源 npmmirror（bun 读全局 npmrc；NPM_CONFIG_REGISTRY 只管 npm）
             echo "registry=https://registry.npmmirror.com" > /root/.npmrc
+            # 首跑取证：远端形状与 origin/dev 读取面（updates-static-deploy.test.ts 读 origin/dev）
+            git remote -v || true
+            git branch -r || true
             bun --version && rg --version | head -n 1 && uv --version && python3 --version
         - name: install-deps
           timeout: 30m
@@ -94,39 +105,66 @@
             bun install --frozen-lockfile --ignore-scripts
             # 断链策略第 3 项：补丁步不是下载，显式补跑（哨兵单测在等它）
             bun run scripts/apply-dependency-patches.ts
+            # updates-static-deploy.test.ts 无条件读 origin/dev，浅检出必红——预取失败只告警不红
+            git fetch origin dev:refs/remotes/origin/dev || echo "[warn] origin/dev 预取失败（不挡门禁，记入首跑关注清单）"
         - name: gate-validate-ci
           timeout: 30m
           script: |
             set +e
             START=$(date +%s)
-            bun run validate:ci > gate-validate.log 2>&1
+            bun run validate:ci > gate-validate.log 2>&1 &
+            CHILD=$!
+            while kill -0 "$CHILD" 2>/dev/null; do
+              sleep 60
+              if kill -0 "$CHILD" 2>/dev/null; then
+                echo "[heartbeat] $(date +%H:%M:%S) validate:ci 仍在运行（已 $(( $(date +%s) - START )) 秒）"
+              fi
+            done
+            wait "$CHILD"
             RC=$?
             echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-validate.log     # 证据全量进构建日志（容器销毁后文件不可恢复）
-            echo "$RC" > gate-rc-validate.txt
+            echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat：日志倾倒被超时杀掉时退出码已落盘
+            cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
             exit 0
         - name: gate-test-lanes
           timeout: 150m
           script: |
             set +e
             START=$(date +%s)
-            bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1
+            bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
+            CHILD=$!
+            while kill -0 "$CHILD" 2>/dev/null; do
+              sleep 60
+              if kill -0 "$CHILD" 2>/dev/null; then
+                echo "[heartbeat] $(date +%H:%M:%S) test-lanes 仍在运行（已 $(( $(date +%s) - START )) 秒）"
+              fi
+            done
+            wait "$CHILD"
             RC=$?
             echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-lanes.log        # 三泳道全量输出（含每泳道 tee 流）＋四字段
-            echo "$RC" > gate-rc-lanes.txt
+            echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
+            cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
             exit 0
         - name: gate-isolated
           timeout: 90m
           script: |
             set +e
             START=$(date +%s)
-            bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1
+            bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
+            CHILD=$!
+            while kill -0 "$CHILD" 2>/dev/null; do
+              sleep 60
+              if kill -0 "$CHILD" 2>/dev/null; then
+                echo "[heartbeat] $(date +%H:%M:%S) isolated 仍在运行（已 $(( $(date +%s) - START )) 秒）"
+              fi
+            done
+            wait "$CHILD"
             RC=$?
             echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-isolated.log     # 逐文件隔离全量输出＋末尾逐文件汇总
-            echo "$RC" > gate-rc-isolated.txt
+            echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
+            cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
             exit 0
+      endStages:                  # 官方键：成败都执行——证据倾倒与四字段汇总保底
         - name: summary
           timeout: 10m
           script: |
@@ -156,110 +194,7 @@
             echo "失败清单: ${FAIL:-无}"
             echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段）；构建详情见 CNB 构建页"
             echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
-            echo "标注: 本流水线不含 macOS 段（CNB 无 mac 机器），结论不覆盖 mac 专属段"
-            echo "=============================================="
-            [ "$GREEN" -eq 3 ]
-  api_trigger_gate:           # 手动触发跑分支头或 --sha 钉住的提交（scripts/release-gate-cnb.ts）
-    - name: test-gates
-      lock:
-        key: polo-cnb-test-gate
-        expires: 18000
-        wait: true
-        timeout: 1800
-      runner:
-        tags: cnb:arch:amd64
-        cpus: 8
-      docker:
-        image: node:22-bookworm-slim
-        volumes:
-          - /root/.npm:copy-on-write
-          - /root/.bun/install/cache:copy-on-write
-          - /root/.cache/uv:copy-on-write
-      env:
-        ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-        SENTRYCLI_SKIP_DOWNLOAD: "1"
-        NPM_CONFIG_REGISTRY: https://registry.npmmirror.com
-      stages:
-        - name: toolchain
-          timeout: 20m
-          script: |
-            set -eu
-            apt-get update
-            apt-get install -y --no-install-recommends git ripgrep python3 python3-pip
-            npm install -g --registry=https://registry.npmmirror.com bun@1.3.10
-            pip3 install --break-system-packages --no-cache-dir \
-              -i https://mirrors.aliyun.com/pypi/simple/ uv
-            echo "registry=https://registry.npmmirror.com" > /root/.npmrc
-            bun --version && rg --version | head -n 1 && uv --version && python3 --version
-        - name: install-deps
-          timeout: 30m
-          script: |
-            set -eu
-            bun install --frozen-lockfile --ignore-scripts
-            bun run scripts/apply-dependency-patches.ts
-        - name: gate-validate-ci
-          timeout: 30m
-          script: |
-            set +e
-            START=$(date +%s)
-            bun run validate:ci > gate-validate.log 2>&1
-            RC=$?
-            echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-validate.log
-            echo "$RC" > gate-rc-validate.txt
-            exit 0
-        - name: gate-test-lanes
-          timeout: 150m
-          script: |
-            set +e
-            START=$(date +%s)
-            bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1
-            RC=$?
-            echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-lanes.log
-            echo "$RC" > gate-rc-lanes.txt
-            exit 0
-        - name: gate-isolated
-          timeout: 90m
-          script: |
-            set +e
-            START=$(date +%s)
-            bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1
-            RC=$?
-            echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-isolated.log
-            echo "$RC" > gate-rc-isolated.txt
-            exit 0
-        - name: summary
-          timeout: 10m
-          script: |
-            set -eu
-            GREEN=0; FAIL=""
-            verdict() {
-              RC_FILE="$1"; NAME="$2"
-              if [ ! -f "$RC_FILE" ]; then
-                echo "✗ ${NAME}：未完成（rc 文件缺失＝段被超时杀掉或未跑到）"
-                return 1
-              fi
-              RC=$(cat "$RC_FILE")
-              if [ "$RC" -eq 0 ]; then
-                echo "✓ ${NAME} 绿"
-                return 0
-              fi
-              echo "✗ ${NAME} 红（退出码 $RC）"
-              return 1
-            }
-            verdict gate-rc-validate.txt "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
-            verdict gate-rc-lanes.txt    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
-            verdict gate-rc-isolated.txt "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
-            TREE=$(git rev-parse HEAD^{tree})
-            echo "=============================================="
-            echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
-            echo "绿段数: ${GREEN}/3（validate:ci、三泳道、逐文件隔离）"
-            echo "失败清单: ${FAIL:-无}"
-            echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段）；构建详情见 CNB 构建页"
-            echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
-            echo "标注: 本流水线不含 macOS 段（CNB 无 mac 机器），结论不覆盖 mac 专属段"
+            echo "标注: 不含 macOS 段，mac 结论未覆盖（CNB 无 mac 机器）"
             echo "=============================================="
             [ "$GREEN" -eq 3 ]
 
@@ -268,7 +203,7 @@
     - name: test-gates
       lock:
         key: polo-cnb-test-gate
-        expires: 18000
+        expires: 21600          # ≥ 段预算合计 330 分钟
         wait: true
         timeout: 1800
       runner:
@@ -295,6 +230,8 @@
             pip3 install --break-system-packages --no-cache-dir \
               -i https://mirrors.aliyun.com/pypi/simple/ uv
             echo "registry=https://registry.npmmirror.com" > /root/.npmrc
+            git remote -v || true
+            git branch -r || true
             bun --version && rg --version | head -n 1 && uv --version && python3 --version
         - name: install-deps
           timeout: 30m
@@ -302,39 +239,65 @@
             set -eu
             bun install --frozen-lockfile --ignore-scripts
             bun run scripts/apply-dependency-patches.ts
+            git fetch origin dev:refs/remotes/origin/dev || echo "[warn] origin/dev 预取失败（不挡门禁，记入首跑关注清单）"
         - name: gate-validate-ci
           timeout: 30m
           script: |
             set +e
             START=$(date +%s)
-            bun run validate:ci > gate-validate.log 2>&1
+            bun run validate:ci > gate-validate.log 2>&1 &
+            CHILD=$!
+            while kill -0 "$CHILD" 2>/dev/null; do
+              sleep 60
+              if kill -0 "$CHILD" 2>/dev/null; then
+                echo "[heartbeat] $(date +%H:%M:%S) validate:ci 仍在运行（已 $(( $(date +%s) - START )) 秒）"
+              fi
+            done
+            wait "$CHILD"
             RC=$?
             echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-validate.log
-            echo "$RC" > gate-rc-validate.txt
+            echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat
+            cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
             exit 0
         - name: gate-test-lanes
           timeout: 150m
           script: |
             set +e
             START=$(date +%s)
-            bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1
+            bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
+            CHILD=$!
+            while kill -0 "$CHILD" 2>/dev/null; do
+              sleep 60
+              if kill -0 "$CHILD" 2>/dev/null; then
+                echo "[heartbeat] $(date +%H:%M:%S) test-lanes 仍在运行（已 $(( $(date +%s) - START )) 秒）"
+              fi
+            done
+            wait "$CHILD"
             RC=$?
             echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-lanes.log
-            echo "$RC" > gate-rc-lanes.txt
+            echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
+            cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
             exit 0
         - name: gate-isolated
           timeout: 90m
           script: |
             set +e
             START=$(date +%s)
-            bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1
+            bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
+            CHILD=$!
+            while kill -0 "$CHILD" 2>/dev/null; do
+              sleep 60
+              if kill -0 "$CHILD" 2>/dev/null; then
+                echo "[heartbeat] $(date +%H:%M:%S) isolated 仍在运行（已 $(( $(date +%s) - START )) 秒）"
+              fi
+            done
+            wait "$CHILD"
             RC=$?
             echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-isolated.log
-            echo "$RC" > gate-rc-isolated.txt
+            echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
+            cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
             exit 0
+      endStages:                  # 官方键：成败都执行——证据倾倒与四字段汇总保底
         - name: summary
           timeout: 10m
           script: |
@@ -364,109 +327,6 @@
             echo "失败清单: ${FAIL:-无}"
             echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段）；构建详情见 CNB 构建页"
             echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
-            echo "标注: 本流水线不含 macOS 段（CNB 无 mac 机器），结论不覆盖 mac 专属段"
-            echo "=============================================="
-            [ "$GREEN" -eq 3 ]
-  api_trigger_gate:
-    - name: test-gates
-      lock:
-        key: polo-cnb-test-gate
-        expires: 18000
-        wait: true
-        timeout: 1800
-      runner:
-        tags: cnb:arch:amd64
-        cpus: 8
-      docker:
-        image: node:22-bookworm-slim
-        volumes:
-          - /root/.npm:copy-on-write
-          - /root/.bun/install/cache:copy-on-write
-          - /root/.cache/uv:copy-on-write
-      env:
-        ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-        SENTRYCLI_SKIP_DOWNLOAD: "1"
-        NPM_CONFIG_REGISTRY: https://registry.npmmirror.com
-      stages:
-        - name: toolchain
-          timeout: 20m
-          script: |
-            set -eu
-            apt-get update
-            apt-get install -y --no-install-recommends git ripgrep python3 python3-pip
-            npm install -g --registry=https://registry.npmmirror.com bun@1.3.10
-            pip3 install --break-system-packages --no-cache-dir \
-              -i https://mirrors.aliyun.com/pypi/simple/ uv
-            echo "registry=https://registry.npmmirror.com" > /root/.npmrc
-            bun --version && rg --version | head -n 1 && uv --version && python3 --version
-        - name: install-deps
-          timeout: 30m
-          script: |
-            set -eu
-            bun install --frozen-lockfile --ignore-scripts
-            bun run scripts/apply-dependency-patches.ts
-        - name: gate-validate-ci
-          timeout: 30m
-          script: |
-            set +e
-            START=$(date +%s)
-            bun run validate:ci > gate-validate.log 2>&1
-            RC=$?
-            echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-validate.log
-            echo "$RC" > gate-rc-validate.txt
-            exit 0
-        - name: gate-test-lanes
-          timeout: 150m
-          script: |
-            set +e
-            START=$(date +%s)
-            bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1
-            RC=$?
-            echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-lanes.log
-            echo "$RC" > gate-rc-lanes.txt
-            exit 0
-        - name: gate-isolated
-          timeout: 90m
-          script: |
-            set +e
-            START=$(date +%s)
-            bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1
-            RC=$?
-            echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            cat gate-isolated.log
-            echo "$RC" > gate-rc-isolated.txt
-            exit 0
-        - name: summary
-          timeout: 10m
-          script: |
-            set -eu
-            GREEN=0; FAIL=""
-            verdict() {
-              RC_FILE="$1"; NAME="$2"
-              if [ ! -f "$RC_FILE" ]; then
-                echo "✗ ${NAME}：未完成（rc 文件缺失＝段被超时杀掉或未跑到）"
-                return 1
-              fi
-              RC=$(cat "$RC_FILE")
-              if [ "$RC" -eq 0 ]; then
-                echo "✓ ${NAME} 绿"
-                return 0
-              fi
-              echo "✗ ${NAME} 红（退出码 $RC）"
-              return 1
-            }
-            verdict gate-rc-validate.txt "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
-            verdict gate-rc-lanes.txt    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
-            verdict gate-rc-isolated.txt "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
-            TREE=$(git rev-parse HEAD^{tree})
-            echo "=============================================="
-            echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
-            echo "绿段数: ${GREEN}/3（validate:ci、三泳道、逐文件隔离）"
-            echo "失败清单: ${FAIL:-无}"
-            echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段）；构建详情见 CNB 构建页"
-            echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
-            echo "标注: 本流水线不含 macOS 段（CNB 无 mac 机器），结论不覆盖 mac 专属段"
+            echo "标注: 不含 macOS 段，mac 结论未覆盖（CNB 无 mac 机器）"
             echo "=============================================="
             [ "$GREEN" -eq 3 ]
