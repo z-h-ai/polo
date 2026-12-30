@@ -203,13 +203,18 @@ export function LeftSidebar({ links, isCollapsed, userMenu, getItemProps, focuse
     exit: 'exit',
   } : {}
 
+  // Root fills the shell's sidebar flex column (AppShell hosts it under
+  // ProjectTabSidebar) so the nav itself owns the scrolling. Scrolling no
+  // longer keys off `userMenu` (POO-103 removed the bottom avatar menu
+  // AppShell never passes — that dead condition froze the whole nav);
+  // userMenu itself stays as an unused-prop contract.
   return (
-    <div className={cn("flex flex-col select-none", !isNested && "py-1", !isNested && userMenu && "h-full")}>
+    <div className={cn("flex flex-col select-none", !isNested && "py-1", !isNested && "flex-1 min-h-0")}>
       <NavWrapper
         className={cn(
           "grid gap-0.5",
           isNested ? "pl-5 pr-0 relative" : "px-2",
-          !isNested && userMenu && "flex-1 overflow-y-auto min-h-0 content-start mask-fade-bottom pb-4"
+          !isNested && "flex-1 overflow-y-auto min-h-0 content-start"
         )}
         role="navigation"
         aria-label={isNested ? "Sub navigation" : "Main navigation"}

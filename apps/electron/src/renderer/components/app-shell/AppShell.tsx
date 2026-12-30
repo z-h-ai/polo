@@ -4787,7 +4787,7 @@ function AppShellContent({
                   the navigator (session list) header, above the list. */}
               <div className="flex-1 flex flex-col min-h-0">
                 {/* Primary Nav: All Sessions (▸ Statuses, Flagged, Archived), Labels | Sources, Skills */}
-                <div className="flex-1 min-h-0">
+                <div className="flex-1 min-h-0 flex flex-col">
                 {/* POO-205 C8 (R7): an ENTERPRISE project tab opens with the
                     project identity header — name/purpose, the members panel
                     entry and the settings gear. The workspace-global rows
