@@ -683,16 +683,20 @@ async function composerFormText(main: CdpSession): Promise<string> {
   })()`).catch(() => '')
 }
 
-/** 会话消息气泡读数：总数与从 from 起新增气泡的文字（发送断言：新增气泡含全文）。 */
-async function readBubbleTail(main: CdpSession, from: number): Promise<string[]> {
-  return evaluate<string[]>(main, `(() => {
-    const bubbles = Array.from(document.querySelectorAll('[class*=${JSON.stringify(USER_BUBBLE_CLASS)}]'));
-    return bubbles.slice(${JSON.stringify(from)}).map((b) => ((b.textContent || '').trim()));
-  })()`).catch(() => [])
-}
-
+/** 会话消息气泡读数：总数（导航核对用）。 */
 async function countBubbles(main: CdpSession): Promise<number> {
   return evaluate<number>(main, `document.querySelectorAll('[class*=${JSON.stringify(USER_BUBBLE_CLASS)}]').length`).catch(() => -1)
+}
+
+/** 转录含全文？（全量气泡按唯一 needle 找——不按序号切片，列表重挂载会让切片失效。） */
+async function transcriptHas(main: CdpSession, needle: string): Promise<boolean> {
+  return evaluate<boolean>(main, `(() => {
+    const bubbles = document.querySelectorAll('[class*=${JSON.stringify(USER_BUBBLE_CLASS)}]');
+    for (const b of Array.from(bubbles)) {
+      if (((b.textContent || '')).includes(${JSON.stringify(needle)})) return true;
+    }
+    return false;
+  })()`).catch(() => false)
 }
 
 // ------------------------------------------------------------------ 输入与导航
@@ -768,7 +772,6 @@ async function pressSendKey(main: CdpSession): Promise<'enter' | 'cmd-enter'> {
 async function waitForSent(
   main: CdpSession,
   needle: string,
-  bubblesBefore: number,
   timeoutMs = 10000,
 ): Promise<{ sent: boolean; used_fallback_key: boolean; last_bubble: string }> {
   const deadline = Date.now() + timeoutMs
@@ -776,11 +779,10 @@ async function waitForSent(
   let usedFallback = false
   let lastBubble = ''
   while (Date.now() < deadline) {
-    const tail = await readBubbleTail(main, bubblesBefore)
-    lastBubble = (tail[tail.length - 1] ?? '').slice(0, 200)
+    const inTranscript = await transcriptHas(main, needle)
     const cleared = (await composerTextOf(main)).trim().length === 0
-    if (tail.some((t) => t.includes(needle)) && cleared) {
-      return { sent: true, used_fallback_key: usedFallback, last_bubble: lastBubble }
+    if (inTranscript && cleared) {
+      return { sent: true, used_fallback_key: usedFallback, last_bubble: needle }
     }
     if (!usedFallback && Date.now() >= fallbackAt) {
       usedFallback = true
@@ -1402,10 +1404,9 @@ async function scenarioCM05(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
   if (!faceStep.ok) return
 
   acc.currentStep = 'enter-sends'
-  const bubblesBefore = await countBubbles(main)
   const sendStep = await runStep(acc, ctx, main, 'enter-sends', async () => {
     const used = await pressSendKey(main)
-    const result = await waitForSent(main, needle, bubblesBefore, 10000)
+    const result = await waitForSent(main, needle, 10000)
     if (!result.sent) {
       const panels = await readPanels(main)
       throw new CdpError(`按 ${used}（${result.used_fallback_key ? '+⌘Enter 兜底' : '无兜底'}）后消息没发出：输入框残留 ${((await composerTextOf(main)).trim().length)} 字，menu=${panels.generic}`)
@@ -1422,9 +1423,18 @@ async function scenarioCM05(ctx: RunContext, main: CdpSession, acc: ScenarioAcc)
     code: sendStep.ok ? undefined : 'SEND_NOT_EFFECTED',
     screenshot: shotSent,
     observed: sendStep.ok
-      ? { needle, used_fallback_key: (sendStep.value as { used_fallback_key: boolean }).used_fallback_key, bubbles_before: bubblesBefore }
+      ? { needle, used_fallback_key: (sendStep.value as { used_fallback_key: boolean }).used_fallback_key }
       : { note: sendStep.error },
   })
+}
+
+interface Cm06LegInput {
+  key: string
+  label: string
+  panelSelector: string
+  draft: string
+  marker: string
+  open: () => Promise<void>
 }
 
 interface Cm06LegStep {
@@ -1441,7 +1451,7 @@ async function cm06Leg(
   ctx: RunContext,
   main: CdpSession,
   acc: ScenarioAcc,
-  leg: { key: string; label: string; panelSelector: string; draft: string; open: () => Promise<void> },
+  leg: Cm06LegInput,
 ): Promise<Cm06LegStep> {
   const result: Cm06LegStep = {
     leg: leg.key,
@@ -1477,9 +1487,10 @@ async function cm06Leg(
   if (!openStep.ok) return result
 
   acc.currentStep = `cm06-${leg.key}-send`
-  const draft = leg.draft
-  const bubblesBefore = await countBubbles(main)
+  const draft = `${leg.draft}${leg.marker}`
   const sendStep = await runStep(acc, ctx, main, `cm06-${leg.key}-send`, async () => {
+    // 面板确认开着后追加唯一标记：发送全文带标记，转录断言按它认（裸 '@' 会撞旧消息）。
+    await insertComposerText(main, leg.marker)
     // ⌘Enter 真实按键（mac ⌘ / 其余 Ctrl）。
     await tapKey(main, KEY_ENTER_META)
     let inTranscript = false
@@ -1487,8 +1498,7 @@ async function cm06Leg(
       const panels = await readPanels(main)
       const panelGone = !(panels[leg.key as keyof PanelsReading])
       const cleared = (await composerTextOf(main)).trim().length === 0
-      const tail = await readBubbleTail(main, bubblesBefore)
-      inTranscript = tail.some((t) => t.includes(draft))
+      inTranscript = await transcriptHas(main, draft)
       return panelGone && cleared && inTranscript ? true : null
     }, 25000, 300)
     const panelsNow = await readPanels(main)
@@ -1520,6 +1530,7 @@ async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: S
       label: '资料弹层（pc-mention-popover）',
       panelSelector: ASSET_POPOVER_SELECTOR,
       draft: '@',
+      marker: 'cm06a',
       open: async () => {
         await focusComposer(main)
         await insertComposerText(main, '@')
@@ -1530,6 +1541,7 @@ async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: S
       label: '斜杠面板（data-inline-menu）',
       panelSelector: SLASH_PANEL_SELECTOR,
       draft: '/',
+      marker: 'cm06s',
       open: async () => {
         await focusComposer(main)
         await insertComposerText(main, '/')
@@ -1540,6 +1552,7 @@ async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: S
       label: '# 标签面板（inline-label-menu）',
       panelSelector: LABEL_MENU_SELECTOR,
       draft: '#',
+      marker: 'cm06l',
       open: async () => {
         await focusComposer(main)
         await insertComposerText(main, '#')
@@ -1550,6 +1563,7 @@ async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: S
       label: '$ 技能面板（inline-skill-mention）',
       panelSelector: SKILL_PANEL_SELECTOR,
       draft: '$',
+      marker: 'cm06k',
       open: async () => {
         await focusComposer(main)
         await insertComposerText(main, '$')
@@ -1560,11 +1574,29 @@ async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: S
       label: '「+」面板（composer-plus-panel）',
       panelSelector: PLUS_PANEL_SELECTOR,
       draft: '加面板直发',
+      marker: '',
       open: async () => {
         await focusComposer(main)
         await insertComposerText(main, '加面板直发')
-        // 轮次刚结束的余威（提示条/中断条）可能瞬时盖住按钮：30 秒容差轮询点击。
-        await clickSelector(main, PLUS_BUTTON_SELECTOR, 30000)
+        // 同 testid 有隐藏 0×0 实例（实测）：点可见的那一份。
+        const clicked = await pollFor(async () => {
+          const target = await evaluate<{ x: number; y: number } | null>(main, `(() => {
+            for (const el of document.querySelectorAll(${JSON.stringify(PLUS_BUTTON_SELECTOR)})) {
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const x = r.x + r.width / 2, y = r.y + r.height / 2;
+              const hit = document.elementFromPoint(x, y);
+              const covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el)));
+              if (covered) continue;
+              return { x, y };
+            }
+            return null;
+          })()`).catch(() => null)
+          if (!target) return null
+          await clickAt(main, target.x, target.y)
+          return true
+        }, 30000, 500)
+        if (!clicked) throw new CdpError('可见的 composer-plus-button 30 秒内没能点上（全部实例被遮挡或无尺寸）')
       },
     },
   ]
@@ -1581,6 +1613,7 @@ async function scenarioCM06GenericLeg(ctx: RunContext, main: CdpSession, acc: Sc
     label: '通用 @ 菜单（inline-mention-menu）',
     panelSelector: GENERIC_MENU_SELECTOR,
     draft: '@',
+    marker: 'cm06g',
     open: async () => {
       await focusComposer(main)
       await insertComposerText(main, '@')
