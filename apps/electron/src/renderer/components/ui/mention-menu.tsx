@@ -250,8 +250,11 @@ export function isValidMentionTrigger(textBeforeCursor: string, atPosition: numb
  * whole menu the moment a CJK char landed — SHF-07). A space therefore
  * ENDS the query (Slack-style); multi-word file queries retired with the
  * old class on purpose.
+ *
+ * P2-8: exported as THE shared trigger constant — the project-asset popover
+ * matches the exact same rule instead of a drifted copy.
  */
-const INLINE_MENTION_TRIGGER = /@([^\s@]{0,100})$/
+export const INLINE_MENTION_TRIGGER = /@([^\s@]{0,100})$/
 
 /**
  * Builds the post-selection composer value: the `@query` token starting at
@@ -341,10 +344,18 @@ export function InlineMentionMenu({
     setSelectedIndex(0)
   }, [filter])
 
+  // POO-618 P2-5 — the zero-row start face's tail row (「设置工作目录后可搜文件」)
+  // is the ONE selectable row of the zero-item faces (the # menu's 新建标签行
+  // precedent): present only on a bare start with no base path and a badge
+  // host. The keyboard listener must cover it, or Enter over the face is a
+  // dead key / falls through to the send gate.
+  const hasSelectableTail = !filter && !basePath && !!onOpenWorkingDirectory
+
   // Keyboard navigation
-  // Don't attach listener when no items - allows Enter to propagate to input handler
+  // Don't attach listener when nothing is selectable — allows Enter to
+  // propagate to the input handler (rows, or the start face's tail row).
   React.useEffect(() => {
-    if (!open || flatItems.length === 0) return
+    if (!open || (flatItems.length === 0 && !hasSelectableTail)) return
 
     const handleKeyDown = (e: KeyboardEvent) => {
       // R-AT: IME composition keys belong to the input method — Enter/arrows
@@ -369,6 +380,11 @@ export function InlineMentionMenu({
           if (flatItems[selectedIndex]) {
             onSelect(flatItems[selectedIndex])
             onOpenChange(false)
+          } else if (hasSelectableTail) {
+            // The start face's tail row: the same action its click runs —
+            // close the menu first (the host contract), then raise the badge.
+            onOpenChange(false)
+            onOpenWorkingDirectory?.()
           }
           break
         case 'Escape':
@@ -380,7 +396,7 @@ export function InlineMentionMenu({
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, flatItems, selectedIndex, onSelect, onOpenChange])
+  }, [open, flatItems, selectedIndex, onSelect, onOpenChange, hasSelectableTail, onOpenWorkingDirectory])
 
   // Close on click outside
   React.useEffect(() => {
@@ -646,6 +662,13 @@ export interface UseInlineMentionOptions {
   onSelect: (item: MentionItem) => void
   /** Workspace ID for fully-qualified skill names */
   workspaceId?: string
+  /**
+   * POO-618 P2-5 — whether the host can open the working-directory badge
+   * (the zero-row start face's tail row action). Mirrors the
+   * InlineMentionMenu's onOpenWorkingDirectory presence so the hook's
+   * `selectableTail` and the menu's rendered face agree on one source.
+   */
+  canOpenWorkingDirectory?: boolean
 }
 
 export interface UseInlineMentionReturn {
@@ -660,6 +683,14 @@ export interface UseInlineMentionReturn {
    * Enter/Tab/arrows fall through to send instead of dying on the keys.
    */
   filteredCount: number
+  /**
+   * POO-618 P2-5 — true while the zero-row start face's tail row
+   * (「设置工作目录后可搜文件」) is the menu's one selectable row: menu open,
+   * bare start (no filter), no base path, and a badge host. The composer's
+   * key router reads `filteredCount > 0 || selectableTail` so Enter/Tab
+   * activate the tail (menu-side listener) instead of dying or sending.
+   */
+  selectableTail: boolean
   handleInputChange: (value: string, cursorPosition: number) => void
   close: () => void
   handleSelect: (item: MentionItem) => { value: string; cursorPosition: number }
@@ -684,6 +715,7 @@ export function useInlineMention({
   basePath,
   onSelect,
   workspaceId,
+  canOpenWorkingDirectory,
 }: UseInlineMentionOptions): UseInlineMentionReturn {
   const [isOpen, setIsOpen] = React.useState(false)
   const [filter, setFilter] = React.useState('')
@@ -913,12 +945,18 @@ export function useInlineMention({
     [sections, committedFilter],
   )
 
+  // POO-618 P2-5: the zero-row start face's tail row is selectable — same
+  // inputs the InlineMentionMenu renders the face from (bare start, badge
+  // host), so the composer's key router and the panel never disagree.
+  const selectableTail = isOpen && committedFilter === '' && !basePath && !!canOpenWorkingDirectory
+
   return {
     isOpen,
     filter: committedFilter,
     position,
     sections,
     filteredCount,
+    selectableTail,
     handleInputChange,
     close,
     handleSelect,

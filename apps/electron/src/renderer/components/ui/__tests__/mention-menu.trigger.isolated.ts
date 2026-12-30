@@ -57,6 +57,8 @@ function Harness(props: {
   skills: LoadedSkill[]
   basePath?: string
   onOpenWorkingDirectory?: () => void
+  /** P2-5: mirrors the composer's `!!onWorkingDirectoryChange` wiring. */
+  canOpenWorkingDirectory?: boolean
   handles: { current: ReturnType<typeof useInlineMention> | null }
 }) {
   // Same shape as MentionInputElement (the real RichTextInputHandle's structural
@@ -74,6 +76,7 @@ function Harness(props: {
     sources: [],
     basePath: props.basePath,
     onSelect: useCallback(() => {}, []),
+    canOpenWorkingDirectory: props.canOpenWorkingDirectory,
   })
   props.handles.current = hook
   return createElement(
@@ -252,5 +255,122 @@ describe('POO-618 — the zero-row starting faces (SHF-04)', () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     })
     expect(selected).toEqual(['reviewer'])
+  })
+})
+
+// ============================================================================
+// POO-618 P2-5 — the start face is keyboard-reachable: the 「设置工作目录」
+// tail row is the zero-item faces' ONE selectable row (the # menu's
+// 新建标签行 precedent) — Enter/Tab activate it; the non-clickable
+// 「输入名称搜索文件」 status hint carries NO selectable semantics.
+// ============================================================================
+describe('POO-618 P2-5 — the start face tail row is keyboard-activatable', () => {
+  it('Enter activates the tail row: closes the menu and raises the badge signal', () => {
+    const opens: number[] = []
+    const closes: boolean[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: (open: boolean) => closes.push(open),
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      basePath: undefined,
+      onOpenWorkingDirectory: () => opens.push(1),
+    })))
+
+    expect(screen.getByTestId('inline-mention-set-working-dir')).toBeTruthy()
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(closes).toEqual([false])
+    expect(opens).toHaveLength(1)
+  })
+
+  it('Tab activates the tail row too; ⌘Enter still yields to the composer send', () => {
+    const opens: number[] = []
+    const closes: boolean[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: (open: boolean) => closes.push(open),
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      onOpenWorkingDirectory: () => opens.push(1),
+    })))
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+    })
+    expect(opens).toHaveLength(1)
+
+    // The Q5 guard: a modifier combo over the tail is the send shortcut.
+    const opensBefore = opens.length
+    const closesBefore = closes.length
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }))
+    })
+    expect(opens).toHaveLength(opensBefore)
+    expect(closes).toHaveLength(closesBefore)
+  })
+
+  it('the 「输入名称搜索文件」 status hint carries NO selectable semantics (no fake highlight)', () => {
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: () => {},
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      basePath: '/tmp/project',
+      onOpenWorkingDirectory: () => {},
+    })))
+
+    const menu = screen.getByTestId('inline-mention-menu')
+    expect(menu.textContent).toContain(i18n.t('chat.mention.typeToSearchFiles') as string)
+    // The hint is a status line, not an option: no option role, no
+    // data-selected highlight, and NO keyboard listener attached (plain Enter
+    // falls through to the composer's send — POO-618 定案 Q6).
+    expect(menu.querySelector('[role="option"]')).toBeNull()
+    expect(menu.querySelector('[data-selected]')).toBeNull()
+    const enterEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    act(() => {
+      document.dispatchEvent(enterEvent)
+    })
+    expect(enterEvent.defaultPrevented).toBe(false)
+  })
+})
+
+// ============================================================================
+// POO-618 P2-5 — the hook mirrors the menu's start face: selectableTail is
+// the composer key router's "the tail row exists" input.
+// ============================================================================
+describe('POO-618 P2-5 — useInlineMention.selectableTail', () => {
+  it('true on a bare start with a badge host, false with a base path or a filter', () => {
+    const handles = { current: null as ReturnType<typeof useInlineMention> | null }
+    render(createElement(I18nextProvider, { i18n }, createElement(Harness, {
+      skills: [],
+      canOpenWorkingDirectory: true,
+      handles,
+    })))
+
+    type('@')
+    expect(handles.current!.isOpen).toBe(true)
+    expect(handles.current!.filteredCount).toBe(0)
+    expect(handles.current!.selectableTail).toBe(true)
+
+    // A filter query: no longer the bare start — the no-results face has no
+    // selectable row.
+    type('@zzz')
+    expect(handles.current!.selectableTail).toBe(false)
+  })
+
+  it('false when no badge host is wired (nothing renders)', () => {
+    const handles = { current: null as ReturnType<typeof useInlineMention> | null }
+    render(createElement(I18nextProvider, { i18n }, createElement(Harness, {
+      skills: [],
+      handles,
+    })))
+    type('@')
+    expect(handles.current!.isOpen).toBe(true)
+    expect(handles.current!.selectableTail).toBe(false)
   })
 })
