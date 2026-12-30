@@ -242,14 +242,17 @@ describe('POO-595 每文件独立进程执行器', () => {
     expect(failedBlock).not.toContain('zz-slow.test.ts')
     expect(failedBlock).toContain('first=failed/1/')
     expect(failedBlock).toContain('last=failed/1/')
-    expect(existsSync(join(sandbox.root, 'logs', 'files', `1-${basename('zz-slow.test.ts')}`))).toBe(true)
-    expect(existsSync(join(sandbox.root, 'logs', 'files', `2-${basename('zz-red.test.ts')}`))).toBe(true)
+    expect(existsSync(join(sandbox.root, 'logs', 'files', `1-${basename('zz-slow.test.ts')}.log`))).toBe(true)
+    expect(existsSync(join(sandbox.root, 'logs', 'files', `2-${basename('zz-red.test.ts')}.log`))).toBe(true)
     expect(pgrepResiduals(sandbox)).toBe('')
   })
 
   it('PFR-03: 首跑红、串行重试翻绿——final=ok attempts=2，记「重试后通过」，泳道绿', () => {
     const sandbox = makeSandbox('flaky-retry')
-    const res = runExecutor(sandbox, 'zz-flaky.test.ts\nok1.test.ts\n', { FAKE_FLAKY_GREEN_AT: '2' })
+    const res = runExecutor(sandbox, 'zz-flaky.test.ts\nok1.test.ts\n', {
+      FAKE_FLAKY_GREEN_AT: '2',
+      FAKE_FLAKY_COUNT: join(sandbox.root, 'flaky-count'),
+    })
     expect(res.status).toBe(0)
     const rows = readResults(sandbox)
     const flakyRow = rows.find((r) => r.path === 'zz-flaky.test.ts')!

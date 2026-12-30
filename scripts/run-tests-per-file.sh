@@ -243,6 +243,93 @@ sweep_registry() {
   rm -rf "$PGID_DIR" "$MARK_DIR"
 }
 
+write_results_tsv() {
+  local out="$LOG_DIR/results.tsv.partial"
+  {
+    printf '# seq\tpath\tfinal\tattempts\tfirst\tlast\n'
+    local s=0 f st ex secs first last final attempts
+    for f in "${FILES[@]:-}"; do
+      s=$((s + 1))
+      final="notrun"; attempts=0; first="notrun/-/-"; last="notrun/-/-"
+      if [ -s "$RAW_DIR/$s" ]; then
+        IFS=$'\t' read -r st ex secs < "$RAW_DIR/$s"
+        first="$st/$ex/$secs"
+        final="$st"; attempts=1; last="$first"
+      fi
+      if [ -s "$RAW_DIR/$s.retry" ]; then
+        IFS=$'\t' read -r st ex secs < "$RAW_DIR/$s.retry"
+        last="$st/$ex/$secs"
+        final="$st"; attempts=2
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$f" "$final" "$attempts" "$first" "$last"
+    done
+  } > "$out"
+  mv -f "$out" "$LOG_DIR/results.tsv"
+}
+
+print_summary_block() {
+  SUM_OK=0; SUM_RETRY_OK=0; SUM_FAILED=0; SUM_TIMEOUT=0; SUM_NOTRUN=0
+  local line_seq line_path line_final line_attempts line_first line_last
+  while IFS=$'\t' read -r line_seq line_path line_final line_attempts line_first line_last; do
+    case "$line_seq" in '#'*) continue ;; esac
+    [ -n "$line_seq" ] || continue
+    case "$line_final" in
+      ok)
+        if [ "$line_attempts" -eq 2 ]; then SUM_RETRY_OK=$((SUM_RETRY_OK + 1)); else SUM_OK=$((SUM_OK + 1)); fi ;;
+      failed) SUM_FAILED=$((SUM_FAILED + 1)) ;;
+      timeout) SUM_TIMEOUT=$((SUM_TIMEOUT + 1)) ;;
+      *) SUM_NOTRUN=$((SUM_NOTRUN + 1)) ;;
+    esac
+  done < "$LOG_DIR/results.tsv"
+  local wall
+  wall="$(awk -v s="$T0" -v e="$EPOCHREALTIME" 'BEGIN { printf "%.2f", e - s }')"
+  local summary
+  summary="── per-file summary: $TOTAL 文件 | ok $SUM_OK | 重试后通过 $SUM_RETRY_OK | FAILED $SUM_FAILED | TIMEOUT $SUM_TIMEOUT | 未执行 $SUM_NOTRUN | jobs=$JOBS | wall=${wall}s"
+  [ "$budget_hit" -eq 1 ] && summary="$summary | 预算超限 ${BUDGET_SECS}s"
+  echo "$summary"
+  if [ "$SUM_RETRY_OK" -gt 0 ]; then
+    echo "── 重试后通过:"
+    awk -F'\t' '$1 !~ /^#/ && $3 == "ok" && $4 == 2 { print "  " $2 " first=" $5 " last=" $6 }' "$LOG_DIR/results.tsv"
+  fi
+  if [ "$SUM_FAILED" -gt 0 ]; then
+    echo "── FAILED:"
+    awk -F'\t' '$1 !~ /^#/ && $3 == "failed" { print "  " $2 " first=" $5 " last=" $6 }' "$LOG_DIR/results.tsv"
+  fi
+  if [ "$SUM_TIMEOUT" -gt 0 ]; then
+    echo "── TIMEOUT:"
+    awk -F'\t' '$1 !~ /^#/ && $3 == "timeout" { print "  " $2 " first=" $5 " last=" $6 }' "$LOG_DIR/results.tsv"
+  fi
+  if [ "$SUM_NOTRUN" -gt 0 ]; then
+    echo "── 未执行:"
+    awk -F'\t' '$1 !~ /^#/ && $3 == "notrun" { print "  " $2 }' "$LOG_DIR/results.tsv"
+  fi
+  if [ -f "$LOG_DIR/residual.txt" ]; then
+    echo "── RESIDUAL:"
+    while IFS= read -r r; do echo "  $r"; done < "$LOG_DIR/residual.txt"
+  fi
+  echo "── slowest:"
+  awk -F'\t' '$1 !~ /^#/ && $3 != "notrun" { split($6, b, "/"); print b[3], $2 }' "$LOG_DIR/results.tsv" \
+    | sort -gr | head -n 5 | while IFS= read -r row; do
+      echo "  $(printf '%s' "$row" | cut -d' ' -f1)s $(printf '%s' "$row" | cut -d' ' -f2-)"
+    done
+  echo "── per-file logs: $LOG_DIR"
+}
+
+print_red_tails() {
+  local printed=0 line_seq line_path line_final line_attempts line_first line_last
+  while IFS=$'\t' read -r line_seq line_path line_final line_attempts line_first line_last; do
+    case "$line_seq" in '#'*) continue ;; esac
+    case "$line_final" in
+      failed|timeout) ;;
+      *) continue ;;
+    esac
+    [ "$printed" -lt 10 ] || break
+    echo "──── 红文件末尾 200 行：$line_path ────"
+    tail -n 200 "$FILES_DIR/$line_seq-$(basename "$line_path").log" 2>/dev/null || true
+    printed=$((printed + 1))
+  done < "$LOG_DIR/results.tsv"
+}
+
 # 中断共同收尾：清预算看门狗、TERM worker 子 shell、按登记表清组、写已有部分结果。
 interrupt_cleanup() {
   if [ -n "$budget_wpid" ]; then
@@ -266,7 +353,7 @@ on_signal() {
     exit 1
   fi
   interrupt_cleanup
-  echo "── per-file: 收到信号中断（exit $code），已有部分结果已写 $LOG_DIR/results.tsv" >&2
+  echo "── per-file: 收到信号中断（exit ${code}），已有部分结果已写 $LOG_DIR/results.tsv" >&2
   exit "$code"
 }
 trap 'on_signal 130' INT
@@ -351,12 +438,12 @@ run_one() {
     if [ -n "$across_n" ] && [ "$across_n" -ne 1 ]; then
       RUN_STATUS="failed"
       RUN_ACROSS="$across_n"
-      echo "── across=$across_n：bun 对单条清单路径跑了 $across_n 个文件（条目被当过滤器），按 failed 记录" >> "$logf"
+      echo "── across=${across_n}：bun 对单条清单路径跑了 $across_n 个文件（条目被当过滤器），按 failed 记录" >> "$logf"
     fi
   fi
   local retry_tag="" across_note=""
   [ -n "$is_retry" ] && retry_tag="retry "
-  [ -n "$RUN_ACROSS" ] && across_note="（across=$RUN_ACROSS）"
+  [ -n "$RUN_ACROSS" ] && across_note="（across=${RUN_ACROSS}）"
   echo "── [$seq/$TOTAL] ${retry_tag}${RUN_STATUS} ${RUN_SECS}s $test_file$across_note"
   [ "$RUN_STATUS" = "ok" ] && return 0
   return 1
@@ -402,7 +489,7 @@ for wpid in "${WORKER_PIDS[@]}"; do
   wait "$wpid"
   wrc=$?
   if [ "$wrc" -ne 0 ]; then
-    echo "── worker $i 异常退出（exit $wrc）——该分片未跑完的文件按未执行记录（失效显性）" >&2
+    echo "── worker $i 异常退出（exit ${wrc}）——该分片未跑完的文件按未执行记录（失效显性）" >&2
   fi
   i=$((i + 1))
 done
@@ -419,95 +506,11 @@ for file in "${FILES[@]}"; do
   printf '%s\t%s\t%s\n' "$RUN_STATUS" "$RUN_EXIT" "$RUN_SECS" > "$RAW_DIR/$seq.retry"
 done
 
-write_results_tsv() {
-  local out="$LOG_DIR/results.tsv.partial"
-  {
-    printf '# seq\tpath\tfinal\tattempts\tfirst\tlast\n'
-    local s=0 f st ex secs first last final attempts
-    for f in "${FILES[@]:-}"; do
-      s=$((s + 1))
-      final="notrun"; attempts=0; first="notrun/-/-"; last="notrun/-/-"
-      if [ -s "$RAW_DIR/$s" ]; then
-        IFS=$'\t' read -r st ex secs < "$RAW_DIR/$s"
-        first="$st/$ex/$secs"
-        final="$st"; attempts=1; last="$first"
-      fi
-      if [ -s "$RAW_DIR/$s.retry" ]; then
-        IFS=$'\t' read -r st ex secs < "$RAW_DIR/$s.retry"
-        last="$st/$ex/$secs"
-        final="$st"; attempts=2
-      fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$f" "$final" "$attempts" "$first" "$last"
-    done
-  } > "$out"
-  mv -f "$out" "$LOG_DIR/results.tsv"
-}
 
 # 汇总块：统计行 + 各分类块（无内容不打印）；计数值落全局供退出码判定。
 SUM_OK=0; SUM_RETRY_OK=0; SUM_FAILED=0; SUM_TIMEOUT=0; SUM_NOTRUN=0
-print_summary_block() {
-  SUM_OK=0; SUM_RETRY_OK=0; SUM_FAILED=0; SUM_TIMEOUT=0; SUM_NOTRUN=0
-  local line_seq line_path line_final line_attempts line_first line_last
-  while IFS=$'\t' read -r line_seq line_path line_final line_attempts line_first line_last; do
-    case "$line_seq" in '#'*) continue ;; esac
-    [ -n "$line_seq" ] || continue
-    case "$line_final" in
-      ok)
-        if [ "$line_attempts" -eq 2 ]; then SUM_RETRY_OK=$((SUM_RETRY_OK + 1)); else SUM_OK=$((SUM_OK + 1)); fi ;;
-      failed) SUM_FAILED=$((SUM_FAILED + 1)) ;;
-      timeout) SUM_TIMEOUT=$((SUM_TIMEOUT + 1)) ;;
-      *) SUM_NOTRUN=$((SUM_NOTRUN + 1)) ;;
-    esac
-  done < "$LOG_DIR/results.tsv"
-  local wall
-  wall="$(awk -v s="$T0" -v e="$EPOCHREALTIME" 'BEGIN { printf "%.2f", e - s }')"
-  local summary
-  summary="── per-file summary: $TOTAL 文件 | ok $SUM_OK | 重试后通过 $SUM_RETRY_OK | FAILED $SUM_FAILED | TIMEOUT $SUM_TIMEOUT | 未执行 $SUM_NOTRUN | jobs=$JOBS | wall=${wall}s"
-  [ "$budget_hit" -eq 1 ] && summary="$summary | 预算超限 ${BUDGET_SECS}s"
-  echo "$summary"
-  if [ "$SUM_RETRY_OK" -gt 0 ]; then
-    echo "── 重试后通过:"
-    awk -F'\t' '$1 !~ /^#/ && $3 == "ok" && $4 == 2 { print "  " $2 " first=" $5 " last=" $6 }' "$LOG_DIR/results.tsv"
-  fi
-  if [ "$SUM_FAILED" -gt 0 ]; then
-    echo "── FAILED:"
-    awk -F'\t' '$1 !~ /^#/ && $3 == "failed" { print "  " $2 " first=" $5 " last=" $6 }' "$LOG_DIR/results.tsv"
-  fi
-  if [ "$SUM_TIMEOUT" -gt 0 ]; then
-    echo "── TIMEOUT:"
-    awk -F'\t' '$1 !~ /^#/ && $3 == "timeout" { print "  " $2 " first=" $5 " last=" $6 }' "$LOG_DIR/results.tsv"
-  fi
-  if [ "$SUM_NOTRUN" -gt 0 ]; then
-    echo "── 未执行:"
-    awk -F'\t' '$1 !~ /^#/ && $3 == "notrun" { print "  " $2 }' "$LOG_DIR/results.tsv"
-  fi
-  if [ -f "$LOG_DIR/residual.txt" ]; then
-    echo "── RESIDUAL:"
-    while IFS= read -r r; do echo "  $r"; done < "$LOG_DIR/residual.txt"
-  fi
-  echo "── slowest:"
-  awk -F'\t' '$1 !~ /^#/ && $3 != "notrun" { split($6, b, "/"); print b[3], $2 }' "$LOG_DIR/results.tsv" \
-    | sort -gr | head -n 5 | while IFS= read -r row; do
-      echo "  $(printf '%s' "$row" | cut -d' ' -f1)s $(printf '%s' "$row" | cut -d' ' -f2-)"
-    done
-  echo "── per-file logs: $LOG_DIR"
-}
 
 # 红文件尾巴（R8）：只附失败清单前 10 条的末尾 200 行，在汇总块前输出。
-print_red_tails() {
-  local printed=0 line_seq line_path line_final line_attempts line_first line_last
-  while IFS=$'\t' read -r line_seq line_path line_final line_attempts line_first line_last; do
-    case "$line_seq" in '#'*) continue ;; esac
-    case "$line_final" in
-      failed|timeout) ;;
-      *) continue ;;
-    esac
-    [ "$printed" -lt 10 ] || break
-    echo "──── 红文件末尾 200 行：$line_path ────"
-    tail -n 200 "$FILES_DIR/$line_seq-$(basename "$line_path").log" 2>/dev/null || true
-    printed=$((printed + 1))
-  done < "$LOG_DIR/results.tsv"
-}
 
 write_results_tsv
 
