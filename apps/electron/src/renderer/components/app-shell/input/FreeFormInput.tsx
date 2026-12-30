@@ -1553,7 +1553,7 @@ export function FreeFormInput({
         richInputRef.current?.setSelectionRange(result.cursorPosition, result.cursorPosition)
       }
     }, 0)
-  }, [syncToParent])
+  }, [syncToParent, richInputRef])
 
   // Insert ONE skill mention at the live caret through the shared
   // insertMentionText path (used by both the `$` panel and the 「+」 pick).
