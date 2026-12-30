@@ -2226,6 +2226,16 @@ async function cmdRun(argv: string[]): Promise<void> {
       }
     }
 
+    // CM-06 收尾兜底：plus-only（needsPlainPhase=false）或导航分段遗留的 pending
+    // 账本在这里无条件落盘——腿步骤不能被兜底新账本覆盖。
+    if (requested.includes('CM-06') && pendingCM06Acc !== null) {
+      const result = buildCM06Result(pendingCM06Acc, cm06ExpectedLegs)
+      writeScenarioResult(evidenceDir, result)
+      statuses.push({ scenario_id: 'CM-06', status: result.status })
+      if (result.status === 'failed') failed += 1
+      pendingCM06Acc = null
+    }
+
     // 兜底：任何被请求但没落结果的场景（导航分段漏记等）按 failed 补一份，不静默缺。
     for (const id of requested) {
       if (statuses.some((s) => s.scenario_id === id)) continue
