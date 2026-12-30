@@ -860,34 +860,55 @@ async function enterProjectCardByName(main: CdpSession, name: string, timeoutMs 
 }
 
 /** 新建非项目纯会话（首页的「新建会话」入口；核对输入框在、项目侧栏不在、无旧消息）。 */
-async function startPlainSession(main: CdpSession, projectName: string): Promise<void> {
-  // 实测：home 的左栏 rail 收起后没有可见的展开入口（toggle 元素 0×0、⌘B/开关都不回），
-  // 而项目会话的左栏一定带可见的「新建会话」——所以先进项目会话再从那里新建纯会话。
-  const inProject = await evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(PROJECT_TAB_HEADER_SELECTOR)}))`).catch(() => false)
-  if (!inProject) {
-    await enterProjectCardByName(main, projectName)
-  }
-  const clicked = await clickTextButtonLocal(main, '^新建会话$', 20000)
-  if (!clicked) {
-    // 兜底：data-tutorial 标记的按钮（部分形态里它是唯一入口）。
-    const buttonVisible = await evaluate<boolean>(main, `(() => {
-      const el = document.querySelector(${JSON.stringify(NEW_CHAT_SELECTOR)});
-      if (!el) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    })()`).catch(() => false)
-    if (!buttonVisible) {
-      throw new LiveAdminError('NEW_CHAT_NOT_FOUND', '项目会话左栏里没有可见的「新建会话」按钮（文字与 data-tutorial 都没点上）', 1)
+async function startPlainSession(main: CdpSession): Promise<void> {
+  // 实测配方（会话视图左栏收起态）：点可见的 chat-session-list-toggle 展开会话列表 →
+  // 点里面的「新建会话」。隐藏的 new-chat-button/data-tutorial 实例（0×0 或滑出屏）不可用。
+  const finder = `(() => {
+    for (const b of document.querySelectorAll('button')) {
+      if (((b.textContent || '').replace(/\s+/g, ' ').trim() !== '新建会话')) continue;
+      const r = b.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const x = r.x + r.width / 2, y = r.y + r.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      const covered = !(hit === b || b.contains(hit) || (hit && hit.contains(b)));
+      if (covered) continue;
+      return { x: Math.round(x), y: Math.round(y) };
     }
-    await clickSelector(main, NEW_CHAT_SELECTOR, 20000)
+    return null;
+  })()`
+  let target = await evaluate<{ x: number; y: number } | null>(main, finder).catch(() => null)
+  if (!target) {
+    const toggle = await evaluate<{ x: number; y: number } | null>(main, `(() => {
+      const el = document.querySelector('[data-testid="chat-session-list-toggle"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`).catch(() => null)
+    if (!toggle) {
+      throw new LiveAdminError('NEW_CHAT_NOT_FOUND', '左栏收起且没有可见的会话列表开关（chat-session-list-toggle）', 1)
+    }
+    await clickAt(main, toggle.x, toggle.y)
+    await sleep(1500)
+    target = await evaluate<{ x: number; y: number } | null>(main, finder).catch(() => null)
+    if (!target) {
+      throw new LiveAdminError('NEW_CHAT_NOT_FOUND', '展开会话列表后仍没有可见且未被遮挡的「新建会话」按钮', 1)
+    }
   }
+  await clickAt(main, target.x, target.y)
   const composer = await pollFor(() => evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(COMPOSER_SELECTOR)}))`).catch(() => false), 30000, 500)
   if (!composer) {
     throw new LiveAdminError('COMPOSER_NOT_REACHED', '新建会话后 30 秒内输入框没出现', 1)
   }
-  const outOfProject = await pollFor(async () => ((await evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(PROJECT_TAB_HEADER_SELECTOR)}))`).catch(() => true)) ? null : true), 10000, 400)
+  // 项目页签头改按可见性判（收起态下元素可能仍挂载在 DOM 里但不可见）。
+  const outOfProject = await pollFor(async () => ((await evaluate<boolean>(main, `(() => {
+    const el = document.querySelector(${JSON.stringify(PROJECT_TAB_HEADER_SELECTOR)});
+    if (!el) return true;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? null : true;
+  })()`).catch(() => true)) ? null : true), 10000, 400)
   if (!outOfProject) {
-    throw new LiveAdminError('PLAIN_SESSION_NOT_REACHED', '新建会话后项目侧栏仍在（没切出项目会话）', 1)
+    throw new LiveAdminError('PLAIN_SESSION_NOT_REACHED', '新建会话后项目侧栏仍可见（没切出项目会话）', 1)
   }
   // 空会话核对：旧消息清干净（POO 惯例：消息会发进旧会话的证据全部作废）。
   const empty = await pollFor(async () => ((await countBubbles(main)) === 0 ? true : null), 10000, 400)
@@ -2128,7 +2149,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     if (needsPlainPhase) {
       try {
         await resetComposerFixture(main)
-        await startPlainSession(main, projectName)
+        await startPlainSession(main)
         plainSessionReady = true
       } catch (error) {
         const message = `${error instanceof LiveAdminError ? error.code : 'NAV_FAILED'}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`
