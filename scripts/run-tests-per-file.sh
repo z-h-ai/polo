@@ -38,9 +38,14 @@
 #   FAST_TEST_PER_TEST_TIMEOUT_MS  per-test assertion timeout handed to bun as
 #                          --timeout, default 30000 = the pre-POO-629 constant
 #                          verbatim (zero change when unset). Slow machines set
-#                          e.g. 90000 — wow2's gate-cache GATE-09 ran a single
-#                          test for 90 s (2026-12-30, POO-629 evidence), so the
-#                          old hard 30 s produced false reds there.
+#                          e.g. 90000 for the slow cases that carry NO explicit
+#                          timeout of their own and future slow-machine cases —
+#                          an in-test `{ timeout: ... }` overrides this CLI
+#                          flag (reviewer-verified), so gate-cache GATE-09 is
+#                          NOT governed by it: that test sets its own
+#                          `{ timeout: 90_000 }` (gate-cache.test.ts:410;
+#                          wow2 90 s single-test evidence, 2026-12-30,
+#                          POO-629).
 #
 # Per-file command (single variable = process boundary; with the knob unset
 # the line is byte-identical to the pre-POO-629 constant):
@@ -81,7 +86,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$LIST_SRC" ] || { echo "!! 缺 --list。用法：run-tests-per-file.sh --list <file>|- [--worktree <dir>] [--log-dir <dir>]" >&2; exit 2; }
 
-# ── 环境变量校验（只此四个；正整数否则回落并 warning）────────────────────────
+# ── 环境变量校验（只此五个：POO_LANE_TEST_BIN 走绝对路径规则，其余四个正整数
+#    否则回落并 warning）──────────────────────────────────────────────────────
 # POO_LANE_TEST_BIN：未设置=默认 bun（不校验）；显式设置必须是绝对路径（相对名
 # exit 2——会走 PATH 解析，可能跑进别人的假解释器；与两处既有泳道入口同规）。
 TEST_BIN="bun"
@@ -184,7 +190,7 @@ while IFS= read -r entry || [ -n "$entry" ]; do
 done < "$MANIFEST_PATH"
 
 TOTAL="${#FILES[@]}"
-echo "── per-file: $TOTAL 文件 | jobs=$JOBS | timeout=${TIMEOUT_SECS}s | budget=${BUDGET_SECS}s | test-bin=$TEST_BIN"
+echo "── per-file: $TOTAL 文件 | jobs=$JOBS | timeout=${TIMEOUT_SECS}s | budget=${BUDGET_SECS}s | per-test-timeout=${PER_TEST_TIMEOUT_MS}ms | test-bin=$TEST_BIN"
 if [ "$TOTAL" -eq 0 ]; then
   echo "!! 清单为空——空清单是红（失效显性），不按绿处理（POO-595 R1）" >&2
   exit 1

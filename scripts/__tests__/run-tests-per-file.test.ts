@@ -410,7 +410,11 @@ describe('POO-595 每文件独立进程执行器', () => {
       const sandbox = makeSandbox('stdin-starve')
       const files = Array.from({ length: 30 }, (_, i) => `zz-t${String(i + 1).padStart(2, '0')}.test.ts`)
       // POO-629：spawn/用例预算 120s → 300s（wow2 同款 30 文件夹具实测破 120s，
-      // 2026-12-30）。不选夹具瘦身（30→10）：30 文件保住 GT-RN-05 场景实际走到的
+      // 2026-12-30）。实证注记：本夹具本机整跑实测 1.56s——破 120s 需稳定 77×
+      // 慢，wow2 的超时更像瞬时争用（扫描/磁盘抖动），不是稳定慢机；门禁路径
+      // 真正生效的是每文件看门狗 FAST_TEST_TIMEOUT_SECS（默认 180s，wow2 实测
+      // 破掉后用 300 抬过），此内部 300s 只是余量，不改变门禁路径行为。
+      // 不选夹具瘦身（30→10）：30 文件保住 GT-RN-05 场景实际走到的
       // 三个 10 文件 worker 分片形态；放宽预算不动任何断言，只放慢时钟包络。
       const res = runExecutor(sandbox, files.join('\n') + '\n', { FAKE_SLURP_STDIN: '1' }, 300_000)
       expect(res.status).toBe(0)
@@ -439,7 +443,9 @@ describe('POO-595 每文件独立进程执行器', () => {
       expect(defRes.status).toBe(0)
       expect(defRes.invocations).toEqual(['invoked: test --isolate --timeout=30000 ok1.test.ts'])
 
-      // 旋钮生效：慢机场景设 90000（wow2 GATE-09 单测试 90 秒实证）。
+      // 旋钮生效：慢机场景设 90000。它管的是没有显式超时的慢用例——用例内
+      // `{ timeout: ... }` 压过 CLI --timeout（审查实证），gate-cache GATE-09
+      // 自带显式 `{ timeout: 90_000 }`（gate-cache.test.ts:410），不受本旋钮管。
       const knob = makeSandbox('per-test-timeout-knob')
       const knobRes = runExecutor(knob, 'ok1.test.ts\n', { FAST_TEST_PER_TEST_TIMEOUT_MS: '90000' })
       expect(knobRes.status).toBe(0)
