@@ -3425,8 +3425,11 @@ export class AdminClient {
     );
     // POO-624: an 'r5' request parses the r5-first union — an r5-aware
     // backend answers ListProjectsResponseR5 (the `members` preview on every
-    // enterprise row, r4's archivedAt inherited); an older backend's frozen
-    // r4/r3/r1 body falls through the union unchanged (键缺席即旧后台).
+    // enterprise row, r4's archivedAt inherited). The r5 literal is unknown
+    // to any OLDER backend — including an r4-aware one — which answers the
+    // FROZEN r1 body for it (缺 fileEditPolicy/archivedAt/members); that
+    // body falls through the union via the r1 branch, and the trusted pm
+    // service re-reads with 'r4' (补读兜底，客户端不依赖后台发布顺序).
     if (contract === 'r5') {
       return this.readSuccessResponse(response, ListProjectsResponseR5NegotiatedSchema);
     }

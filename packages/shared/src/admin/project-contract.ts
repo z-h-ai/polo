@@ -613,8 +613,10 @@ export const ListProjectsResponseR5Schema = z.object({
 export type ListProjectsResponseR5 = z.output<typeof ListProjectsResponseR5Schema>
 
 /** POL-422: an r5 request parses the r5-first union — an r5-aware backend
- * answers R5 (members on every enterprise row); older backends' frozen
- * r4/r3/r1 bodies fall through the union unchanged (键缺席即旧后台).
+ * answers R5 (members on every enterprise row). The r5 literal is unknown to
+ * any OLDER backend — including an r4-aware one — which answers the FROZEN
+ * r1 body for it; that body falls through the union's r1 branch unchanged
+ * (缺 fileEditPolicy/archivedAt/members，trusted 侧补读 'r4' 兜底).
  * 判定仍完全由 `contractVersion` 字面量承担：r5 体被 r4/r3/r1 的 `.strict()`
  * 拒收（版本字面量不符），r4/r3/r1 体缺 `members` 键被 R5 拒收——解析
  * 结果无歧义。 */

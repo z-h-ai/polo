@@ -76,9 +76,11 @@ export interface ProjectMembersAdmin {
    * POL-379: `contract: 'r3'` negotiates the r3 shapes (fileEditPolicy on
    * every summary); POO-537: `'r4'` rides the archive slice (archivedAt on
    * every row); POO-624: `'r5'` rides the members-summary slice (the
-   * per-project members preview). An old backend ignores the parameter and
-   * answers its own frozen shape — the negotiated union covers r5/r4/r3/r1
-   * alike. */
+   * per-project members preview). A backend answers any literal it does not
+   * know with the FROZEN r1 shape — for `'r5'` that includes r4-aware
+   * backends (答冻结 r1，缺 fileEditPolicy/archivedAt/members；the pm
+   * service re-reads with 'r4') — and the negotiated union covers
+   * r5/r4/r3/r1 alike. */
   listProjects(organizationEnterpriseId: string, contract?: 'r1' | 'r3' | 'r4' | 'r5'): Promise<ListProjectsResponseNegotiated | ListProjectsResponseR4Negotiated | ListProjectsResponseR5Negotiated>
   /** POST /api/client/organizations/{orgId}/projects — lightweight create. */
   createProject(organizationEnterpriseId: string, input: CreateProjectInput, contract?: 'r1' | 'r3'): Promise<ProjectMutationResponseNegotiated>

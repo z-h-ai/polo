@@ -9,12 +9,16 @@ import {
   CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
   PROJECT_CONTRACT_VERSION,
   PROJECT_CONTRACT_VERSION_R2,
+  PROJECT_CONTRACT_VERSION_R4,
+  PROJECT_CONTRACT_VERSION_R5,
   type ListOrganizationColleaguesResponse,
   type ListOrganizationColleaguesResponseR4,
   type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
   type ListProjectMembersResponseR4,
   type ListProjectsResponse,
+  type ListProjectsResponseR4,
+  type ListProjectsResponseR5,
   type PmEnsureDefaultProjectResult,
   type PersonalProjectMutationResponse,
   type PersonalProjectSummary,
@@ -246,8 +250,10 @@ describe('pmListProjects — committed-organization gate', () => {
     expect(response.projects).toHaveLength(1)
     expect(response.projects[0]?.id).toBe(PROJECT_ID)
     // The org id is the TRUSTED one read off the committed space, never the
-    // renderer's assertion.
-    expect(calls).toEqual([ORG_ID])
+    // renderer's assertion. POO-624: the frozen r1 fixture answers the r5
+    // probe too, so the trusted re-read fires and the org id rides BOTH
+    // calls ('r5' then the 'r4' fallback).
+    expect(calls).toEqual([ORG_ID, ORG_ID])
   })
 
   it('rejects a space that is not the committed one (renderer cannot probe a foreign id)', async () => {
@@ -338,6 +344,89 @@ describe('pmListProjects — committed-organization gate', () => {
     } finally {
       settleAccountTransition(epoch, 'commit')
     }
+  })
+})
+
+describe('pmListProjects — POO-624 r5 negotiation (the trusted re-read)', () => {
+  /** The r5 body an r5-aware backend answers: members on every row, the
+   * r3/r4 keys inherited. */
+  const R5_PROJECTS_LIST: ListProjectsResponseR5 = {
+    contractVersion: PROJECT_CONTRACT_VERSION_R5,
+    organizationEnterpriseId: ORG_ID,
+    projects: [{
+      ...PROJECT_SUMMARY,
+      fileEditPolicy: 'everyone',
+      archivedAt: null,
+      members: [{ accountId: ACCOUNT_ID, displayName: '李明', avatarUrl: null }],
+    }],
+  }
+  /** The r4 body an r4-aware backend answers to the 'r4' fallback literal:
+   * fileEditPolicy + archivedAt, NO members key. */
+  const R4_PROJECTS_LIST: ListProjectsResponseR4 = {
+    contractVersion: PROJECT_CONTRACT_VERSION_R4,
+    organizationEnterpriseId: ORG_ID,
+    projects: [{
+      ...PROJECT_SUMMARY,
+      fileEditPolicy: 'everyone',
+      archivedAt: null,
+    }],
+  }
+
+  it('an r5-aware backend answers the r5 literal — exactly ONE call with \'r5\', no re-read', async () => {
+    const calls: Array<[string, string | undefined]> = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async (organizationEnterpriseId: string, contract) => {
+        calls.push([organizationEnterpriseId, contract])
+        return R5_PROJECTS_LIST
+      },
+    })
+
+    const response = await pmListProjects(ORG_SCOPE) as ListProjectsResponseR5
+    expect(response.contractVersion).toBe(PROJECT_CONTRACT_VERSION_R5)
+    expect(response.projects[0]?.members).toHaveLength(1)
+    expect(calls).toEqual([[ORG_ID, 'r5']])
+  })
+
+  it('an r4-aware backend answers the unknown r5 literal with the FROZEN r1 — exactly two calls (\'r5\'→\'r4\') and the SECOND answer wins', async () => {
+    const calls: string[] = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async (_organizationEnterpriseId: string, contract) => {
+        calls.push(contract ?? '')
+        // 'r5' is unknown here (frozen r1 wire); the 'r4' fallback IS
+        // understood and upgrades the rows.
+        return calls.length === 1 ? PROJECTS_LIST_RESPONSE : R4_PROJECTS_LIST
+      },
+    })
+
+    const response = await pmListProjects(ORG_SCOPE) as ListProjectsResponseR4
+    expect(calls).toEqual(['r5', 'r4'])
+    // The caller receives the SECOND read — the r4 rows the fallback
+    // negotiated (fileEditPolicy/archivedAt served, no members preview).
+    expect(response.contractVersion).toBe(PROJECT_CONTRACT_VERSION_R4)
+    expect(response.projects[0]?.archivedAt).toBeNull()
+    expect('members' in (response.projects[0] ?? {})).toBe(false)
+  })
+
+  it('a pre-r4 backend answers BOTH literals with the frozen r1 — two calls, the second r1 answer keeps the status quo', async () => {
+    const calls: string[] = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async (_organizationEnterpriseId: string, contract) => {
+        calls.push(contract ?? '')
+        return PROJECTS_LIST_RESPONSE
+      },
+    })
+
+    const response = await pmListProjects(ORG_SCOPE) as ListProjectsResponse
+    expect(calls).toEqual(['r5', 'r4'])
+    expect(response.contractVersion).toBe(PROJECT_CONTRACT_VERSION)
+    // The frozen r1 rows carry neither r3 nor r4 nor r5 keys — exactly the
+    // shape callers saw before this slice.
+    expect('fileEditPolicy' in (response.projects[0] ?? {})).toBe(false)
+    expect('archivedAt' in (response.projects[0] ?? {})).toBe(false)
+    expect('members' in (response.projects[0] ?? {})).toBe(false)
   })
 })
 
