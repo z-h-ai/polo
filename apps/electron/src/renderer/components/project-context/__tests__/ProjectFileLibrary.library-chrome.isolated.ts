@@ -56,22 +56,19 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
-    // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
-    // chain names the viewer-chrome barrel exports. This suite never mounts a
-    // tabbed host viewer — the no-viewer stance: the hooks report null (a
-    // viewer outside a host keeps its own header, no portal row) and the
-    // registry is the minimal getLayout-null stub.
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker
+    // 等经 '@polo-ai/ui' 引用 useViewerChromeLayout——惰性 stub（组件 null 安全）。
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker 等
+    // 经 '@polo-ai/ui' 引用以下符号——惰性 stub（layout/capabilities 均 null 安全）。
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    ViewerChromeOutlet: () => null,
     ViewerChromePortal: () => null,
     useViewerChrome: () => null,
     useViewerChromeLayout: () => null,
-    useViewerChromeCapabilities: () => {},
-    createViewerChromeRegistry: () => ({
-      handlers: new Map(),
-      subscribe: () => () => {},
-      getSnapshot: () => 0,
-      getVersion: () => 0,
-      getLayout: () => null,
-    }),
+    useViewerChromeCapabilities: () => null,
+    useViewerChromeMenuActions: () => null,
+    useViewerChromeZoom: () => null,
+    createViewerChromeRegistry: () => null,
     Tooltip: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
     TooltipTrigger: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),
     TooltipContent: ({ children }: { children?: ReactNode }) => createElement('div', null, children),

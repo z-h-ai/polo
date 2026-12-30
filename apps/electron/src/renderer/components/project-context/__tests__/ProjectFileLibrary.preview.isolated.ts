@@ -71,22 +71,18 @@ mock.module('@polo-ai/ui', async () => {
   // opened here (no pointer events), so the radix internals stay inert.
   const realTooltip = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/components/tooltip.tsx', import.meta.url)))
   return {
-    // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
-    // chain names the viewer-chrome barrel exports. This suite never mounts a
-    // tabbed host viewer — the no-viewer stance: the hooks report null (a
-    // viewer outside a host keeps its own header, no portal row) and the
-    // registry is the minimal getLayout-null stub.
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker 等
+    // 经 '@polo-ai/ui' 引用以下符号——惰性 stub（layout/capabilities 均 null 安全）。
+    // 不补会触发 bun 的 link-time named-import 检查把整个文件打红（同 FIX4 item 8）。
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    ViewerChromeOutlet: () => null,
     ViewerChromePortal: () => null,
     useViewerChrome: () => null,
     useViewerChromeLayout: () => null,
-    useViewerChromeCapabilities: () => {},
-    createViewerChromeRegistry: () => ({
-      handlers: new Map(),
-      subscribe: () => () => {},
-      getSnapshot: () => 0,
-      getVersion: () => 0,
-      getLayout: () => null,
-    }),
+    useViewerChromeCapabilities: () => null,
+    useViewerChromeMenuActions: () => null,
+    useViewerChromeZoom: () => null,
+    createViewerChromeRegistry: () => null,
     // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
     // Suspense — stubbed here like the rest of the barrel.
     Spinner: passthrough('div'),
