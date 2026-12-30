@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'bun:test'
 import { join } from 'node:path'
-import { parse } from 'yaml'
+import { load } from 'js-yaml'
 import {
   buildClaimArgs,
   buildConclusionLine,
@@ -193,7 +193,8 @@ const STATUS_JSON_SUCCESS = JSON.stringify({
   },
 })
 
-/** 实测形状：pipelinesStatus[*].stages 为数组 [{name,status,…}]。 */
+/** 构建红（测试真红）形状：gate 段照常 exit 0 标 success，红由判定段 summary
+ * 的非零退出表达（它失败 → 流水线/构建 error）；stages 为实测数组形 [{name,status,…}]。 */
 const STATUS_JSON_FAILURE_WITH_STAGES = JSON.stringify({
   status: 200,
   data: {
@@ -207,9 +208,33 @@ const STATUS_JSON_FAILURE_WITH_STAGES = JSON.stringify({
           { name: 'toolchain', status: 'success' },
           { name: 'install-deps', status: 'success' },
           { name: 'gate-validate-ci', status: 'success' },
-          { name: 'gate-test-lanes', status: 'error' },
+          { name: 'gate-test-lanes', status: 'success' },
           { name: 'gate-isolated', status: 'success' },
-          { name: 'summary', status: 'success' },
+          { name: 'summary', status: 'error' },
+        ],
+      },
+    },
+  },
+})
+
+/** 段被超时杀形状（终审点名场景）：构建 error、gate-isolated 段 error——
+ * 段没跑完不是测试红，按失联处理。 */
+const STATUS_JSON_ISOLATED_KILLED = JSON.stringify({
+  status: 200,
+  data: {
+    status: 'error',
+    pipelinesStatus: {
+      'cnb-x-001': {
+        id: 'cnb-x-001',
+        name: 'test-gates',
+        status: 'error',
+        stages: [
+          { name: 'toolchain', status: 'success' },
+          { name: 'install-deps', status: 'success' },
+          { name: 'gate-validate-ci', status: 'success' },
+          { name: 'gate-test-lanes', status: 'success' },
+          { name: 'gate-isolated', status: 'error' },
+          { name: 'summary', status: 'error' },
         ],
       },
     },
@@ -235,9 +260,10 @@ const STATUS_JSON_LOCK_TIMEOUT = JSON.stringify({
   },
 })
 
-/** 阶段级闸形状：构建状态与流水线状态都是 success、仅阶段明细里有 error
- * （endStages 失败不影响流水线状态，构建状态不等于三段全绿——绝不能据此放行 GREEN）。 */
-const STATUS_JSON_SUCCESS_WITH_STAGE_ERROR = JSON.stringify({
+/** 超时归类统一形状：构建与流水线状态都是 success、仅 gate 段明细有 error
+ * ——gate 段没跑完不是绿也不报红，按失联处理（终审「任一 gate 段非 success
+ * 即失联」）。 */
+const STATUS_JSON_SUCCESS_WITH_GATE_ERROR = JSON.stringify({
   status: 200,
   data: {
     status: 'success',
@@ -253,6 +279,30 @@ const STATUS_JSON_SUCCESS_WITH_STAGE_ERROR = JSON.stringify({
           { name: 'gate-test-lanes', status: 'error' },
           { name: 'gate-isolated', status: 'success' },
           { name: 'summary', status: 'success' },
+        ],
+      },
+    },
+  },
+})
+
+/** 阶段级闸兜底形状：构建 status 滞后为 success、gate 三段全 success 但明细
+ * 里有 summary:error——gate 段全绿而明细有 error，不放行 GREEN（RED 1）。 */
+const STATUS_JSON_SUCCESS_WITH_SUMMARY_ERROR = JSON.stringify({
+  status: 200,
+  data: {
+    status: 'success',
+    pipelinesStatus: {
+      'cnb-x-001': {
+        id: 'cnb-x-001',
+        name: 'test-gates',
+        status: 'success',
+        stages: [
+          { name: 'toolchain', status: 'success' },
+          { name: 'install-deps', status: 'success' },
+          { name: 'gate-validate-ci', status: 'success' },
+          { name: 'gate-test-lanes', status: 'success' },
+          { name: 'gate-isolated', status: 'success' },
+          { name: 'summary', status: 'error' },
         ],
       },
     },
@@ -280,9 +330,9 @@ describe('cnb output parsing', () => {
       { name: 'toolchain', status: 'success' },
       { name: 'install-deps', status: 'success' },
       { name: 'gate-validate-ci', status: 'success' },
-      { name: 'gate-test-lanes', status: 'error' },
+      { name: 'gate-test-lanes', status: 'success' },
       { name: 'gate-isolated', status: 'success' },
-      { name: 'summary', status: 'success' },
+      { name: 'summary', status: 'error' },
     ])
   })
 
@@ -325,7 +375,7 @@ describe('cnb output parsing', () => {
 
   it('lists failures at stage level, falling back to pipeline level', () => {
     const withStages = parseBuildStatusJson(STATUS_JSON_FAILURE_WITH_STAGES)
-    expect(buildFailureEntries(withStages)).toEqual(['test-gates/gate-test-lanes:error'])
+    expect(buildFailureEntries(withStages)).toEqual(['test-gates/summary:error'])
     const withoutStages = parseBuildStatusJson(
       JSON.stringify({
         status: 200,
@@ -516,10 +566,12 @@ describe('small parts', () => {
     expect(GATE_STAGE_NAMES).toEqual(['gate-validate-ci', 'gate-test-lanes', 'gate-isolated'])
   })
 
-  it('extracts --cnb-cli from argv for the top-level guide', () => {
+  it('extracts --cnb-cli from argv for the top-level guide (space and equals forms)', () => {
     expect(cnbCliFromArgv(['--branch', 'dev', '--cnb-cli', '/x/cnb'])).toBe('/x/cnb')
+    expect(cnbCliFromArgv(['--branch', 'dev', '--cnb-cli=/y/cnb'])).toBe('/y/cnb')
     expect(cnbCliFromArgv(['--branch', 'dev'])).toBeUndefined()
     expect(cnbCliFromArgv(['--cnb-cli'])).toBeUndefined()
+    expect(cnbCliFromArgv(['--cnb-cli='])).toBeUndefined()
   })
 })
 
@@ -649,11 +701,14 @@ describe('.cnb.yml pinned structure', () => {
   const ymlPath = join(import.meta.dir, '..', '.cnb.yml')
 
   it('keeps the judging summary ($GREEN -eq 3) in stages for both pipelines, never in endStages', async () => {
-    const doc = parse(await Bun.file(ymlPath).text()) as Record<
+    const doc = load(await Bun.file(ymlPath).text()) as Record<
       string,
       Record<string, Array<Record<string, any>>>
     >
+    // ② 每分支键事件集合恰为 ['push']（拦 api_trigger_gate 复辟）。
+    expect(Object.keys(doc)).toEqual(['dev', 'gate/*'])
     for (const branch of ['dev', 'gate/*']) {
+      expect(Object.keys(doc[branch] ?? {})).toEqual(['push'])
       const pipelines = doc[branch]?.push ?? []
       expect(pipelines.length).toBe(1)
       const pipeline = pipelines[0] as Record<string, any>
@@ -662,10 +717,31 @@ describe('.cnb.yml pinned structure', () => {
       const judges = stageScripts.filter((s) => s.includes('[ "$GREEN" -eq 3 ]'))
       expect(judges).toHaveLength(1)
       expect(stageScripts[stageScripts.length - 1]).toContain('[ "$GREEN" -eq 3 ]')
+      // ① 末段脚本最后一个非空行严格等于判定表达式（拦「行尾 || true」与
+      // 「行后加 exit 0」两种让判定退化为摆设的逃逸）。
+      const lastStageLines = (stageScripts[stageScripts.length - 1] ?? '')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+      expect(lastStageLines[lastStageLines.length - 1]).toBe('[ "$GREEN" -eq 3 ]')
       // endStages 只做保底倾倒与信息性汇总：不含判定表达式，含补 cat 逻辑。
       const endScripts = (pipeline.endStages as Array<Record<string, string>>).map((s) => s.script ?? '')
       expect(endScripts.join('\n')).not.toContain('-eq 3')
       expect(endScripts.join('\n')).toContain('cat "$LOG"')
+      // ③ 每个 gate 段先写 rc 再 cat、末行 exit 0（rc 先落盘，倾倒被杀不丢退出码）。
+      const stageByName = new Map(
+        (pipeline.stages as Array<Record<string, string>>).map((s) => [s.name, s.script ?? '']),
+      )
+      for (const name of GATE_STAGE_NAMES) {
+        const script = stageByName.get(name)
+        expect(script).toBeDefined()
+        const lines = (script ?? '').split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
+        const rcAt = lines.findIndex((l) => l.startsWith('echo "$RC" > gate-rc-'))
+        const catAt = lines.findIndex((l) => l.startsWith(`cat gate-${name === 'gate-validate-ci' ? 'validate' : name === 'gate-test-lanes' ? 'lanes' : 'isolated'}.log`))
+        expect(rcAt).toBeGreaterThanOrEqual(0)
+        expect(catAt).toBeGreaterThan(rcAt)
+        expect(lines[lines.length - 1]).toBe('exit 0')
+      }
     }
   })
 })
@@ -843,8 +919,8 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     const out = lines.join('\n')
     expect(out).toContain('总结论=red')
     expect(out).toContain('CNB_GATE RED')
-    // P2-10：失败清单列到阶段级。
-    expect(out).toContain('test-gates/gate-test-lanes:error')
+    // P2-10：失败清单列到阶段级（红来自判定段 summary 的退出码）。
+    expect(out).toContain('test-gates/summary:error')
   })
 
   it('goes red on a tree mismatch even when the build succeeded (exit 1)', async () => {
@@ -892,16 +968,62 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     const out = lines.join('\n')
     expect(out).toContain('总结论=red')
     expect(out).toContain('CNB_GATE RED')
-    expect(out).toContain('test-gates/gate-test-lanes:error')
+    expect(out).toContain('test-gates/summary:error')
     expect(out).not.toContain('总结论=失联')
   })
 
-  it('goes red (exit 1) via the stage-level gate even when build status says success (P0)', async () => {
-    // endStages 失败不影响流水线状态：构建/流水线状态全 success、阶段明细有
-    // error——绝不能放行 GREEN。
+  it('adds the tree mismatch entry to the failure list when the build is red (P3-4)', async () => {
     const { deps, lines } = routerDeps(
       happyPathRoutes({
-        poll: () => ok(STATUS_JSON_SUCCESS_WITH_STAGE_ERROR),
+        poll: () => ok(STATUS_JSON_FAILURE_WITH_STAGES),
+        catFile: () => ok(`tree ${otherTree}\n`),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(1)
+    const out = lines.join('\n')
+    expect(out).toContain(`树不匹配 期望=${tree} 构建=${otherTree}`)
+    expect(out).toContain('test-gates/summary:error')
+    expect(out.indexOf('树不匹配')).toBeLessThan(out.indexOf('test-gates/summary:error'))
+  })
+
+  it('treats a killed gate stage as lost even when the build is red (terminal review)', async () => {
+    // 终审点名场景：gate-isolated 被超时杀——段没跑完不是测试红，判失联。
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_ISOLATED_KILLED),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('gate-isolated=error')
+    expect(out).toContain('总结论=失联')
+    expect(out).not.toContain('总结论=red')
+  })
+
+  it('treats a gate-stage error as lost even when build status says success (P3-3)', async () => {
+    // 任一 gate 段非 success 即失联（构建 status 滞后为 success 也不放行、不报红）。
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_SUCCESS_WITH_GATE_ERROR),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('gate-test-lanes=error')
+    expect(out).toContain('总结论=失联')
+    expect(out).not.toContain('CNB_GATE GREEN')
+    expect(out).not.toContain('总结论=red')
+  })
+
+  it('goes red (exit 1) via the stage-level gate when gate stages pass but summary errored (P0 fallback)', async () => {
+    // gate 三段全 success 而明细里仍有 error（summary 段）且构建 status 滞后
+    // 为 success——阶段级闸兜底，绝不放行 GREEN。
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_SUCCESS_WITH_SUMMARY_ERROR),
       }),
     )
     const code = await run([], deps)
@@ -909,7 +1031,7 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     const out = lines.join('\n')
     expect(out).toContain('总结论=red')
     expect(out).toContain('CNB_GATE RED')
-    expect(out).toContain('test-gates/gate-test-lanes:error')
+    expect(out).toContain('test-gates/summary:error')
     expect(out).not.toContain('CNB_GATE GREEN')
   })
 
@@ -922,8 +1044,10 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     const code = await run([], deps)
     expect(code).toBe(2)
     const out = lines.join('\n')
-    expect(out).toContain('gate 段未全部执行')
-    expect(out).toContain('缺 gate-validate-ci、gate-test-lanes、gate-isolated')
+    expect(out).toContain('gate 段未全部成功')
+    expect(out).toContain('gate-validate-ci=(明细缺失)')
+    expect(out).toContain('gate-test-lanes=(明细缺失)')
+    expect(out).toContain('gate-isolated=(明细缺失)')
     expect(out).toContain('总结论=失联')
     expect(out).not.toContain('总结论=red')
   })

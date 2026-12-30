@@ -812,23 +812,38 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   const builtTree = builtSha ? await commitTree(deps, builtSha) : undefined
 
   // 终态裁决（顺序即裁决顺序）：
-  // 1) 等锁超时面：三个 gate 段没都出现在阶段明细里——等锁失败的构建状态
-  //    也是 error，但那不是测试红，判 LOST 退出 2。
+  // 1) 超时归类统一（终审）：三个 gate 段在本流水线里永远 exit 0——任一段
+  //    缺失或状态非 success 都说明它没正常跑完（等锁超时/被超时杀/未跑到），
+  //    一律判失联退出 2，不按测试红处理；测试红只来自判定段 summary 的退出
+  //    码（它失败时构建红，走第 2 步）。
   // 2) 构建红或阶段级闸失败 → RED 退出 1。阶段级闸（P0 复核）：判定段在
   //    stages 末尾，endStages 失败不影响流水线状态（官方语法手册）——所以
-  //    构建状态 success 不代表三段全绿，判定看 stages 明细，任一阶段非
-  //    success/skipped 就不放行。
+  //    构建状态 success 不代表三段全绿，gate 三段全 success 而明细里仍有
+  //    error（如 summary 段）时也不放行。
   // 3) 成功路径强制树核对：拿不到构建树 → LOST 退出 2 不放行 GREEN；不匹配
   //    → RED 退出 1；匹配 → GREEN 退出 0。
-  const stageNames = new Set<string>(report.pipelines.flatMap((p) => p.stages.map((s) => s.name)))
-  const missingStages = GATE_STAGE_NAMES.filter((name) => !stageNames.has(name))
+  const stageStatusByName = new Map<string, string>()
+  for (const p of report.pipelines) {
+    for (const s of p.stages) {
+      if (GATE_STAGE_NAMES.includes(s.name) && !stageStatusByName.has(s.name)) {
+        stageStatusByName.set(s.name, s.status)
+      }
+    }
+  }
+  const nonSuccessStages = GATE_STAGE_NAMES.filter((name) => {
+    const status = stageStatusByName.get(name)
+    return status === undefined || status.trim().toLowerCase() !== 'success'
+  })
   const failureEntries = buildFailureEntries(report)
   const buildRed = report.status === 'failure'
   const stageRed = report.status === 'success' && failureEntries.length > 0
   const treeMismatch = builtTree !== undefined && builtTree !== expectedTree
 
-  if (missingStages.length > 0) {
-    const reason = `gate 段未全部执行（缺 ${missingStages.join('、')}）——等锁超时或段未跑到，不按测试红处理`
+  if (nonSuccessStages.length > 0) {
+    const detail = nonSuccessStages
+      .map((name) => `${name}=${stageStatusByName.get(name) ?? '(明细缺失)'}`)
+      .join('、')
+    const reason = `gate 段未全部成功（${detail}）——等锁超时、段被超时杀或未跑到，不按测试红处理`
     deps.log(reason)
     deps.log(formatLostSummary({ failures: [reason], logPath: url }))
     deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, builtSha, sn, url }))
@@ -836,12 +851,15 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   }
 
   if (buildRed || stageRed) {
+    const mismatchEntry = [`树不匹配 期望=${expectedTree} 构建=${builtTree}`]
     const failures =
       failureEntries.length > 0
-        ? treeMismatch && !buildRed
-          ? [`树不匹配 期望=${expectedTree} 构建=${builtTree}`, ...failureEntries]
+        ? treeMismatch
+          ? [...mismatchEntry, ...failureEntries]
           : failureEntries
-        : [`build-status=${report.status}`]
+        : treeMismatch
+          ? mismatchEntry
+          : [`build-status=${report.status}`]
     deps.log(
       formatGateSummary({
         verdict: 'red',
@@ -896,10 +914,13 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
 // 入口
 // ---------------------------------------------------------------------------
 
-/** 从 argv 提取 --cnb-cli 的值（顶层兜底打指引时带实际路径语义）。 */
+/** 从 argv 提取 --cnb-cli 的值（两种写法都认：--cnb-cli /x 与 --cnb-cli=/x），
+ * 顶层兜底打指引时带实际路径语义。 */
 export function cnbCliFromArgv(argv: string[]): string | undefined {
+  const eq = argv.find((a) => a.startsWith('--cnb-cli='))
+  if (eq !== undefined) return eq.slice('--cnb-cli='.length) || undefined
   const i = argv.indexOf('--cnb-cli')
-  return i >= 0 ? argv[i + 1] : undefined
+  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : undefined
 }
 
 if (import.meta.main) {
