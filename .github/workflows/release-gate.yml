@@ -185,6 +185,10 @@ jobs:
     timeout-minutes: 150
     env:
       GATE_LOG_DIR: /tmp/release-gate-logs
+      # macos-15 runner 内存小：validate-ci 里 shared 包 tsc 撑爆 Node 默认堆
+      # （FATAL ERROR: Ineffective mark-compacts near heap limit，12-30 三连实证
+      # run 52745406356；ubuntu 7GB 与本机大内存均绿）。命令逐字不变，只抬堆上限。
+      NODE_OPTIONS: --max-old-space-size=6144
     outputs:
       tested_sha: ${{ steps.tested_sha.outputs.sha }}
     steps:
