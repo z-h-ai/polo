@@ -183,7 +183,12 @@ describe('file:extract-document-text on a REAL worker thread', () => {
     expect(result.status).toBe('timeout')
     // terminate() preempted the burn well before the worker's own 2 s loop
     // would have finished.
-    expect(elapsed).toBeLessThan(1800)
+    // 预算按平台分支（POO-628 负责人裁决：哨兵保留门禁，预算按 CNB/Linux 实测
+    // 校准）：darwin 桌面 1800ms；CNB linux runner 实测 terminate 往返 2009/
+    // 2011ms（CNB run cnb-2bo-1kb41jlt4／cnb-olc-1kb3uqsm0，8c 容器），放宽到
+    // 3000ms——仍远小于 worker 自身 2s×2 的自然烧穿，哨兵语义不变。
+    const terminateBudgetMs = process.platform === 'darwin' ? 1800 : 3000
+    expect(elapsed).toBeLessThan(terminateBudgetMs)
     // No multi-second main-process stall (the in-process era guaranteed ≥2 s).
     expect(maxGap).toBeLessThan(1000)
     // …and the kill was observed on the thread (the exit event fired during

@@ -39,4 +39,13 @@ scripts/local-release-lane.test.ts # 本机发版链＝macOS 发版语义：secu
 #   packages/shared/src/agent/core/__tests__/catastrophic-command.test.ts                   1500ms 预算
 #   packages/server-core/src/handlers/rpc/files.extract-document-text.worker.test.ts        1800ms/1000ms 预算
 #
+# —— CNB r2 首跑归因实测（2026-12-30，run cnb-2bo-1kb41jlt4／cnb-olc-1kb3uqsm0；POO-628 归因循环）——
+#   34 文件红名单三分处置结果：Linux 测试缺陷修测试 18（root 权限语义 15＋平台显式化 4，
+#   已修：it.skipIf(root)／stat|statx 分支／POSIX 夹具／mtime 回拨）、环境 10（其中 7 项已由
+#   .cnb.yml 环境补齐「已解」：ELECTRON_MIRROR 翻正解 5 个 import-electron 测试、procps 解
+#   launch 家族、lsof 解 archive＋PF-06、pyyaml 解 updates-static-deploy、services:docker 解
+#   PoloCaddyfile、worker 预算 linux 分支 3000ms；SentryCLI 等 0 项新增）、真 mac 语义新增 0
+#   （首批守卫已剔净）、真回归上报 1（connector symlink 父目录，已授权修复）、待复核 4
+#   （callback-server/useSessionSearch/host-completion-policy/publish-electron-release，
+#   本地 linux+root 容器两轮全绿无法复现，待 CNB 构建页摘录二次归因）。
 # journeys 泳道不进守卫（首跑绿）；日后红了在测试层加平台 skip（POO-621 r3.1 第 4 条）。
