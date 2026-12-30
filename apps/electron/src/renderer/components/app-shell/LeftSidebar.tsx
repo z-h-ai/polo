@@ -103,6 +103,98 @@ export type SidebarItem = LinkItem | SeparatorItem
 export const isSeparatorItem = (item: SidebarItem): item is SeparatorItem =>
   'type' in item && item.type === 'separator'
 
+/** One row of the flattened, currently-visible sidebar keyboard-nav list. */
+export interface FlattenedVisibleSidebarItem {
+  id: string
+  action?: () => void
+  expandable?: boolean
+  expanded?: boolean
+  onToggle?: () => void
+}
+
+/**
+ * Depth-first flattening of the sidebar tree restricted to what the renderer
+ * shows right now: a group's children join the list only while that group is
+ * expanded, separators never participate. Flatten and render agree on which
+ * rows exist because both sides gate children on the same expression — the
+ * recursion condition here (`expandable && expanded && items`) is exactly the
+ * condition LeftSidebar's expanded-content render uses, sortable groups like
+ * the status list included (SortableStatusList draws the same `items`). The
+ * no-drift property holds only under that shared premise, nothing more.
+ */
+export function flattenVisibleSidebarItems(links: SidebarItem[]): FlattenedVisibleSidebarItem[] {
+  const result: FlattenedVisibleSidebarItem[] = []
+  for (const item of links) {
+    if (isSeparatorItem(item)) continue
+    result.push({
+      id: item.id,
+      action: item.onClick,
+      expandable: item.expandable,
+      expanded: item.expanded,
+      onToggle: item.onToggle,
+    })
+    if (item.expandable && item.expanded && item.items) {
+      result.push(...flattenVisibleSidebarItems(item.items))
+    }
+  }
+  return result
+}
+
+/** Discriminated action for one key press on a sidebar row (see resolveSidebarNavKey). */
+export type SidebarNavKeyAction =
+  | { kind: 'focus'; dir: 'first' | 'last' | 'next' | 'prev' }
+  | { kind: 'toggle' }
+  | { kind: 'zone' }
+  | { kind: 'activate' }
+  | { kind: 'none' }
+
+/**
+ * Pure key-semantics resolver for the unified sidebar keyboard nav. Maps a
+ * key pressed on row `current` (null when focus is outside the derived list)
+ * to a discriminated action; the caller (AppShell's handleSidebarKeyDown)
+ * owns index math and DOM effects. Mirrors the previous inline switch, plus
+ * the review's F3 guards — a collapsed group whose `onToggle` is missing
+ * falls back to the zone jump on Right (never "neither expands nor jumps"),
+ * and Left toggles nothing when there is no `onToggle`:
+ * - ArrowDown → focus next (first when no current row, wrapping at the end);
+ * - ArrowUp → focus prev (last when no current row, wrapping at the top);
+ * - ArrowLeft → toggle an expanded group, otherwise none;
+ * - ArrowRight → toggle a collapsed group (zone if `onToggle` is missing),
+ *   otherwise zone (expanded group, leaf, no row);
+ * - Enter/space → activate (the caller no-ops when the row has no action);
+ * - Home/End → first/last visible row.
+ * Unrecognized keys resolve to `none`.
+ */
+export function resolveSidebarNavKey(
+  current: Pick<FlattenedVisibleSidebarItem, 'expandable' | 'expanded' | 'onToggle'> | null,
+  key: string
+): SidebarNavKeyAction {
+  switch (key) {
+    case 'ArrowDown':
+      return current ? { kind: 'focus', dir: 'next' } : { kind: 'focus', dir: 'first' }
+    case 'ArrowUp':
+      return current ? { kind: 'focus', dir: 'prev' } : { kind: 'focus', dir: 'last' }
+    case 'ArrowLeft':
+      return current?.expandable && current.expanded && current.onToggle
+        ? { kind: 'toggle' }
+        : { kind: 'none' }
+    case 'ArrowRight':
+      if (current?.expandable && !current.expanded) {
+        return current.onToggle ? { kind: 'toggle' } : { kind: 'zone' }
+      }
+      return { kind: 'zone' }
+    case 'Enter':
+    case ' ':
+      return { kind: 'activate' }
+    case 'Home':
+      return { kind: 'focus', dir: 'first' }
+    case 'End':
+      return { kind: 'focus', dir: 'last' }
+    default:
+      return { kind: 'none' }
+  }
+}
+
 export interface SidebarUserQuota {
   used: number
   total: number
@@ -203,13 +295,18 @@ export function LeftSidebar({ links, isCollapsed, userMenu, getItemProps, focuse
     exit: 'exit',
   } : {}
 
+  // Root fills the shell's sidebar flex column (AppShell hosts it under
+  // ProjectTabSidebar) so the nav itself owns the scrolling. Scrolling no
+  // longer keys off `userMenu` (POO-103 removed the bottom avatar menu
+  // AppShell never passes — that dead condition froze the whole nav);
+  // userMenu itself stays as an unused-prop contract.
   return (
-    <div className={cn("flex flex-col select-none", !isNested && "py-1", !isNested && userMenu && "h-full")}>
+    <div className={cn("flex flex-col select-none", !isNested && "py-1", !isNested && "flex-1 min-h-0")}>
       <NavWrapper
         className={cn(
           "grid gap-0.5",
           isNested ? "pl-5 pr-0 relative" : "px-2",
-          !isNested && userMenu && "flex-1 overflow-y-auto min-h-0 content-start mask-fade-bottom pb-4"
+          !isNested && "flex-1 overflow-y-auto overflow-x-hidden min-h-0 content-start"
         )}
         role="navigation"
         aria-label={isNested ? "Sub navigation" : "Main navigation"}

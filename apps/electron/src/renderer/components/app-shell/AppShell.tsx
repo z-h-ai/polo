@@ -76,7 +76,7 @@ import { MainContentPanel } from "./MainContentPanel"
 import { PanelStackContainer } from "./PanelStackContainer"
 import { CompactSessionListFilter } from "./CompactSessionListFilter"
 import type { ChatDisplayHandle } from "./ChatDisplay"
-import { LeftSidebar, type SidebarItem as SidebarEntry } from "./LeftSidebar"
+import { flattenVisibleSidebarItems, resolveSidebarNavKey, LeftSidebar, type SidebarItem as SidebarEntry } from "./LeftSidebar"
 import { useSession } from "@/hooks/useSession"
 import { ensureSessionMessagesLoadedAtom } from "@/atoms/sessions"
 import { AppShellProvider, type AppShellContextType } from "@/context/AppShellContext"
@@ -4472,46 +4472,6 @@ function AppShellContent({
     handleNewChat()
   }, [menuNewChatTrigger, handleNewChat])
 
-  // Unified sidebar items: nav buttons only (agents system removed)
-  type SidebarItem = {
-    id: string
-    type: 'nav'
-    action?: () => void
-  }
-
-  const unifiedSidebarItems = React.useMemo((): SidebarItem[] => {
-    const result: SidebarItem[] = []
-
-    // 1. Sessions section: All Sessions (expandable) with status items, Flagged, Archived as children
-    result.push({ id: 'nav:allSessions', type: 'nav', action: handleAllSessionsClick })
-    for (const state of effectiveSessionStatuses) {
-      result.push({ id: `nav:state:${state.id}`, type: 'nav', action: () => handleSessionStatusClick(state.id) })
-    }
-    result.push({ id: 'nav:flagged', type: 'nav', action: handleFlaggedClick })
-    result.push({ id: 'nav:archived', type: 'nav', action: handleArchivedClick })
-
-    // 2. Labels section header + regular label tree for keyboard nav
-    result.push({ id: 'nav:labels', type: 'nav', action: () => handleLabelClick('__all__') })
-    // Flatten regular label tree for keyboard navigation (depth-first)
-    const flattenTree = (nodes: LabelTreeNode[]) => {
-      for (const node of nodes) {
-        if (node.label) {
-          result.push({ id: `nav:label:${node.fullId}`, type: 'nav', action: () => handleLabelClick(node.fullId) })
-        }
-        if (node.children.length > 0) flattenTree(node.children)
-      }
-    }
-    flattenTree(labelTree)
-
-    // 3. Sources, Skills, Settings (POO-500 PA-LEGACY: the nav:automations
-    // keyboard-nav entry went away with the retired workspace automations UI)
-    result.push({ id: 'nav:sources', type: 'nav', action: handleSourcesClick })
-    result.push({ id: 'nav:skills', type: 'nav', action: handleSkillsClick })
-    result.push({ id: 'nav:settings', type: 'nav', action: handleAssistantSettingsClick })
-
-    return result
-  }, [handleAllSessionsClick, handleFlaggedClick, handleArchivedClick, handleSessionStatusClick, effectiveSessionStatuses, handleLabelClick, labelTree, handleSourcesClick, handleSkillsClick, handleAssistantSettingsClick])
-
   // Toggle folder expanded state
   const handleToggleFolder = React.useCallback((path: string) => {
     setExpandedFolders(prev => {
@@ -4537,86 +4497,6 @@ function AppShellContent({
       }
     },
   }), [focusedSidebarItemId])
-
-  // Unified sidebar keyboard navigation
-  const handleSidebarKeyDown = React.useCallback((e: React.KeyboardEvent) => {
-    if (!sidebarFocused || unifiedSidebarItems.length === 0) return
-
-    const currentIndex = unifiedSidebarItems.findIndex(item => item.id === focusedSidebarItemId)
-    const currentItem = currentIndex >= 0 ? unifiedSidebarItems[currentIndex] : null
-
-    switch (e.key) {
-      case 'ArrowDown': {
-        e.preventDefault()
-        const nextIndex = currentIndex < unifiedSidebarItems.length - 1 ? currentIndex + 1 : 0
-        const nextItem = unifiedSidebarItems[nextIndex]
-        setFocusedSidebarItemId(nextItem.id)
-        sidebarItemRefs.current.get(nextItem.id)?.focus()
-        break
-      }
-      case 'ArrowUp': {
-        e.preventDefault()
-        const prevIndex = currentIndex > 0 ? currentIndex - 1 : unifiedSidebarItems.length - 1
-        const prevItem = unifiedSidebarItems[prevIndex]
-        setFocusedSidebarItemId(prevItem.id)
-        sidebarItemRefs.current.get(prevItem.id)?.focus()
-        break
-      }
-      case 'ArrowLeft': {
-        e.preventDefault()
-        // At boundary - do nothing (Left doesn't change zones from sidebar)
-        break
-      }
-      case 'ArrowRight': {
-        e.preventDefault()
-        // Move to next zone (navigator) - keyboard navigation. Same overlay
-        // awareness as ⌃2 (FX3 P2-7): a closed overlay would swallow focus.
-        focusNavigatorZone()
-        break
-      }
-      case 'Enter':
-      case ' ': {
-        e.preventDefault()
-        if (currentItem?.type === 'nav' && currentItem.action) {
-          currentItem.action()
-        }
-        break
-      }
-      case 'Home': {
-        e.preventDefault()
-        if (unifiedSidebarItems.length > 0) {
-          const firstItem = unifiedSidebarItems[0]
-          setFocusedSidebarItemId(firstItem.id)
-          sidebarItemRefs.current.get(firstItem.id)?.focus()
-        }
-        break
-      }
-      case 'End': {
-        e.preventDefault()
-        if (unifiedSidebarItems.length > 0) {
-          const lastItem = unifiedSidebarItems[unifiedSidebarItems.length - 1]
-          setFocusedSidebarItemId(lastItem.id)
-          sidebarItemRefs.current.get(lastItem.id)?.focus()
-        }
-        break
-      }
-    }
-  }, [sidebarFocused, unifiedSidebarItems, focusedSidebarItemId, focusNavigatorZone])
-
-  // Focus sidebar item when sidebar zone gains focus
-  React.useEffect(() => {
-    if (sidebarFocused && unifiedSidebarItems.length > 0) {
-      // Set focused item if not already set
-      const itemId = focusedSidebarItemId || unifiedSidebarItems[0].id
-      if (!focusedSidebarItemId) {
-        setFocusedSidebarItemId(itemId)
-      }
-      // Actually focus the DOM element
-      requestAnimationFrame(() => {
-        sidebarItemRefs.current.get(itemId)?.focus()
-      })
-    }
-  }, [sidebarFocused, focusedSidebarItemId, unifiedSidebarItems])
 
   // Get title based on navigation state
   const listTitle = React.useMemo(() => {
@@ -4744,6 +4624,356 @@ function AppShellContent({
     })
   }, [sessionFilter, labelCounts, activeWorkspace?.id, handleLabelClick, isExpanded, toggleExpanded, openConfigureLabels, handleAddLabel, handleDeleteLabel])
 
+  // The sidebar nav list, built per render (was inline in the LeftSidebar
+  // JSX). `visibleSidebarItems` flattens the SAME data the renderer shows,
+  // so the keyboard list and the visible rows share one source of truth.
+  const sidebarLinks = trimSidebarForProjectTab([
+    // --- Sessions Section ---
+    // All Sessions: expandable with status children (sortable) + Flagged & Archived as trailing items
+    {
+      id: "nav:allSessions",
+      title: t("sidebar.allSessions"),
+      label: String(workspaceSessionMetas.length),
+      icon: Inbox,
+      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'allSessions') ? "default" : "ghost",
+      onClick: handleAllSessionsClick,
+      expandable: true,
+      expanded: isExpanded('nav:allSessions'),
+      onToggle: () => toggleExpanded('nav:allSessions'),
+      contextMenu: {
+        type: 'allSessions',
+        onConfigureStatuses: openConfigureStatuses,
+        onMarkAllRead: () => {
+          if (!activeWorkspaceId) return
+          // POO-205 C9 (R12): inside an active PROJECT tab the
+          // sweep is project-scoped — optimistic clear and the
+          // RPC both stay inside the project; any other tab
+          // keeps the workspace-wide behavior.
+          const projectId = isProjectTab && activeProject
+            ? activeProject.projectId
+            : null
+          // Optimistic: clear hasUnread on the swept session metas
+          setSessionMetaMap(prev => {
+            const next = new Map(prev)
+            for (const [id, meta] of next) {
+              if (meta.workspaceId === activeWorkspaceId && meta.hasUnread
+                && (!projectId || meta.projectId === projectId)) {
+                next.set(id, { ...meta, hasUnread: false })
+              }
+            }
+            return next
+          })
+          window.electronAPI.markAllSessionsRead(
+            activeWorkspaceId,
+            projectId ? { projectId } : undefined,
+          )
+        },
+      },
+      // Enable flat DnD reorder for status items
+      sortable: { onReorder: handleStatusReorder },
+      items: [
+        // Status items (sortable via SortableStatusList)
+        ...effectiveSessionStatuses.map(state => ({
+          id: `nav:state:${state.id}`,
+          title: getStatusLabel(state, t),
+          label: String(sessionStatusCounts[state.id] || 0),
+          icon: state.icon,
+          iconColor: state.resolvedColor,
+          iconColorable: state.iconColorable,
+          variant: (sessionFilter?.kind === 'state' && sessionFilter.stateId === state.id ? "default" : "ghost") as "default" | "ghost",
+          onClick: () => handleSessionStatusClick(state.id),
+          contextMenu: {
+            type: 'status' as const,
+            statusId: state.id,
+            onConfigureStatuses: openConfigureStatuses,
+          },
+        })),
+        // Separator: SortableStatusList splits here — items after become non-sortable trailingItems
+        { id: 'separator:states-flagged', type: 'separator' as const },
+        // Flagged (trailing, non-sortable)
+        {
+          id: "nav:flagged",
+          title: t("sidebar.flagged"),
+          label: String(flaggedCount),
+          icon: <Flag className="h-3.5 w-3.5" />,
+          variant: (sessionFilter?.kind === 'flagged' ? "default" : "ghost") as "default" | "ghost",
+          onClick: handleFlaggedClick,
+        },
+        // Archived (trailing, non-sortable)
+        {
+          id: "nav:archived",
+          title: t("sidebar.archived"),
+          label: archivedCount > 0 ? String(archivedCount) : undefined,
+          icon: Archive,
+          variant: (sessionFilter?.kind === 'archived' ? "default" : "ghost") as "default" | "ghost",
+          onClick: handleArchivedClick,
+        },
+      ],
+    },
+    // Labels: navigable header (shows all labeled sessions) + hierarchical tree (drag-and-drop reorder + re-parent)
+    {
+      id: "nav:labels",
+      title: t("sidebar.labels"),
+      icon: Tag,
+      // Only highlighted when "Labels" itself is selected (not sub-labels)
+      variant: (!projectSkillsViewOpen && !projectAutomationsViewOpen && sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
+      // Clicking navigates to "all labeled sessions" view
+      onClick: () => handleLabelClick('__all__'),
+      expandable: true,
+      expanded: isExpanded('nav:labels'),
+      onToggle: () => toggleExpanded('nav:labels'),
+      contextMenu: {
+        type: 'labels' as const,
+        onConfigureLabels: openConfigureLabels,
+        onAddLabel: handleAddLabel,
+      },
+      items: buildLabelSidebarItems(labelTree),
+    },
+    // POO-497 PA-UI (W1-b/W2-b): the project 自动任务 group —
+    // RIGHT AFTER 标签, BEFORE 技能 (the W2-B placement), with
+    // the 定时/触发 sub-items carrying live kind counts. The
+    // sub-item click opens the list pre-filtered; the group
+    // itself opens the unfiltered list.
+    ...(isProjectTab ? [
+      {
+        id: "nav:projectAutomations",
+        title: t("projectAutomations.sidebarTitle"),
+        icon: CalendarClock,
+        variant: projectAutomationsViewOpen ? "default" as const : "ghost" as const,
+        onClick: () => openProjectAutomationsView('all'),
+        expandable: true,
+        expanded: isExpanded('nav:projectAutomations'),
+        onToggle: () => toggleExpanded('nav:projectAutomations'),
+        items: [
+          {
+            id: "nav:projectAutomations:scheduled",
+            title: t("projectAutomations.kind.scheduled"),
+            label: projectAutomationsScheduledCount > 0 ? String(projectAutomationsScheduledCount) : undefined,
+            icon: Clock,
+            variant: (projectAutomationsViewOpen && projectAutomationsFilter === 'scheduled') ? "default" as const : "ghost" as const,
+            onClick: () => openProjectAutomationsView('scheduled'),
+          },
+          {
+            id: "nav:projectAutomations:triggered",
+            title: t("projectAutomations.kind.triggered"),
+            label: projectAutomationsTriggeredCount > 0 ? String(projectAutomationsTriggeredCount) : undefined,
+            icon: Radio,
+            variant: (projectAutomationsViewOpen && projectAutomationsFilter === 'triggered') ? "default" as const : "ghost" as const,
+            onClick: () => openProjectAutomationsView('triggered'),
+          },
+        ],
+      },
+      { id: "separator:project-skills", type: "separator" as const },
+      {
+        id: "nav:projectSkills",
+        title: t("projectSkills.sidebarTitle"),
+        label: projectSkillsEnabledCount > 0 ? String(projectSkillsEnabledCount) : undefined,
+        icon: Zap,
+        variant: projectSkillsViewOpen ? "default" as const : "ghost" as const,
+        onClick: () => {
+          activateProjectSkillsNav({
+            navigatorAsOverlay,
+            setProjectSkillsViewOpen,
+            clearSelectedProjectSkill: clearProjectSkillsSelection,
+            onRestoreSessionList: handleRestoreSessionList,
+          })
+          // POO-253 v2 (render-review R1-1): the selection is the
+          // reducer's business — desktop default-selects the
+          // first skill, compact opens onto the list itself.
+          setProjectSkillsMain('detail')
+        },
+      },
+      // POO-305 D5 (CMD-10): 「常用提示词」 rides right after
+      // 技能 (and its 待审核 row, which the sidebar trim inserts
+      // after nav:projectSkills) — the Q5-B placement. D7: for
+      // reviewers with pending proposals, the row's count IS
+      // the review count (no second 待审核 row).
+      {
+        id: "nav:projectPrompts",
+        title: t("projectPrompts.sidebarTitle"),
+        label: projectPromptsPendingReviewCount > 0
+          ? String(projectPromptsPendingReviewCount)
+          : (projectPromptsDirectory.prompts.length > 0 ? String(projectPromptsDirectory.prompts.length) : undefined),
+        icon: NotebookPen,
+        variant: (projectPromptsViewOpen && (projectPromptsMain === 'detail' || projectPromptsPendingReviewCount === 0)) ? "default" as const : "ghost" as const,
+        onClick: () => {
+          openProjectPromptsView('detail')
+        },
+      },
+    ] : []),
+    // --- Separator ---
+    { id: "separator:chats-sources", type: "separator" },
+    // --- Sources & Skills Section ---
+    {
+      id: "nav:sources",
+      title: t("sidebar.sources"),
+      label: String(sources.length),
+      icon: DatabaseZap,
+      variant: (isSourcesNavigation(navState) && !sourceFilter) ? "default" : "ghost",
+      onClick: handleSourcesClick,
+      dataTutorial: "sources-nav",
+      expandable: true,
+      expanded: isExpanded('nav:sources'),
+      onToggle: () => toggleExpanded('nav:sources'),
+      contextMenu: {
+        type: 'sources',
+        onAddSource: () => openAddSource(),
+      },
+      items: [
+        {
+          id: "nav:sources:api",
+          title: t("sidebar.apis"),
+          label: String(sourceTypeCounts.api),
+          icon: Globe,
+          variant: (sourceFilter?.kind === 'type' && sourceFilter.sourceType === 'api') ? "default" : "ghost",
+          onClick: handleSourcesApiClick,
+          contextMenu: {
+            type: 'sources' as const,
+            onAddSource: () => openAddSource('api'),
+            sourceType: 'api',
+          },
+        },
+        {
+          id: "nav:sources:mcp",
+          title: t("sidebar.mcps"),
+          label: String(sourceTypeCounts.mcp),
+          icon: <McpIcon className="h-3.5 w-3.5" />,
+          variant: (sourceFilter?.kind === 'type' && sourceFilter.sourceType === 'mcp') ? "default" : "ghost",
+          onClick: handleSourcesMcpClick,
+          contextMenu: {
+            type: 'sources' as const,
+            onAddSource: () => openAddSource('mcp'),
+            sourceType: 'mcp',
+          },
+        },
+        {
+          id: "nav:sources:local",
+          title: t("sidebar.localFolders"),
+          label: String(sourceTypeCounts.local),
+          icon: FolderOpen,
+          variant: (sourceFilter?.kind === 'type' && sourceFilter.sourceType === 'local') ? "default" : "ghost",
+          onClick: handleSourcesLocalClick,
+          contextMenu: {
+            type: 'sources' as const,
+            onAddSource: () => openAddSource('local'),
+            sourceType: 'local',
+          },
+        },
+      ],
+    },
+    {
+      id: "nav:skills",
+      title: t("sidebar.skills"),
+      label: String(skills.length),
+      icon: Zap,
+      variant: isSkillsNavigation(navState) ? "default" : "ghost",
+      onClick: handleSkillsClick,
+      contextMenu: {
+        type: 'skills',
+        onAddSkill: openAddSkill,
+      },
+    },
+    // POO-500 PA-LEGACY (D9): the workspace-automations nav
+    // group (自动化/定时/事件/智能体 + live counts) is retired
+    // together with the automation-config popover and the
+    // AutomationsListPanel mount. The project 自动任务 group
+    // (nav:projectAutomations) above replaces the entry.
+    // --- Assistant Settings (one click, below Skills) ---
+    {
+      id: "nav:settings",
+      title: t("sidebar.settings"),
+      icon: Settings2,
+      // Highlighted only while an assistant-scope category is open;
+      // Polo-scope pages (app/account/appearance/shortcuts) belong to
+      // the account menu entry, not this sidebar row.
+      variant: (isSettingsNavigation(navState) && navState.subpage !== null && getSettingsPageScope(navState.subpage) === 'assistant') ? "default" : "ghost",
+      onClick: handleAssistantSettingsClick,
+    },
+  ], projectSkillReviewsItem ?? undefined)
+  const visibleSidebarItems = flattenVisibleSidebarItems(sidebarLinks)
+  // Raw first-row id — the focus effect below keys off this primitive instead
+  // of the derived array so unrelated re-renders don't re-run the effect.
+  const firstVisibleSidebarItemId = visibleSidebarItems[0]?.id
+
+  // Unified sidebar keyboard navigation — walks the DERIVED visible list, so
+  // collapsed children can never take focus and Enter can never fire an
+  // invisible action. A focused row that was collapsed away counts as index
+  // -1: Down lands on the first row, Up on the last.
+  const handleSidebarKeyDown = React.useCallback((e: React.KeyboardEvent) => {
+    if (!sidebarFocused || visibleSidebarItems.length === 0) return
+
+    const currentIndex = visibleSidebarItems.findIndex(item => item.id === focusedSidebarItemId)
+    const currentItem = currentIndex >= 0 ? visibleSidebarItems[currentIndex] : null
+
+    const focusItem = (item: { id: string }) => {
+      setFocusedSidebarItemId(item.id)
+      sidebarItemRefs.current.get(item.id)?.focus()
+    }
+
+    // Key semantics live in the pure resolver (LeftSidebar.tsx, pinned by the
+    // sidebar-flatten.isolated tests); this callback only does index math and
+    // DOM effects.
+    const action = resolveSidebarNavKey(currentItem, e.key)
+    switch (action.kind) {
+      case 'focus': {
+        e.preventDefault()
+        let target: { id: string } | undefined
+        if (action.dir === 'first') {
+          target = visibleSidebarItems[0]
+        } else if (action.dir === 'last') {
+          target = visibleSidebarItems[visibleSidebarItems.length - 1]
+        } else if (action.dir === 'next') {
+          target = visibleSidebarItems[currentIndex < visibleSidebarItems.length - 1 ? currentIndex + 1 : 0]
+        } else {
+          target = visibleSidebarItems[currentIndex <= 0 ? visibleSidebarItems.length - 1 : currentIndex - 1]
+        }
+        if (target) focusItem(target)
+        break
+      }
+      case 'toggle': {
+        // A group row expands/collapses in place; the resolver only returns
+        // this when an onToggle actually exists (F3).
+        e.preventDefault()
+        currentItem?.onToggle?.()
+        break
+      }
+      case 'zone': {
+        // Move to the navigator zone. Same overlay awareness as ⌃2
+        // (FX3 P2-7): a closed overlay would swallow focus.
+        e.preventDefault()
+        focusNavigatorZone()
+        break
+      }
+      case 'activate': {
+        e.preventDefault()
+        if (currentItem?.action) currentItem.action()
+        break
+      }
+      case 'none':
+        break
+    }
+  }, [sidebarFocused, visibleSidebarItems, focusedSidebarItemId, focusNavigatorZone])
+
+  // Focus sidebar item when the sidebar zone gains focus. Depends only on the
+  // sticky partition state and the raw first-row id — NOT the derived
+  // `visibleSidebarItems` array (a fresh identity every render), which made
+  // any re-render (session metadata updates, etc.) yank DOM focus back into
+  // the sidebar rows once ⌃1 had entered the zone.
+  React.useEffect(() => {
+    if (!sidebarFocused) return
+    const itemId = focusedSidebarItemId || firstVisibleSidebarItemId
+    if (!itemId) return
+    // Set focused item if not already set
+    if (!focusedSidebarItemId) {
+      setFocusedSidebarItemId(itemId)
+    }
+    // Actually focus the DOM element
+    const rafId = requestAnimationFrame(() => {
+      sidebarItemRefs.current.get(itemId)?.focus()
+    })
+    return () => cancelAnimationFrame(rafId)
+  }, [sidebarFocused, focusedSidebarItemId, firstVisibleSidebarItemId])
+
   return (
     <AppShellProvider value={appShellContextValue}>
       {/* === WORKBENCH BAR === */}
@@ -4787,7 +5017,7 @@ function AppShellContent({
                   the navigator (session list) header, above the list. */}
               <div className="flex-1 flex flex-col min-h-0">
                 {/* Primary Nav: All Sessions (▸ Statuses, Flagged, Archived), Labels | Sources, Skills */}
-                <div className="flex-1 min-h-0">
+                <div className="flex-1 min-h-0 flex flex-col">
                 {/* POO-205 C8 (R7): an ENTERPRISE project tab opens with the
                     project identity header — name/purpose, the members panel
                     entry and the settings gear. The workspace-global rows
@@ -4812,269 +5042,7 @@ function AppShellContent({
                   // conversation-filter rows (allSessions + labels) — the
                   // whitelist trim; every other committed space passes the
                   // unified list through untouched.
-                  links={trimSidebarForProjectTab([
-                    // --- Sessions Section ---
-                    // All Sessions: expandable with status children (sortable) + Flagged & Archived as trailing items
-                    {
-                      id: "nav:allSessions",
-                      title: t("sidebar.allSessions"),
-                      label: String(workspaceSessionMetas.length),
-                      icon: Inbox,
-                      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'allSessions') ? "default" : "ghost",
-                      onClick: handleAllSessionsClick,
-                      expandable: true,
-                      expanded: isExpanded('nav:allSessions'),
-                      onToggle: () => toggleExpanded('nav:allSessions'),
-                      contextMenu: {
-                        type: 'allSessions',
-                        onConfigureStatuses: openConfigureStatuses,
-                        onMarkAllRead: () => {
-                          if (!activeWorkspaceId) return
-                          // POO-205 C9 (R12): inside an active PROJECT tab the
-                          // sweep is project-scoped — optimistic clear and the
-                          // RPC both stay inside the project; any other tab
-                          // keeps the workspace-wide behavior.
-                          const projectId = isProjectTab && activeProject
-                            ? activeProject.projectId
-                            : null
-                          // Optimistic: clear hasUnread on the swept session metas
-                          setSessionMetaMap(prev => {
-                            const next = new Map(prev)
-                            for (const [id, meta] of next) {
-                              if (meta.workspaceId === activeWorkspaceId && meta.hasUnread
-                                && (!projectId || meta.projectId === projectId)) {
-                                next.set(id, { ...meta, hasUnread: false })
-                              }
-                            }
-                            return next
-                          })
-                          window.electronAPI.markAllSessionsRead(
-                            activeWorkspaceId,
-                            projectId ? { projectId } : undefined,
-                          )
-                        },
-                      },
-                      // Enable flat DnD reorder for status items
-                      sortable: { onReorder: handleStatusReorder },
-                      items: [
-                        // Status items (sortable via SortableStatusList)
-                        ...effectiveSessionStatuses.map(state => ({
-                          id: `nav:state:${state.id}`,
-                          title: getStatusLabel(state, t),
-                          label: String(sessionStatusCounts[state.id] || 0),
-                          icon: state.icon,
-                          iconColor: state.resolvedColor,
-                          iconColorable: state.iconColorable,
-                          variant: (sessionFilter?.kind === 'state' && sessionFilter.stateId === state.id ? "default" : "ghost") as "default" | "ghost",
-                          onClick: () => handleSessionStatusClick(state.id),
-                          contextMenu: {
-                            type: 'status' as const,
-                            statusId: state.id,
-                            onConfigureStatuses: openConfigureStatuses,
-                          },
-                        })),
-                        // Separator: SortableStatusList splits here — items after become non-sortable trailingItems
-                        { id: 'separator:states-flagged', type: 'separator' as const },
-                        // Flagged (trailing, non-sortable)
-                        {
-                          id: "nav:flagged",
-                          title: t("sidebar.flagged"),
-                          label: String(flaggedCount),
-                          icon: <Flag className="h-3.5 w-3.5" />,
-                          variant: (sessionFilter?.kind === 'flagged' ? "default" : "ghost") as "default" | "ghost",
-                          onClick: handleFlaggedClick,
-                        },
-                        // Archived (trailing, non-sortable)
-                        {
-                          id: "nav:archived",
-                          title: t("sidebar.archived"),
-                          label: archivedCount > 0 ? String(archivedCount) : undefined,
-                          icon: Archive,
-                          variant: (sessionFilter?.kind === 'archived' ? "default" : "ghost") as "default" | "ghost",
-                          onClick: handleArchivedClick,
-                        },
-                      ],
-                    },
-                    // Labels: navigable header (shows all labeled sessions) + hierarchical tree (drag-and-drop reorder + re-parent)
-                    {
-                      id: "nav:labels",
-                      title: t("sidebar.labels"),
-                      icon: Tag,
-                      // Only highlighted when "Labels" itself is selected (not sub-labels)
-                      variant: (!projectSkillsViewOpen && !projectAutomationsViewOpen && sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
-                      // Clicking navigates to "all labeled sessions" view
-                      onClick: () => handleLabelClick('__all__'),
-                      expandable: true,
-                      expanded: isExpanded('nav:labels'),
-                      onToggle: () => toggleExpanded('nav:labels'),
-                      contextMenu: {
-                        type: 'labels' as const,
-                        onConfigureLabels: openConfigureLabels,
-                        onAddLabel: handleAddLabel,
-                      },
-                      items: buildLabelSidebarItems(labelTree),
-                    },
-                    // POO-497 PA-UI (W1-b/W2-b): the project 自动任务 group —
-                    // RIGHT AFTER 标签, BEFORE 技能 (the W2-B placement), with
-                    // the 定时/触发 sub-items carrying live kind counts. The
-                    // sub-item click opens the list pre-filtered; the group
-                    // itself opens the unfiltered list.
-                    ...(isProjectTab ? [
-                      {
-                        id: "nav:projectAutomations",
-                        title: t("projectAutomations.sidebarTitle"),
-                        icon: CalendarClock,
-                        variant: projectAutomationsViewOpen ? "default" as const : "ghost" as const,
-                        onClick: () => openProjectAutomationsView('all'),
-                        expandable: true,
-                        expanded: isExpanded('nav:projectAutomations'),
-                        onToggle: () => toggleExpanded('nav:projectAutomations'),
-                        items: [
-                          {
-                            id: "nav:projectAutomations:scheduled",
-                            title: t("projectAutomations.kind.scheduled"),
-                            label: projectAutomationsScheduledCount > 0 ? String(projectAutomationsScheduledCount) : undefined,
-                            icon: Clock,
-                            variant: (projectAutomationsViewOpen && projectAutomationsFilter === 'scheduled') ? "default" as const : "ghost" as const,
-                            onClick: () => openProjectAutomationsView('scheduled'),
-                          },
-                          {
-                            id: "nav:projectAutomations:triggered",
-                            title: t("projectAutomations.kind.triggered"),
-                            label: projectAutomationsTriggeredCount > 0 ? String(projectAutomationsTriggeredCount) : undefined,
-                            icon: Radio,
-                            variant: (projectAutomationsViewOpen && projectAutomationsFilter === 'triggered') ? "default" as const : "ghost" as const,
-                            onClick: () => openProjectAutomationsView('triggered'),
-                          },
-                        ],
-                      },
-                      { id: "separator:project-skills", type: "separator" as const },
-                      {
-                        id: "nav:projectSkills",
-                        title: t("projectSkills.sidebarTitle"),
-                        label: projectSkillsEnabledCount > 0 ? String(projectSkillsEnabledCount) : undefined,
-                        icon: Zap,
-                        variant: projectSkillsViewOpen ? "default" as const : "ghost" as const,
-                        onClick: () => {
-                          activateProjectSkillsNav({
-                            navigatorAsOverlay,
-                            setProjectSkillsViewOpen,
-                            clearSelectedProjectSkill: clearProjectSkillsSelection,
-                            onRestoreSessionList: handleRestoreSessionList,
-                          })
-                          // POO-253 v2 (render-review R1-1): the selection is the
-                          // reducer's business — desktop default-selects the
-                          // first skill, compact opens onto the list itself.
-                          setProjectSkillsMain('detail')
-                        },
-                      },
-                      // POO-305 D5 (CMD-10): 「常用提示词」 rides right after
-                      // 技能 (and its 待审核 row, which the sidebar trim inserts
-                      // after nav:projectSkills) — the Q5-B placement. D7: for
-                      // reviewers with pending proposals, the row's count IS
-                      // the review count (no second 待审核 row).
-                      {
-                        id: "nav:projectPrompts",
-                        title: t("projectPrompts.sidebarTitle"),
-                        label: projectPromptsPendingReviewCount > 0
-                          ? String(projectPromptsPendingReviewCount)
-                          : (projectPromptsDirectory.prompts.length > 0 ? String(projectPromptsDirectory.prompts.length) : undefined),
-                        icon: NotebookPen,
-                        variant: (projectPromptsViewOpen && (projectPromptsMain === 'detail' || projectPromptsPendingReviewCount === 0)) ? "default" as const : "ghost" as const,
-                        onClick: () => {
-                          openProjectPromptsView('detail')
-                        },
-                      },
-                    ] : []),
-                    // --- Separator ---
-                    { id: "separator:chats-sources", type: "separator" },
-                    // --- Sources & Skills Section ---
-                    {
-                      id: "nav:sources",
-                      title: t("sidebar.sources"),
-                      label: String(sources.length),
-                      icon: DatabaseZap,
-                      variant: (isSourcesNavigation(navState) && !sourceFilter) ? "default" : "ghost",
-                      onClick: handleSourcesClick,
-                      dataTutorial: "sources-nav",
-                      expandable: true,
-                      expanded: isExpanded('nav:sources'),
-                      onToggle: () => toggleExpanded('nav:sources'),
-                      contextMenu: {
-                        type: 'sources',
-                        onAddSource: () => openAddSource(),
-                      },
-                      items: [
-                        {
-                          id: "nav:sources:api",
-                          title: t("sidebar.apis"),
-                          label: String(sourceTypeCounts.api),
-                          icon: Globe,
-                          variant: (sourceFilter?.kind === 'type' && sourceFilter.sourceType === 'api') ? "default" : "ghost",
-                          onClick: handleSourcesApiClick,
-                          contextMenu: {
-                            type: 'sources' as const,
-                            onAddSource: () => openAddSource('api'),
-                            sourceType: 'api',
-                          },
-                        },
-                        {
-                          id: "nav:sources:mcp",
-                          title: t("sidebar.mcps"),
-                          label: String(sourceTypeCounts.mcp),
-                          icon: <McpIcon className="h-3.5 w-3.5" />,
-                          variant: (sourceFilter?.kind === 'type' && sourceFilter.sourceType === 'mcp') ? "default" : "ghost",
-                          onClick: handleSourcesMcpClick,
-                          contextMenu: {
-                            type: 'sources' as const,
-                            onAddSource: () => openAddSource('mcp'),
-                            sourceType: 'mcp',
-                          },
-                        },
-                        {
-                          id: "nav:sources:local",
-                          title: t("sidebar.localFolders"),
-                          label: String(sourceTypeCounts.local),
-                          icon: FolderOpen,
-                          variant: (sourceFilter?.kind === 'type' && sourceFilter.sourceType === 'local') ? "default" : "ghost",
-                          onClick: handleSourcesLocalClick,
-                          contextMenu: {
-                            type: 'sources' as const,
-                            onAddSource: () => openAddSource('local'),
-                            sourceType: 'local',
-                          },
-                        },
-                      ],
-                    },
-                    {
-                      id: "nav:skills",
-                      title: t("sidebar.skills"),
-                      label: String(skills.length),
-                      icon: Zap,
-                      variant: isSkillsNavigation(navState) ? "default" : "ghost",
-                      onClick: handleSkillsClick,
-                      contextMenu: {
-                        type: 'skills',
-                        onAddSkill: openAddSkill,
-                      },
-                    },
-                    // POO-500 PA-LEGACY (D9): the workspace-automations nav
-                    // group (自动化/定时/事件/智能体 + live counts) is retired
-                    // together with the automation-config popover and the
-                    // AutomationsListPanel mount. The project 自动任务 group
-                    // (nav:projectAutomations) above replaces the entry.
-                    // --- Assistant Settings (one click, below Skills) ---
-                    {
-                      id: "nav:settings",
-                      title: t("sidebar.settings"),
-                      icon: Settings2,
-                      // Highlighted only while an assistant-scope category is open;
-                      // Polo-scope pages (app/account/appearance/shortcuts) belong to
-                      // the account menu entry, not this sidebar row.
-                      variant: (isSettingsNavigation(navState) && navState.subpage !== null && getSettingsPageScope(navState.subpage) === 'assistant') ? "default" : "ghost",
-                      onClick: handleAssistantSettingsClick,
-                    },
-                  ], projectSkillReviewsItem ?? undefined)}
+                  links={sidebarLinks}
                 />
                 {/* Agent Tree: Hierarchical list of agents */}
                 {/* Agents section removed */}
