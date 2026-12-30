@@ -59,7 +59,14 @@ function Harness(props: {
   onOpenWorkingDirectory?: () => void
   handles: { current: ReturnType<typeof useInlineMention> | null }
 }) {
-  const inputRef = useRef<HTMLInputElement | null>(null)
+  // Same shape as MentionInputElement (the real RichTextInputHandle's structural
+  // subset the hook anchors through).
+  const inputRef = useRef<{
+    getBoundingClientRect: () => DOMRect
+    getCaretRect: () => DOMRect | null
+    value: string
+    selectionStart: number
+  } | null>(null)
   const [value, setValue] = useState('')
   const hook = useInlineMention({
     inputRef: inputRef as never,
