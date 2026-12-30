@@ -1,4 +1,4 @@
-import { afterEach, describe, it, expect } from 'bun:test'
+import { afterEach, describe, it, expect, jest } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, createRef } from 'react'
 import { initReactI18next } from 'react-i18next'
@@ -259,17 +259,56 @@ describe('RichTextInput defaultParagraphSeparator — one application per docume
 })
 
 describe('RichTextInput placeholder rotation — visible placeholder still rotates (POO-620 PSH-03)', () => {
-  it('swaps to the next placeholder after the interval while the input is empty', async () => {
-    const view = render(createElement(RichTextInput, {
-      value: '', onChange: () => {},
-      placeholder: ['轮播甲', '轮播乙'],
-    }))
-    // The first placeholder shows immediately.
-    expect(view.getByText('轮播甲')).toBeTruthy()
-    // One rotation period + the 300ms fade — the second placeholder shows.
-    // The wait rides act() so the interval's state updates stay contained.
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5600)) })
-    expect(view.getByText('轮播乙')).toBeTruthy()
-    view.unmount()
-  }, 12000)
+  it('swaps to the next placeholder after the interval while the input is empty (fake timers)', () => {
+    jest.useFakeTimers()
+    try {
+      const view = render(createElement(RichTextInput, {
+        value: '', onChange: () => {},
+        placeholder: ['轮播甲', '轮播乙'],
+      }))
+      // The first placeholder shows immediately.
+      expect(view.getByText('轮播甲')).toBeTruthy()
+      // One rotation period + the 300ms fade — the second placeholder shows.
+      // Faked clock: the interval and swap-timer state updates ride act().
+      act(() => { jest.advanceTimersByTime(5000 + 300) })
+      expect(view.getByText('轮播乙')).toBeTruthy()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  // POO-620 审查 P3-7 — unmount must clear BOTH timers: the rotation interval
+  // AND the in-flight 300ms swap timer (a leaked swap timer fires setState
+  // into an unmounted component). The clears are spied directly so the
+  // cleanup is observable, not inferred from "no crash".
+  it('unmount clears the rotation interval AND the pending swap timer', () => {
+    jest.useFakeTimers()
+    const clearedTimeouts: unknown[] = []
+    const clearedIntervals: unknown[] = []
+    const owner = globalThis as unknown as {
+      clearTimeout: (id?: unknown) => void
+      clearInterval: (id?: unknown) => void
+    }
+    const originalClearTimeout = owner.clearTimeout
+    const originalClearInterval = owner.clearInterval
+    owner.clearTimeout = (id?: unknown) => { clearedTimeouts.push(id); originalClearTimeout(id as never) }
+    owner.clearInterval = (id?: unknown) => { clearedIntervals.push(id); originalClearInterval(id as never) }
+    try {
+      const view = render(createElement(RichTextInput, {
+        value: '', onChange: () => {},
+        placeholder: ['轮播甲', '轮播乙'],
+      }))
+      // One rotation beat — the swap timer is armed and pending mid-fade.
+      act(() => { jest.advanceTimersByTime(5000) })
+      expect(clearedIntervals).toHaveLength(0)
+      view.unmount()
+      // The cleanup reached the interval and the pending swap timer.
+      expect(clearedIntervals).toHaveLength(1)
+      expect(clearedTimeouts).toHaveLength(1)
+    } finally {
+      owner.clearTimeout = originalClearTimeout
+      owner.clearInterval = originalClearInterval
+      jest.useRealTimers()
+    }
+  })
 })
