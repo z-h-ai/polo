@@ -442,7 +442,10 @@ describe('PdfPagedViewer 页签第二行接入 (POO-585 U6)', () => {
     })
     await waitFor(() => expect(screen.getByTestId('pdf-page-input')).toBeTruthy())
 
-    expect(registry.getCaps()).toEqual({
+    // Caps publish through a post-mount effect: page-input 就位 ≠ caps 已发布，
+    // gate 负载下两者间会慢一拍（gate 实测断言提前拿到旧 caps 假红）——等 caps
+    // 到位再断言，语义不变。
+    const expectedCaps = {
       marker: true,
       toggleCount: 1,
       toggleLabeled: true,
@@ -450,7 +453,8 @@ describe('PdfPagedViewer 页签第二行接入 (POO-585 U6)', () => {
       zoom: true,
       editChips: false,
       editToggle: false,
-    })
+    }
+    await waitFor(() => expect(registry.getCaps()).toEqual(expectedCaps))
     // The marker renders INSIDE the portal (the row), not a self header.
     expect(chromeOutlet().contains(screen.getByTestId('pdf-quiet-marker'))).toBe(true)
     expect(chromeOutlet().contains(screen.getByTestId('pdf-toc-toggle'))).toBe(true)
@@ -461,7 +465,8 @@ describe('PdfPagedViewer 页签第二行接入 (POO-585 U6)', () => {
     const bare = createViewerChromeRegistry()
     const bareView = mountViewerInChromeHost(bare)
     await waitFor(() => expect(bareView.getByTestId('pdf-fake-document')).toBeTruthy())
-    expect(bare.getCaps().toggleCount).toBe(0)
+    // 同上：等 caps 发布到位再断言（发布是 post-mount effect）。
+    await waitFor(() => expect(bare.getCaps().toggleCount).toBe(0))
     expect(bare.getCaps().marker).toBe(false)
     bareView.unmount()
     // Unmount resets to zero caps — a gone viewer reserves no row budget.
