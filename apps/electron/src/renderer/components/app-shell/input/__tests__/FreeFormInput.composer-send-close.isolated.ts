@@ -42,9 +42,10 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, { get: () => () => 
 const stubState = { value: '', caret: 0, focusCount: 0 }
 const latestInputProps: { current: Record<string, ((...args: unknown[]) => unknown) | undefined> | null } = { current: null }
 
-const { forwardRef, useImperativeHandle } = await import('react')
+const { forwardRef, useImperativeHandle, useRef } = await import('react')
 const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
   latestInputProps.current = props as never
+  const hostRef = useRef<HTMLDivElement | null>(null)
   useImperativeHandle(ref, () => ({
     focus: () => { stubState.focusCount++ },
     blur: () => {},
@@ -53,9 +54,13 @@ const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
     get selectionStart() { return stubState.caret },
     getBoundingClientRect: () => ({ left: 20, top: 600, right: 620, bottom: 660, width: 600, height: 60, x: 20, y: 600, toJSON: () => ({}) }) as unknown as DOMRect,
     getCaretRect: () => ({ left: 40, top: 620, right: 41, bottom: 636, width: 1, height: 16, x: 40, y: 620, toJSON: () => ({}) }) as unknown as DOMRect,
-    element: null,
+    // POO-618 CM-06: the REAL handle exposes the live editable div — the
+    // composer's document-level ⌘Enter catch reads it to stand down for
+    // editor-path events. A null here would defeat that guard.
+    get element() { return hostRef.current },
   }))
   return createElement('div', {
+    ref: hostRef,
     'data-testid': 'rich-input-stub',
     tabIndex: 0,
     onKeyDown: (e: KeyboardEvent) => (props.onKeyDown as ((ke: KeyboardEvent) => void) | undefined)?.(e),
