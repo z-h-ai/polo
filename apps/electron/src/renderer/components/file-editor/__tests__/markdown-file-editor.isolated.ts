@@ -11,10 +11,11 @@
  * - pasting a non-storable construct (HTML table) downgrades to source and
  *   inserts verbatim — the file never receives WYSIWYG-clobbered bytes;
  * - io-error → 「未保存」 → recovery auto-retries (UEE-25);
- * - bold / heading level apply and autosave (裁决 1);
  * - >512KB mounts source-only with a notice and no toggle;
  * - a captured selection lands in the U8 context ({kind:'text'} anchor);
- * - a guard-failing file downgrades and the downgrade is remembered.
+ * - a guard-failing file downgrades and the downgrade is remembered;
+ * - POO-585 (U9): inside a tabbed host the status row portals into the
+ *   second row (chips + mode toggle in the outlet, none inline).
  *
  * Run per-file:
  * `bun test ./apps/electron/src/renderer/components/file-editor/__tests__/markdown-file-editor.isolated.ts`
@@ -95,7 +96,7 @@ interface MountHarness {
   calls: WriteCall[]
   view: Awaited<ReturnType<typeof render>>
   context: { current: Record<string, unknown> | null }
-  handle: { current: { getMarkdown(): string; setMarkdown(text: string): void; undo(): boolean; canUndo(): boolean; toggleBold(): boolean; setHeadingLevel(level: 1 | 2 | 3 | 0): boolean; isBoldActive(): boolean; focus(): void; blur(): void; selectRange(from: number, to?: number): void } | null }
+  handle: { current: { getMarkdown(): string; setMarkdown(text: string): void; undo(): boolean; canUndo(): boolean; focus(): void; blur(): void; selectRange(from: number, to?: number): void } | null }
   face(): HTMLElement | null
   prose(): HTMLElement | null
   textarea(): HTMLTextAreaElement | null
@@ -357,6 +358,39 @@ describe('POO-450 U10 markdown face: undo, Esc, modes', () => {
     expect(h.prose()?.textContent).toContain('Edited in source.')
   })
 
+  it('POO-585 SBH-13: clicking WYSIWYG while ALREADY in WYSIWYG never wipes the face (no stale-sourceDraft reseed, no empty save)', async () => {
+    // SBH-13 首跑实录: loaded → immediately clicking the (already pressed)
+    // WYSIWYG toggle re-seeded from the stale initial '' sourceDraft — the
+    // guard passes for empty, so the face remounted as an EMPTY document.
+    const h = await mountMarkdownFileEditor()
+    // The load seed mounted WYSIWYG; the source face never ran.
+    expect(h.textarea()).toBeNull()
+    expect(h.prose()?.textContent).toContain('bold')
+
+    await act(async () => {
+      fireEvent.click(h.view.container.querySelector('[data-testid="markdown-mode-wysiwyg"]')!)
+    })
+    // The face keeps the loaded document — no empty remount (old code: '').
+    expect(h.textarea()).toBeNull()
+    expect(h.handle.current?.getMarkdown()).toBe(CANONICAL)
+    expect(h.prose()?.textContent).toContain('bold')
+
+    // The autosave pipeline never saw the wipe: the registry holds no empty
+    // pending content and the stop-typing debounce expires without a write…
+    expect(registry.getPendingContent(PATH)).toBeNull()
+    await act(async () => { h.clock.advance(10_000); await settleMicrotasks() })
+    expect(h.calls.length).toBe(0)
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+    // …and a real edit after the redundant click still persists the FULL
+    // document (the old bug built the next save on the emptied face).
+    await act(async () => { h.handle.current?.setMarkdown('# Notes\n\nSome **bold** text. And more.\n') })
+    await act(async () => { h.clock.advance(1000); await settleMicrotasks() })
+    expect(h.calls.length).toBe(1)
+    expect(h.calls[0]!.input.content).toBe('# Notes\n\nSome **bold** text. And more.')
+    await act(async () => { await settleWritten(h.calls[0]!) })
+    expect(registry.getSnapshot(PATH)?.savePhase).toBe('clean')
+  })
+
   it('R3 #4: a SOURCE-mode save flashes 「已保存」 — the baseline watch no longer judges the settled baseline external', async () => {
     const h = await mountMarkdownFileEditor()
     await act(async () => {
@@ -484,23 +518,78 @@ describe('POO-450 U10 markdown face: failure recovery, formats, selection, size'
     expect(h.view.container.querySelector('[data-testid="file-editor-save-status"]')?.getAttribute('data-save-state')).toBe('saved')
   })
 
-  it('bold and heading level apply as real editor transactions and autosave (裁决 1)', async () => {
-    const h = await mountMarkdownFileEditor()
-    // Seed doc: h1 'Notes' (positions 0..6) + paragraph (opens at 7, text
-    // from 8) 'Some **bold** text.' — the PLAIN word "text" sits at [18, 22).
-    await act(async () => { h.handle.current?.selectRange(18, 22) })
-    await act(async () => { expect(h.handle.current?.toggleBold()).toBe(true) })
-    const bolded = h.handle.current?.getMarkdown() ?? ''
-    expect(bolded).toMatch(/\*\*text\*\*/)
+  it('POO-585 U9: inside a tabbed host the status row portals into the second row', async () => {
+    const { createViewerChromeRegistry, ViewerChromeProvider, ViewerChromeOutlet } = await import('@polo-ai/ui')
+    const registry = createViewerChromeRegistry()
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    const calls: WriteCall[] = []
+    setFileEditorBridgeForTests({
+      fileWriteText(input: FileWriteTextInput): Promise<FileWriteTextResult> {
+        const { promise, resolve } = deferred<FileWriteTextResult>()
+        calls.push({ input, resolve, reject: () => {} })
+        return promise
+      },
+    })
+    const electronApi = {
+      fileEdit: async (request: { op: string }): Promise<unknown> => {
+        if (request.op === 'describe') {
+          return {
+            op: 'describe',
+            result: { realPath: PATH, kind: 'text', sizeBytes: Buffer.byteLength(FILE_SOURCE), mtimeMs: 0, textEditable: true, writeScope: 'own', rev: REV1 },
+          }
+        }
+        if (request.op === 'readText') {
+          return {
+            op: 'readText',
+            result: { status: 'ok', realPath: PATH, content: FILE_SOURCE, rev: REV1, sizeBytes: Buffer.byteLength(FILE_SOURCE), mtimeMs: 0, eol: 'lf', bom: false },
+          }
+        }
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      onSessionEvent: (_cb: unknown) => () => {},
+    }
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronApi })
 
-    // Heading level on the same block.
-    await act(async () => { expect(h.handle.current?.setHeadingLevel(2)).toBe(true) })
-    expect(h.handle.current?.getMarkdown()).toMatch(/^## /m)
+    const { FileEditorHost } = await import('../FileEditorHost')
+    const { MarkdownFileEditor } = await import('../MarkdownFileEditor')
+    const view = render(
+      createElement(
+        ViewerChromeProvider,
+        {
+          registry,
+          children: [
+            createElement(ViewerChromeOutlet, { registry }),
+            createElement(
+              FileEditorHost,
+              { options: { realPath: PATH, fileName: 'notes.md', format: 'markdown' as const } },
+              createElement(MarkdownFileEditor),
+            ),
+          ],
+        },
+      ),
+    )
+    for (let i = 0; i < 6; i++) await act(async () => { await settleMicrotasks() })
 
-    await act(async () => { h.clock.advance(1000); await settleMicrotasks() })
-    expect(h.calls.length).toBe(1)
-    expect(h.calls[0]?.input.content).toMatch(/^## /m)
-    expect(h.calls[0]?.input.content).toMatch(/\*\*text\*\*/)
+    const outlet = document.querySelector('[data-testid="browser-area-row2-controls"]')!
+    expect(outlet).not.toBeNull()
+    // The chips and the mode toggle LIVE in the outlet…
+    expect(outlet.querySelector('[data-testid="markdown-mode-wysiwyg"]')).not.toBeNull()
+    expect(outlet.querySelector('[data-testid="markdown-mode-source"]')).not.toBeNull()
+    // …and nothing of the status row renders inside the FACE (the outlet is
+    // a sibling of the face within the same render container).
+    const faceEl = view.container.querySelector('[data-testid="markdown-file-editor"]')!
+    expect(faceEl.querySelector('[data-testid="markdown-mode-wysiwyg"]')).toBeNull()
+    expect(faceEl.querySelector('[data-testid="markdown-mode-source"]')).toBeNull()
+    expect(faceEl.querySelector('[data-testid="format-strip"]')).toBeNull()
+    // The ProseMirror face still mounted.
+    expect(view.container.querySelector('.tiptap-prose')).not.toBeNull()
+    // The ladder's icon form (stage 4) strips the toggle's text labels.
+    await act(async () => { registry.setLayout({ showSource: false, showToggles: false, showPageTotal: false, zoomForm: 'mini', markerForm: 'compact', editToggleForm: 'icon', showSaveStatus: false, syncChipCompact: true }) })
+    expect(outlet.querySelector('[data-testid="markdown-mode-wysiwyg"]')?.textContent).not.toContain('fileEditor.md.modeWysiwyg')
+    expect(outlet.querySelector('[data-testid="markdown-mode-source"]')?.textContent).not.toContain('fileEditor.md.modeSource')
+
+    view.unmount()
   })
 
   it('captures a selection into the U8 context as {kind:text, line, col}', async () => {

@@ -3,10 +3,11 @@
  * edited in the WYSIWYG face without ever writing content it cannot store
  * (假设 19「存不回去自动切源码」). The guard runs BEFORE the first write:
  *
- * 1. construct whitelist scan — raw HTML tags/comments, footnote syntax,
- *    YAML frontmatter and GFM pipe tables cannot round-trip through the
- *    editor's node set (no HTML/footnote/table nodes), so a source carrying
- *    them is edited as source text (fenced/inline code is exempt);
+ * 1. construct whitelist scan — footnote syntax, YAML frontmatter and GFM
+ *    pipe tables cannot round-trip through the editor's node set, so a
+ *    source carrying them is edited as source text (fenced/inline code is
+ *    exempt). POO-585 (plan §1-⑨): raw HTML is no longer a hit — the
+ *    rawHtmlBlock/rawHtmlInline nodes carry it losslessly;
  * 2. round-trip stability — `ser(parse(s1)) === s1`: the first pass merely
  *    CANONICALIZES (ATX headings, `_em` → `*em`, ref links → inline links,
  *    math block whitespace, dropped trailing newline); idempotence is what
@@ -73,15 +74,37 @@ export function __disposeMarkdownGuardForTests(): void {
 /* ------------------------------------------------------------------ */
 
 /**
- * P2: HTML detection WITHOUT the ordinary-text false positives
- * (`Map<String, Int>`, autolinks like `<https://…>`): a bare tag token only
- * counts when its NAME is a known HTML tag, or when the same non-code source
- * carries a PAIRED closing tag (`<foo>…</foo>` — an arbitrary-name HTML
- * fragment). Comments and doctypes stay hits.
+ * P2 (POO-585 revision): raw HTML is NO LONGER a construct hit for FILE
+ * opens — the `rawHtmlBlock` / `rawHtmlInline` nodes (plan §1-⑨) represent
+ * and write it back losslessly, so an HTML file enters the WYSIWYG face.
+ * Footnote / table / frontmatter scanning judges every line on its own
+ * merits (the former "html wins the line" priority chain only existed
+ * because html was a reported hit; it is gone).
  */
 const FOOTNOTE_RE = /\[\^[^\]\s]+\]/
 const TABLE_ROW_RE = /^\s{0,3}\|.+\|\s*$/
 const FRONTMATTER_RE = /^---[ \t]*\r?\n[\s\S]*\r?\n---[ \t]*(\r?\n|$)/
+
+interface BareLine {
+  text: string
+  index: number
+}
+
+/**
+ * POO-585 — the raw-HTML detection SURVIVES for the PASTE guard only
+ * (`scanPasteConstructs`): a paste flows through ProseMirror's INLINE text
+ * pipeline (`clipboardTextParser` → `parseSlice` with the caret's inline
+ * context), where a BLOCK-level raw HTML placeholder cannot be represented —
+ * it is silently dropped, losing the pasted content. So pasted HTML still
+ * downgrades to the source face and inserts verbatim (「存不回去的写法」),
+ * while opening a FILE that carries HTML stays WYSIWYG per plan §1-⑨.
+ *
+ * P2: detection WITHOUT the ordinary-text false positives (`Map<String,
+ * Int>`, autolinks like `<https://…>`): a bare tag token only counts when
+ * its NAME is a known HTML tag, or when the same non-code source carries a
+ * PAIRED closing tag (`<foo>…</foo>` — an arbitrary-name HTML fragment).
+ * Comments and doctypes stay hits.
+ */
 const KNOWN_HTML_TAG_NAMES = new Set([
   'a', 'abbr', 'acronym', 'address', 'applet', 'area', 'article', 'aside', 'audio', 'b', 'base',
   'basefont', 'bdi', 'bdo', 'big', 'blockquote', 'body', 'br', 'button', 'canvas', 'caption',
@@ -98,11 +121,6 @@ const KNOWN_HTML_TAG_NAMES = new Set([
 ])
 /** `<tag …>` / `</tag>` / `<tag/>` tokens — the name is captured for the pair check. */
 const HTML_TAG_TOKEN_RE = /<(\/)?([a-zA-Z][a-zA-Z0-9]*)(?:\s?[^<>]*)?>|<!--|-->|<!DOCTYPE/gi
-
-interface BareLine {
-  text: string
-  index: number
-}
 
 /** Line indexes carrying an HTML construct (known tag, paired arbitrary
  * fragment, comment or doctype). */
@@ -149,15 +167,19 @@ function stripInlineCode(line: string): string {
   return line.replace(/`[^`]*`/g, (match) => ' '.repeat(match.length))
 }
 
-/** The non-whitelisted constructs found OUTSIDE fenced/inline code. */
-export function scanMarkdownConstructs(source: string): string[] {
-  const hits: string[] = []
-  const lines = source.split('\n')
-  let fence: { char: string; length: number } | null = null
+interface LineScan {
+  bareLines: BareLine[]
+  footnoteLines: number[]
+  tableLines: number[]
+}
+
+/** Fence-aware per-line collection shared by the file and paste scans. */
+function collectBareLines(source: string): LineScan {
   const bareLines: BareLine[] = []
   const footnoteLines: number[] = []
   const tableLines: number[] = []
-  lines.forEach((line, index) => {
+  let fence: { char: string; length: number } | null = null
+  source.split('\n').forEach((line, index) => {
     const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/)
     if (fence) {
       const marker = fenceMatch?.[1]
@@ -173,22 +195,41 @@ export function scanMarkdownConstructs(source: string): string[] {
     if (FOOTNOTE_RE.test(bare)) footnoteLines.push(index)
     else if (TABLE_ROW_RE.test(line)) tableLines.push(index)
   })
-  const htmlHitIndexes = scanHtmlHitIndexes(bareLines)
-  for (const index of htmlHitIndexes) hits.push(`html@L${index + 1}`)
-  // Preserve the original priority chain: a line reported as html is not
-  // re-reported as footnote/table.
+  return { bareLines, footnoteLines, tableLines }
+}
+
+function byLine(a: string, b: string): number {
+  const lineA = Number(a.match(/L(\d+)/)?.[1] ?? 0)
+  const lineB = Number(b.match(/L(\d+)/)?.[1] ?? 0)
+  return lineA - lineB
+}
+
+/** The non-storable constructs in a FILE source, OUTSIDE fenced/inline code. */
+export function scanMarkdownConstructs(source: string): string[] {
+  const hits: string[] = []
+  const { footnoteLines, tableLines } = collectBareLines(source)
   for (const index of footnoteLines) {
-    if (!htmlHitIndexes.has(index)) hits.push(`footnote@L${index + 1}`)
+    hits.push(`footnote@L${index + 1}`)
   }
   for (const index of tableLines) {
-    if (!htmlHitIndexes.has(index)) hits.push(`table@L${index + 1}`)
+    hits.push(`table@L${index + 1}`)
   }
   if (FRONTMATTER_RE.test(source)) hits.push('frontmatter@L1')
-  return hits.sort((a, b) => {
-    const lineA = Number(a.match(/L(\d+)/)?.[1] ?? 0)
-    const lineB = Number(b.match(/L(\d+)/)?.[1] ?? 0)
-    return lineA - lineB
-  })
+  return hits.sort(byLine)
+}
+
+/**
+ * The PASTE guard's scan (MarkdownFileEditor paste capture): everything the
+ * file scan catches, PLUS raw HTML — see the paste rationale above
+ * `scanHtmlHitIndexes`.
+ */
+export function scanPasteConstructs(text: string): string[] {
+  const hits = scanMarkdownConstructs(text)
+  const { bareLines } = collectBareLines(text)
+  for (const index of scanHtmlHitIndexes(bareLines)) {
+    hits.push(`html@L${index + 1}`)
+  }
+  return hits.sort(byLine)
 }
 
 /* ------------------------------------------------------------------ */

@@ -1772,7 +1772,7 @@ app.whenReady().then(async () => {
                   clearInterval(restoreTimer)
                   mainLog.warn('[connectors] boot channel restore gave up: trusted identity never resolved', { attempts: restoreAttempts })
                 }
-              })
+              }).catch(() => false) // P2-5 (审查修复): a rejected restore must not leave the timer ticking on an unhandled rejection.
             }, RESTORE_RETRY_INTERVAL_MS)
             restoreTimer.unref?.()
           }

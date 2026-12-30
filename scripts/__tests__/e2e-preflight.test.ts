@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
@@ -1748,6 +1749,103 @@ exit 3
       expect(item?.detail).not.toContain('DECOY-INTERNAL')
       expect(report.exitCode).toBe(0)
       expect(report.summaryLine).toContain('总结论=green')
+    })
+
+    describe('auth-partition 夹具验活（POO-588 第 7 项追加；同一项、永不阻塞、总数仍八项）', () => {
+      /** 在夹具根下造一份分区 Cookies（真实 Chrome 纪元 1601 微秒；名与值是诱饵串）。 */
+      function makeFixtureCookies(identitiesRoot: string, atMs: number): void {
+        const dir = join(identitiesRoot, 'feishu', 'auth-partition')
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const db = new Database(join(dir, 'Cookies'))
+        try {
+          db.exec('CREATE TABLE cookies (name TEXT NOT NULL, value TEXT NOT NULL, host_key TEXT NOT NULL, expires_utc INTEGER NOT NULL)')
+          db.query('INSERT INTO cookies (name, value, host_key, expires_utc) VALUES (?, ?, ?, ?)')
+            .run('DECOY-COOKIE-NAME-3f1', 'DECOY-COOKIE-VALUE-7d3', '.feishu.cn', (atMs + 11_644_473_600_000) * 1000)
+        } finally {
+          db.close()
+        }
+      }
+
+      /** 跑一次完整预检，回第 7 项（身份 + 授权窗分区合并在同一项里）。 */
+      async function runItem(root: string, identitiesRoot: string) {
+        const worktree = makeGreenWorktree(root)
+        const { identitiesRoot: ir, identityDir } = makeIdentityFixture(root)
+        const fake = makeFakeCli(root)
+        writeFileSync(fake.stateFile, statusJson('valid', iso(5 * DAY), iso(2 * HOUR)))
+        const report = await runPreflight({
+          ...baseOptions(root, worktree, root),
+          runner: stubRunner([], []),
+          connectorIdentitiesDir: identitiesRoot ?? ir,
+          connectorCliPath: fake.cliPath,
+          connectorCliRunner: fake.runner,
+        })
+        return {
+          report,
+          item: report.items.find((entry) => entry.id === 'connector-identity'),
+          identityDir: identitiesRoot ? undefined : identityDir,
+        }
+      }
+
+      it('AP-01 分区夹具缺失：detail 两段拼接（身份 + 分区），状态仍 pass，总数八项、退出 0', async () => {
+        const root = tempRoot('ap01')
+        const { report, item } = await runItem(root, join(root, 'no-such-identities'))
+        expect(item?.status).toBe('pass')
+        // 两段拼接：身份侧（无夹具跳过）+ 分区侧（POO-588），同一项内以「；」相连。
+        expect(item?.detail).toBe('无连接器身份夹具，跳过保活；无授权窗登录态夹具（首次使用先登录一次采集）')
+        expect(report.items).toHaveLength(8)
+        expect(report.exitCode).toBe(0)
+        expect(report.summaryLine).toContain('总结论=green')
+      })
+
+      it('AP-02 分区夹具有效：detail 报最早过期时间（ISO 齐毫秒），诱饵 cookie 名与值不出现', async () => {
+        const root = tempRoot('ap02')
+        const identitiesRoot = join(root, 'identities')
+        const atMs = Date.now() + 3 * DAY
+        makeFixtureCookies(identitiesRoot, atMs)
+        const { item } = await runItem(root, identitiesRoot)
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).toContain('授权窗登录态夹具有效，最早过期')
+        expect(item?.detail).toContain(new Date(atMs).toISOString())
+        expect(item?.detail).not.toContain('DECOY-COOKIE-VALUE')
+        expect(item?.detail).not.toContain('DECOY-COOKIE-NAME')
+      })
+
+      it('AP-03 分区夹具已过期：仍 pass 不阻塞，detail 给出处置（重新登录采集）', async () => {
+        const root = tempRoot('ap03')
+        const identitiesRoot = join(root, 'identities')
+        makeFixtureCookies(identitiesRoot, Date.now() - 2 * DAY)
+        const { report, item } = await runItem(root, identitiesRoot)
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).toContain('⚠️ 授权窗登录态夹具已过期')
+        expect(item?.detail).toContain('重新登录一次飞书授权窗采集')
+        expect(item?.detail).toContain('只影响需要授权窗登录态的旅程')
+        expect(report.items).toHaveLength(8)
+        expect(report.exitCode).toBe(0)
+        expect(report.summaryLine).toContain('总结论=green')
+      })
+
+      it('AP-04 分区夹具读不出（目录在但没有 Cookies）：pass 写明可能原因，不误导重新授权', async () => {
+        const root = tempRoot('ap04')
+        const identitiesRoot = join(root, 'identities')
+        mkdirSync(join(identitiesRoot, 'feishu', 'auth-partition'), { recursive: true, mode: 0o700 })
+        const { report, item } = await runItem(root, identitiesRoot)
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).toContain('授权窗登录态夹具读不出判据')
+        expect(item?.detail).toContain('Electron 版本差异')
+        expect(item?.detail).toContain('不阻塞起跑')
+        expect(item?.detail).not.toContain('重新真实授权')
+        expect(report.exitCode).toBe(0)
+      })
+
+      it('AP-05 接线钉源：分区检查独立 try/catch、内部错误只记固定文案与类名，状态硬压身份侧不参与裁决', () => {
+        const source = readFileSync(join(import.meta.dir, '..', 'e2e-preflight.ts'), 'utf8')
+        expect(source).toContain('inspectFixtureAuthPartition({ identitiesDir: options.connectorIdentitiesDir })')
+        expect(source).toContain('授权窗登录态夹具检查未完成（内部错误）')
+        expect(source).toContain('# auth-partition internal error:')
+        // 状态取自身份侧（分区任何状态都不改本项状态），detail 才做拼接。
+        expect(source).toContain('status: connectorIdentity.status,')
+        expect(source).toContain('detail: authPartitionDetail ? `${connectorIdentity.detail}；${authPartitionDetail}` : connectorIdentity.detail,')
+      })
     })
   })
 })

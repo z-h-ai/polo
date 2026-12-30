@@ -75,6 +75,9 @@ mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  // POO-585 U10: the carrier mints a viewer chrome registry and wraps the
+  // content slot in the Provider — the REAL infra module by file path.
+  const viewerChrome = require(`${new URL('../../../../../packages/ui/src/components/overlay/', import.meta.url).pathname}viewer-chrome.tsx`)
   const { createElement } = require('react')
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
@@ -92,7 +95,7 @@ mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
   const Spinner = ({ className }: any) => createElement('span', { className })
   return {
-    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, ...viewerChrome, Tooltip, TooltipTrigger, TooltipContent,
     TooltipProvider,
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
@@ -283,6 +286,17 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
     expect(calls.popOut).toBeUndefined()
     expect(calls.setCollapsed).toBeUndefined()
+  })
+
+  it('POO-585 U10: the ＋ keeps its aria source key `browserArea.tabStrip.newTab` and the Plus glyph (the 新建网页标签页 VALUES are U11/locale business)', () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+    const newTab = view.getByRole('button', { name: 'browserArea.tabStrip.newTab' })
+    expect(newTab.getAttribute('aria-label')).toBe('browserArea.tabStrip.newTab')
+    expect(newTab.getAttribute('tooltip')).toBeNull()
+    // the glyph is the real lucide Plus (the entry test does not stub lucide)
+    expect(newTab.querySelector('svg')?.getAttribute('class')).toContain('lucide-plus')
   })
 
   it('an area the mirror does not know yet renders the empty card (pre-broadcast boot)', () => {

@@ -37,6 +37,7 @@ import { useTranslation } from 'react-i18next'
 import { motion, useReducedMotion } from 'motion/react'
 import { toast } from 'sonner'
 import { dispatchGenUiAppPin, dispatchGenUiAppPublish } from '@polo-ai/ui/chat/GenUiAppCard'
+import { createViewerChromeRegistry, ViewerChromeProvider, type ViewerChromeRegistry } from '@polo-ai/ui'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { cn } from '@/lib/utils'
 import {
@@ -73,6 +74,7 @@ import { browserInstancesMapAtom } from '@/atoms/browser-pane'
 import { activateTabAtom, openTabsAtom } from '@/atoms/tab-browser'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
+import { useAreaViewViewerZoom } from '@/hooks/use-area-viewer-zoom'
 import { useAreaFindBar } from '@/hooks/use-area-find-bar'
 import { useNativePaneOcclusion } from '@/hooks/use-native-pane-occlusion'
 import { BrowserAreaChrome } from '@/components/browser/BrowserAreaChrome'
@@ -195,6 +197,21 @@ export function RightSidebarPane({
   const activeTab = activeTabOf(mirror)
   const hasArea = !!mirror && mirror.info.tabs.length > 0
 
+  // POO-585 (plan §1-①/②): the tabbed host owns ONE context-scoped viewer
+  // chrome registry per area (never a module-level global — the main window
+  // renders several surfaces at once and a global would teleport overlay
+  // controls into this row). The nav row's outlet and the Provider around
+  // BrowserAreaContent share it; the chrome measures the row width into it.
+  // Re-keyed per area so a conversation switch starts the next area clean.
+  const activeAreaKey = mirror ? areaKey(mirror.info.workspaceId, mirror.info.sessionId) : null
+  const viewerChromeRegistry: ViewerChromeRegistry = useMemo(() => {
+    // createViewerChromeRegistry() takes no arguments — the area key is the
+    // RESET TRIGGER (a conversation switch starts the next area clean), a
+    // dependency the linter cannot see; keep it referenced to say so.
+    void activeAreaKey
+    return createViewerChromeRegistry()
+  }, [activeAreaKey])
+
   // Nav-row state rides the legacy browserPane instance mirror (loading /
   // history flags live on the instance, not on BrowserAreaInfo).
   const instanceMap = useAtomValue(browserInstancesMapAtom)
@@ -240,6 +257,10 @@ export function RightSidebarPane({
   // every other kind ignores the nudge.
   const findBar = useAreaFindBar(activeTab)
   const { findOpen, findQuery, setFindQuery, findResult, closeFindBar, findNext } = findBar
+  // POO-585 (plan §1-③): Main re-routes a zoom shortcut on a built-in-viewer
+  // file tab to the zoom-requested nudge — resolve it against the ACTIVE tab
+  // and step THIS area's registry (a 'none' target dies here).
+  const handleZoomRequested = useAreaViewViewerZoom(viewerChromeRegistry, activeTab)
   const area = useBrowserAreaSync({
     currentSessionId,
     activeWorkspaceId,
@@ -248,6 +269,7 @@ export function RightSidebarPane({
     // any of the area's webContents).
     onFindRequested: findBar.handleFindRequested,
     onFocusAddressRequested: () => { navRowHandleRef.current?.focusAddress() },
+    onZoomRequested: handleZoomRequested,
   })
   // U7 ⌘L: the nav row's `focusAddress` handle (U4a contract).
   const navRowHandleRef = useRef<import('@/components/browser/BrowserAreaNavRow').BrowserAreaNavRowHandle | null>(null)
@@ -505,6 +527,9 @@ export function RightSidebarPane({
               host="sidebar"
               sessionId={mirror.info.sessionId}
               areaKey={areaKey(mirror.info.workspaceId, mirror.info.sessionId)}
+              // POO-585 (plan §1-②): the area's registry — the chrome measures
+              // the row into it and the nav row renders the outlet from it.
+              viewerChrome={viewerChromeRegistry}
               tabs={areaTabs}
               activeTabId={mirror.info.activeTabId}
               activeTab={activeTab}
@@ -540,32 +565,40 @@ export function RightSidebarPane({
               navRowHandleRef={navRowHandleRef}
             />
             {!suspended && (
-              <BrowserAreaContent
-                tab={activeTab}
-                sessionId={mirror.info.sessionId}
-                // POO-304 (U3): the pc* channels for the reference tab contents.
-                workspaceId={mirror.info.workspaceId}
-                // U4a r1 M3: Content decides the operating visual itself — only
-                // for `activeTab.role === 'agent'` and only while operating.
-                agentControl={mirror.agentControl}
-                host="sidebar"
-                // U5 / POO-341: the app tab's carrier slot — the same
-                // persistent BrowserView carrier as the pane era
-                // (canvasPane.embed). Keyed by TAB id (one per app): each app
-                // mounts its OWN host element, so switching between two app
-                // tabs cannot hit a same-bounds memo skip, and a switch (or a
-                // web tab in between) only UNEMBEDS the carrier — the guest
-                // keeps its page state for the next activation. The nonce
-                // remounts the surface when 「刷新」 has to fall back to a
-                // re-embed.
-                canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
-                  <CanvasPaneCard
-                    key={`${activeTab.id}#${canvasEmbedNonce}`}
-                    sessionId={mirror.info.sessionId}
-                    app={activeTab.app}
-                  />
-                ) : null}
-              />
+              // POO-585 (plan §1-②, review-scoped): the Provider wraps ONLY the
+              // content slot — the viewers inside read the registry through
+              // context (null → they keep their own headers); the chrome above
+              // is OUT of scope on purpose (its outlet takes the registry by
+              // prop), so the outlet and the portals provably share ONE
+              // instance without any module-level global.
+              <ViewerChromeProvider registry={viewerChromeRegistry}>
+                <BrowserAreaContent
+                  tab={activeTab}
+                  sessionId={mirror.info.sessionId}
+                  // POO-304 (U3): the pc* channels for the reference tab contents.
+                  workspaceId={mirror.info.workspaceId}
+                  // U4a r1 M3: Content decides the operating visual itself — only
+                  // for `activeTab.role === 'agent'` and only while operating.
+                  agentControl={mirror.agentControl}
+                  host="sidebar"
+                  // U5 / POO-341: the app tab's carrier slot — the same
+                  // persistent BrowserView carrier as the pane era
+                  // (canvasPane.embed). Keyed by TAB id (one per app): each app
+                  // mounts its OWN host element, so switching between two app
+                  // tabs cannot hit a same-bounds memo skip, and a switch (or a
+                  // web tab in between) only UNEMBEDS the carrier — the guest
+                  // keeps its page state for the next activation. The nonce
+                  // remounts the surface when 「刷新」 has to fall back to a
+                  // re-embed.
+                  canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
+                    <CanvasPaneCard
+                      key={`${activeTab.id}#${canvasEmbedNonce}`}
+                      sessionId={mirror.info.sessionId}
+                      app={activeTab.app}
+                    />
+                  ) : null}
+                />
+              </ViewerChromeProvider>
             )}
           </>
         )}

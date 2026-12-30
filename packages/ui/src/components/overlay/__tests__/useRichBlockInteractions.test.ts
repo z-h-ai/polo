@@ -3,8 +3,19 @@ import {
   clampScale,
   computeFitScale,
   cursorAnchoredTranslate,
+  useRichBlockInteractions,
   zoomStepScale,
 } from '../useRichBlockInteractions'
+
+// The keyboardShortcuts probes below render the hook — DOM + testing library
+// are registered HERE (top level; the library arms beforeAll at import time,
+// so it can never be imported inside a running test).
+if (typeof window === 'undefined') {
+  const { GlobalRegistrator } = await import('@happy-dom/global-registrator')
+  GlobalRegistrator.register()
+}
+const { render, screen, fireEvent, cleanup } = await import('@testing-library/react')
+const { createElement, useRef } = await import('react')
 
 describe('useRichBlockInteractions helpers', () => {
   it('clamps scale within bounds', () => {
@@ -32,5 +43,42 @@ describe('useRichBlockInteractions helpers', () => {
     )
     // min((1000*0.9)/2000 = 0.45, (800*0.9)/1000 = 0.72) = 0.45
     expect(fit).toBeCloseTo(0.45)
+  })
+})
+
+// ── POO-585 (U7): the keyboardShortcuts option wiring — inside a tabbed host
+// Main owns ⌘+/−/0 (the nudge is the single owner), so the overlay passes
+// `keyboardShortcuts: false` and the hook must NOT bind its window keydown;
+// outside a host (default true) the overlay's own shortcuts stay on.
+describe('useRichBlockInteractions keyboardShortcuts option (POO-585 U7)', () => {
+  it('default (true): ⌘+ steps and ⌘0 resets the scale', () => {
+    function Probe() {
+      const containerRef = useRef<HTMLDivElement | null>(null)
+      const { scale } = useRichBlockInteractions({ isOpen: true, containerRef })
+      return createElement('div', { 'data-testid': 'probe-scale' }, String(scale))
+    }
+    render(createElement(Probe))
+    expect(screen.getByTestId('probe-scale').textContent).toBe('1')
+
+    fireEvent.keyDown(window, { key: '=', metaKey: true })
+    expect(screen.getByTestId('probe-scale').textContent).toBe('1.25')
+    fireEvent.keyDown(window, { key: '0', metaKey: true })
+    expect(screen.getByTestId('probe-scale').textContent).toBe('1')
+    cleanup()
+  })
+
+  it('false: the window keydown handlers are not bound — a stroke steps nothing', () => {
+    function Probe() {
+      const containerRef = useRef<HTMLDivElement | null>(null)
+      const { scale } = useRichBlockInteractions({ isOpen: true, containerRef, keyboardShortcuts: false })
+      return createElement('div', { 'data-testid': 'probe-scale' }, String(scale))
+    }
+    render(createElement(Probe))
+
+    fireEvent.keyDown(window, { key: '=', metaKey: true })
+    fireEvent.keyDown(window, { key: '-', metaKey: true })
+    fireEvent.keyDown(window, { key: '0', metaKey: true })
+    expect(screen.getByTestId('probe-scale').textContent).toBe('1')
+    cleanup()
   })
 })

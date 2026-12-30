@@ -16,6 +16,7 @@ import { TiptapSlashMenu } from './TiptapSlashMenu'
 import { MermaidBlock } from './extensions/MermaidBlock'
 import { looksLikeMermaidSource } from './mermaid-source'
 import { LatexBlock } from './extensions/LatexBlock'
+import { RawHtmlBlock, RawHtmlInline } from './extensions/RawHtml'
 import { RichBlockInteractions } from './extensions/RichBlockInteractions'
 import { cn } from '../../lib/utils'
 import 'katex/dist/katex.min.css'
@@ -47,6 +48,11 @@ export function markdownCoreNodes() {
     }),
     MermaidBlock,
     LatexBlock,
+    // POO-585 (plan §1-⑨): raw HTML round-trips as inert source nodes (the
+    // placeholder renderer rules keep it out of the live DOM) instead of
+    // tripping the editability guard into source mode.
+    RawHtmlBlock,
+    RawHtmlInline,
     Image.configure({
       inline: false,
       allowBase64: true,
@@ -57,7 +63,10 @@ export function markdownCoreNodes() {
 /** The legacy-engine markdown extension with the editor's exact options. */
 function legacyMarkdownExtension() {
   return LegacyMarkdown.configure({
-    html: false,
+    // POO-585 (plan §1-⑨): html tokens are re-rendered into inert
+    // data-raw-html placeholders by the RawHtml nodes' parse setup — the raw
+    // source never reaches the DOM as markup.
+    html: true,
     transformPastedText: true,
     transformCopiedText: true,
   })
@@ -431,12 +440,6 @@ export interface TiptapMarkdownEditorHandle {
   canUndo(): boolean
   /** Select a ProseMirror position range (reveal/selection flows). */
   selectRange(from: number, to?: number): void
-  /** Format-strip actions (POO-450 裁决 1: bold + heading level only). */
-  toggleBold(): boolean
-  setHeadingLevel(level: 1 | 2 | 3 | 0): boolean
-  isBoldActive(): boolean
-  /** 0 = body text (not a heading). */
-  activeHeadingLevel(): 0 | 1 | 2 | 3
   /** Selection→anchor helper for the file editor surface. */
   lineCol(): { line: number; col: number }
 }
@@ -633,29 +636,6 @@ export const TiptapMarkdownEditor = React.forwardRef<TiptapMarkdownEditorHandle,
         } else {
           e.chain().setTextSelection({ from, to }).run()
         }
-      },
-      toggleBold(): boolean {
-        const e = live()
-        return e ? e.chain().focus().toggleBold().run() : false
-      },
-      setHeadingLevel(level: 1 | 2 | 3 | 0): boolean {
-        const e = live()
-        if (!e) return false
-        return level === 0
-          ? e.chain().focus().setNode('paragraph').run()
-          : e.chain().focus().setNode('heading', { level }).run()
-      },
-      isBoldActive(): boolean {
-        const e = live()
-        return e ? e.isActive('bold') : false
-      },
-      activeHeadingLevel(): 0 | 1 | 2 | 3 {
-        const e = live()
-        if (!e) return 0
-        for (const level of [1, 2, 3] as const) {
-          if (e.isActive('heading', { level })) return level
-        }
-        return 0
       },
       lineCol(): { line: number; col: number } {
         const e = live()

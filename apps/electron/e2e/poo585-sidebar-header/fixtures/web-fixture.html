@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>POO368 网页夹具</title>
+  </head>
+  <body>
+    <h1>POO368 网页夹具页</h1>
+    <p id="para-target">这是一个可选取目标的段落。 Selection counter: <span id="sel-count">0</span></p>
+    <button id="btn-one" type="button">按钮一</button>
+    <a id="link-next" href="/local-html/second.html">下一页</a>
+    <script>
+      // Selection telemetry: the element-picker highlights elements; the page
+      // counts selectionchange events so the armed assertion can read the
+      // guest's own view of picking.
+      let count = 0
+      document.addEventListener('selectionchange', () => {
+        count += 1
+        const el = document.getElementById('sel-count')
+        if (el) el.textContent = String(count)
+      })
+      document.getElementById('btn-one')?.addEventListener('click', () => {
+        document.getElementById('para-target')?.appendChild(document.createTextNode(' [clicked]'))
+      })
+    </script>
+  </body>
+</html>

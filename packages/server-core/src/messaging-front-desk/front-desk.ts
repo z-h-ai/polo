@@ -431,6 +431,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
       //    only governs messages without a quote target. quoted → 被引会话
       //    （引用命中不再改绑 — no pin rides the decision）; pinned → 钉住会话.
       if (input.ctx.quotedSessionId) {
+        input.ctx.onLanded?.(input.ctx.quotedSessionId)
         await deps.sessionPort.sendMessage(input.ctx.quotedSessionId, input.text)
         const context = deps.sessionPort.getContext(input.ctx.quotedSessionId)
         await settleLanded(input.ctx.quotedSessionId, context?.projectId ?? null, input.sourceTag, input.channelKey)

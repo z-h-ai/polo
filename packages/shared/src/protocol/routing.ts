@@ -538,6 +538,8 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // POO-265 U7: shortcut-driven renderer nudges are local window surfaces.
   RPC_CHANNELS.browserArea.FIND_REQUESTED,
   RPC_CHANNELS.browserArea.FOCUS_ADDRESS,
+  // POO-585 (plan §2.4): the viewer zoom nudge is the same local surface.
+  RPC_CHANNELS.browserArea.ZOOM_REQUESTED,
   RPC_CHANNELS.browserArea.STATE_CHANGED,
   RPC_CHANNELS.browserArea.REMOVED,
   RPC_CHANNELS.browserArea.FLASH_TAB,

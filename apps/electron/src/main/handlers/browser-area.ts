@@ -467,6 +467,11 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   manager.onFocusAddressRequested((payload) => {
     pushTyped(server, RPC_CHANNELS.browserArea.FOCUS_ADDRESS, { to: 'all' }, payload)
   })
+  // POO-585 (plan §2.4): the viewer zoom nudge — same broadcast surface, the
+  // viewer host routes it through the viewer chrome registry.
+  manager.onZoomRequested((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.ZOOM_REQUESTED, { to: 'all' }, payload)
+  })
   // POO-265 U8: sandbox-viewer fallbacks — chat-link opens (whose RPC result
   // also carries `status: 'fallback'`) and in-page trusted clicks (which have
   // no RPC caller at all) share this broadcast.

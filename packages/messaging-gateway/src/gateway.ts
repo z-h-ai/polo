@@ -211,6 +211,15 @@ export class MessagingGateway {
    */
   private readonly pausedTurnSessions = new Set<string>()
   /**
+   * POO-578 审查修复 (P1-2): sessions whose CURRENT turn was started from a
+   * chat landing (set at registerDeliveryRoute, cleared on the turn's
+   * `complete`/`interrupted`). The unbound guidance only speaks for a turn
+   * that actually came from the chat — without this marker a DESKTOP turn of
+   * the same session (zero targets after the chat route settled) would
+   * mis-fire the guidance line into the chat.
+   */
+  private readonly sessionsInChatTurn = new Set<string>()
+  /**
    * POO-552 (U6/D2): per-session inbound recency, one entry per session —
    * the send_chat_file target selection reads it to pick "最近入站那条"
    * when a session carries several enabled bindings. In-memory on purpose:
@@ -912,6 +921,7 @@ export class MessagingGateway {
       ...(threadId !== undefined ? { threadId } : {}),
       at: Date.now(),
     })
+    this.sessionsInChatTurn.add(sessionId)
     this.guidedUnboundSessions.delete(sessionId)
     this.log.info('front-desk landing delivery route registered', {
       event: 'front_desk_delivery_route',
@@ -922,7 +932,10 @@ export class MessagingGateway {
   }
 
   /** TTL sweep: routes older than the window are dropped (a turn that never
-   * completes must not pin its reply route forever). */
+   * completes must not pin its reply route forever). Same rhythm also keeps
+   * the guidance bookkeeping (lastChatOrigins / sessionsInChatTurn /
+   * guidedUnboundSessions) from growing without bound (POO-578 审查修复
+   * P2-2; the sessionsInChatTurn sweep rides the origin TTL — P3-d 复审修复). */
   private sweepDeliveryRoutes(): void {
     const cutoff = Date.now() - DELIVERY_ROUTE_TTL_MS
     for (const [key, route] of this.deliveryRoutes) {
@@ -931,6 +944,17 @@ export class MessagingGateway {
         this.log.info('delivery route expired', { event: 'delivery_route_expired', key })
       }
     }
+    for (const [sessionId, origin] of this.lastChatOrigins) {
+      if (origin.at < cutoff) this.lastChatOrigins.delete(sessionId)
+    }
+    // P3-d (复审修复): the in-chat-turn markers sweep by the SAME origin TTL
+    // — a marker whose chat origin expired (or vanished) can never fire the
+    // guidance again and must not outlive it.
+    for (const sessionId of this.sessionsInChatTurn) {
+      const origin = this.lastChatOrigins.get(sessionId)
+      if (!origin || origin.at < cutoff) this.sessionsInChatTurn.delete(sessionId)
+    }
+    if (this.guidedUnboundSessions.size > 500) this.guidedUnboundSessions.clear()
   }
 
   /** Clear every delivery route of a session (after its `complete` event). */
@@ -975,50 +999,6 @@ export class MessagingGateway {
    * delivery routes. A channel that appears in both is rendered ONCE (the
    * real binding wins — it carries the user's own config).
    */
-  /**
-   * POO-578 ①A (2026-12-29 用户裁决): a turn that finished with ZERO delivery
-   * targets used to vanish silently — the user saw their message answered
-   * nowhere (真机实证: the reply raced the route registration and hit this
-   * branch). When we know where that session's chat lives, say the one fixed
-   * guidance line instead of silence; never twice for the same session.
-   */
-  private maybeSendUnboundGuidance(event: SessionEvent): void {
-    if (event.type !== 'complete') return
-    const origin = this.lastChatOrigins.get(event.sessionId)
-    if (!origin) return
-    if (Date.now() - origin.at > DELIVERY_ROUTE_TTL_MS) {
-      this.lastChatOrigins.delete(event.sessionId)
-      return
-    }
-    if (this.guidedUnboundSessions.has(event.sessionId)) return
-    const adapter = this.adapters.get(origin.platform)
-    if (!adapter || !adapter.isConnected()) return
-    this.guidedUnboundSessions.add(event.sessionId)
-    void adapter
-      .sendText(
-        origin.channelId,
-        '这条回复还没落到具体会话。请先回复上面的数字选择放哪儿，再继续对话。',
-        origin.threadId !== undefined ? { threadId: origin.threadId } : {},
-      )
-      .then(() => {
-        this.log.info('unbound-reply guidance sent', {
-          event: 'unbound_reply_guidance',
-          sessionId: event.sessionId,
-          platform: origin.platform,
-          channelId: origin.channelId,
-        })
-      })
-      .catch((err) => {
-        this.log.warn('unbound-reply guidance send failed', {
-          event: 'unbound_reply_guidance_failed',
-          sessionId: event.sessionId,
-          platform: origin.platform,
-          channelId: origin.channelId,
-          error: err,
-        })
-      })
-  }
-
   private fanOutTargets(event: SessionEvent): Array<{ binding: ChannelBinding; adapter: PlatformAdapter }> {
     const targets: Array<{ binding: ChannelBinding; adapter: PlatformAdapter }> = []
     const seenChannels = new Set<string>()
@@ -1052,6 +1032,56 @@ export class MessagingGateway {
       })
     }
     return targets
+  }
+
+  /**
+   * POO-578 ①A (2026-12-29 用户裁决): a turn that finished with ZERO delivery
+   * targets used to vanish silently — the user saw their message answered
+   * nowhere (真机实证: the reply raced the route registration and hit this
+   * branch). When we know where that session's chat lives, say the one fixed
+   * guidance line instead of silence; 每条丢失的回复提示一次（路由重新登记即重新武装）。
+   */
+  private maybeSendUnboundGuidance(event: SessionEvent): void {
+    if (event.type !== 'complete') return
+    // P1-2 (审查修复): only a turn that STARTED from the chat may speak. A
+    // desktop continuation of the same session also completes with zero
+    // targets — the chat turn's own `complete` already consumed the marker,
+    // so this check is false for the desktop turn. The marker clear runs
+    // later in this same event dispatch (complete → 判定 → 发引导 → 清标记).
+    if (!this.sessionsInChatTurn.has(event.sessionId)) return
+    const origin = this.lastChatOrigins.get(event.sessionId)
+    if (!origin) return
+    if (Date.now() - origin.at > DELIVERY_ROUTE_TTL_MS) {
+      this.lastChatOrigins.delete(event.sessionId)
+      return
+    }
+    if (this.guidedUnboundSessions.has(event.sessionId)) return
+    const adapter = this.adapters.get(origin.platform)
+    if (!adapter || !adapter.isConnected()) return
+    this.guidedUnboundSessions.add(event.sessionId)
+    void adapter
+      .sendText(
+        origin.channelId,
+        '这条回复还没落到具体会话。请先回复上面的数字选择放哪儿，再继续对话。',
+        origin.threadId !== undefined ? { threadId: origin.threadId } : {},
+      )
+      .then(() => {
+        this.log.info('unbound-reply guidance sent', {
+          event: 'unbound_reply_guidance',
+          sessionId: event.sessionId,
+          platform: origin.platform,
+          channelId: origin.channelId,
+        })
+      })
+      .catch((err) => {
+        this.log.warn('unbound-reply guidance send failed', {
+          event: 'unbound_reply_guidance_failed',
+          sessionId: event.sessionId,
+          platform: origin.platform,
+          channelId: origin.channelId,
+          error: err,
+        })
+      })
   }
 
   /**
@@ -1226,6 +1256,14 @@ export class MessagingGateway {
     const targets = this.fanOutTargets(event)
     if (targets.length === 0) {
       this.maybeSendUnboundGuidance(event)
+      // P3-d (复审修复): the early return below SKIPS the complete-branch
+      // cleanup — the in-chat-turn marker must still die WITH the turn's own
+      // complete, whether or not the guidance fired. Left set, a later
+      // zero-target complete of the same session would find the marker
+      // armed and the stale guidance could fire again.
+      if (event.type === 'complete') {
+        this.sessionsInChatTurn.delete(event.sessionId)
+      }
       return
     }
 
@@ -1271,6 +1309,7 @@ export class MessagingGateway {
     // linger and leak later DESKTOP replies of that session into the chat.
     if (event.type === 'interrupted') {
       this.clearDeliveryRoutesForSession(event.sessionId)
+      this.sessionsInChatTurn.delete(event.sessionId)
       this.pausedTurnSessions.delete(event.sessionId)
     }
 
@@ -1279,6 +1318,10 @@ export class MessagingGateway {
     // them (the approval → resume → final answer must still arrive). The
     // user's BindingStore rows are untouched (bindings are not turn-scoped).
     if (event.type === 'complete') {
+      // P1-2 (审查修复): the chat turn settled — the "in chat turn" marker
+      // dies WITH the turn (after maybeSendUnboundGuidance's decision above,
+      // which is exactly the ordering the guidance relies on).
+      this.sessionsInChatTurn.delete(event.sessionId)
       if (this.pausedTurnSessions.has(event.sessionId)) {
         this.pausedTurnSessions.delete(event.sessionId)
         this.log.info('paused turn resumed — delivery routes kept', {

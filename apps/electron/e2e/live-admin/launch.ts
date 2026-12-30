@@ -42,7 +42,17 @@ import {
 } from './cdp.ts'
 import { startFakeAdmin, type FakeAdminHandle } from './fake-admin.ts'
 // POO-546：连接器身份夹具播种（--seed-connectors；在实例目录重建后、拉起任何进程之前调用）。
-import { applySeedConnectorIdentities, assertSeedableIdentities } from './connector-identity-fixture.ts'
+import { applySeedConnectorIdentities, assertSeedableIdentities, type SeedPlan } from './connector-identity-fixture.ts'
+// POO-588：授权窗登录态分区夹具（同一旗标播种、同一收尾时机回采）与 lark-cli 身份收尾回采。
+import {
+  AUTH_PARTITION_PLATFORMS,
+  recaptureAuthPartition,
+  resolveFixtureAuthPartitionDir,
+  resolveInstanceAuthPartitionDir,
+  seedAuthPartition,
+  type RecaptureOutcome,
+} from './connector-auth-partition.ts'
+import { recaptureConnectors } from './connector-identity-recapture.ts'
 // POO-546 审查修复（P3-4/P3-5）：夹具根解析走 connector-identity-paths.ts（与预检同一份规则），
 // LiveAdminError 抽到独立模块、这里原样再导出保持既有导入方不变。
 import { resolveConnectorIdentitiesDir } from './connector-identity-paths.ts'
@@ -178,6 +188,12 @@ export interface SessionInfo {
   fake_admin_pid: number | null
   handler_before: HandlerSnapshot
   other_instances_at_launch: number[]
+  /**
+   * 本次启动播种连接器夹具实际用的夹具根（--seed-connectors 才有值，否则 null）：
+   * stop 回采优先读它——回采侧若按 stop 时刻的环境变量解析，可能与播种侧不同根，
+   * 错根回采会把实例身份盖进（甚至盖掉）用户真实的夹具。
+   */
+  connector_identities_dir: string | null
   started_at: string
 }
 
@@ -192,6 +208,39 @@ export interface LaunchEvidence {
   build_older_than_head: boolean
   /** 第 7 项通过时的 open_external_guard 快照（wrapper-diag 原样），随 launch-result 落证据可查。 */
   open_external_guard: OpenExternalGuardDiag
+}
+
+/** 分区播种的逐平台结果（POO-588；夹具分区缺失不阻塞，只记原因——D3 分级口径）。 */
+export interface SeededAuthPartition {
+  platform: string
+  seeded: boolean
+  /** 只含路径与原因短语；不抛错时这里说明为什么没播。 */
+  detail: string
+}
+
+/**
+ * 授权窗登录态分区的逐平台播种（POO-588，步骤 4.6；--seed-connectors 才走到这里）：
+ * 在播种计划的支持平台里逐个尝试——夹具分区存在就整目录拷进实例；缺失记
+ * `seeded:false` 与原因，绝不抛错（D3：分区夹具有「首次采集前必然不存在」的生命周期，
+ * 硬错误会打断 POO-546 已验收的既有用法，缺夹具的路径正好是首次采集入口）。
+ */
+export function seedAuthPartitionsForPlan(instanceDir: string, plan: SeedPlan): SeededAuthPartition[] {
+  const supported = (AUTH_PARTITION_PLATFORMS as readonly string[]).filter((platform) => plan.platforms.includes(platform))
+  const out: SeededAuthPartition[] = []
+  for (const platform of supported) {
+    const fixturePartitionDir = resolveFixtureAuthPartitionDir(plan.identitiesDir, platform)
+    if (!existsSync(fixturePartitionDir)) {
+      out.push({ platform, seeded: false, detail: '授权窗登录态夹具不存在，先登录一次采集' })
+      continue
+    }
+    seedAuthPartition({ instanceDir, fixtureDir: fixturePartitionDir })
+    out.push({
+      platform,
+      seeded: true,
+      detail: `已从 ${fixturePartitionDir} 播种进 ${resolveInstanceAuthPartitionDir(instanceDir)}`,
+    })
+  }
+  return out
 }
 
 export interface LaunchResult {
@@ -209,6 +258,8 @@ export interface LaunchResult {
   other_instances_at_launch: number[]
   /** 本次播种进实例 config/connectors 的平台名（--seed-connectors 才非空；POO-546）。 */
   seeded_connectors: string[]
+  /** 授权窗登录态分区的逐平台播种结果（--seed-connectors 才非空数组；POO-588）。 */
+  seeded_auth_partitions: SeededAuthPartition[]
   evidence: LaunchEvidence
 }
 
@@ -243,6 +294,10 @@ export interface StopResult {
   profile_dir: string | null
   /** open-external.jsonl 记录数（POO-544）：wrapper 把 openExternal 拦成录制不真开；缺文件按 0。 */
   open_external_count: number | null
+  /** 连接器身份（lark-cli）收尾回采结果（POO-548/588；rmSync 之前、与是否 --purge 无关）。 */
+  recaptured_connectors: RecaptureOutcome
+  /** 授权窗登录态分区收尾回采结果（POO-588；同上）。 */
+  recaptured_auth_partition: RecaptureOutcome
 }
 
 export interface FailureResult {
@@ -1624,6 +1679,16 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
   // 只做拷贝与合并写入（解析已在 3.9 的播种计划里完成，G4），不再读夹具。
   const seededConnectors = seedPlan ? applySeedConnectorIdentities(instanceDir, seedPlan) : []
 
+  // 4.6) 授权窗登录态分区播种（POO-588，同一旗标播两份夹具）：lark-cli 身份播完随后逐个
+  // 支持的平台尝试分区播种。分区夹具缺失不阻塞（D3：它有「首次采集前必然不存在」的生命
+  // 周期，硬错误会打断 POO-546 已验收的既有用法），只记进结果并提示先采集一次；非支持
+  // 平台不播种（分区机制未验证，POO-588「不做」）。
+  const seededAuthPartitions = seedPlan ? seedAuthPartitionsForPlan(instanceDir, seedPlan) : []
+
+  // 播种实际用的夹具根固化进会话文件（见 SessionInfo.connector_identities_dir）：
+  // stop 回采读它，不按 stop 时刻的环境变量重解析。
+  const connectorIdentitiesDir = seedPlan ? seedPlan.identitiesDir : null
+
   // 5) 证据目录（可选；--evidence-dir 或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）。
   const evidenceDir: string | null = pickEvidenceDir(options.evidenceDir)
   if (evidenceDir) {
@@ -1809,6 +1874,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
             fake_admin_pid: fakeAdmin?.pid ?? null,
             handler_before: handlerBefore,
             other_instances_at_launch: others.map((o) => o.pid),
+            connector_identities_dir: connectorIdentitiesDir,
             started_at: new Date().toISOString(),
           },
           instanceDir,
@@ -1848,6 +1914,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         fake_admin_pid: fakeAdmin?.pid ?? null,
         handler_before: handlerBefore,
         other_instances_at_launch: others.map((o) => o.pid),
+        connector_identities_dir: connectorIdentitiesDir,
         started_at: new Date().toISOString(),
       }
       writePrivate(sessionFile, `${JSON.stringify(session, null, 2)}\n`)
@@ -1868,6 +1935,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         handler_before: handlerBefore,
         other_instances_at_launch: others.map((o) => o.pid),
         seeded_connectors: seededConnectors,
+        seeded_auth_partitions: seededAuthPartitions,
         evidence,
       }
       if (evidenceDir) {
@@ -1986,6 +2054,52 @@ async function terminateDiscoveredByPid(pid: number): Promise<boolean> {
   return !alive(pid)
 }
 
+/**
+ * 收尾回采（POO-588，承 POO-548；两个 stop 分支共用，rmSync 之前调用）：lark-cli 身份与
+ * 授权窗登录态分区「存在即采、先验活再写」，与是否 --purge 无关（D4）。实例目录不存在或
+ * 里面没有可采物 → 全部 skipped 不报错（ACR-04）；回采本身的意外错误不拦收尾——夹具保持
+ * 原样，错误只记类名（与预检第 7 项的兜底同规）。
+ * 夹具根优先用 launch 播种时记进会话文件的 `connector_identities_dir`（旧会话文件没有该
+ * 字段或值不对时回退环境变量解析）：回采侧按 stop 时刻环境变量解析可能与播种侧不同根，
+ * 错根回采会把实例身份盖进用户真实的夹具。
+ */
+function recaptureForStop(
+  instanceDir: string,
+  recordedIdentitiesDir?: unknown,
+): { recapturedConnectors: RecaptureOutcome; recapturedAuthPartition: RecaptureOutcome } {
+  const recorded = typeof recordedIdentitiesDir === 'string' && recordedIdentitiesDir.trim() ? recordedIdentitiesDir : undefined
+  const identitiesDir = recorded ?? resolveConnectorIdentitiesDir()
+  const safe = (run: () => RecaptureOutcome, label: string): RecaptureOutcome => {
+    try {
+      return run()
+    } catch (error) {
+      const name = error instanceof Error ? error.name : 'Unknown'
+      return { status: 'kept-fixture', detail: `${label}回采未完成（内部错误：${name}），夹具保持原样` }
+    }
+  }
+  // 平台清单与播种侧同源（AUTH_PARTITION_PLATFORMS），两边口径不分叉；当前清单只有一个
+  // 平台，聚合结果与单平台逐字一致，平台增多时把各平台结果合并进 StopResult 的单条。
+  const partitionOutcomes = (AUTH_PARTITION_PLATFORMS as readonly string[]).map((platform) =>
+    safe(() => recaptureAuthPartition(instanceDir, resolveFixtureAuthPartitionDir(identitiesDir, platform)), '授权窗登录态分区'),
+  )
+  return {
+    recapturedConnectors: safe(() => recaptureConnectors(instanceDir, identitiesDir), '连接器身份'),
+    recapturedAuthPartition: mergeAuthPartitionOutcomes(partitionOutcomes),
+  }
+}
+
+/** 多平台分区回采结果聚合成 StopResult 的单条：采了 > 保夹具 > 没有可采物（detail 逐平台拼接）。 */
+function mergeAuthPartitionOutcomes(outcomes: RecaptureOutcome[]): RecaptureOutcome {
+  if (outcomes.length === 1) return outcomes[0] as RecaptureOutcome
+  for (const status of ['recaptured', 'kept-fixture'] as const) {
+    const hits = outcomes.filter((outcome) => outcome.status === status)
+    if (hits.length > 0) {
+      return { status, detail: hits.map((outcome) => outcome.detail).join('；') }
+    }
+  }
+  return { status: 'skipped', detail: outcomes.map((outcome) => outcome.detail).join('；') }
+}
+
 export async function stopIsolatedClient(options: StopOptions): Promise<StopResult> {
   const repoRoot = resolveRepoRoot(options.repoRoot, false)
   if (options.all) return stopAllDiscoveredInstances(repoRoot, options)
@@ -2005,6 +2119,8 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
   let handlerChanged: boolean | null
   let stillRunning: number[] | null
   let profileDir: string
+  let recapture: ReturnType<typeof recaptureForStop>
+  let openExternalCount: number
 
   if (!existsSync(sessionFile)) {
     // 没有会话文件（实例从未启动，或启动在写会话前被打断）也能收尾：INSTANCE_ALREADY_RUNNING
@@ -2031,6 +2147,10 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     } else {
       quitVia = 'not-running'
     }
+    // 收尾回采（POO-588）：rmSync 之前把实例里还活着的身份采回夹具。没有会话文件就
+    // 没有播种根可读，按环境变量解析（与 POO-588 的旧行为一致）。
+    openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
+    recapture = recaptureForStop(instanceDir)
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
     }
@@ -2060,13 +2180,16 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     handlerChanged = !handlerSame(session.handler_before, handlerAfter)
 
     stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
+    // 收尾回采（POO-588）：此刻客户端已退出、rmSync 尚未执行；夹具根以播种时
+    // 记进会话文件的为准（旧会话文件回退环境变量）。
+    openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
+    recapture = recaptureForStop(instanceDir, session.connector_identities_dir)
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
     }
     profileDir = options.purge ? '(已删除)' : instanceDir
   }
 
-  const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
   // 复扫为唯一真相（决定 3）：no_residual_process 不再取任何分支的硬编码值；同实例号按归属拆分（R3）。
   const { residual, reported } = scanSingleInstanceResidual(repoRoot, options, instance, instanceDir)
   const result: StopResult = {
@@ -2085,6 +2208,8 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     purged: options.purge,
     profile_dir: profileDir,
     open_external_count: openExternalCount,
+    recaptured_connectors: recapture.recapturedConnectors,
+    recaptured_auth_partition: recapture.recapturedAuthPartition,
   }
   if (options.evidenceDir) {
     const dir = resolve(options.evidenceDir)

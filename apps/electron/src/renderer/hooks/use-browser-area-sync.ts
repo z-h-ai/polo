@@ -24,6 +24,7 @@ import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tool
 import {
   RPC_CHANNELS,
   type BrowserAreaInfo,
+  type BrowserAreaZoomNudgePayload,
   type BrowserInstanceInfo,
   type ElectronAPI,
 } from '../../shared/types'
@@ -71,6 +72,14 @@ export interface UseBrowserAreaSyncOptions {
    */
   onFindRequested?: (sessionId: string) => void
   onFocusAddressRequested?: (sessionId: string) => void
+  /**
+   * POO-585 (plan §2.4): a zoom nudge (⌘+/−/0) Main re-routed off
+   * `bpm.setTabZoom` because the area's active tab is a built-in-viewer file
+   * tab. Same dual-id filter + one-instance discipline as the find nudge; the
+   * carrier resolves the target against the ACTIVE tab and forwards to its
+   * viewer chrome registry (`useAreaViewViewerZoom`).
+   */
+  onZoomRequested?: (payload: BrowserAreaZoomNudgePayload) => void
 }
 
 export interface BrowserAreaSyncControls {
@@ -121,6 +130,7 @@ export function useBrowserAreaSync({
   remoteWorkspaceId,
   onFindRequested,
   onFocusAddressRequested,
+  onZoomRequested,
 }: UseBrowserAreaSyncOptions): BrowserAreaSyncControls {
   const store = useStore()
   // The ambient jotai store (the <JotaiProvider> context store) — NOT
@@ -134,6 +144,8 @@ export function useBrowserAreaSync({
   onFindRequestedRef.current = onFindRequested
   const onFocusAddressRequestedRef = useRef(onFocusAddressRequested)
   onFocusAddressRequestedRef.current = onFocusAddressRequested
+  const onZoomRequestedRef = useRef(onZoomRequested)
+  onZoomRequestedRef.current = onZoomRequested
 
   const updateArea = useSetAtom(updateBrowserAreaAtom)
   const removeArea = useSetAtom(removeBrowserAreaAtom)
@@ -265,6 +277,14 @@ export function useBrowserAreaSync({
       if (!areaTargetsContext(payload.workspaceId, l, r)) return
       if (payload.sessionId === sid) onFocusAddressRequestedRef.current?.(payload.sessionId)
     }) ?? (() => {})
+    // POO-585 (plan §2.4): the zoom nudge carries the same dual-id envelope as
+    // the find nudge — one subscription per renderer, session-filtered here,
+    // target resolution left to the carrier's registry callback.
+    const offZoomRequested = api.onZoomRequested?.((payload) => {
+      const { activeWorkspaceId: l, remoteWorkspaceId: r, currentSessionId: sid } = contextRef.current
+      if (!areaTargetsContext(payload.workspaceId, l, r)) return
+      if (payload.sessionId === sid) onZoomRequestedRef.current?.(payload)
+    }) ?? (() => {})
 
     // U1b: the assistant tab's control state rides the browserPane stream.
     // Area tabs carry `role: 'agent'`; the area's ACTIVE TAB never comes from
@@ -305,6 +325,7 @@ export function useBrowserAreaSync({
       offControl()
       offFind()
       offFocusAddress()
+      offZoomRequested()
       offPaneState()
     }
   }, [updateArea, removeArea, flashTab, clearFlash, setControlMode, setControlActive, controlSupported])

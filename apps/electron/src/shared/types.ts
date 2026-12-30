@@ -288,6 +288,7 @@ import type {
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetControlSupportedRequest,
   BrowserAreaShortcutNudgePayload,
+  BrowserAreaZoomNudgePayload,
   BrowserPaneFindResultPayload,
   BrowserAreaPopOutRequest,
   BrowserAreaReturnToSidebarRequest,
@@ -2249,6 +2250,8 @@ export interface ElectronAPI {
     onFindRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
     /** POO-265 U7: an area shortcut asked to focus the address bar (⌘L). */
     onFocusAddressRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
+    /** POO-585 (plan §2.4): a zoom shortcut on a built-in-viewer file tab — the viewer host routes it to the registry. */
+    onZoomRequested(callback: (payload: BrowserAreaZoomNudgePayload) => void): () => void
     onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */

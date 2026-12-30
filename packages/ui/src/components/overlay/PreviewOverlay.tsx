@@ -23,6 +23,7 @@ import { useRegisterBodyLayer } from '../../context/body-layer-scope'
 import { FullscreenOverlayBase } from './FullscreenOverlayBase'
 import { FullscreenOverlayBaseHeader } from './FullscreenOverlayBaseHeader'
 import { OverlayErrorBanner } from './OverlayErrorBanner'
+import { useViewerChrome } from './viewer-chrome'
 import type { PreviewBadgeVariant } from '../ui/PreviewHeader'
 
 /** Badge color variants - re-export for backwards compatibility */
@@ -96,6 +97,11 @@ export function PreviewOverlay({
   const bgClass = className || OVERLAY_BG
   const responsiveMode = useOverlayMode()
   const isModal = responsiveMode === 'modal'
+  // POO-585 (plan §1-②): a tabbed host's scoped registry means the second
+  // chrome row carries the viewer's controls — the embedded branch drops its
+  // own header entirely (structured header props are ignored, not rendered
+  // hidden). Outside a host (null) the embedded header is unchanged.
+  const viewerChrome = useViewerChrome()
 
   // Handle Escape key for modal mode only (fullscreen mode uses FullscreenOverlayBase which handles ESC)
   useEffect(() => {
@@ -169,7 +175,7 @@ export function PreviewOverlay({
   if (embedded) {
     return (
       <div className={`flex flex-col ${bgClass} h-full w-full overflow-hidden rounded-lg border border-foreground/5`}>
-        {header}
+        {viewerChrome ? null : header}
         {contentArea}
       </div>
     )

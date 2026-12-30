@@ -258,3 +258,89 @@ describe('POO-450 U10 plain text face', () => {
     expect(registry.getSnapshot(PATH)?.hasUnwrittenChanges).toBe(false)
   })
 })
+
+describe('POO-585 U9 plain text face: the tabbed host second row', () => {
+  it('portals the chips into the outlet and publishes editChips-only caps', async () => {
+    const { createViewerChromeRegistry, ViewerChromeProvider, ViewerChromeOutlet } = await import('@polo-ai/ui')
+    const registryHandle = createViewerChromeRegistry()
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    const calls: WriteCall[] = []
+    setFileEditorBridgeForTests({
+      fileWriteText(input: FileWriteTextInput): Promise<FileWriteTextResult> {
+        const { promise, resolve, reject } = deferred<FileWriteTextResult>()
+        calls.push({ input, resolve, reject })
+        return promise
+      },
+    })
+    const electronApi = {
+      fileEdit: async (request: { op: string }): Promise<unknown> => {
+        if (request.op === 'describe') {
+          return {
+            op: 'describe',
+            result: { realPath: PATH, kind: 'text', sizeBytes: FILE_SOURCE.length, mtimeMs: 0, textEditable: true, writeScope: 'own', rev: REV1 },
+          }
+        }
+        if (request.op === 'readText') {
+          return {
+            op: 'readText',
+            result: { status: 'ok', realPath: PATH, content: FILE_SOURCE, rev: REV1, sizeBytes: FILE_SOURCE.length, mtimeMs: 0, eol: 'lf', bom: false },
+          }
+        }
+        throw new Error(`unexpected op ${request.op}`)
+      },
+      onSessionEvent: (_cb: unknown) => () => {},
+    }
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronApi })
+
+    const { FileEditorHost } = await import('../FileEditorHost')
+    const { PlainTextFileEditor } = await import('../PlainTextFileEditor')
+    const view = render(
+      createElement(
+        ViewerChromeProvider,
+        {
+          registry: registryHandle,
+          children: [
+            createElement(ViewerChromeOutlet, { registry: registryHandle }),
+            createElement(
+              FileEditorHost,
+              { options: { realPath: PATH, fileName: 'data.json', format: 'text' as const } },
+              createElement(PlainTextFileEditor, { onClose: () => {}, filePath: PATH }),
+            ),
+          ],
+        },
+      ),
+    )
+    await act(async () => { await settleMicrotasks() })
+    await act(async () => { await settleMicrotasks() })
+
+    // The face publishes the plain-text caps: chips yes, no mode toggle.
+    expect(registryHandle.getCaps()).toEqual({
+      marker: false,
+      toggleCount: 0,
+      toggleLabeled: false,
+      pageNav: false,
+      zoom: false,
+      editChips: true,
+      editToggle: false,
+    })
+
+    // An edit → write settle → the saved flash chip appears INSIDE the
+    // outlet (nowhere inline — the own header is suppressed in chrome mode).
+    await act(async () => {
+      fireEvent.change(view.container.querySelector('[data-testid="plain-text-editor-area"]')!, { target: { value: '{"name": "edited"}\n' } })
+    })
+    await act(async () => { clock.advance(1000); await settleMicrotasks() })
+    await act(async () => { await settleWritten(calls[0]!) })
+    const outlet = document.querySelector('[data-testid="browser-area-row2-controls"]')!
+    expect(outlet).not.toBeNull()
+    expect(outlet.querySelector('[data-testid="file-editor-save-status"]')?.getAttribute('data-save-state')).toBe('saved')
+    // Nowhere inside the FACE subtree (the outlet is a sibling of it).
+    const faceEl = view.container.querySelector('[data-testid="plain-text-file-editor"]')!
+    expect(faceEl.querySelector('[data-testid="file-editor-save-status"]')).toBeNull()
+    // The textarea itself still renders in the face body.
+    expect(view.container.querySelector('[data-testid="plain-text-editor-area"]')).not.toBeNull()
+
+    view.unmount()
+  })
+})

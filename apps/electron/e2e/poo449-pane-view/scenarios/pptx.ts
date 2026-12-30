@@ -39,8 +39,12 @@ export const PPTX_CHROME: Scenario = {
     const path = `${ctx.workspace}/fixtures/${FIXTURE_PPTX}`
     await openFileTab(ctx, path)
     await ctx.until(async () => (await paneProbe(ctx)).contentFile)
-    // The office header chrome mounts with the viewer.
+    // The office chrome mounts with the viewer. POO-585: the controls now
+    // mount through the row-2 outlet portal and the pill's text fills AFTER
+    // the deck resolves (placeholder face at mount) — wait the TEXT up, not
+    // just the element.
     await waitFor(ctx, '[data-testid="office-page-indicator"]')
+    await ctx.until(async () => Boolean(await domText(ctx, '[data-testid="office-page-indicator"]')), 15000)
     const idleIndicator = await domText(ctx, '[data-testid="office-page-indicator"]')
     ctx.check('UEV-07 前置：页码指示器出现', Boolean(idleIndicator), { idleIndicator })
 

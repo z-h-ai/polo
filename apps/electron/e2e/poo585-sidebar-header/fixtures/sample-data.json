@@ -1,0 +1,11 @@
+{
+  "release": "v7.2.0",
+  "channel": "stable",
+  "features": [
+    { "id": "sidebar-two-rows", "enabled": true, "rollout": 1.0 },
+    { "id": "viewer-merged-zoom", "enabled": true, "rollout": 0.6 },
+    { "id": "markdown-wysiwyg-html", "enabled": true, "rollout": 0.25 }
+  ],
+  "limits": { "maxOpenTabs": 20, "popoutMinWidth": 480 },
+  "notes": "合成样例数据，仅用于查看器验收。"
+}

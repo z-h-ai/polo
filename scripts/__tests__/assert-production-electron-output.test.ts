@@ -225,6 +225,8 @@ describe('assert-production-electron-output (structural shapes)', () => {
 
   it.skipIf(!distExists)(
     'the REAL built dist passes; restore-transformed REAL chunks fail',
+    // 用例预算 20s（POO-590/592 同款）：真实 dist 全量 chunk 逐文件断言在
+    // 门禁并行负载下超默认 5s（8292ms 假红）——纯预算放宽、断言不变。
     () => {
       const chunkFiles = collectRendererChunkFiles(RENDERER_DIST)
       expect(chunkFiles.length).toBeGreaterThan(0)
@@ -248,6 +250,7 @@ describe('assert-production-electron-output (structural shapes)', () => {
         ),
       ).toThrow(/Office patch shape assertion FAILED/)
     },
+    20_000,
   )
 })
 

@@ -40,6 +40,7 @@ import {
 import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils/image-transcode'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { viewerFindRequestAtomFamily } from '@/atoms/viewer-find'
+import { countActiveChangeRecords } from '@/components/file-editor/ai-change-model'
 import { createChatLinkOpener } from '@/lib/chat-link-routing'
 import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
 import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
@@ -127,6 +128,11 @@ export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, em
   // (absent outside a FileEditorHost; the viewer behaves as before).
   const editor = useOptionalFileEditorContext()
   const contentRevision = editor?.snapshot?.contentRevision ?? 0
+  // POO-585 复查 fix (caps answer to the RENDERED controls): the marker
+  // element rides only when it will actually render — see FilePreviewPane's
+  // matching gate (a permanent element overstated the marker CAP and the
+  // ladder hid the page total at widths that keep it full).
+  const markerVisible = countActiveChangeRecords(editor?.snapshot?.changeSets ?? []) > 0
   // POO-449 U6b (UEV-11): the tab's ⌘F request counter (U3's family). The
   // '' family atom only exists so the hook is unconditional; without a tab id
   // the nonce never reaches the viewer.
@@ -243,8 +249,9 @@ export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, tabId, em
           // real tab id opens the pptx search panel.
           findNonce={tabId ? findNonceValue : undefined}
           // POO-450 (U9): the quiet 「助手改了 N 处」 marker (nothing when the
-          // file has no active assistant changes).
-          headerExtra={<AiQuietMarker />}
+          // file has no active assistant changes) — passed only when it
+          // renders, so the row's marker CAP matches the DOM.
+          headerExtra={markerVisible ? <AiQuietMarker /> : undefined}
           // POO-449 review P1-2: the sidebar host drops the traffic-light spacer.
           embedded={embedded}
         />

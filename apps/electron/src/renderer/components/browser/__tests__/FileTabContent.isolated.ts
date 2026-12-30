@@ -62,7 +62,13 @@ mock.module('@polo-ai/ui', async () => {
   // table — the REAL pure module (no react-pdf in its import graph), the same
   // stand-in pattern the project-context suites use.
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
+  // POO-585 U10: the REAL viewer-chrome infra (pure react/react-dom) — the
+  // editor faces' graph name-imports its hooks (AiQuietMarker's
+  // useViewerChromeLayout et al.); outside a tabbed host they resolve null,
+  // which is exactly the provider-null path this suite pins.
+  const viewerChrome = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx', import.meta.url)))
   return {
+    ...viewerChrome,
     // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
     // Suspense — stubbed here like the rest of the barrel.
     Spinner: passthrough('div'),

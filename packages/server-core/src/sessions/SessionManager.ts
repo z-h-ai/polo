@@ -23930,6 +23930,13 @@ export class SessionManager implements ISessionManager {
     const workspace: Workspace = this.runtimeWorkspace
       ?? getWorkspaces()[0]
       ?? ({ id: 'front-desk', name: 'FrontDesk', rootPath: join(process.cwd(), '.polo-front-desk'), createdAt: Date.now() } as Workspace)
+    if (!this.runtimeWorkspace && getWorkspaces().length === 0) {
+      // P2-6 (审查修复): the synthetic last resort is NOT registered in the
+      // workspace registry — the front desk's 新开一个 createSession will
+      // fail against it. Say so (the coordinator builds once, so this warn
+      // is once per process).
+      sessionLog.warn('front-desk fallback synthetic workspace; 新开会话将失败')
+    }
     const messagingDir = join(workspace.rootPath, 'messaging')
     const stateStore = createFrontDeskStateStore(messagingDir)
 

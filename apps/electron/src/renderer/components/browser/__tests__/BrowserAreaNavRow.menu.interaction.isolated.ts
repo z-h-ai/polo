@@ -73,6 +73,9 @@ mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  // POO-585 U10: the nav row's file row consumes the viewer chrome infra —
+  // the REAL registry/portal module by file path (pure react/react-dom).
+  const viewerChrome = require(`${new URL('../../../../../../../packages/ui/src/components/overlay/', import.meta.url).pathname}viewer-chrome.tsx`)
   const { createElement } = require('react')
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
@@ -82,6 +85,7 @@ mock.module('@polo-ai/ui', () => {
     BrowserControls,
     SimpleDropdown,
     SimpleDropdownItem,
+    ...viewerChrome,
     Tooltip,
     TooltipTrigger,
     TooltipContent,
@@ -226,6 +230,11 @@ function openMenuLabels(): string[] {
     .filter((text) => text.length > 0)
 }
 
+/** The open menu's group separators (POO-585 plan §1-⑩: one between consecutive groups). */
+function openMenuSeparatorCount(): number {
+  return document.querySelectorAll('[role="separator"]').length
+}
+
 afterEach(() => {
   cleanup()
   areaCalls.openFile = []
@@ -233,18 +242,19 @@ afterEach(() => {
 })
 
 describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and keeps the composed order', () => {
-  it('a BOUND project file: 在文件页中显示 first, then the OS trio (4 items)', async () => {
+  it('a BOUND project file: the OS trio (①), then 在文件页中显示 (②) — POO-585 grouped order (4 items)', async () => {
     const view = renderRow(tabFixture({
       url: '/Users/me/Polo/项目文件/space/需求说明.md',
       file: { state: 'project', assetId: 'as-1', version: 3, refVersion: 1 },
     }))
-    // The address line shows 「项目文件 · v3」 (stubbed key + interpolation),
-    // NEVER the cache path; the copy button is present (local copy bound).
+    // The source label shows 「项目资料库 · v3」 (stubbed key + interpolation),
+    // NEVER the cache path; the standalone copy button is GONE (POO-585 plan
+    // §2.2 — the path copy lives in the ⋯ menu and the tab context menu).
     const address = view.getByTestId('browser-area-address-readonly')
     expect(address.textContent).toContain('browserArea.file.projectAddress')
     expect(address.textContent).toContain('"version":3')
     expect(address.textContent).not.toContain('/Users/me/Polo')
-    expect(view.getByLabelText('browserArea.file.copyPath')).toBeTruthy()
+    expect(view.queryByTestId('browser-area-file-copy')).toBeNull()
     // Q1-A (U2 review P3): the hover title must not leak the cache path
     // either — a bound project tab carries NO title attribute at all.
     const labeled = address.querySelector('[title]')
@@ -254,11 +264,13 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     await openMenuWithPointerClick(view)
     await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
     expect(openMenuLabels()).toEqual([
-      label('browserArea.file.showInFilesPage'),
       label('browserArea.file.openWithDefaultApp'),
       label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
       label('browserArea.file.copyPath'),
+      label('browserArea.file.showInFilesPage'),
     ])
+    // ONE separator — the ①/② group boundary.
+    expect(openMenuSeparatorCount()).toBe(1)
   })
 
   it('the files-page jump dispatches openFile with the ref + reveal:true (D11)', async () => {
@@ -277,7 +289,7 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     })
   })
 
-  it('a LOCAL file: the OS trio then POO-450 U11 历史版本 (copy path included)', async () => {
+  it('a LOCAL file: the OS trio (①) then 历史版本 (③, POO-585 grouped order — the bridge-less ② upload slot leaves no doubled separator)', async () => {
     const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
     await openMenuWithPointerClick(view)
     await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
@@ -287,6 +299,9 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
       label('browserArea.file.copyPath'),
       label('fileEditor.history.title'),
     ])
+    // Two groups in the DOM (the upload group is filtered out without a live
+    // bridge) — exactly ONE separator.
+    expect(openMenuSeparatorCount()).toBe(1)
     // The item flips the per-tab history-panel atom (the content slot owns the
     // panel itself); a PROJECT tab never gains the item (裁决 3).
     const { fileTabHistoryPanelAtomFamily } = await import('@/atoms/file-tab')
@@ -322,16 +337,18 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.viewFactEntry')]))
   })
 
-  it('a MISSING tab keeps the copy button and the ⋯ (复制路径 only — 定案 final-q4-a)', async () => {
+  it('a MISSING tab keeps the ⋯ (复制路径 only — 定案 final-q4-a; the standalone copy button is gone with POO-585)', async () => {
     const view = renderRow(tabFixture({
       url: '/tmp/sess/gone.md',
       file: { state: 'missing', requestedPath: '/tmp/sess/gone.md', candidates: [], sessionDir: '/tmp/sess' },
     }))
-    // The address line shows the clicked path and offers its copy.
-    expect(view.getByTestId('browser-area-address-readonly').textContent).toContain('/tmp/sess/gone.md')
-    expect(view.getByLabelText('browserArea.file.copyPath')).toBeTruthy()
+    // The source label shows the clicked path's FOLDER (§2.2 face); the copy
+    // lives in the ⋯ menu.
+    expect(view.getByTestId('browser-area-address-readonly').textContent).toBe('sess')
+    expect(view.queryByTestId('browser-area-file-copy')).toBeNull()
     await openMenuWithPointerClick(view)
     await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.copyPath')]))
+    expect(openMenuSeparatorCount()).toBe(0)
   })
 
   it('a fact entry renders a BORDERLESS address row (定案 final-q6-a), menu only', async () => {
@@ -427,52 +444,49 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
   })
 })
 
-describe('POO-323: the row-end actions live OUTSIDE the address box, in the tab strip row-end geometry', () => {
-  it('copy + ⋯ are row children (siblings of the address box), not descendants of it', () => {
+describe('POO-585 plan §2.2: the file row is [来源灰字 flex-1] [控件出口] [⋯] — the bordered box and the standalone copy button are gone', () => {
+  it('the ⋯ stays the LAST row child in the trailing-icon geometry; no browser-area-file-copy anywhere', () => {
     const view = renderRow(tabFixture({
       url: '/Users/me/Polo/项目文件/space/需求说明.md',
       file: { state: 'project', assetId: 'as-9', version: 3, refVersion: 1 },
     }))
     const row = view.getByTestId('browser-area-nav-row')
     const address = view.getByTestId('browser-area-address-readonly')
-    const copy = view.getByTestId('browser-area-file-copy')
     const menuTrigger = view.getByTestId('browser-area-file-menu')
 
-    // OUTSIDE the address box; the box keeps only the address text.
-    expect(address.contains(copy)).toBe(false)
-    expect(address.contains(menuTrigger)).toBe(false)
-    expect(address.textContent).toContain('browserArea.file.projectAddress')
-
-    // DIRECT children of the row container. SimpleDropdown wraps its trigger
-    // in ONE extra div (the toggle layer) — that wrapper is the row child.
-    expect(copy.parentElement).toBe(row)
+    // One of the plan's three planned testid disappearances:
+    expect(document.querySelectorAll('[data-testid="browser-area-file-copy"]').length).toBe(0)
+    // The source label is a DIRECT row child (flex-1 truncate), the ⋯ wrapper
+    // the LAST one (SimpleDropdown wraps its trigger in ONE toggle div).
+    expect(address.parentElement).toBe(row)
+    expect(address.className).toContain('flex-1')
+    expect(address.className).toContain('truncate')
+    expect(address.className).not.toContain('border')
     const menuWrapper = menuTrigger.parentElement!
     expect(menuWrapper.parentElement).toBe(row)
-    expect(copy.nextElementSibling).toBe(menuWrapper)
     expect(row.lastElementChild).toBe(menuWrapper)
 
-    // The row container carries the shared row base, and the row-end buttons
-    // carry the shared trailing-icon geometry — compared against the IMPORTED
-    // constants (browser-area-row-geometry), so a one-sided geometry change
-    // goes red on either row. The SimpleDropdown wrapper's own classes are
-    // packages/ui internals — harmless-refactor noise, not asserted.
+    // The row container carries the shared row base, and the ⋯ keeps the
+    // shared trailing-icon geometry — compared against the IMPORTED constants
+    // (browser-area-row-geometry), so a one-sided geometry change goes red on
+    // either row.
     expect(row.className).toContain(BROWSER_AREA_ROW_BASE_CLASSNAME)
-    expect(copy.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
-    expect(copy.className).toContain('shrink-0')
     expect(menuTrigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
     expect(menuTrigger.className).toContain('shrink-0')
   })
 
-  it('the row-end copy button still writes the decoded path to the clipboard', async () => {
+  it('the ⋯ menu\'s 复制路径 still writes the decoded path to the clipboard + toast', async () => {
     const written: string[] = []
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText: async (text: string) => { written.push(text) } },
     })
-    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
-    const copy = view.getByTestId('browser-area-file-copy')
-    await act(async () => { fireEvent.click(copy) })
+    const view = renderRow(tabFixture({ url: 'polo-file://local/tmp/sess/notes.txt' }))
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toContain(label('browserArea.file.copyPath')))
+    await act(async () => { fireEvent.click(screen.getByText(label('browserArea.file.copyPath'))) })
     await Promise.resolve()
+    // The DECODED path, not the polo-file URL shape.
     expect(written).toEqual(['/tmp/sess/notes.txt'])
   })
 })
@@ -500,27 +514,30 @@ function fakeBridge(overrides: Partial<Record<'statusOf', unknown>> = {}, upload
 }
 
 describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', () => {
-  it('a LOCAL file menu gains 上传到项目文件 FIRST and uploads the decoded path on click', async () => {
+  it('a LOCAL file menu gains 上传到项目文件 in group ② (POO-585 grouped order) and uploads the decoded path on click', async () => {
     const uploads: string[] = []
     setSaveToProjectBridge(fakeBridge({}, uploads))
     const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
     await openMenuWithPointerClick(view)
-    // POO-450 (U11): 「历史版本」 rides at the very end after the OS trio.
+    // POO-585 (plan §1-⑩): ① open/OS → ② project (the upload slot) → ③
+    // history — the upload item is no longer FIRST (it was POO-367's original
+    // placement; the grouped order is the acceptance now).
     await waitFor(() => expect(openMenuLabels()).toHaveLength(5))
     expect(openMenuLabels()).toEqual([
-      label('projectContext.saveToProject.entryMenu'),
       label('browserArea.file.openWithDefaultApp'),
       label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
       label('browserArea.file.copyPath'),
+      label('projectContext.saveToProject.entryMenu'),
       label('fileEditor.history.title'),
     ])
+    expect(openMenuSeparatorCount()).toBe(2)
     await act(async () => {
       fireEvent.click(screen.getByTestId('browser-area-file-menu-upload-to-project'))
     })
     await waitFor(() => expect(uploads).toEqual(['/tmp/sess/notes.txt']))
   })
 
-  it('a PROJECT file tab never shows the upload item, even with a live bridge', async () => {
+  it('a PROJECT file tab never shows the upload item, even with a live bridge (OS trio ① → files-page jump ②)', async () => {
     setSaveToProjectBridge(fakeBridge())
     const view = renderRow(tabFixture({
       url: '/Users/me/Polo/项目文件/space/需求说明.md',
@@ -530,10 +547,10 @@ describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', (
     // POO-450 (裁决 3): project tabs also never gain 历史版本 — no local history.
     await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
     expect(openMenuLabels()).toEqual([
-      label('browserArea.file.showInFilesPage'),
       label('browserArea.file.openWithDefaultApp'),
       label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
       label('browserArea.file.copyPath'),
+      label('browserArea.file.showInFilesPage'),
     ])
     expect(openMenuLabels()).not.toContain(label('fileEditor.history.title'))
   })
@@ -553,5 +570,185 @@ describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', (
     // …and the re-click is swallowed by the controller-facing guard (PFU-07
     // 防重复; fireEvent bypasses the CSS pointer-events dimming on purpose).
     expect(uploads).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-585 U10 — the second-row integration on the nav row: the controls
+// OUTLET (registry-scoped), the history-panel hide, and the viewers'
+// published 「⋯」 actions (whole-table replace by id) appended at the END of
+// the last group; a published run() executes and closes the menu.
+// ---------------------------------------------------------------------------
+
+const { createViewerChromeRegistry } = await import('@polo-ai/ui')
+const { fileTabHistoryPanelAtomFamily } = await import('@/atoms/file-tab')
+
+describe('POO-585 U10: the row-2 controls outlet + the published ⋯ actions', () => {
+  it('with a registry the outlet renders into the file row; without one it does not (非页签宿主退化)', () => {
+    const registry = createViewerChromeRegistry()
+    const withRegistry = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }), { viewerChrome: registry })
+    const outlet = withRegistry.getByTestId('browser-area-row2-controls')
+    // The outlet sits BETWEEN the source label and the ⋯ (§2.2 order).
+    const address = withRegistry.getByTestId('browser-area-address-readonly')
+    expect(outlet.nextElementSibling).toBe(withRegistry.getByTestId('browser-area-file-menu').parentElement)
+    expect(address.nextElementSibling).toBe(outlet)
+    // Each renderRow mounts into the SHARED document — drop it before the
+    // next render so the testid queries below stay scoped to one row.
+    cleanup()
+
+    const withoutRegistry = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    expect(withoutRegistry.queryByTestId('browser-area-row2-controls')).toBeNull()
+  })
+
+  it('a viewer\'s published actions append at the END of the LAST group; run() executes and closes the menu', async () => {
+    const registry = createViewerChromeRegistry()
+    const runs: string[] = []
+    const view = renderRow(tabFixture({ url: 'polo-file://local/tmp/a.html' }), { viewerChrome: registry })
+    // The publish is a whole-table replace by id — what a U8/U9 viewer's
+    // useViewerChromeMenuActions does on mount.
+    await act(async () => {
+      registry.publishMenuActions([
+        { id: 'copy-all', i18nKey: 'browserArea.file.copyAll', icon: 'copy', run: () => { runs.push('copy-all') } },
+      ])
+    })
+    await openMenuWithPointerClick(view)
+    // Bridge-less: the upload group is filtered out — two groups, ONE
+    // separator, and the published 「全部复制」 rides after 查看源码.
+    await waitFor(() => {
+      expect(openMenuLabels()).toEqual([
+        label('browserArea.file.openWithDefaultApp'),
+        label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
+        label('browserArea.file.copyPath'),
+        label('fileEditor.history.title'),
+        label('browserPane.sidebar.viewSource'),
+        label('browserArea.file.copyAll'),
+      ])
+    })
+    expect(openMenuSeparatorCount()).toBe(1)
+    // The published item is the LAST menu entry (after 查看源码).
+    const labels = Array.from(document.querySelectorAll('[data-simple-dropdown-item="true"]'))
+    const last = labels[labels.length - 1]
+    expect(last.querySelector('[data-testid="code-preview-copy"]')).toBeTruthy()
+    // Click → the run closure fires AND the menu closes (aria-expanded false).
+    const trigger = view.getByTestId('browser-area-file-menu')
+    await act(async () => { fireEvent.click(last) })
+    expect(runs).toEqual(['copy-all'])
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('an UNPUBLISH (whole-table replace with []) removes the actions again — even while the menu is open', async () => {
+    const registry = createViewerChromeRegistry()
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }), { viewerChrome: registry })
+    await act(async () => {
+      registry.publishMenuActions([{ id: 'copy-all', i18nKey: 'browserArea.file.copyAll', icon: 'copy', run: () => {} }])
+    })
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(document.querySelector('[data-testid="code-preview-copy"]')).toBeTruthy())
+    // The viewer unmounts (or republishes): the registry's whole-table
+    // replace with [] clears the entry from the OPEN menu live.
+    await act(async () => { registry.publishMenuActions([]) })
+    expect(document.querySelector('[data-testid="code-preview-copy"]')).toBeNull()
+    expect(openMenuLabels()).not.toContain(label('browserArea.file.copyAll'))
+  })
+
+  it('the history-versions panel open hides the outlet but keeps the source label and the ⋯ (plan §1-⑫)', async () => {
+    const registry = createViewerChromeRegistry()
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }), { viewerChrome: registry })
+    expect(view.getByTestId('browser-area-row2-controls')).toBeTruthy()
+    await act(async () => {
+      lastRowStore?.set(fileTabHistoryPanelAtomFamily('tab-1'), true)
+    })
+    // The outlet is gone; 来源灰字 + ⋯ stay (they still label/serve the tab).
+    expect(view.queryByTestId('browser-area-row2-controls')).toBeNull()
+    expect(view.getByTestId('browser-area-address-readonly')).toBeTruthy()
+    expect(view.getByTestId('browser-area-file-menu')).toBeTruthy()
+    await act(async () => {
+      lastRowStore?.set(fileTabHistoryPanelAtomFamily('tab-1'), false)
+    })
+    expect(view.getByTestId('browser-area-row2-controls')).toBeTruthy()
+  })
+
+  it('the source label face per sub-state: folder NAME for local/missing, 项目资料库 · vN for project, empty for entry (§2.2)', () => {
+    const local = renderRow(tabFixture({ url: '/tmp/sess/notes.txt', title: 'notes.txt' }))
+    expect(local.getByTestId('browser-area-address-readonly').textContent).toBe('sess')
+    cleanup()
+
+    const missing = renderRow(tabFixture({
+      url: '/Users/me/Polo/gone.png',
+      file: { state: 'missing', requestedPath: '/Users/me/Polo/gone.png', candidates: [], sessionDir: '/Users/me/Polo' },
+    }))
+    expect(missing.getByTestId('browser-area-address-readonly').textContent).toBe('Polo')
+    cleanup()
+
+    // A rendered document decodes first — the polo-file shape never shows.
+    const rendered = renderRow(tabFixture({ url: 'polo-file://local/tmp/my%20dir/report.html' }))
+    expect(rendered.getByTestId('browser-area-address-readonly').textContent).toBe('my dir')
+    cleanup()
+
+    const project = renderRow(tabFixture({
+      url: '/tmp/cache/需求说明.md',
+      file: { state: 'project', assetId: 'as-2', version: 4, refVersion: 1 },
+    }))
+    expect(project.getByTestId('browser-area-address-readonly').textContent).toContain('browserArea.file.projectAddress')
+    expect(project.getByTestId('browser-area-address-readonly').textContent).toContain('"version":4')
+    cleanup()
+
+    // POO-585 复查 (SBH-16/24): an UNBOUND reference's address is still the
+    // polo-ref:// marker while its mirror already says state='project' — the
+    // unbound check wins and the label stays EMPTY (the NoVersion
+    // 「项目资料库」 face the e2e caught is gone).
+    const unboundProject = renderRow(tabFixture({
+      url: 'polo-ref://project/as-9',
+      file: { state: 'project', assetId: 'as-9', version: null, refVersion: null },
+    }))
+    expect(unboundProject.getByTestId('browser-area-address-readonly').textContent.trim()).toBe('')
+    cleanup()
+
+    const entry = renderRow(tabFixture({
+      url: 'polo-ref://entry/en-1',
+      file: { state: 'entry', entryId: 'en-1', version: 2 },
+    }))
+    expect(entry.getByTestId('browser-area-address-readonly').textContent.trim()).toBe('')
+  })
+
+  it('the source label yields FIRST per the host ladder (review P1-2, rule 7): 240/300 hide it, 430 keeps it, 430+marker yields', async () => {
+    // The host's pure ladder decides; the row consumes the registry's layout
+    // (the nav row sits OUTSIDE the ViewerChromeProvider — P1-2).
+    const { computeViewerChromeLayout } = await import('../viewer-chrome-layout')
+    const caps = { marker: false, toggleCount: 1, toggleLabeled: true, pageNav: true, zoom: true, editChips: false, editToggle: false }
+    const capsWithMarker = { ...caps, marker: true }
+
+    // No registry → the legacy row: the label ALWAYS shows.
+    const legacy = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    expect(legacy.getByTestId('browser-area-address-readonly')).toBeTruthy()
+    cleanup()
+
+    const registry = createViewerChromeRegistry()
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }), { viewerChrome: registry })
+    // Pre-publish the host still carries the FULL layout — the label shows.
+    expect(view.getByTestId('browser-area-address-readonly')).toBeTruthy()
+
+    // 240: stage 5 (toggles gone, pill no total, zoom mini) — the label YIELDS
+    // and the row keeps the outlet + ⋯.
+    await act(async () => { registry.setLayout(computeViewerChromeLayout(240, caps)) })
+    expect(view.queryByTestId('browser-area-address-readonly')).toBeNull()
+    expect(view.getByTestId('browser-area-row2-controls')).toBeTruthy()
+    expect(view.getByTestId('browser-area-file-menu')).toBeTruthy()
+
+    // 300: stage 4 — still no source.
+    await act(async () => { registry.setLayout(computeViewerChromeLayout(300, caps)) })
+    expect(view.queryByTestId('browser-area-address-readonly')).toBeNull()
+    expect(view.getByTestId('browser-area-row2-controls')).toBeTruthy()
+
+    // 430 without marker: stage 0, leftover ≥ 28px floor — the label returns.
+    await act(async () => { registry.setLayout(computeViewerChromeLayout(430, caps)) })
+    expect(view.getByTestId('browser-area-address-readonly')).toBeTruthy()
+
+    // 430 WITH the quiet marker: its compact badge pushes the leftover below
+    // the 28px floor — the source yields again (the ladder's own end state).
+    await act(async () => { registry.setLayout(computeViewerChromeLayout(430, capsWithMarker)) })
+    expect(view.queryByTestId('browser-area-address-readonly')).toBeNull()
+    expect(view.getByTestId('browser-area-row2-controls')).toBeTruthy()
+    expect(view.getByTestId('browser-area-file-menu')).toBeTruthy()
   })
 })
