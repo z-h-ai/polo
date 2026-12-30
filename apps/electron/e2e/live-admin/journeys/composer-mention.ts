@@ -1528,8 +1528,8 @@ async function cm06Leg(
   return result
 }
 
-/** CM-06 项目会话腿（资料弹层/slash/#/$/「+」）。 */
-async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: ScenarioAcc): Promise<void> {
+/** CM-06 项目会话腿（资料弹层/slash/#/$/「+」）；plus 过滤=修复补验单腿。 */
+async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: ScenarioAcc, cm06Legs: 'all' | 'generic' | 'plus' = 'all'): Promise<void> {
   const legs = [
     {
       key: 'asset',
@@ -1607,6 +1607,7 @@ async function scenarioCM06ProjectLegs(ctx: RunContext, main: CdpSession, acc: S
     },
   ]
   for (const leg of legs) {
+    if (cm06Legs === 'plus' && leg.key !== 'plus') continue
     await cm06Leg(ctx, main, acc, leg)
     await sleep(800)
   }
@@ -1628,15 +1629,14 @@ async function scenarioCM06GenericLeg(ctx: RunContext, main: CdpSession, acc: Sc
 }
 
 /** 把 CM-06 的腿部步骤折成一个场景结果（调用方在两段腿都跑完后调用）。 */
-function buildCM06Result(acc: ScenarioAcc): CmScenarioResult {
-  const legKeys = ['asset', 'slash', 'label', 'skill', 'plus', 'generic']
+function buildCM06Result(acc: ScenarioAcc, expectedLegs: number): CmScenarioResult {
   const sent = acc.steps.filter((s) => s.name.endsWith('-send') && s.passed).length
   const summary = pushStepAndReturn(acc, {
     name: 'summary',
-    passed: sent === legKeys.length,
-    status: sent === legKeys.length ? 'passed' : 'failed',
-    code: sent === legKeys.length ? undefined : 'PANEL_LEGS_INCOMPLETE',
-    note: `六面板放行 ${sent}/${legKeys.length} 腿通过（每腿独立截图与 observed）`,
+    passed: sent === expectedLegs,
+    status: sent === expectedLegs ? 'passed' : 'failed',
+    code: sent === expectedLegs ? undefined : 'PANEL_LEGS_INCOMPLETE',
+    note: `面板放行 ${sent}/${expectedLegs} 腿通过（每腿独立截图与 observed）`,
   })
   return summary
 }
@@ -2028,12 +2028,15 @@ async function cmdRun(argv: string[]): Promise<void> {
     }
     return ids as ScenarioId[]
   })()
-  // --cm06-legs generic：CM-06 只跑通用 @ 腿（个人实例上项目腿不可达/不需要）。
+  // --cm06-legs：CM-06 跑哪些腿——all（缺省）/ generic（个人实例，项目腿不可达）/ plus（修复补验单腿）。
   const cm06LegsRaw = optionalFlag(flags, 'cm06-legs')
-  if (cm06LegsRaw !== undefined && cm06LegsRaw !== 'generic') {
-    throw new LiveAdminError('USAGE_ERROR', `--cm06-legs 只支持 generic，收到：${cm06LegsRaw}`, 2)
+  if (cm06LegsRaw !== undefined && cm06LegsRaw !== 'generic' && cm06LegsRaw !== 'plus') {
+    throw new LiveAdminError('USAGE_ERROR', `--cm06-legs 只支持 generic 与 plus，收到：${cm06LegsRaw}`, 2)
   }
-  const cm06GenericOnly = cm06LegsRaw === 'generic'
+  const cm06Legs = (cm06LegsRaw ?? 'all') as 'all' | 'generic' | 'plus'
+  const cm06RunProjectLegs = cm06Legs === 'all' || cm06Legs === 'plus'
+  const cm06RunGenericLeg = cm06Legs === 'all' || cm06Legs === 'generic'
+  const cm06ExpectedLegs = cm06Legs === 'all' ? 6 : 1
 
   const repoRoot = defaultRepoRoot()
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
@@ -2087,7 +2090,7 @@ async function cmdRun(argv: string[]): Promise<void> {
     currentMain = await attachMainWindow(cdp, 60000)
     const main = currentMain
 
-    const needsProjectPhase = requested.some((id) => PROJECT_PHASE_SCENARIOS.includes(id)) || (requested.includes('CM-06') && !cm06GenericOnly)
+    const needsProjectPhase = requested.some((id) => PROJECT_PHASE_SCENARIOS.includes(id)) || (requested.includes('CM-06') && cm06RunProjectLegs)
     const needsPlainPhase = requested.some((id) => PLAIN_PHASE_SCENARIOS.includes(id) || id === 'CM-06')
     let navigationError: string | null = null
 
@@ -2122,10 +2125,10 @@ async function cmdRun(argv: string[]): Promise<void> {
           if (result.status === 'failed') failed += 1
           if (result.status === 'skipped') skipped += 1
         }
-        if (requested.includes('CM-06') && !cm06GenericOnly) {
+        if (requested.includes('CM-06') && cm06RunProjectLegs) {
           const acc = makeAcc(ctx, 'CM-06')
           try {
-            await scenarioCM06ProjectLegs(ctx, main, acc)
+            await scenarioCM06ProjectLegs(ctx, main, acc, cm06Legs)
           } catch (error) {
             const message = redactSecrets(error instanceof Error ? error.message : String(error))
             const shot = await shootAcc(ctx, acc, 'failed-project-legs').catch(() => null)
@@ -2167,7 +2170,7 @@ async function cmdRun(argv: string[]): Promise<void> {
           if (id === 'CM-06' && pendingCM06Acc) {
             // 项目腿已攒了步骤：补上失败步骤后按同一账本收尾，不另起新账。
             pushStep(pendingCM06Acc, { name: 'plain-session', passed: false, status: 'failed', code: 'PLAIN_SESSION_NOT_REACHED', note: message })
-            const result = buildCM06Result(pendingCM06Acc)
+            const result = buildCM06Result(pendingCM06Acc, cm06ExpectedLegs)
             writeScenarioResult(evidenceDir, result)
             statuses.push({ scenario_id: 'CM-06', status: result.status })
             if (result.status === 'failed') failed += 1
@@ -2202,7 +2205,7 @@ async function cmdRun(argv: string[]): Promise<void> {
           if (result.status === 'failed') failed += 1
           if (result.status === 'skipped') skipped += 1
         }
-        if (requested.includes('CM-06')) {
+        if (requested.includes('CM-06') && cm06RunGenericLeg) {
           const acc = pendingCM06Acc ?? makeAcc(ctx, 'CM-06')
           try {
             await scenarioCM06GenericLeg(ctx, main, acc)
@@ -2211,7 +2214,7 @@ async function cmdRun(argv: string[]): Promise<void> {
             const shot = await shootAcc(ctx, acc, 'failed-generic-leg').catch(() => null)
             pushStep(acc, { name: acc.currentStep, passed: false, status: 'failed', code: 'GENERIC_LEG_CRASHED', note: message, screenshot: shot })
           }
-          const result = buildCM06Result(acc)
+          const result = buildCM06Result(acc, cm06ExpectedLegs)
           writeScenarioResult(evidenceDir, result)
           statuses.push({ scenario_id: 'CM-06', status: result.status })
           if (result.status === 'failed') failed += 1
