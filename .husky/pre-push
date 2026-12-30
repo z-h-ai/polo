@@ -59,6 +59,9 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
       echo "  用户放行:   推 refs/release/gate-override/<tag>（标注提交含放行人/理由/期望树）" >&2
       rc=1
       ;;
+    refs/release/gate-override/*)
+      echo "POO-622: 放行 $remote_ref（用户明说放行的载体；标注内容与期望树由 preflight/甲模式 release-lane-check 校验）。" >&2
+      ;;
   esac
 done
 if [ "$rc" -ne 0 ] && [ "$pushed" -gt "$blocked" ]; then

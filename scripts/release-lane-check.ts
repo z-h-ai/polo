@@ -448,12 +448,13 @@ async function runCheck(argv: string[]): Promise<void> {
   for (const required of ['tag', 'commit'] as const) {
     if (!values[required]) throw new Error(`Missing --${required}`)
   }
-  // 云门三态先读：缺失＝off（现状零变化）；非法值＝报错拒绝（fail-closed，不静默）。
-  const cloudGateMode = readCloudGateMode(values.config)
+  // 仓开关先关总闸（enabled=false＝整条发号机制家族关闭，云门也在内）；云门三态
+  // 再读：缺失＝off（现状零变化）；非法值＝报错拒绝（fail-closed，不静默）。
   if (!isLaneEnabled(values.config)) {
     announce('notice', '发号器已关闭', `${values.config} 的 enabled 不是 true，跳过发号道校验。`)
     return
   }
+  const cloudGateMode = readCloudGateMode(values.config)
   const lane = readRemoteLane(values.remote!, values.ref!)
   if (!lane.ok) {
     refuse(lane.message, RELEASE_LANE_UNREADABLE_NEXT_STEP)
