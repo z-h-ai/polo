@@ -6,6 +6,8 @@
 // 真实 spawn 验证——同样零网络。
 
 import { describe, expect, it } from 'bun:test'
+import { join } from 'node:path'
+import { parse } from 'yaml'
 import {
   buildClaimArgs,
   buildConclusionLine,
@@ -13,6 +15,7 @@ import {
   buildLogsBySnArgs,
   buildPollArgs,
   buildPushArgs,
+  cnbCliFromArgv,
   CNB_GIT_URL,
   CNB_REPO,
   CLAIM_BUDGET_SECS,
@@ -20,6 +23,7 @@ import {
   type Exec,
   type ExecResult,
   extractStages,
+  GATE_STAGE_NAMES,
   MAC_COVERAGE_NOTE,
   type RunDeps,
   assertFullSha,
@@ -53,7 +57,7 @@ const buildUrl = `https://cnb.cool/z-h-ai/polo/-/build/logs/${sn}`
 // ---------------------------------------------------------------------------
 
 describe('command builders', () => {
-  it('push argv targets the named remote with a one-shot cnb credential helper', () => {
+  it('push argv targets the named remote with reset-then-append credential helpers', () => {
     const argv = buildPushArgs({
       cnbCli: '/opt/tools/bin/cnb',
       remote: 'cnb',
@@ -61,8 +65,12 @@ describe('command builders', () => {
       sha,
     })
     expect(argv[0]).toBe('git')
-    expect(argv).toContain('-c')
-    expect(argv).toContain('credential.helper=!/opt/tools/bin/cnb git-credential')
+    // P2-3（实测）：osxkeychain 等全局 helper 会先于脚本 helper 被调用——
+    // 先 -c credential.helper= 置空清掉已累积 helper，再追加一次性 cnb helper。
+    const resetAt = argv.indexOf('credential.helper=')
+    const cnbHelperAt = argv.indexOf('credential.helper=!/opt/tools/bin/cnb git-credential')
+    expect(resetAt).toBeGreaterThanOrEqual(0)
+    expect(cnbHelperAt).toBeGreaterThan(resetAt)
     // 推送目标是命名远端（cnb CLI 的 git-credential 按 host 出凭据；URL 形式
     // 的临时远端在 origin→github.com 的仓里查不到 cnb.cool 凭据）。
     expect(argv).toContain('cnb')
@@ -162,17 +170,30 @@ const STATUS_JSON_RUNNING = JSON.stringify({
   },
 })
 
+/** 成功响应带完整阶段明细（数组形）：阶段级闸要求三 gate 段全 success 才放行 GREEN。 */
 const STATUS_JSON_SUCCESS = JSON.stringify({
   status: 200,
   data: {
     status: 'success',
     pipelinesStatus: {
-      'cnb-x-001': { id: 'cnb-x-001', name: 'test-gates', status: 'success' },
+      'cnb-x-001': {
+        id: 'cnb-x-001',
+        name: 'test-gates',
+        status: 'success',
+        stages: [
+          { name: 'toolchain', status: 'success' },
+          { name: 'install-deps', status: 'success' },
+          { name: 'gate-validate-ci', status: 'success' },
+          { name: 'gate-test-lanes', status: 'success' },
+          { name: 'gate-isolated', status: 'success' },
+          { name: 'summary', status: 'success' },
+        ],
+      },
     },
   },
 })
 
-/** 实测形状：pipelinesStatus[*].stages 带阶段名与状态（键值对象，值为状态字符串）。 */
+/** 实测形状：pipelinesStatus[*].stages 为数组 [{name,status,…}]。 */
 const STATUS_JSON_FAILURE_WITH_STAGES = JSON.stringify({
   status: 200,
   data: {
@@ -182,7 +203,57 @@ const STATUS_JSON_FAILURE_WITH_STAGES = JSON.stringify({
         id: 'cnb-x-001',
         name: 'test-gates',
         status: 'error',
-        stages: { 'gate-validate-ci': 'success', 'gate-test-lanes': 'error', summary: 'skipped' },
+        stages: [
+          { name: 'toolchain', status: 'success' },
+          { name: 'install-deps', status: 'success' },
+          { name: 'gate-validate-ci', status: 'success' },
+          { name: 'gate-test-lanes', status: 'error' },
+          { name: 'gate-isolated', status: 'success' },
+          { name: 'summary', status: 'success' },
+        ],
+      },
+    },
+  },
+})
+
+/** 等锁超时形状：构建 error 但三个 gate 段没都出现在阶段明细里（不是测试红）。 */
+const STATUS_JSON_LOCK_TIMEOUT = JSON.stringify({
+  status: 200,
+  data: {
+    status: 'error',
+    pipelinesStatus: {
+      'cnb-x-001': {
+        id: 'cnb-x-001',
+        name: 'test-gates',
+        status: 'error',
+        stages: [
+          { name: 'toolchain', status: 'success' },
+          { name: 'install-deps', status: 'success' },
+        ],
+      },
+    },
+  },
+})
+
+/** 阶段级闸形状：构建状态与流水线状态都是 success、仅阶段明细里有 error
+ * （endStages 失败不影响流水线状态，构建状态不等于三段全绿——绝不能据此放行 GREEN）。 */
+const STATUS_JSON_SUCCESS_WITH_STAGE_ERROR = JSON.stringify({
+  status: 200,
+  data: {
+    status: 'success',
+    pipelinesStatus: {
+      'cnb-x-001': {
+        id: 'cnb-x-001',
+        name: 'test-gates',
+        status: 'success',
+        stages: [
+          { name: 'toolchain', status: 'success' },
+          { name: 'install-deps', status: 'success' },
+          { name: 'gate-validate-ci', status: 'success' },
+          { name: 'gate-test-lanes', status: 'error' },
+          { name: 'gate-isolated', status: 'success' },
+          { name: 'summary', status: 'success' },
+        ],
       },
     },
   },
@@ -206,9 +277,12 @@ describe('cnb output parsing', () => {
     const failed = parseBuildStatusJson(STATUS_JSON_FAILURE_WITH_STAGES)
     expect(failed.status).toBe('failure')
     expect(failed.pipelines[0]?.stages).toEqual([
+      { name: 'toolchain', status: 'success' },
+      { name: 'install-deps', status: 'success' },
       { name: 'gate-validate-ci', status: 'success' },
       { name: 'gate-test-lanes', status: 'error' },
-      { name: 'summary', status: 'skipped' },
+      { name: 'gate-isolated', status: 'success' },
+      { name: 'summary', status: 'success' },
     ])
   })
 
@@ -366,12 +440,13 @@ describe('four-field summary and conclusion line', () => {
     expect(line.match(new RegExp(tree, 'g'))).toHaveLength(1)
   })
 
-  it('formats the lost four-field line so exit-2 is distinguishable from green/red', () => {
+  it('formats the lost four-field line with the unified 失联 word (POO-622 alignment)', () => {
     const line = formatLostSummary({ failures: ['轮询不可达'], logPath: buildUrl })
-    expect(line).toContain('总结论=lost')
+    expect(line).toContain('总结论=失联')
     expect(line).toContain('段=CNB测试段 失联')
     expect(line).toContain('失败=轮询不可达')
     expect(line).toContain(`日志=${buildUrl}`)
+    expect(line).not.toContain('总结论=lost')
     expect(formatLostSummary({ failures: [], logPath: 'x' })).toContain('失败=无')
   })
 })
@@ -394,8 +469,10 @@ describe('enable guide', () => {
     // helper 查不到 cnb.cool 凭据）。
     expect(guide).toContain(`git remote add cnb ${CNB_GIT_URL}`)
     expect(guide).toContain('git-credential')
-    // P3-13：全局 helper 追加优先级问题要写明。
-    expect(guide).toContain('--unset-all')
+    // P3-7（实测修正）：持久化配方＝先对该键设空串重置再 --add（--unset-all
+    // 在键不存在时退出码 5 且清不掉通用 osxkeychain）。
+    expect(guide).toContain("credential.https://cnb.cool.helper ''")
+    expect(guide).toContain('--add')
     expect(guide).toContain('--dry-run')
     // 指引不携带任何 token 形状的字符串。
     expect(guide).not.toMatch(/token\s*[:=]\s*\S+/i)
@@ -433,6 +510,16 @@ describe('small parts', () => {
     expect(assertFullSha('A'.repeat(40))).toBe('a'.repeat(40))
     expect(() => assertFullSha('abc')).toThrow('40 位')
     expect(() => assertFullSha(`${sha}extra`)).toThrow('40 位')
+  })
+
+  it('knows the three gate stages for the missing-stage gate', () => {
+    expect(GATE_STAGE_NAMES).toEqual(['gate-validate-ci', 'gate-test-lanes', 'gate-isolated'])
+  })
+
+  it('extracts --cnb-cli from argv for the top-level guide', () => {
+    expect(cnbCliFromArgv(['--branch', 'dev', '--cnb-cli', '/x/cnb'])).toBe('/x/cnb')
+    expect(cnbCliFromArgv(['--branch', 'dev'])).toBeUndefined()
+    expect(cnbCliFromArgv(['--cnb-cli'])).toBeUndefined()
   })
 })
 
@@ -510,6 +597,7 @@ describe('run() dry-run contract', () => {
     const { deps, calls, lines } = routerDeps([
       { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
       { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
     ])
     const code = await run(['--dry-run', '--branch', 'gate/poo623-smoke'], deps)
     expect(code).toBe(0)
@@ -526,6 +614,23 @@ describe('run() dry-run contract', () => {
     expect(out).toContain('get-build-logs')
     expect(out).toContain('cnb')
     expect(out).not.toContain('start-build')
+    // 远端已配时不出现「未配」提示。
+    expect(out).not.toContain('尚未配置指向 cnb.cool 的远端')
+  })
+
+  it('still exits 0 without a cnb remote but notes that dry-run is local-only', async () => {
+    const { deps, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isRemoteV, handler: () => ok('origin\thttps://github.com/z-h-ai/polo.git (fetch)') },
+    ])
+    const code = await run(['--dry-run', '--branch', 'dev'], deps)
+    // 退出仍 0（dry-run 零写入自检，「尚未启用」不该和「计划有误」混码），
+    // 但必须注明远端未配、dry-run 仅本地。
+    expect(code).toBe(0)
+    const out = lines.join('\n')
+    expect(out).toContain('尚未配置指向 cnb.cool 的远端')
+    expect(out).toContain('dry-run 仅本地自检')
   })
 
   it('exits 2 with usage help on unknown flags', async () => {
@@ -533,6 +638,35 @@ describe('run() dry-run contract', () => {
     const code = await run(['--no-such-flag'], deps)
     expect(code).toBe(2)
     expect(lines.join('\n')).toContain('用法')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// .cnb.yml 结构钉（P0 复核）：判定段必须在 stages，endStages 只保底不判定
+// ---------------------------------------------------------------------------
+
+describe('.cnb.yml pinned structure', () => {
+  const ymlPath = join(import.meta.dir, '..', '.cnb.yml')
+
+  it('keeps the judging summary ($GREEN -eq 3) in stages for both pipelines, never in endStages', async () => {
+    const doc = parse(await Bun.file(ymlPath).text()) as Record<
+      string,
+      Record<string, Array<Record<string, any>>>
+    >
+    for (const branch of ['dev', 'gate/*']) {
+      const pipelines = doc[branch]?.push ?? []
+      expect(pipelines.length).toBe(1)
+      const pipeline = pipelines[0] as Record<string, any>
+      // 判定段（含 [ "$GREEN" -eq 3 ] 非零退出判定）在 stages 末尾，且只有一段。
+      const stageScripts = (pipeline.stages as Array<Record<string, string>>).map((s) => s.script ?? '')
+      const judges = stageScripts.filter((s) => s.includes('[ "$GREEN" -eq 3 ]'))
+      expect(judges).toHaveLength(1)
+      expect(stageScripts[stageScripts.length - 1]).toContain('[ "$GREEN" -eq 3 ]')
+      // endStages 只做保底倾倒与信息性汇总：不含判定表达式，含补 cat 逻辑。
+      const endScripts = (pipeline.endStages as Array<Record<string, string>>).map((s) => s.script ?? '')
+      expect(endScripts.join('\n')).not.toContain('-eq 3')
+      expect(endScripts.join('\n')).toContain('cat "$LOG"')
+    }
   })
 })
 
@@ -739,9 +873,59 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     expect(code).toBe(2)
     const out = lines.join('\n')
     expect(out).toContain('构建树未核对')
-    expect(out).toContain('总结论=lost')
+    expect(out).toContain('总结论=失联')
     expect(out).toContain('构建树=(未核对)')
     expect(out).not.toContain('CNB_GATE GREEN')
+  })
+
+  it('goes red (exit 1) when the build is red even if the sha lookup fails (P3-6)', async () => {
+    // 树核对只在成功路径强制：构建本身红、终态查不到 sha → RED 1，不是 LOST。
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_FAILURE_WITH_STAGES),
+        logsBySn: () => ok(claimJson(sn, undefined)),
+        catFile: () => ({ code: 128, stdout: '', stderr: 'not a valid object' }),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(1)
+    const out = lines.join('\n')
+    expect(out).toContain('总结论=red')
+    expect(out).toContain('CNB_GATE RED')
+    expect(out).toContain('test-gates/gate-test-lanes:error')
+    expect(out).not.toContain('总结论=失联')
+  })
+
+  it('goes red (exit 1) via the stage-level gate even when build status says success (P0)', async () => {
+    // endStages 失败不影响流水线状态：构建/流水线状态全 success、阶段明细有
+    // error——绝不能放行 GREEN。
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_SUCCESS_WITH_STAGE_ERROR),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(1)
+    const out = lines.join('\n')
+    expect(out).toContain('总结论=red')
+    expect(out).toContain('CNB_GATE RED')
+    expect(out).toContain('test-gates/gate-test-lanes:error')
+    expect(out).not.toContain('CNB_GATE GREEN')
+  })
+
+  it('treats missing gate stages as lost, not red (lock-wait timeout, exit 2)', async () => {
+    const { deps, lines } = routerDeps(
+      happyPathRoutes({
+        poll: () => ok(STATUS_JSON_LOCK_TIMEOUT),
+      }),
+    )
+    const code = await run([], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('gate 段未全部执行')
+    expect(out).toContain('缺 gate-validate-ci、gate-test-lanes、gate-isolated')
+    expect(out).toContain('总结论=失联')
+    expect(out).not.toContain('总结论=red')
   })
 
   it('converts repeated poll failures into lost (exit 2)', async () => {
@@ -758,7 +942,7 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     expect(code).toBe(2)
     expect(polls).toBe(4) // 容忍 3 次以内，第 4 次判失联
     const out = lines.join('\n')
-    expect(out).toContain('总结论=lost')
+    expect(out).toContain('总结论=失联')
     expect(out).toContain('轮询不可达')
     expect(out).toContain('CNB_GATE LOST')
     expect(out).toContain('构建树=(未核对)')
@@ -778,7 +962,7 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
     expect(code).toBe(2)
     expect(polls).toBe(2) // sleep 推进假时钟：第 3 轮已越界
     const out = lines.join('\n')
-    expect(out).toContain('总结论=lost')
+    expect(out).toContain('总结论=失联')
     expect(out).toContain('等待超时（1 分钟）')
   })
 })

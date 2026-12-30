@@ -56,6 +56,8 @@ export const DEFAULT_TIMEOUT_MINS = 360
 export const DEFAULT_POLL_SECS = 30
 /** push 事件构建登记有延迟，认领（get-build-logs 按 sha+分支查询）预算。 */
 export const CLAIM_BUDGET_SECS = 300
+/** 三个 gate 段（阶段明细里没全出现＝等锁超时或段未跑到，不是测试红）。 */
+export const GATE_STAGE_NAMES = ['gate-validate-ci', 'gate-test-lanes', 'gate-isolated']
 /** 结论行固定带的标注：CNB 无 mac 机器，测试段结论不覆盖 mac 专属段。 */
 export const MAC_COVERAGE_NOTE = '不含 macOS 段，mac 结论未覆盖'
 
@@ -92,7 +94,12 @@ export function assertGateBranch(branch: string): string {
   )
 }
 
-/** git 直推命令（不经 GitHub）：命名远端 + 一次性 -c 挂 cnb credential helper，token 不落仓库配置。 */
+/**
+ * git 直推命令（不经 GitHub）：命名远端 + 一次性 -c 挂 cnb credential
+ * helper，token 不落仓库配置。先 `-c credential.helper=`（置空）清掉已
+ * 累积的 helper 再追加——实测（2026-12-30）osxkeychain 等全局 helper 会
+ * 先于脚本 helper 被调用，钥匙串里的旧 cnb.cool 条目会抢先出旧 token。
+ */
 export function buildPushArgs(opts: {
   cnbCli: string
   remote: string
@@ -102,6 +109,8 @@ export function buildPushArgs(opts: {
 }): string[] {
   return [
     'git',
+    '-c',
+    'credential.helper=',
     '-c',
     `credential.helper=!${opts.cnbCli} git-credential`,
     'push',
@@ -336,12 +345,12 @@ export function parseCommitTree(commitObjectText: string): string | undefined {
   return m?.[1]?.toLowerCase()
 }
 
-/** 四字段汇总的失联形态：出口 2 时 verdict 用 lost（与 green/red 可区分）；
- * gate-summary.ts 是共享文件只认 green/red，失联行在脚本内本地格式化，
- * 四段形状（总结论/数字/失败清单/日志）保持一致。 */
+/** 四字段汇总的失联形态：出口 2 时总结论用「失联」（POO-622 侧已定该词，
+ * 两边必须同词）；gate-summary.ts 是共享文件只认 green/red，失联行在脚本
+ * 内本地格式化，四段形状（总结论/数字/失败清单/日志）保持一致。 */
 export function formatLostSummary(opts: { failures: string[]; logPath: string }): string {
   const failures = opts.failures.length > 0 ? opts.failures.join(',') : '无'
-  return [`总结论=lost`, `段=CNB测试段 失联`, `失败=${failures}`, `日志=${opts.logPath}`].join(' | ')
+  return [`总结论=失联`, `段=CNB测试段 失联`, `失败=${failures}`, `日志=${opts.logPath}`].join(' | ')
 }
 
 /** 结论行：四字段汇总之后单起一行，带树哈希与 mac 覆盖标注（POO-622 口径）。
@@ -395,11 +404,14 @@ export function enableGuide(opts: {
     `     errcode 10025「only supported by the user in person」＋缺 group-resource:rw 作用域）：`,
     `     在 ${opts.repo.split('/')[0]} 组下建 ${opts.repo.split('/')[1]}，可见性 Private（参照 polo-admin 先例），`,
     `     描述建议：「polo 业务仓的 CNB 备援镜像（测试段流水线用），源仓库在 GitHub z-h-ai/polo」`,
-    `  3. 加命名远端＋配凭据（脚本按命名远端 ${CNB_REMOTE} 推送，凭据按一次性 -c 携带，不写仓库配置）：`,
+    `  3. 加命名远端＋配凭据（脚本按命名远端 ${CNB_REMOTE} 推送，凭据按一次性 -c 携带，不写仓库配置；`,
+    `     -c 按「先置空 credential.helper= 再追加」顺序，避免全局 helper 抢先）：`,
     `     git remote add ${CNB_REMOTE} ${opts.gitUrl}`,
-    `     要持久化可自行：git config --global credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'`,
-    `     （若已有 osxkeychain 等全局 helper，需先 git config --global --unset-all credential.https://cnb.cool.helper`,
-    `      再设，或改用命名远端＋一次性 -c——脚本默认路径，推荐）`,
+    `     要持久化可自行（先对该键设空串重置、再 --add 追加 cnb helper；实测 osxkeychain 等全局`,
+    `     helper 会先于后配 helper 被调用，--unset-all 在键不存在时退出码 5 且清不掉通用 osxkeychain）：`,
+    `     git config --global credential.https://cnb.cool.helper ''`,
+    `     git config --global --add credential.https://cnb.cool.helper '!<cnb CLI 绝对路径> git-credential'`,
+    `     （或改用命名远端＋一次性 -c——脚本默认路径，推荐）`,
     `  4. 自检（零远端写入）：bun scripts/release-gate-cnb.ts --dry-run`,
     `  5. 真跑：bun scripts/release-gate-cnb.ts --branch <分支名> [--sha <40位提交号>]`,
     `  背景与分工：.agents/skills/polo-ai-client-release-lane/references/cnb-fallback.md`,
@@ -516,7 +528,7 @@ const USAGE = `用法：bun scripts/release-gate-cnb.ts [选项]
   --force                git push --force（非快进时用，缺省关）
   --dry-run              只打印计划与树哈希，零远端写入
   --help                 本说明
-出口码：绿=0 红=1 失联/本地设置缺失=2（失联面四字段 verdict=lost）`
+出口码：绿=0 红=1 失联/本地设置缺失=2（失联面四字段总结论=失联）`
 
 interface ResolvedOptions {
   branch?: string
@@ -648,6 +660,17 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     deps.log(`  轮询：${['<cnb>', 'build', 'get-build-status', '-v', '--repo', opts.repo, '--sn', '<sn>'].join(' ')}（每 ${opts.pollSecs}s，至多 ${opts.timeoutMins}m）`)
     deps.log(`  树绑定：终态后 ${['<cnb>', 'build', 'get-build-logs', '-v', '--repo', opts.repo, '--sn', '<sn>'].join(' ')} 读构建提交号 → git cat-file 换算树比对`)
     deps.log(`期望树=${expectedTree}（提交 ${sha}，分支 ${branch}）→ 结论行带该树哈希`)
+    // dry-run 是零写入自检：远端未配不拦计划（退出仍 0），但注明启用步骤
+    // 未完成，免得「计划正确」被误读为「可以直接真跑」。
+    let remoteReady = false
+    try {
+      remoteReady = resolveCnbRemote(await git(deps, ['remote', '-v']), hostOf(opts.gitUrl)) !== undefined
+    } catch {
+      remoteReady = false
+    }
+    if (!remoteReady) {
+      deps.log('注：本仓尚未配置指向 cnb.cool 的远端（启用步骤 3：git remote add cnb …）；dry-run 仅本地自检')
+    }
     return 0
   }
 
@@ -775,7 +798,8 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
 
   // 树绑定（POO-622 口径）：get-build-status 的 data 只有 status/pipelinesStatus
   // （实测无 sha），终态后按 sn 再查一次 get-build-logs 读构建提交号，本地
-  // 换算树与期望树比对；拿不到＝未核对，退出 2 不放行 GREEN。
+  // 换算树与期望树比对。核对只在成功路径强制（负责人裁决）：构建本身红时
+  // 查不到 sha 也报 RED，不报 LOST。
   let builtSha: string | undefined
   try {
     const logsRes = await deps.exec(buildLogsBySnArgs({ cnbCli, repo: opts.repo, sn }), {
@@ -787,59 +811,96 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   }
   const builtTree = builtSha ? await commitTree(deps, builtSha) : undefined
 
+  // 终态裁决（顺序即裁决顺序）：
+  // 1) 等锁超时面：三个 gate 段没都出现在阶段明细里——等锁失败的构建状态
+  //    也是 error，但那不是测试红，判 LOST 退出 2。
+  // 2) 构建红或阶段级闸失败 → RED 退出 1。阶段级闸（P0 复核）：判定段在
+  //    stages 末尾，endStages 失败不影响流水线状态（官方语法手册）——所以
+  //    构建状态 success 不代表三段全绿，判定看 stages 明细，任一阶段非
+  //    success/skipped 就不放行。
+  // 3) 成功路径强制树核对：拿不到构建树 → LOST 退出 2 不放行 GREEN；不匹配
+  //    → RED 退出 1；匹配 → GREEN 退出 0。
+  const stageNames = new Set<string>(report.pipelines.flatMap((p) => p.stages.map((s) => s.name)))
+  const missingStages = GATE_STAGE_NAMES.filter((name) => !stageNames.has(name))
+  const failureEntries = buildFailureEntries(report)
+  const buildRed = report.status === 'failure'
+  const stageRed = report.status === 'success' && failureEntries.length > 0
+  const treeMismatch = builtTree !== undefined && builtTree !== expectedTree
+
+  if (missingStages.length > 0) {
+    const reason = `gate 段未全部执行（缺 ${missingStages.join('、')}）——等锁超时或段未跑到，不按测试红处理`
+    deps.log(reason)
+    deps.log(formatLostSummary({ failures: [reason], logPath: url }))
+    deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, builtSha, sn, url }))
+    return 2
+  }
+
+  if (buildRed || stageRed) {
+    const failures =
+      failureEntries.length > 0
+        ? treeMismatch && !buildRed
+          ? [`树不匹配 期望=${expectedTree} 构建=${builtTree}`, ...failureEntries]
+          : failureEntries
+        : [`build-status=${report.status}`]
+    deps.log(
+      formatGateSummary({
+        verdict: 'red',
+        counts: 'CNB测试段 红',
+        countsKey: '段',
+        failures,
+        failuresKey: '失败',
+        logPath: url,
+      }),
+    )
+    deps.log(buildConclusionLine({ verdict: 'RED', expectedTree, builtSha, builtTree, sn, url }))
+    return 1
+  }
+
   if (!builtSha || !builtTree) {
     deps.log('构建树未核对（构建提交号或本地对象不可得）——不放行 GREEN')
     deps.log(formatLostSummary({ failures: ['构建树未核对'], logPath: url }))
     deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, builtSha, sn, url }))
     return 2
   }
-  const mismatch = builtTree !== expectedTree
-  const verdict: GateVerdict = mismatch ? 'RED' : statusToVerdict(report.status)
-  const exitCode = mismatch ? 1 : verdictExitCode(report.status)
 
-  const failureEntries =
-    verdict === 'GREEN'
-      ? []
-      : mismatch
-        ? [`树不匹配 期望=${expectedTree} 构建=${builtTree}`]
-        : buildFailureEntries(report).length > 0
-          ? buildFailureEntries(report)
-          : [`build-status=${report.status}`]
+  if (treeMismatch) {
+    deps.log(
+      formatGateSummary({
+        verdict: 'red',
+        counts: 'CNB测试段 红',
+        countsKey: '段',
+        failures: [`树不匹配 期望=${expectedTree} 构建=${builtTree}`],
+        failuresKey: '失败',
+        logPath: url,
+      }),
+    )
+    deps.log(buildConclusionLine({ verdict: 'RED', expectedTree, builtSha, builtTree, sn, url }))
+    return 1
+  }
+
   deps.log(
-    verdict === 'GREEN'
-      ? formatGateSummary({
-          verdict: 'green',
-          counts: `CNB测试段 ${report.pipelines.length || 3}段流水线绿`,
-          countsKey: '段',
-          failures: [],
-          failuresKey: '失败',
-          logPath: url,
-        })
-      : formatGateSummary({
-          verdict: 'red',
-          counts: 'CNB测试段 红',
-          countsKey: '段',
-          failures: failureEntries,
-          failuresKey: '失败',
-          logPath: url,
-        }),
-  )
-  deps.log(
-    buildConclusionLine({
-      verdict,
-      expectedTree,
-      builtSha,
-      builtTree,
-      sn,
-      url,
+    formatGateSummary({
+      verdict: 'green',
+      counts: 'CNB测试段 3段流水线绿',
+      countsKey: '段',
+      failures: [],
+      failuresKey: '失败',
+      logPath: url,
     }),
   )
-  return exitCode
+  deps.log(buildConclusionLine({ verdict: 'GREEN', expectedTree, builtSha, builtTree, sn, url }))
+  return 0
 }
 
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
+
+/** 从 argv 提取 --cnb-cli 的值（顶层兜底打指引时带实际路径语义）。 */
+export function cnbCliFromArgv(argv: string[]): string | undefined {
+  const i = argv.indexOf('--cnb-cli')
+  return i >= 0 ? argv[i + 1] : undefined
+}
 
 if (import.meta.main) {
   const argv = Bun.argv.slice(2)
@@ -852,9 +913,17 @@ if (import.meta.main) {
     code = await run(argv)
   } catch (error) {
     // 顶层兜底：任何未预期异常按本地设置缺失处理——打指引退出 2，不炸栈
-    // （2026-12-30 实测：ENOENT 裸抛是无指引栈＋退出码 1）。
+    // （2026-12-30 实测：ENOENT 裸抛是无指引栈＋退出码 1）。指引里的 CLI
+    // 路径按 --cnb-cli 实际值解析，不是泛化的「cnb」。
     console.log(`运行异常（按本地设置缺失处理）：${error instanceof Error ? error.message : String(error)}`)
-    console.log(enableGuide({ authMissing: true, cli: resolveCnbCli(), repo: CNB_REPO, gitUrl: CNB_GIT_URL }))
+    console.log(
+      enableGuide({
+        authMissing: true,
+        cli: resolveCnbCli(cnbCliFromArgv(argv)),
+        repo: CNB_REPO,
+        gitUrl: CNB_GIT_URL,
+      }),
+    )
     code = 2
   }
   process.exit(code)
