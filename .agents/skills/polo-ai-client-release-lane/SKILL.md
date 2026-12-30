@@ -48,7 +48,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 
 - **定位＝可选，不是依赖**：没有 wow2 时发布流程照常；wow2 只承接「本机不方便跑的重活」——双轨本地对照、验收 E2E、门禁补跑。只跑测试与验收：不进部署链（不碰 deploy 契约）、不发号不收尾、机密凭据不上机。
 - **起跑前三看**：uptime 负载、`who` 活跃会话、有无重活在跑——同事在用就回本机或改期；一次只跑一个重活；不占机过夜空跑；同事要用随时让。
-- **环境**（2026-12-30 就绪）：`ssh wow2`（WowdeMac-mini，arm64 10 核 16GB）；homebrew 已在但非交互 PATH 看不见——**跑门禁要 `export PATH=/opt/homebrew/bin:$PATH` 再 `bash scripts/release-gate.sh`**（系统 bash 3.2 会被 sweep 断言按设计拒跑；bun 经 brew 安装）。检出在 `~/polo`（全量 clone，勿改浅克隆——updates-static-deploy 测试要 origin/dev）。`~/.polo-ai` 是哨兵目录（门禁沙箱金丝雀的目标，留 README 说明），勿删。
+- **环境**（2026-12-30 就绪，WOW2-01 四项实证）：`ssh wow2`（WowdeMac-mini，arm64 10 核 16GB）；homebrew 已在但非交互 PATH 看不见——**跑门禁要 `export PATH=/opt/homebrew/bin:$PATH` 再 `bash scripts/release-gate.sh`**（系统 bash 3.2 会被 sweep 断言按设计拒跑；bun 走 brew 版 1.4.5，对仓内 frozen-lockfile 实证兼容，若将来锁文件不兼容再钉 1.3.14 用户级）。检出在 `~/project/z-h-ai/polo`（全量 clone、跟 dev，勿改浅克隆——updates-static-deploy 测试要 origin/dev）。`~/.polo-ai` 是哨兵目录（门禁沙箱金丝雀的目标，留 README 说明），勿删。
 - 清理按精确 PID；wow2 上不装常驻服务、不建 cron/launchd。
 
 ## 发号器的用法与规则
