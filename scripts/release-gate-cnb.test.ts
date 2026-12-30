@@ -17,6 +17,7 @@ import {
   buildPushArgs,
   cnbCliFromArgv,
   cnbYmlGuardVerdict,
+  parseBuildClaim,
   CNB_GIT_URL,
   CNB_REPO,
   CLAIM_BUDGET_SECS,
@@ -337,11 +338,14 @@ describe('cnb output parsing', () => {
     ])
   })
 
-  it('falls back to text sniffing for non-JSON output', () => {
+  it('treats non-JSON status output as unknown (fail-closed, never a guessed verdict)', () => {
     expect(normalizeBuildStatus('')).toBe('unknown')
+    // 实测：-v 的 stdout 恒为单份 JSON 文档；非 JSON＝传输异常，按 unknown
+    // （非终态）处理——绝不从文本嗅探一个结论。
     expect(parseBuildStatusJson('status: 200\ncontentType: text\n  status: success\n').status).toBe(
-      'success',
+      'unknown',
     )
+    expect(parseBuildStatusJson('not json at all')).toEqual({ status: 'unknown', pipelines: [] })
   })
 
   it('maps every terminal state onto the exit-code contract', () => {
@@ -366,11 +370,16 @@ describe('cnb output parsing', () => {
     expect(parseBuildLogsOutput(JSON.stringify({ status: 200, data: { data: [{}] } })).sn).toBeUndefined()
   })
 
-  it('falls back to regexes when get-build-logs prints plain text', () => {
-    const parsed = parseBuildLogsOutput(`构建 sn: ${sn}\nhttps://cnb.cool/z-h-ai/polo/-/build/logs/${sn}\n${builtSha}`)
-    expect(parsed.sn).toBe(sn)
-    expect(parsed.url).toContain('https://cnb.cool/')
-    expect(parsed.sha).toBe(builtSha)
+  it('never regex-snatches sn from text (首跑教训：x-cnb-page-size 被抓成 sn=cnb-page-size)', () => {
+    // 首跑事故原样回放：构建未登记时接口返回「成功＋空记录」，旧正则从 JSON
+    // 头字段 x-cnb-page-size 抓出假 sn。现在结构化记录为空＝空对象（fail-closed）。
+    const emptyRegistered = JSON.stringify({
+      status: 200,
+      header: { 'x-cnb-page': '1', 'x-cnb-page-size': '30', 'x-cnb-total': null },
+      data: { hasMore: false, data: [] },
+    })
+    expect(parseBuildLogsOutput(emptyRegistered)).toEqual({})
+    expect(parseBuildLogsOutput(`构建 sn: ${sn}\nhttps://cnb.cool/z-h-ai/polo/-/build/logs/${sn}\n${builtSha}`).sn).toBeUndefined()
     expect(parseBuildLogsOutput('nothing here').sn).toBeUndefined()
   })
 
@@ -640,10 +649,35 @@ function routerDeps(routes: Route[]): {
   }
 }
 
+/**
+ * build/logs -v 夹具（2026-12-30 首跑实测形状）：stdout 单份 JSON 文档，
+ * 载荷在 data.data（记录数组，顶层 hasMore/timestamp），记录字段
+ * sn/sha/status/event/sourceRef/createTime/buildLogUrl。
+ * 认领匹配要求 sha 完全相等＋sourceRef=分支＋event=push——run() 夹具里
+ * 分支恒为 dev，commitSha 缺省时不带 sha 字段（「响应未带 sha」容错面钉）。
+ */
 function claimJson(buildSn: string, commitSha: string | undefined): string {
   return JSON.stringify({
     status: 200,
-    data: { data: [{ sn: buildSn, ...(commitSha ? { sha: commitSha } : {}), buildLogUrl: buildUrl }] },
+    trace: null,
+    header: { 'x-cnb-page': '1', 'x-cnb-page-size': '30', 'x-cnb-total': null },
+    contentType: 'application/json; charset=utf-8',
+    data: {
+      hasMore: false,
+      timestamp: 1798650651242,
+      data: [
+        {
+          sn: buildSn,
+          createTime: '2026-12-30T17:09:17.000Z',
+          status: 'pending',
+          event: 'push',
+          sourceRef: 'dev',
+          targetRef: 'dev',
+          ...(commitSha !== undefined ? { sha: commitSha } : {}),
+          buildLogUrl: `https://cnb.cool/z-h-ai/polo/-/build/logs/${buildSn}`,
+        },
+      ],
+    },
   })
 }
 
@@ -901,7 +935,7 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
       { match: isGetById, handler: () => REPO_OK },
       { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
       { match: isPush, handler: () => ok() },
-      { match: isClaim, handler: () => ok(claimJson(sn, builtSha)) },
+      { match: isClaim, handler: () => ok(claimJson(sn, sha)) },
       { match: isPoll, handler: overrides.poll },
       {
         match: isLogsBySn,
@@ -1168,5 +1202,169 @@ describe('run() real path: .cnb.yml push guard (POO-628)', () => {
     const out = lines.join('\n')
     expect(out).toContain('拒推（POO-628 守卫）')
     expect(out).toContain('.cnb.yml 与 origin/dev 不一致')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-628 首跑实证回写（2026-12-30）：认领解析器按真实 -v 形状收敛。
+// 真实链路证据：push/触发/分支键/event 全链工作（sha 4efdc8f3、
+// sourceRef gate/first-run-20261230、event=push、status=pending）；
+// 唯一 bug＝旧解析器把 CLI -v 输出 JSON 头字段 x-cnb-page-size 抓成
+// sn=cnb-page-size（读出明细缺失→LOST）。夹具＝真实响应片段。
+// ---------------------------------------------------------------------------
+describe('parseBuildClaim（首跑实测口径回写）', () => {
+  // 真实响应片段（GET build/logs，Bearer PAT，2026-12-30 实测；sha/分支置换为夹具常量）。
+  const realClaimOutput = JSON.stringify({
+    status: 200,
+    trace: null,
+    header: { 'x-cnb-page': '1', 'x-cnb-page-size': '30', 'x-cnb-total': null },
+    contentType: 'application/json; charset=utf-8',
+    data: {
+      hasMore: false,
+      timestamp: 1798650651242,
+      data: [
+        {
+          sn: 'cnb-olc-1kb3uqsm0',
+          createTime: '2026-12-30T17:09:17.000Z',
+          groupName: 'z-h-ai',
+          slug: 'z-h-ai/polo',
+          sourceSlug: 'z-h-ai/polo',
+          userName: 'cnb.bYNqtNUhwFA',
+          status: 'pending',
+          duration: 94000,
+          event: 'push',
+          sourceRef: 'dev',
+          targetRef: 'dev',
+          sha,
+          buildLogUrl: `https://cnb.cool/z-h-ai/polo/-/build/logs/cnb-olc-1kb3uqsm0`,
+        },
+        {
+          // api_trigger 造绿样本：start-build 可对任意 sha 造构建，平台强制
+          // event 以 api_trigger 开头——认领必须拒收（信任链承重件）。
+          sn: 'cnb-olc-api-triggered',
+          createTime: '2026-12-30T18:00:00.000Z',
+          status: 'success',
+          event: 'api_trigger',
+          sourceRef: 'dev',
+          sha,
+          buildLogUrl: 'https://cnb.cool/z-h-ai/polo/-/build/logs/cnb-olc-api-triggered',
+        },
+      ],
+    },
+  })
+
+  it('认领匹配 sha+sourceRef+event=push，返回 cnb-olc 格式 sn 与 buildLogUrl', () => {
+    const claimed = parseBuildClaim(realClaimOutput, { sha, branch: 'dev' })
+    expect(claimed).not.toBeNull()
+    expect(claimed!.sn).toBe('cnb-olc-1kb3uqsm0')
+    expect(claimed!.sn).toMatch(/^cnb-[a-z0-9]+-[a-z0-9]+$/)
+    expect(claimed!.url).toBe(`https://cnb.cool/z-h-ai/polo/-/build/logs/cnb-olc-1kb3uqsm0`)
+    expect(claimed!.createTime).toBe('2026-12-30T17:09:17.000Z')
+  })
+
+  it('api_trigger 记录（哪怕 success 且 sha/分支匹配）不作证', () => {
+    const onlyApiTrigger = JSON.stringify({
+      status: 200,
+      data: {
+        hasMore: false,
+        data: [
+          {
+            sn: 'cnb-olc-api-triggered',
+            createTime: '2026-12-30T18:00:00.000Z',
+            status: 'success',
+            event: 'api_trigger',
+            sourceRef: 'dev',
+            sha,
+          },
+        ],
+      },
+    })
+    expect(parseBuildClaim(onlyApiTrigger, { sha, branch: 'dev' })).toBeNull()
+  })
+
+  it('sha 或 sourceRef 不匹配＝null；sha 大小写不敏感', () => {
+    expect(parseBuildClaim(realClaimOutput, { sha: 'f'.repeat(40), branch: 'dev' })).toBeNull()
+    expect(parseBuildClaim(realClaimOutput, { sha, branch: 'gate/first-run-20261230' })).toBeNull()
+    const upper = JSON.parse(realClaimOutput)
+    upper.data.data[0].sha = sha.toUpperCase()
+    expect(parseBuildClaim(JSON.stringify(upper), { sha, branch: 'dev' })?.sn).toBe('cnb-olc-1kb3uqsm0')
+  })
+
+  it('多条匹配取 createTime 最新（重跑认领取最新一轮）', () => {
+    const two = JSON.parse(realClaimOutput)
+    two.data.data.unshift({
+      sn: 'cnb-olc-older-round',
+      createTime: '2026-12-30T10:00:00.000Z',
+      status: 'success',
+      event: 'push',
+      sourceRef: 'dev',
+      sha,
+    })
+    expect(parseBuildClaim(JSON.stringify(two), { sha, branch: 'dev' })?.sn).toBe('cnb-olc-1kb3uqsm0')
+  })
+
+  it('构建未登记（成功＋空记录，首跑事故原样）＝null，绝不为凑 sn 抓 x-cnb-page-size', () => {
+    const notRegistered = JSON.stringify({
+      status: 200,
+      trace: null,
+      header: { 'x-cnb-page': '1', 'x-cnb-page-size': '30', 'x-cnb-total': null },
+      contentType: 'application/json; charset=utf-8',
+      data: { hasMore: false, timestamp: 1798650651242, data: [] },
+    })
+    expect(parseBuildClaim(notRegistered, { sha, branch: 'dev' })).toBeNull()
+    // 事故向量：整个文本里唯一的 cnb-xxx-xxx 形状是头字段名 x-cnb-page-size。
+    expect(parseBuildClaim(notRegistered + '\nx-cnb-page-size: 30', { sha, branch: 'dev' })).toBeNull()
+  })
+
+  it('非 JSON 输出＝null（fail-closed，不猜）', () => {
+    expect(parseBuildClaim('<html>502</html>', { sha, branch: 'dev' })).toBeNull()
+    expect(parseBuildClaim('', { sha, branch: 'dev' })).toBeNull()
+  })
+})
+
+describe('真实 status -v 形状（get-build-status 实测回写）', () => {
+  it('pending 状态＝running（非终态继续轮询）；pipelinesStatus 键值对象带 stages 数组', () => {
+    const realPending = JSON.stringify({
+      status: 200,
+      trace: null,
+      header: { 'x-cnb-page': null, 'x-cnb-page-size': null, 'x-cnb-total': null },
+      contentType: 'application/json; charset=utf-8',
+      data: {
+        status: 'pending',
+        pipelinesStatus: {
+          'cnb-olc-1kb3uqsm0-001': {
+            id: 'cnb-olc-1kb3uqsm0-001',
+            name: 'test-gates',
+            status: 'pending',
+            duration: 0,
+            stages: [
+              { status: 'success', duration: 17349, name: 'Prepare', id: 'prepare' },
+              { status: 'start', duration: 0, name: 'toolchain', id: 'stage-0' },
+              { status: 'pending', duration: 0, name: 'install-deps', id: 'stage-1' },
+              { status: 'pending', duration: 0, name: 'gate-validate-ci', id: 'stage-2' },
+              { status: 'pending', duration: 0, name: 'gate-test-lanes', id: 'stage-3' },
+              { status: 'pending', duration: 0, name: 'gate-isolated', id: 'stage-4' },
+            ],
+          },
+        },
+      },
+    })
+    const report = parseBuildStatusJson(realPending)
+    expect(report.status).toBe('running')
+    expect(report.pipelines).toEqual([
+      {
+        name: 'test-gates',
+        status: 'pending',
+        stages: [
+          { name: 'Prepare', status: 'success' },
+          { name: 'toolchain', status: 'start' },
+          { name: 'install-deps', status: 'pending' },
+          { name: 'gate-validate-ci', status: 'pending' },
+          { name: 'gate-test-lanes', status: 'pending' },
+          { name: 'gate-isolated', status: 'pending' },
+        ],
+      },
+    ])
+    expect(report.sha).toBeUndefined()
   })
 })
