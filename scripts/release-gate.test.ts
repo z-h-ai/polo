@@ -34,25 +34,27 @@ function runGate(args: string[]): { status: number; stdout: string; stderr: stri
 }
 
 describe("release-gate.sh step list", () => {
-  it("declares exactly the three gate steps in gate order", () => {
+  it("declares exactly the four gate steps in gate order", () => {
     // The single source of truth is the ALL_STEPS line; the case branches
-    // must map each of them to a command.
-    expect(script).toContain('ALL_STEPS=(validate-ci test-lanes isolated)');
-    expect(script).toContain("validate-ci) printf 'bun run validate:ci'");
-    expect(script).toContain("test-lanes)  printf 'bash scripts/run-test-lanes.sh'");
-    expect(script).toContain("isolated)    printf 'bash scripts/run-isolated-tests.sh'");
+    // must map each of them to a command. POO-593: content-guard runs first.
+    expect(script).toContain('ALL_STEPS=(content-guard validate-ci test-lanes isolated)');
+    expect(script).toContain("content-guard) printf 'bun scripts/release-content-guard.ts check'");
+    expect(script).toContain("validate-ci)   printf 'bun run validate:ci'");
+    expect(script).toContain("test-lanes)    printf 'bash scripts/run-test-lanes.sh'");
+    expect(script).toContain("isolated)      printf 'bash scripts/run-isolated-tests.sh'");
   });
 
-  it("--list prints the three steps in order and runs nothing", () => {
+  it("--list prints the four steps in order and runs nothing", () => {
     const result = runGate(["--list"]);
     expect(result.status).toBe(0);
     const lines = result.stdout
       .trim()
       .split("\n")
       .filter((line) => line !== "" && !line.startsWith("─") && !line.includes("repo root"));
-    expect(lines[0]).toContain("validate-ci");
-    expect(lines[1]).toContain("test-lanes");
-    expect(lines[2]).toContain("isolated");
+    expect(lines[0]).toContain("content-guard");
+    expect(lines[1]).toContain("validate-ci");
+    expect(lines[2]).toContain("test-lanes");
+    expect(lines[3]).toContain("isolated");
     expect(result.stdout).toContain("release gate: list only (nothing executed)");
     expect(result.stdout).not.toContain("门禁过");
     expect(result.stdout).not.toContain("gate step:");

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -140,6 +140,46 @@ export function checkReleaseVersion(root: string, expectedTag: string): void {
   console.log(`Release version check passed: ${normalizeTag(expectedTag).tag}`)
 }
 
+// POO-593 U2: the CLI `check` subcommand runs the pre-release content guard
+// (index tree) after the version numbers match. The guard runner is injectable
+// so unit tests never spawn a real subprocess; the default inherits the
+// child's stdout/stderr so guard findings render above the verdict lines.
+// This deliberately runs with no node_modules-existence guard of its own: the
+// version dispatcher (发号器) calls this from a detached worktree that has no
+// node_modules, and `bun` auto-installs the guard's named imports (js-yaml)
+// in that situation — verified working, keep it that way.
+export type ContentGuardRunner = (root: string) => number
+
+export type ReleaseCheckOptions = {
+  runContentGuard?: ContentGuardRunner
+}
+
+export function defaultRunContentGuard(root: string): number {
+  const result = spawnSync('bun', ['scripts/release-content-guard.ts', 'check'], {
+    cwd: root,
+    stdio: ['ignore', 'inherit', 'inherit'],
+  })
+  return result.status ?? 1
+}
+
+/**
+ * POO-593 U2: the CLI `check` branch = version sync first, then the release
+ * content guard. Ordering is deliberate: a red version check must not run the
+ * guard at all (cheap local check first). The `set` path — and therefore the
+ * version dispatcher's renumbering — never runs the guard; only this check
+ * branch does.
+ */
+export function runReleaseCheck(root: string, expectedTag: string, options: ReleaseCheckOptions = {}): void {
+  checkReleaseVersion(root, expectedTag)
+  const guardStatus = (options.runContentGuard ?? defaultRunContentGuard)(root)
+  if (guardStatus !== 0) {
+    // The guard prints its findings itself (inherited stdio); this one line is
+    // the verdict pointer to them.
+    console.error('发车前守卫未过，见上方各条')
+    throw new Error(`release content guard failed (exit ${guardStatus})`)
+  }
+}
+
 function writePackageVersion(path: string, version: string): void {
   const pkg = JSON.parse(readFileSync(path, 'utf8')) as PackageJson
   pkg.version = version
@@ -209,7 +249,7 @@ if (import.meta.main) {
   if ((command !== 'set' && command !== 'check') || !input) usage()
   try {
     if (command === 'set') setReleaseVersion(join(import.meta.dir, '..'), input)
-    else checkReleaseVersion(join(import.meta.dir, '..'), input)
+    else runReleaseCheck(join(import.meta.dir, '..'), input)
   } catch (error) {
     console.error(`Release version check failed: ${error instanceof Error ? error.message : String(error)}`)
     process.exit(1)

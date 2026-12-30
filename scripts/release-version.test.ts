@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   VERSION_FILES,
   checkReleaseVersion,
+  runReleaseCheck,
   setReleaseVersion,
 } from './release-version'
 
@@ -94,5 +95,65 @@ describe('release version commands', () => {
     })).toThrow('simulated bun failure')
     expect(VERSION_FILES.map((path) => readFileSync(join(root, path), 'utf8'))).toEqual(beforePackages)
     expect(readFileSync(join(root, 'bun.lock'), 'utf8')).toBe(beforeLockfile)
+  })
+})
+
+// POO-593 U2: the CLI `check` branch = version sync first, then the release
+// content guard. These tests pin the ordering and the failure semantics with
+// an injected guard runner — no real subprocess is spawned here. The real
+// end-to-end (`bun run release:version:check` on this repo) is a manual
+// verification step, because the CLI resolves the repo root from its own file
+// location and would run the guard on the real repository.
+describe('runReleaseCheck (CLI check branch: version check, then content guard)', () => {
+  it('fails on version drift without ever invoking the content guard', () => {
+    const root = fixture()
+    writeFileSync(join(root, 'apps/cli/package.json'), '{"name":"cli","version":"1.2.4"}\n')
+    let guardCalls = 0
+    expect(() => runReleaseCheck(root, 'v0.1.0', {
+      runContentGuard: () => {
+        guardCalls++
+        return 0
+      },
+    })).toThrow('Version mismatch')
+    expect(guardCalls).toBe(0)
+  })
+
+  it('runs the guard after versions match and fails the whole check when the guard is red', () => {
+    const root = fixture()
+    const guardRoots: string[] = []
+    const logError = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect(() => runReleaseCheck(root, 'v0.1.0', {
+        runContentGuard: (guardRoot) => {
+          guardRoots.push(guardRoot)
+          return 1
+        },
+      })).toThrow('release content guard failed')
+      expect(guardRoots).toEqual([root])
+      expect(logError).toHaveBeenCalledWith('发车前守卫未过，见上方各条')
+    } finally {
+      logError.mockRestore()
+    }
+  })
+
+  it('prints the success line when versions and the guard are all green', () => {
+    const root = fixture()
+    let guardCalls = 0
+    const logError = spyOn(console, 'error').mockImplementation(() => {})
+    const logInfo = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect(() => runReleaseCheck(root, 'v0.1.0', {
+        runContentGuard: () => {
+          guardCalls++
+          return 0
+        },
+      })).not.toThrow()
+      expect(guardCalls).toBe(1)
+      expect(logInfo).toHaveBeenCalledWith('Release version check passed: v0.1.0')
+      expect(logError).not.toHaveBeenCalled()
+    } finally {
+      logError.mockRestore()
+      logInfo.mockRestore()
+    }
   })
 })
