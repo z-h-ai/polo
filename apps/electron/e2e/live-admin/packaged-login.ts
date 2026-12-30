@@ -16,28 +16,33 @@
 // 行为不变，见 browser-login-real.ts）。
 //
 // 实例归属：归属记录 <实例目录>/run/packaged-login-owner.json（pid/端口/命令行/启动时间/
-// 任务号/工作树）。启动前发现该实例已有存活进程时：本工具的记录且命令行匹配 → 复用
-// （不重启）；无记录或不匹配 → INSTANCE_ALREADY_RUNNING，绝不碰他方实例。
+// 任务号/工作树）。启动前发现该实例已有存活进程时：本工具的记录且「活进程命令行」核对
+// （含候选包二进制与它自己的调试端口）通过 → 复用（不重启）；pid 存活但命令行对不上
+// （pid 被复用/换了候选包）绝不附着；无记录或不匹配但有本实例 userData 的活进程 →
+// INSTANCE_ALREADY_RUNNING，绝不碰他方实例。
 //
 // 收尾顺序（默认路径）：证据落盘并校验可解析 → SIGTERM 等 5s → SIGKILL → 核验调试端口
 // 已关 → 只删 instance-<N> 内可重建数据（home/runtime/run；config、credentials、user-data
-// 留作幂等重跑的登录态）。--keep-running 跳过停进程，但必须报告仍在跑的实例。
+// 留作幂等重跑的登录态）。失败路径同一条收尾路（teardownClient），且证据先落盘再停进程；
+// --keep-running 跳过停进程，但必须报告仍在跑的实例（成功与失败路径一致）。
 //
 // 用法：
 //   bun apps/electron/e2e/live-admin/packaged-login.ts --app auto --account enterprise \
 //     --instance 5871 --evidence-dir <工作树之外的目录>
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import {
   assertOutsideRepo,
   buildChildEnv,
+  commandLineOf,
   loadAccountProfile,
   LiveAdminError,
   pickEvidenceDir,
+  safeRealpath,
   stderrTail,
   validateAdminUrl,
   validateInstanceRoot,
@@ -76,18 +81,36 @@ export const TERM_WAIT_MS = 5000
 /** 系统侧真开探测的采样间隔。 */
 export const SYSTEM_OPEN_POLL_INTERVAL_MS = 500
 
-/** macOS 常见浏览器 .app 包名片段：进程命令行含它即视为系统浏览器进程。 */
+/**
+ * macOS 常见浏览器 .app 包名片段：进程命令行含它即视为系统浏览器进程。覆盖 Chrome 系全部
+ * 变体（正式/Beta/Dev/Canary）、Edge、Brave、Arc、Firefox 系、Safari、Opera、Vivaldi 等。
+ * 已知边界（如实记录，不夸大）：探测按这份已知名单，名单之外的浏览器（小众或新出的）
+ * 进程与连接可能漏记——真开证据 `open_external_real_opened=false` 不等于「没有任何浏览器
+ * 新页」，只等于「已知名单内没有观测到」。
+ */
 export const BROWSER_APP_PATTERNS = [
   '/Safari.app/',
   '/Google Chrome.app/',
+  '/Google Chrome Beta.app/',
+  '/Google Chrome Dev.app/',
+  '/Google Chrome Canary.app/',
   '/Chromium.app/',
   '/Arc.app/',
   '/Microsoft Edge.app/',
+  '/Microsoft Edge Beta.app/',
+  '/Microsoft Edge Dev.app/',
+  '/Microsoft Edge Canary.app/',
   '/Brave Browser.app/',
   '/Firefox.app/',
+  '/Firefox Developer Edition.app/',
+  '/Firefox Nightly.app/',
   '/Opera.app/',
+  '/Opera GX.app/',
   '/Vivaldi.app/',
   '/Dia.app/',
+  '/Zen Browser.app/',
+  '/LibreWolf.app/',
+  '/Tor Browser.app/',
 ] as const
 
 // ------------------------------------------------------------------ 类型
@@ -237,9 +260,13 @@ export function appBinaryPath(appPath: string): string {
 /**
  * 路径是否落在 DMG 挂载卷内（如 /Volumes/Polo AI 1/Polo AI.app）：卷内副本启动会走
  * startup handoff（index.ts:602-622），把安装动作交给已装副本，不能自动化。
+ * 判定在真实路径上做（safeRealpath：软链先解析，解析不出再往上是首存祖先；/var、/tmp
+ * 同款口径），不按原始拼写——`/volumes/…`（macOS 文件系统大小写不敏感的真实挂载点拼写）
+ * 与指到卷内副本的软链同样要拒。宁拒勿放：解析不出真实路径时按原始拼写做大小写不敏感判定。
  */
 export function isDmgMountedPath(path: string): boolean {
-  return path.includes('/Volumes/')
+  const real = safeRealpath(path) ?? resolve(path)
+  return /\/volumes\//i.test(real)
 }
 
 /**
@@ -327,43 +354,86 @@ export function isBrowserProcessCommand(command: string): boolean {
 }
 
 /**
+ * 归属记录的活体探针：pid 是否存活，以及存活进程的命令行（ps -o command=）。
+ * 只做 `process.kill(pid, 0)` 判活不够——pid 会被系统复用，那个 pid 可能已经是别人的进程；
+ * 复用判定必须连命令行一起核对（M1）。pid 非正数、进程已退出、命令行取不到都按「不存活」。
+ */
+export interface OwnerRecordProbe {
+  alive: boolean
+  /** 存活进程的命令行；进程不在或取不到为空串。 */
+  commandLine: string
+}
+
+/** 归属记录的活体探针（真实进程表查询）：kill(pid,0) 判活 + ps 取命令行。 */
+export function probeOwnerRecord(record: OwnerRecord | null): OwnerRecordProbe {
+  if (!record || !Number.isFinite(record.pid) || record.pid <= 0) return { alive: false, commandLine: '' }
+  const alive = (() => { try { process.kill(record.pid, 0); return true } catch { return false } })()
+  if (!alive) return { alive: false, commandLine: '' }
+  const commandLine = commandLineOf(record.pid)
+  return { alive: true, commandLine }
+}
+
+/**
+ * 活进程命令行是否就是记录里的那个打包实例（候选包二进制 + 它自己的调试端口）：
+ * 两条都要满足——只对二进制前缀会让「换了端口的另一个同包实例」被误附着，只对端口会让
+ * 「同端口的其他进程」被误附着。
+ */
+export function ownerRecordMatchesLiveProcess(record: OwnerRecord, binaryPath: string, commandLine: string): boolean {
+  if (!commandLine) return false
+  return commandLine.includes(binaryPath) && commandLine.includes(`--remote-debugging-port=${record.port}`)
+}
+
+/**
  * 启动前的实例归属判定：
- * - 'foreign'：实例号下已有存活进程，但不是本工具记录的那一个 → 报 INSTANCE_ALREADY_RUNNING，绝不碰。
- * - 'reuse'：本工具记录的进程还活着且命令行以当前候选包二进制开头 → 复用，不重启。
- * - 'stale'：记录缺失/损坏/进程已退出 → 可以重新起，覆盖记录。
+ * - 'reuse'：本工具记录的进程还活着，且活进程命令行核对通过（候选包二进制 + 记录里的调试
+ *   端口）→ 复用，不重启。
+ * - 'stale'：记录缺失/损坏/进程已退出 → 可以重新起，覆盖记录；pid 存活但命令行对不上
+ *   （pid 被复用或换了候选包）且实例下没有别的本工具 userData 活进程，也走这条。
+ * - 'foreign'：pid 对不上但实例 userData 下仍有存活进程 → 他方实例，报
+ *   INSTANCE_ALREADY_RUNNING，绝不碰。
  */
 export function decideExistingInstance(input: {
   record: OwnerRecord | null
   binaryPath: string
   liveInstanceProcesses: ProcessRow[]
+  /** 记录 pid 的活体探针（probeOwnerRecord 的结果）。 */
+  probe: OwnerRecordProbe
 }): ExistingInstanceDecision {
   const record = input.record
   const recordUsable = record !== null
     && typeof record.command === 'string' && record.command.startsWith(input.binaryPath)
     && Number.isFinite(record.pid) && record.pid > 0
   if (recordUsable && record) {
-    const alive = (() => { try { process.kill(record.pid, 0); return true } catch { return false } })()
-    if (!alive) return 'stale'
-    return 'reuse'
+    if (!input.probe.alive) return 'stale'
+    if (ownerRecordMatchesLiveProcess(record, input.binaryPath, input.probe.commandLine)) return 'reuse'
+    // pid 活着但命令行不是记录里的那个打包实例：可能是 pid 被复用（别人的进程）或换了
+    // 候选包。绝不附着——实例 userData 下还有活进程就是他方实例，否则记录已过期。
   }
-  // 记录缺失/不匹配：进程表里仍出现本实例的 userData 路径 → 他方实例，不碰。
   if (input.liveInstanceProcesses.length > 0) return 'foreign'
   return 'stale'
 }
 
 /**
- * 系统侧真开/外联事件的差分：快照里新出现的系统浏览器进程、以及不属于本进程树的到观测
- * 主机的新连接。基线里已有的不算（浏览器本就常驻）；本实例自己的连接不算（admin 轮询）。
+ * 系统侧真开/外联事件的差分：快照里新出现的系统浏览器进程、以及不属于排除集合的到观测
+ * 主机的新连接。基线里已有的不算（浏览器本就常驻）；本实例自己的连接不算（admin 轮询）；
+ * 本工具自己的进程树也不算（它经验收浏览器入口起的 Chrome for Testing 直连 admin 完成
+ * 密码预登录与 consent，那是工具动作，不是「真开」）。
+ *
+ * 注意：这条差分通道排除 appPids，所以「客户端自己到更新服务的连接」进不了事件集——
+ * 更新检查观测走 runUpdateConnectionWatcher 的独立通道（不排除客户端进程树）。
  */
 export function diffSystemOpenEvents(input: {
   baseline: SystemOpenSnapshot
   current: SystemOpenSnapshot
   appPids: number[]
+  /** 本工具自己的进程树（CLI + 验收浏览器）；它们的连接不算真开。 */
+  toolPids?: number[]
 }): SystemOpenEvent[] {
   const events: SystemOpenEvent[] = []
   const ts = input.current.takenAt
   const knownPids = new Set(input.baseline.processes.map((row) => row.pid))
   const baselineConnections = new Set(input.baseline.connections.map(connectionKey))
+  const excluded = new Set([...input.appPids, ...(input.toolPids ?? [])])
   for (const row of input.current.processes) {
     if (knownPids.has(row.pid)) continue
     if (!isBrowserProcessCommand(row.command)) continue
@@ -371,7 +441,7 @@ export function diffSystemOpenEvents(input: {
   }
   for (const row of input.current.connections) {
     if (baselineConnections.has(connectionKey(row))) continue
-    if (input.appPids.includes(row.pid)) continue
+    if (excluded.has(row.pid)) continue
     events.push({ ts, kind: 'external-connection', detail: `${row.command} pid=${row.pid} ${row.name}`.slice(0, 200), pid: row.pid })
   }
   return events
@@ -381,6 +451,8 @@ export function diffSystemOpenEvents(input: {
  * 自动更新证据组装（纯函数）：开关读自隔离 config.json，downloaded 看 electron-updater 的
  * pending 目录（auto-update.ts:40-45）。available 恒为 null：打包构建关掉了 electron-log
  * 落盘（logger.ts 的 production 分支），启动检查结果拿不到，如实标注而不是编值。
+ * checkObserved 来自更新检查的独立观测通道（runUpdateConnectionWatcher：对客户端进程树
+ * 直接采样到更新服务 IP 的连接），不来自真开差分——差分排除本实例进程树，观测不到它自己。
  */
 export function autoUpdateEvidence(input: {
   config: { autoUpdateEnabled?: boolean } | null
@@ -393,7 +465,7 @@ export function autoUpdateEvidence(input: {
     pending_dirs: input.pendingDirs,
     check_observed: input.checkObserved ? 'network-connection-detected' : 'not-observed',
     available: null,
-    note: '打包构建关闭 electron-log 落盘，启动检查结果不能从日志取证；以隔离 config 开关 + 更新缓存 pending 目录为空 + 网络连接观测为准。',
+    note: '打包构建关闭 electron-log 落盘，启动检查结果不能从日志取证；以隔离 config 开关 + 更新缓存 pending 目录为空 + 更新检查观测通道（对客户端进程树直接采样到更新服务的 TCP 连接，不经真开差分）为准。check_observed 只证明「检查跑过」，不代表检查结果。',
   }
 }
 
@@ -522,6 +594,28 @@ function resolveObservedIps(hosts: string[]): string[] {
 }
 
 /**
+ * 逐主机的 IP 映射（M4）：admin 主机与更新服务的 IP 分开记——真开差分与更新检查观测用的
+ * 是不同主机、不同进程集合，混在一个扁平列表里就分不清一条连接是谁发起的。
+ */
+export function resolveObservedHostIps(hosts: string[]): { host: string; ips: string[] }[] {
+  return hosts.map((host) => ({ host, ips: resolveHostIps(host) }))
+}
+
+/** 连接行的对端 IP（lsof n 字段 `local->remote`）；解析不出返回空串。 */
+export function connectionRemoteIp(row: ConnectionRow): string {
+  const arrow = row.name.indexOf('->')
+  if (arrow < 0) return ''
+  const remote = row.name.slice(arrow + 2)
+  const colon = remote.lastIndexOf(':')
+  return colon > 0 ? remote.slice(0, colon) : ''
+}
+
+/** 该连接是否打到目标 IP 集合里的任一个（按对端 IP 精确比较，不做子串）。 */
+export function connectionTargetsIp(row: ConnectionRow, ips: string[]): boolean {
+  return ips.includes(connectionRemoteIp(row))
+}
+
+/**
  * 解析 lsof -nP -iTCP -sTCP:ESTABLISHED -F pcn 的机器可读输出：每条记录是 p<pid>、
  * c<命令名>、n<地址> 三行。命令名带空格也不歧义；残缺记录（缺 pid 或地址）跳过。
  */
@@ -543,11 +637,26 @@ export function parseLsofConnectionRows(raw: string): ConnectionRow[] {
   return rows
 }
 
-/** 到观测 IP 集合的既有 TCP 连接（lsof 机器可读格式）；解析不出 IP 返回空。 */
+/** 本机已建立的 TCP 连接（lsof 机器可读格式，一次扫描）。 */
+function establishedConnectionRows(): ConnectionRow[] {
+  const out = spawnSync('lsof', ['-nP', '-iTCP', '-sTCP:ESTABLISHED', '-F', 'pcn'], { encoding: 'utf8', timeout: 15000, maxBuffer: 32 * 1024 * 1024 }).stdout ?? ''
+  return parseLsofConnectionRows(out)
+}
+
+/** 到观测 IP 集合的既有 TCP 连接；解析不出 IP 返回空。 */
 function connectionsToIps(ips: string[]): ConnectionRow[] {
   if (ips.length === 0) return []
-  const out = spawnSync('lsof', ['-nP', '-iTCP', '-sTCP:ESTABLISHED', '-F', 'pcn'], { encoding: 'utf8', timeout: 15000, maxBuffer: 32 * 1024 * 1024 }).stdout ?? ''
-  return parseLsofConnectionRows(out).filter((row) => ips.some((ip) => row.name.includes(`->${ip}:`)))
+  return establishedConnectionRows().filter((row) => connectionTargetsIp(row, ips))
+}
+
+/**
+ * pid 集合自己的已建立 TCP 连接（M4 的更新检查观测通道）：按 pid 过滤、不做任何进程树
+ * 排除——客户端到更新服务的连接本来就在它的进程树里，真开差分那条通道永远看不见它。
+ */
+export function connectionsOfPids(pids: number[]): ConnectionRow[] {
+  const wanted = new Set(pids.filter((pid) => Number.isFinite(pid) && pid > 0))
+  if (wanted.size === 0) return []
+  return establishedConnectionRows().filter((row) => wanted.has(row.pid))
 }
 
 function portListenerPids(port: number): number[] {
@@ -575,7 +684,9 @@ function descendantPids(root: number): number[] {
   return all
 }
 
+/** pid<=0 不是进程号（kill(0,…) 会命中整个进程组，把本工具自己也算进去）——一律按不在处理。 */
 function alive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false
   try { process.kill(pid, 0); return true } catch { return false }
 }
 
@@ -608,6 +719,8 @@ function runSystemOpenWatcher(input: {
   baseline: SystemOpenSnapshot
   ips: string[]
   appPids: () => number[]
+  /** 本工具自己的进程树（CLI + 验收浏览器），连接差分要排除（应修 5）。 */
+  toolPids: () => number[]
 }): SystemOpenWatcher {
   let stopped = false
   void (async () => {
@@ -617,8 +730,32 @@ function runSystemOpenWatcher(input: {
         connections: connectionsToIps(input.ips),
         takenAt: new Date().toISOString(),
       }
-      for (const event of diffSystemOpenEvents({ baseline: input.baseline, current, appPids: input.appPids() })) {
+      for (const event of diffSystemOpenEvents({ baseline: input.baseline, current, appPids: input.appPids(), toolPids: input.toolPids() })) {
         try { appendFileSync(input.systemOpenLogPath, `${JSON.stringify(event)}\n`, { mode: 0o600 }) } catch { /* 记录失败不挡流程 */ }
+      }
+      await sleep(SYSTEM_OPEN_POLL_INTERVAL_MS)
+    }
+  })()
+  return { stop: () => { stopped = true } }
+}
+
+/**
+ * 更新检查观测（M4 的独立通道）：真开差分排除本实例进程树，客户端自己的更新检查连接永远
+ * 进不了事件集；这里对客户端 pid 集合直接采样（connectionsOfPids，不排除任何进程）到更新
+ * 服务 IP 的已建立连接，观测到一次就置位（只涨不清，代表「启动检查跑过」）。
+ * 采样窗口从基线取完（spawn 之前）到 journey 结束——启动检查就发生在那段时间里。
+ */
+function runUpdateConnectionWatcher(input: {
+  ips: string[]
+  appPids: () => number[]
+  onObserved: () => void
+}): SystemOpenWatcher {
+  let stopped = false
+  void (async () => {
+    while (!stopped) {
+      const rows = connectionsOfPids(input.appPids())
+      if (rows.some((row) => connectionTargetsIp(row, input.ips))) {
+        try { input.onObserved() } catch { /* 回调失败不挡采样 */ }
       }
       await sleep(SYSTEM_OPEN_POLL_INTERVAL_MS)
     }
@@ -658,6 +795,38 @@ async function probeScreen(wsUrl: string): Promise<PackagedLoginResult['screen']
   }
 }
 
+/** 真开证据字段：观测到任何系统侧事件就算「真开过」。 */
+export function openExternalRealOpened(events: SystemOpenEvent[]): boolean {
+  return events.length > 0
+}
+
+/**
+ * 复用路径把上一轮留在 run/ 的真开事件日志轮转出去再清空（M5）：不轮转会把上一轮的事件
+ * 记进本轮证据——PKGL-02 幂等命中没有真开，却报 `open_external_real_opened: true`。
+ * 归档名带上一轮的启动时间（归属记录里的 started_at），同一毫秒重跑加序号；轮转失败
+ * （跨盘等）就退化为删除，绝不把旧事件留给本轮。返回归档路径；没有旧日志返回 null。
+ */
+export function archiveSystemOpenLog(logPath: string, previousStartedAt: string): string | null {
+  if (!existsSync(logPath)) return null
+  const dir = dirname(logPath)
+  const tag = previousStartedAt.replace(/[:.]/g, '-') || 'unknown-round'
+  let archive = join(dir, `open-external-system-${tag}.jsonl`)
+  for (let n = 2; existsSync(archive); n += 1) archive = join(dir, `open-external-system-${tag}-${n}.jsonl`)
+  try {
+    renameSync(logPath, archive)
+    return archive
+  } catch {
+    try {
+      copyFileSync(logPath, archive)
+      rmSync(logPath, { force: true })
+      return archive
+    } catch {
+      try { rmSync(logPath, { force: true }) } catch { /* 连删都失败：本轮读到的会是旧事件 */ }
+      return null
+    }
+  }
+}
+
 // ------------------------------------------------------------------ 编排
 
 /**
@@ -670,16 +839,21 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
   const repoRoot = resolve(options.repoRoot ?? resolve(import.meta.dir, '..', '..', '..', '..'))
 
   // ---- 阶段 1：不碰进程的核对。 ----
-  const app = resolvePackagedApp({ app: options.app, repoRoot, installDir: options.installDir })
-  const appVersion = readAppBundleVersion(app.appPath)
-  const adminOrigin = validateAdminUrl(options.adminOrigin?.trim() || PACKAGED_ADMIN_URL_DEFAULT, repoRoot).origin
-  const adminOriginHost = new URL(adminOrigin).hostname
-
+  // 证据目录最先定（它是本次运行所有落盘的出口）：核实工作树外、建目录，并清掉上次运行
+  // 留在盘上的结果 JSON——结果文件名固定，残留会让阶段 1 的失败回放旧结果（应修 6）。
+  // 文档口径：起进程之前的核对失败，盘上没有本次的结果文件（guard='unknown' 的最小 JSON）。
   const evidenceDirRaw = pickEvidenceDir(options.evidenceDir)
   if (!evidenceDirRaw) throw new LiveAdminError('USAGE_ERROR', 'packaged-login.ts 需要 --evidence-dir（或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）', 2)
   const evidenceDir = evidenceDirRaw
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
   mkdirSync(evidenceDir, { recursive: true, mode: 0o700 })
+  const resultPath = join(evidenceDir, 'packaged-login-result.json')
+  try { rmSync(resultPath, { force: true }) } catch { /* 不存在或删不掉：emitFailure 还有 code 比对兜底 */ }
+
+  const app = resolvePackagedApp({ app: options.app, repoRoot, installDir: options.installDir })
+  const appVersion = readAppBundleVersion(app.appPath)
+  const adminOrigin = validateAdminUrl(options.adminOrigin?.trim() || PACKAGED_ADMIN_URL_DEFAULT, repoRoot).origin
+  const adminOriginHost = new URL(adminOrigin).hostname
 
   const instanceRoot = validateInstanceRoot(options.instanceRoot) ?? PACKAGED_INSTANCE_ROOT_DEFAULT
   const instanceDir = join(resolve(instanceRoot), `instance-${options.instance}`)
@@ -695,11 +869,14 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
   registerSecret(accountProfile.password)
   registerSecret(accountProfile.identifier)
 
-  // 实例归属核对（任何进程启动之前）。
+  // 实例归属核对（任何进程启动之前）。记录里的 pid 存活不等于「还是那个打包实例」——
+  // pid 会被系统复用，必须连活进程命令行一起核对（M1），否则会附着并登录别人的实例，
+  // 收尾还把它误杀。
   let record: OwnerRecord | null = null
   try { record = JSON.parse(readFileSync(ownerRecordPath, 'utf8')) as OwnerRecord } catch { record = null }
   const liveInstanceProcesses = psProcessRows().filter((row) => row.command.includes(instanceUserDataPath(options.instance)))
-  const decision = decideExistingInstance({ record, binaryPath: app.binaryPath, liveInstanceProcesses })
+  const probe = probeOwnerRecord(record)
+  const decision = decideExistingInstance({ record, binaryPath: app.binaryPath, liveInstanceProcesses, probe })
   const reused = decision === 'reuse'
   if (decision === 'foreign') {
     const failure = existingInstanceFailure(decision, {
@@ -723,7 +900,7 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
     }
   }
 
-  // ---- 阶段 2：起进程之后的链路；任何失败先收尾进程再落失败证据。
+  // ---- 阶段 2：起进程之后的链路；任何失败先落失败证据（run/ 会被收尾清掉），再停进程与清理。
   let clientPid = 0
   let wsUrl = ''
   let child: ChildProcess | null = null
@@ -731,7 +908,12 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
   let spawnError = ''
   let journey: BrowserLoginRealResult | null = null
   let watcher: SystemOpenWatcher | null = null
-  const resultPath = join(evidenceDir, 'packaged-login-result.json')
+  let updateWatcher: SystemOpenWatcher | null = null
+  const stopUpdateWatcher = (): void => {
+    updateWatcher?.stop()
+    updateWatcher = null
+  }
+  let updateConnectionSeen = false
   try {
     // 隔离 config（staging adminUrl + 关自动下载）。复用时不动实例现有配置。
     if (!reused) {
@@ -744,16 +926,30 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
         { mode: 0o600 },
       )
       try { rmSync(systemOpenLogPath, { force: true }) } catch { /* 不存在 */ }
+    } else {
+      // 复用路径（M5）：上一轮留在 run/ 的真开事件日志要轮转出去再清空，否则上一轮的事件
+      // 会记进本轮证据——PKGL-02 幂等命中没有真开，却报 open_external_real_opened=true。
+      const archived = archiveSystemOpenLog(systemOpenLogPath, record?.started_at ?? startedAt)
+      if (archived) console.error(`[packaged-login] 上一轮真开事件已归档：${archived}`)
     }
 
     // 系统侧真开探测基线（点「开始」之前取）：admin origin 与更新服务的既有连接、常驻浏览器进程。
-    const observedHosts = [adminOriginHost, UPDATE_HOST]
-    const observedIps = resolveObservedIps(observedHosts)
+    // 两个主机的 IP 分开记（M4）：真开差分与更新检查观测用的是不同主机、不同进程集合。
+    const observedHostIps = resolveObservedHostIps([adminOriginHost, UPDATE_HOST])
+    const updateIps = observedHostIps.find((entry) => entry.host === UPDATE_HOST)?.ips ?? []
+    const observedIps = [...new Set(observedHostIps.flatMap((entry) => entry.ips))]
     const baseline: SystemOpenSnapshot = {
       processes: browserProcessRows(),
       connections: connectionsToIps(observedIps),
       takenAt: new Date().toISOString(),
     }
+    // 更新检查观测通道（M4）：对客户端进程树直接采样到更新服务的连接，从 spawn 前一直采到
+    // journey 结束（启动检查就发生在那段时间里）；真开差分排除本实例进程树，看不见它自己。
+    updateWatcher = runUpdateConnectionWatcher({
+      ips: updateIps,
+      appPids: () => (clientPid > 0 ? [clientPid, ...descendantPids(clientPid)] : []),
+      onObserved: () => { updateConnectionSeen = true },
+    })
 
     if (reused) {
       const probe = await fetchBrowserWsUrl(debugPort, 3000).catch(() => '')
@@ -835,6 +1031,7 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
         baseline,
         ips: observedIps,
         appPids: () => [clientPid, ...descendantPids(clientPid)],
+        toolPids: () => [process.pid, ...descendantPids(process.pid)],
       })
       try {
         journey = await runBrowserLoginRealJourney(
@@ -849,7 +1046,8 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
             password: accountProfile.password,
             ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
             clientStderrPath,
-            openExternalLogPath: systemOpenLogPath,
+            // open-external 录制文件由 journey 自己推导（<instanceDir>/run/open-external.jsonl，
+            // 打包形态没有 wrapper、文件不存在、计数恒 0）；真开证据走本工具的系统侧探测日志。
             openExternalRecordPolicy: 'system-side',
           },
         )
@@ -858,6 +1056,9 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
         watcher = null
       }
     }
+    // journey 结束后就不再采样：客户端侧的真开/外联发生在点「开始」到登录收敛之间，
+    // 更新检查发生在启动窗口；再采下去只会把收尾期间的无关连接算进来。
+    stopUpdateWatcher()
 
     // 事件与落点：真开事件复制进证据目录（实例 run/ 收尾会被清）。
     const openEvents = readSystemOpenEvents(systemOpenLogPath)
@@ -875,19 +1076,20 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
       code: journey.ok ? 'OK' : journey.code,
       message: journey.ok ? `登录完成（screen=${journey.screen}）` : journey.message,
       ...(journey.ok ? {} : journey.hint ? { hint: journey.hint } : {}),
-      ...(journey.ok ? { screen: journey.screen } : {}),
+      // approve 场景不会落在登录卡（'login-card' 是 deny 的落点）；类型并集里有它，
+      // 归不到 home/space-select 就按 'other' 记，不硬塞。
+      ...(journey.ok ? { screen: journey.screen === 'login-card' ? ('other' as const) : journey.screen } : {}),
       account_profile: options.account,
       already_logged_in: journey.ok && preScreen !== undefined,
       guard: 'none',
       open_external_recorded: openEvents.length,
-      open_external_real_opened: openEvents.length > 0,
+      open_external_real_opened: openExternalRealOpened(openEvents),
       auto_update: autoUpdateEvidence({
         config: readConfigJson(configPath),
         pendingDirs: updatePendingDirs(instanceDir, options.instance),
-        // 打包构建不落 electron-log，「检查跑过」只能靠观测到到更新服务 IP 的外联（间接证据）。
-        checkObserved: readSystemOpenEvents(systemOpenLogPath).some(
-          (event) => event.kind === 'external-connection' && observedIps.some((ip) => event.detail.includes(ip)),
-        ),
+        // 打包构建不落 electron-log，「检查跑过」只能靠更新检查观测通道（对客户端进程树直接
+        // 采样到更新服务的连接）；真开差分排除本实例进程树，从这里取不到（M4）。
+        checkObserved: updateConnectionSeen,
       }),
       candidate: {
         app_path: app.appPath,
@@ -923,51 +1125,45 @@ export async function runPackagedLogin(options: PackagedLoginOptions): Promise<P
     console.error(`[packaged-login] 收尾：${result.teardown.detail}`)
     return { result, resultPath }
   } catch (error) {
-    // 起进程之后的失败：先收尾进程（尽力而为），失败证据落盘后再抛。
-    // spawn 失败（没有 pid）也算「起过」——config/home/credentials 已经写出来了，照样清。
+    // 起进程之后的失败（M2/M3）：先把失败证据落盘——系统侧真开日志与客户端标准错误末尾都
+    // 在 run/ 里，收尾清目录后就没了，顺序反了 stderr_tail 恒空、hint 指向已删日志——再做
+    // 停进程与清理。收尾走 teardownClient 同一条路（TERM 等 5s → KILL → 核验调试端口已关
+    // → 端口关了才清可重建数据），不再自写弱化版本。
+    stopUpdateWatcher()
     const touchedInstance = clientPid > 0 || spawnAttempted
-    if (clientPid > 0) {
-      try { process.kill(clientPid, 'SIGTERM') } catch { /* 已退出 */ }
-      const deadline = Date.now() + TERM_WAIT_MS
-      while (Date.now() < deadline && alive(clientPid)) await sleep(200)
-      if (alive(clientPid)) { try { process.kill(clientPid, 'SIGKILL') } catch { /* 已退出 */ } }
-    }
-    if (touchedInstance) {
-      for (const target of rebuildableCleanupTargets(instanceDir, true)) {
-        try { rmSync(target, { recursive: true, force: true }) } catch { /* 不存在 */ }
-      }
-    }
-    const failure: PackagedLoginResult = {
-      ok: false,
-      code: error instanceof LiveAdminError ? error.code : 'INTERNAL_ERROR',
-      message: error instanceof Error ? error.message : String(error),
-      ...(error instanceof LiveAdminError && error.hint ? { hint: error.hint } : {}),
-      account_profile: options.account,
-      already_logged_in: false,
-      guard: 'none',
-      open_external_recorded: 0,
-      open_external_real_opened: false,
-      auto_update: autoUpdateEvidence({ config: null, pendingDirs: [], checkObserved: false }),
-      candidate: { app_path: app.appPath, app_version: appVersion, build_exit_code: null, resolved_from: app.resolvedFrom },
-      instance_dir: instanceDir,
-      debug_port: debugPort,
+    const failure = writeFailureEvidence({
+      error,
+      evidenceDir,
+      resultPath,
+      instanceDir,
+      systemOpenLogPath,
+      clientStderrPath,
+      touchedInstance,
       reused,
-      client_pid: clientPid,
-      screenshots: [],
-      teardown: {
-        attempted: touchedInstance,
-        ok: clientPid === 0 || !alive(clientPid),
-        client_exited: clientPid === 0 || !alive(clientPid),
-        port_closed: clientPid === 0 || portListenerPids(debugPort).length === 0,
-        detail: !touchedInstance
-          ? '失败发生在起进程之前，无需收尾'
-          : clientPid > 0
-            ? '失败路径：已尽力停掉本次起的实例'
-            : `失败路径：客户端没起来（${spawnError || 'spawn 未返回 pid'}），已清掉本次写出的可重建数据`,
-      },
-      stderr_tail: stderrTail(clientStderrPath) || '',
-    }
-    writeResult(resultPath, failure)
+      clientPid,
+      debugPort,
+      spawnError,
+      app,
+      appVersion,
+      account: options.account,
+      autoUpdate: autoUpdateEvidence({
+        config: readConfigJson(configPath),
+        pendingDirs: updatePendingDirs(instanceDir, options.instance),
+        checkObserved: updateConnectionSeen,
+      }),
+    })
+    const final = await finalizeFailureTeardown({
+      failure,
+      resultPath,
+      instanceDir,
+      ownerRecordPath,
+      clientPid,
+      debugPort,
+      touchedInstance,
+      spawnError,
+      keepRunning: options.keepRunning === true,
+    })
+    console.error(`[packaged-login] 失败收尾：${final.teardown.detail}`)
     throw error
   }
 }
@@ -1023,6 +1219,132 @@ async function teardownClient(input: { clientPid: number; debugPort: number; ins
   }
 }
 
+/** 失败证据的输入（路径与本次运行的已知状态；不重新查询进程表——那部分是收尾的职责）。 */
+export interface FailureEvidenceInput {
+  error: unknown
+  evidenceDir: string
+  resultPath: string
+  instanceDir: string
+  systemOpenLogPath: string
+  clientStderrPath: string
+  /** 起进程之后才算「碰过实例」：run/ 里才有要抢救的日志。 */
+  touchedInstance: boolean
+  reused: boolean
+  clientPid: number
+  debugPort: number
+  spawnError: string
+  app: Pick<ResolvedPackagedApp, 'appPath' | 'resolvedFrom'>
+  appVersion: string
+  account: string
+  autoUpdate: AutoUpdateEvidence
+}
+
+/**
+ * 失败证据（M2）：先把随收尾消失的东西复制进证据目录——run/open-external-system.jsonl 的
+ * 副本、客户端标准错误的脱敏末尾（红acted，秘密不进证据）——再组装并写失败结果 JSON。
+ * 返回组装好的结果（teardown 字段是占位，由 finalizeFailureTeardown 覆盖后重写）。
+ */
+export function writeFailureEvidence(input: FailureEvidenceInput): PackagedLoginResult {
+  // 没起过进程就没开过观测器：run/ 里就算有旧日志也是上一轮的（M5 同一口径），不计入本轮证据。
+  const openEvents = input.touchedInstance ? readSystemOpenEvents(input.systemOpenLogPath) : []
+  const systemOpenCopied = input.touchedInstance && existsSync(input.systemOpenLogPath)
+  if (systemOpenCopied) {
+    try { copyFileSync(input.systemOpenLogPath, join(input.evidenceDir, SYSTEM_OPEN_LOG_BASENAME)) } catch { /* 复制失败不挡流程 */ }
+  }
+  const tail = input.touchedInstance ? stderrTail(input.clientStderrPath) ?? '' : ''
+  const stderrCopyPath = join(input.evidenceDir, 'client-stderr-tail.log')
+  let stderrCopied = false
+  if (tail) {
+    try {
+      writeFileSync(stderrCopyPath, `${tail}\n`, { mode: 0o600 })
+      stderrCopied = true
+    } catch { /* 写失败不挡流程 */ }
+  }
+  // hint 原文多半指向 run/ 下的日志（收尾会清掉）；副本已落证据目录时把新落点补进 hint，
+  // 不让排障入口指向已删除的文件。
+  const baseHint = input.error instanceof LiveAdminError && input.error.hint ? input.error.hint : undefined
+  const stderrNote = stderrCopied ? `客户端标准错误末尾已存 ${stderrCopyPath}` : ''
+  const hint = baseHint
+    ? (stderrNote ? `${baseHint}（${stderrNote}）` : baseHint)
+    : stderrNote || undefined
+  const failure: PackagedLoginResult = {
+    ok: false,
+    code: input.error instanceof LiveAdminError ? input.error.code : 'INTERNAL_ERROR',
+    message: input.error instanceof Error ? input.error.message : String(input.error),
+    ...(hint ? { hint } : {}),
+    account_profile: input.account,
+    already_logged_in: false,
+    guard: 'none',
+    open_external_recorded: openEvents.length,
+    open_external_real_opened: openExternalRealOpened(openEvents),
+    auto_update: input.autoUpdate,
+    candidate: {
+      app_path: input.app.appPath,
+      app_version: input.appVersion,
+      build_exit_code: null,
+      resolved_from: input.app.resolvedFrom,
+    },
+    instance_dir: input.instanceDir,
+    debug_port: input.debugPort,
+    reused: input.reused,
+    client_pid: input.clientPid,
+    screenshots: [],
+    teardown: { attempted: false, ok: false, client_exited: false, port_closed: false, detail: '尚未收尾' },
+    stderr_tail: tail,
+  }
+  writeResult(input.resultPath, failure)
+  return failure
+}
+
+export interface FailureTeardownInput {
+  failure: PackagedLoginResult
+  resultPath: string
+  instanceDir: string
+  ownerRecordPath: string
+  clientPid: number
+  debugPort: number
+  touchedInstance: boolean
+  spawnError: string
+  keepRunning: boolean
+}
+
+/**
+ * 失败路径的收尾（M3/应修 3）：证据已落盘（writeFailureEvidence）之后才轮到它。
+ * - 没碰过实例（起进程前失败）：无需收尾。
+ * - --keep-running 且客户端还活着：与成功路径同一语义——不停进程、不清目录（run/ 里的
+ *   归属记录要留给下次复用），报出仍在跑的 pid、端口与归属记录路径。
+ * - 其余（含 spawn 失败没有 pid）：走 teardownClient 的端口闸，端口关了才清可重建数据。
+ */
+export async function finalizeFailureTeardown(input: FailureTeardownInput): Promise<PackagedLoginResult> {
+  const { failure } = input
+  if (!input.touchedInstance) {
+    failure.teardown = { attempted: false, ok: true, client_exited: true, port_closed: true, detail: '失败发生在起进程之前，无需收尾' }
+    writeResult(input.resultPath, failure)
+    return failure
+  }
+  if (input.keepRunning && alive(input.clientPid)) {
+    failure.teardown = {
+      attempted: false,
+      ok: true,
+      client_exited: false,
+      port_closed: false,
+      detail: `--keep-running：失败未收尾，实例仍在跑 pid=${input.clientPid} 端口=${input.debugPort} 归属记录=${input.ownerRecordPath}`,
+    }
+    writeResult(input.resultPath, failure)
+    console.error(`[packaged-login] ${failure.teardown.detail}`)
+    return failure
+  }
+  failure.teardown = await teardownClient({ clientPid: input.clientPid, debugPort: input.debugPort, instanceDir: input.instanceDir })
+  const prefix = input.clientPid > 0
+    ? '失败路径：'
+    : `失败路径：客户端没起来（${input.spawnError || 'spawn 未返回 pid'}）；`
+  failure.teardown = { ...failure.teardown, detail: `${prefix}${failure.teardown.detail}` }
+  try {
+    writeResult(input.resultPath, failure)
+  } catch { /* 收尾结论写不进证据：原始错误仍要抛出去 */ }
+  return failure
+}
+
 // ------------------------------------------------------------------ CLI
 
 async function main(): Promise<void> {
@@ -1049,23 +1371,40 @@ function failureResultPath(options: PackagedLoginOptions): string | null {
   return dir ? join(dir, 'packaged-login-result.json') : null
 }
 
+/** 盘上结果文件的严格形状：字段不齐、code 对不上都不当本次的结果用（防回放旧结果）。 */
+interface FailurePayload {
+  ok: false
+  code: string
+  message: string
+  hint?: string
+  guard: 'none' | 'unknown'
+}
+
 /**
  * 失败输出：起进程之后的失败已经有完整证据 JSON 在盘上——stdout 打那份（guard=none、
- * 带收尾结论），两条通道不打架；阶段 1 失败没有文件，现拼一份最小失败 JSON（guard=unknown，
- * 表示连实例都没起）。文件里的 code 与本次错误对不上（旧一次运行的残留）就不用它。
+ * 带收尾结论），两条通道不打架；阶段 1 失败没有文件（本次运行开头就清掉了旧文件，应修 6），
+ * 现拼一份最小失败 JSON（guard=unknown，表示连实例都没起）。文件里的 code 与本次错误对不上
+ * （旧一次运行的残留）就不用它。
  */
 function emitFailure(error: unknown, resultPath: string | null = null): void {
   const expectedCode = error instanceof LiveAdminError ? error.code : 'INTERNAL_ERROR'
-  const onDisk = (() => {
+  const onDisk: FailurePayload | null = (() => {
     if (!resultPath) return null
     try {
-      const parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as { ok?: unknown; code?: unknown }
-      return parsed.ok === false && parsed.code === expectedCode ? parsed : null
+      const parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as { ok?: unknown; code?: unknown; message?: unknown; hint?: unknown; guard?: unknown }
+      if (parsed.ok !== false || parsed.code !== expectedCode || typeof parsed.message !== 'string') return null
+      return {
+        ok: false,
+        code: expectedCode,
+        message: parsed.message,
+        ...(typeof parsed.hint === 'string' ? { hint: parsed.hint } : {}),
+        ...(parsed.guard === 'none' ? { guard: 'none' as const } : { guard: 'unknown' as const }),
+      }
     } catch { return null }
   })()
-  const failure = onDisk ?? (error instanceof LiveAdminError
-    ? { ok: false, code: error.code, message: error.message, ...(error.hint ? { hint: error.hint } : {}), guard: 'unknown' as const }
-    : { ok: false, code: 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error), guard: 'unknown' as const })
+  const failure: FailurePayload = onDisk ?? (error instanceof LiveAdminError
+    ? { ok: false as const, code: error.code, message: error.message, ...(error.hint ? { hint: error.hint } : {}), guard: 'unknown' as const }
+    : { ok: false as const, code: 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error), guard: 'unknown' as const })
   console.log(JSON.stringify(failure, null, 2))
   console.error(`[packaged-login] 失败：${failure.code} ${failure.message.slice(0, 200)}`)
   if (resultPath && onDisk) console.error(`[packaged-login] 结果 JSON：${resultPath}`)
