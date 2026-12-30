@@ -429,6 +429,44 @@ describe('pmListProjects — POO-624 r5 negotiation (the trusted re-read)', () =
     expect('members' in (response.projects[0] ?? {})).toBe(false)
   })
 
+  it('a scope change landing before the re-read fires the pre-re-read CAS — exactly ONE call, no second read', async () => {
+    // 复验探针 B: the first read gates mid-flight, an account transition
+    // lands, and the answer is frozen r1 (the re-read branch is taken). The
+    // CAS guard BEFORE the second read must stop the extra read — the call
+    // sequence stays ['r5'] and the stable pm_scope_changed face wins.
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const calls: string[] = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async (_organizationEnterpriseId: string, contract) => {
+        calls.push(contract ?? '')
+        await gate
+        return PROJECTS_LIST_RESPONSE
+      },
+    })
+
+    const pending = pmListProjects(ORG_SCOPE)
+    // Land the transition while the FIRST read is in flight (not during
+    // scope resolution — a transition landing earlier never reaches the
+    // read, which is a different face with zero calls).
+    for (let i = 0; i < 200 && calls.length === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    expect(calls).toEqual(['r5'])
+    const epoch = beginAccountTransition()
+    release()
+    try {
+      await pending
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
+    expect(calls).toEqual(['r5'])
+  })
+
   it('a failing re-read fails the WHOLE call through the existing admin-failure face — no partial first answer leaks', async () => {
     // 复验探针 A: the 'r5' probe answers frozen r1 (re-read fires), then the
     // 'r4' second read throws an ordinary admin-side failure. The caller

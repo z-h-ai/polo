@@ -955,10 +955,12 @@ describe('pm:ensureDefaultProject (POO-240 U1 — enterprise branch)', () => {
     const calls = emptyCalls()
     setProjectMembersAdminForTests(recordingAdmin(calls, {
       // Start from an empty list so the command creates. The ensure path
-      // reads the list WITHOUT a negotiation argument (service.ts:842 — the
-      // frozen read), so exactly ONE call, contract undefined.
-      listProjects: async (organizationEnterpriseId: string) => {
-        calls.listProjects.push({ orgId: organizationEnterpriseId, contract: undefined })
+      // reads the list WITHOUT a negotiation argument (service.ts:847 — the
+      // frozen read), so exactly ONE call and the recorded contract must be
+      // whatever the service actually passed (undefined — a negotiation
+      // sneaking in here would fail this assertion).
+      listProjects: async (organizationEnterpriseId: string, contract?: 'r1' | 'r3' | 'r4' | 'r5') => {
+        calls.listProjects.push({ orgId: organizationEnterpriseId, contract })
         return {
           contractVersion: PROJECT_CONTRACT_VERSION,
           organizationEnterpriseId,
