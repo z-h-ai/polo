@@ -141,10 +141,8 @@ export function readCloudGateMode(configPath: string = LANE_CONFIG_PATH): CloudG
 // 语义（同步进 .release-lane.json.keys.md 六组合表）：只在 cloud_gate ≠ off 时
 // 被读（off×任意 backend＝不读、零变化）；缺失＝github（沿用现行为）；非法值＝
 // 报错拒绝（fail-closed，不静默）。github＝判据读 GHA release-gate（gate-green
-// 树等核对，现状）；cnb＝判据读 CNB 构建历史元数据（release-gate-cnb.ts 生态，
-// 判据核对体第二批实现；本批先落框架：读键、校验非法值、enforce+cnb 未配
-// CNB_TOKEN＝单独拒绝＋配 token 指引、已配则拒绝并提示第二批未落地——保证
-// 不静默放行）。
+// 树等核对，现状）；cnb＝判据读 CNB 构建历史元数据（核对体见下方
+// cloudGateCnbForRun／fetchCnbBuildRecords／evaluateCnbGate）。
 export type CloudGateBackend = 'github' | 'cnb'
 
 export function readCloudGateBackend(configPath: string = LANE_CONFIG_PATH): CloudGateBackend {
@@ -169,9 +167,196 @@ export function readCloudGateBackend(configPath: string = LANE_CONFIG_PATH): Clo
 /** enforce+cnb 未配 token 的单独拒绝与配 token 指引（与「重跑轮次」指引分开）。 */
 export const CNB_TOKEN_NEXT_STEP =
   '配置 CNB_TOKEN 后重跑本 job：CI 在 GitHub secret 配 CNB_TOKEN（只读 PAT，权限 repo-cnb-history:r）；本机在 ~/.config/polo-release/cnb-token 放令牌文件（权限 600）并导出 CNB_TOKEN，或回退 cnb CLI 登录态。'
-/** enforce+cnb 核对体未落地（第二批）的拒绝措辞——绝不静默放行。 */
-export const CNB_GATE_PENDING_BATCH2_MESSAGE =
-  'backend=cnb 的判据核对体（CNB 构建历史元数据查询）在第二批实现（POO-628 复核后追加派发）；本批框架不核对、不静默放行。'
+
+// ── POO-628 第二批：backend=cnb 判据核对体（CNB 构建历史元数据查询，r3.2）────
+// 绑定依据＝平台元数据（构建历史记录的 sha＋status），不解析日志文本（推送方
+// 自己的日志可以造）、不按 sourceRef 过滤、不跨 CNB fetch。信任链：绿标记→
+// 「构建历史里存在一条 event=push、status=success 且 sha 的树 == tag 树的记录」
+// ——记录由平台登记，会话挑不了「没绿过的树」。
+export const CNB_BUILD_LOGS_URL = 'https://api.cnb.cool/z-h-ai/polo/-/build/logs'
+/**
+ * event=push 过滤是信任链承重件（r3.2 轻量复核修订）：CNB POST start-build 允许
+ * 对任意 sha 附带 config 造构建，本机登录态若含 trigger 权限即可给没跑过测试的
+ * 树造 success——平台强制此类构建的 event 以 api_trigger 开头，event≠push 的
+ * 记录一律不作证（查询参数与客户端复滤双保险，钉测防日后放宽）。
+ */
+export const CNB_EVENT_PUSH = 'push'
+/** 翻页封顶（r3.2）：10 页×100 条；封顶截断＝不可达处理（fail-closed）。 */
+export const CNB_MAX_PAGES = 10
+export const CNB_PAGE_SIZE = 100
+export const CNB_REQUEST_TIMEOUT_MS = 15_000
+/** 总预算 60s（落在 local-release-lane 子进程 150s 预算内，r3.2 第 4 条）。 */
+export const CNB_TOTAL_BUDGET_MS = 60_000
+/** enforce+cnb 全部不中（查不到绿证）的下一步：换提交重跑轮次。 */
+export const CNB_RERUN_ROUND_NEXT_STEP =
+  '换提交重跑 CNB 轮次（空提交即可，树不变；同 sha 重推不产生新构建，需换提交或在 CNB 构建页重建）后重跑本 job。'
+
+export interface CnbBuildRecord {
+  sn?: string
+  sha?: string
+  status?: string
+  event?: string
+}
+
+/**
+ * 从构建历史响应抽取记录（容忍各形状：data 数组／data.list／data.items／
+ * data.logs／data.builds——与 release-gate-cnb.ts 的 CLI 实测形状同族，
+ * 2026-12-30 实测；形状整体认不出＝空列表→「查不到」→拒绝，fail-closed）。
+ */
+export function extractCnbBuildRecords(text: string): CnbBuildRecord[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return []
+  }
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    value != null && typeof value === 'object' && !Array.isArray(value)
+  const seen = new Set<unknown>()
+  const queue: unknown[] = [parsed]
+  const records: CnbBuildRecord[] = []
+  const str = (value: unknown): string | undefined => (typeof value === 'string' || typeof value === 'number' ? String(value) : undefined)
+  while (queue.length > 0 && records.length === 0) {
+    const cur = queue.shift()
+    if (cur == null || typeof cur !== 'object' || seen.has(cur)) continue
+    seen.add(cur)
+    if (Array.isArray(cur)) {
+      for (const item of cur) {
+        if (!isRecord(item)) continue
+        records.push({
+          sn: str(item.sn) ?? str(item.buildSn) ?? str(item.buildNumber) ?? str(item.id),
+          sha: str(item.sha) ?? str(item.commitSha) ?? str(item.commitId),
+          status: str(item.status) ?? str(item.conclusion),
+          event: str(item.event) ?? str(item.triggerEvent) ?? str(item.eventType),
+        })
+      }
+      continue
+    }
+    for (const key of ['data', 'list', 'items', 'logs', 'builds', 'records']) {
+      const inner = (cur as Record<string, unknown>)[key]
+      if (inner != null && typeof inner === 'object') queue.push(inner)
+    }
+  }
+  return records
+}
+
+const SHA40_PATTERN = /^[0-9a-f]{40}$/
+
+/**
+ * 一条记录是否够格作证（承重件钉死）：event 必须＝push（api_trigger 造的
+ * success 不作证）、status＝success、sha 是 40 位十六进制。其余状态（running/
+ * failure/cancel）与形状不明的记录一律忽略。
+ */
+export function cnbRecordCredible(record: CnbBuildRecord): boolean {
+  return record.event === CNB_EVENT_PUSH && record.status === 'success' && record.sha !== undefined && SHA40_PATTERN.test(record.sha)
+}
+
+export interface CnbGateEvidence {
+  sn?: string
+  sha: string
+  tree: string
+}
+
+export type CnbGateVerdict =
+  | { ok: true; evidences: CnbGateEvidence[]; message: string }
+  | { ok: false; reason: 'no-green-evidence'; message: string }
+
+/**
+ * 纯判定（r3.2 第 1 条）：对每条够格记录在被测检出里 `git rev-parse <sha>^{tree}`
+ * （treeOf 注入，对象缺失返回 null＝该记录不作证跳过）；任一树与 tag 树相等即
+ * 放行（结论行带作证记录的 sha/sn）；全部不中＝拒绝（「重跑轮次」指引在调用方）。
+ */
+export function evaluateCnbGate(input: {
+  tag: string
+  tagTree: string
+  records: CnbBuildRecord[]
+  treeOf: (sha: string) => string | null
+}): CnbGateVerdict {
+  const credible = input.records.filter(cnbRecordCredible)
+  const evidences: CnbGateEvidence[] = []
+  for (const record of credible) {
+    const sha = record.sha!.toLowerCase()
+    const tree = input.treeOf(sha)
+    if (tree === null) continue // 对象缺失的记录不作证（r3.2）
+    if (tree === input.tagTree) {
+      evidences.push({ sn: record.sn, sha, tree })
+    }
+  }
+  if (evidences.length > 0) {
+    const shown = evidences
+      .slice(0, 3)
+      .map((evidence) => `${evidence.sha.slice(0, 12)}${evidence.sn ? `（构建 ${evidence.sn}）` : ''}→${evidence.tree}`)
+      .join('；')
+    return {
+      ok: true,
+      evidences,
+      message: `CNB 构建历史有 event=push 且 success 的记录树 == tag ${input.tag} 提交的树（${shown}${evidences.length > 3 ? `；…共 ${evidences.length} 条作证` : ''}）：这份内容在 CNB 跑绿过`,
+    }
+  }
+  return {
+    ok: false,
+    reason: 'no-green-evidence',
+    message: `CNB 构建历史（默认最近 30 天）里没有 event=push 且 success、且 sha 在本仓可解析为其树的记录与 tag ${input.tag} 的树 ${input.tagTree} 相等（够格记录 ${credible.length} 条，无一树等）：tag 的内容没有 CNB 绿证`,
+  }
+}
+
+/** fetch 返回的最小形状（测试注入用；与全局 fetch 兼容）。 */
+export interface CnbFetchLike {
+  (url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<{
+    ok: boolean
+    status: number
+    text: () => Promise<string>
+  }>
+}
+
+export type CnbFetchResult =
+  | { ok: true; records: CnbBuildRecord[]; truncated: boolean }
+  | { ok: false; message: string }
+
+/**
+ * 翻页拉取构建历史（r3.2 参数）：不传 createTime/endTime（用接口默认最近 30
+ * 天，避开按天与时区边界）；翻到空页收工，封顶 10 页×100 条——封顶截断＝不可达
+ * 处理（fail-closed，绝不拿半份历史判绿）；单请求 15s、总预算 60s（超时/超预算
+ * ＝不可达）。查询参数 event=push 与客户端复滤双保险（承重件，参数名若与平台
+ * 实际不符，客户端复滤仍保住信任链）。
+ */
+export async function fetchCnbBuildRecords(
+  fetchImpl: CnbFetchLike,
+  token: string,
+): Promise<CnbFetchResult> {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.cnb.api+json',
+  }
+  const deadline = Date.now() + CNB_TOTAL_BUDGET_MS
+  const records: CnbBuildRecord[] = []
+  let truncated = false
+  for (let page = 1; page <= CNB_MAX_PAGES; page += 1) {
+    if (Date.now() > deadline) {
+      return { ok: false, message: `CNB 构建历史查询超出总预算 ${CNB_TOTAL_BUDGET_MS / 1000}s（已翻 ${page - 1} 页）：按不可达处理` }
+    }
+    const url = `${CNB_BUILD_LOGS_URL}?event=${CNB_EVENT_PUSH}&page=${page}&pageSize=${CNB_PAGE_SIZE}`
+    let response: Awaited<ReturnType<CnbFetchLike>>
+    try {
+      response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(CNB_REQUEST_TIMEOUT_MS) })
+    } catch (error) {
+      return { ok: false, message: `读不到 CNB 构建历史（${url}）：${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (!response.ok) {
+      return { ok: false, message: `读不到 CNB 构建历史（HTTP ${response.status}，${url}）：凭据或权限问题按不可达处理` }
+    }
+    const pageRecords = extractCnbBuildRecords(await response.text())
+    if (pageRecords.length === 0) break // 空页＝历史翻完
+    records.push(...pageRecords)
+    if (pageRecords.length < CNB_PAGE_SIZE) break // 末页（不足一整页＝没有下一页）
+  }
+  if (records.length >= CNB_MAX_PAGES * CNB_PAGE_SIZE) {
+    // 封顶截断：拿到的不是完整历史，不能据此下「没有绿证」的结论。
+    truncated = true
+    return { ok: false, message: `CNB 构建历史翻页到达封顶（${CNB_MAX_PAGES} 页×${CNB_PAGE_SIZE} 条）仍未穷尽：按不可达处理（重跑本 job）` }
+  }
+  return { ok: true, records, truncated }
+}
 
 /** Parse `git ls-remote <remote> 'refs/release/gate-green/*'` output（多行）。 */
 export function parseGateGreenRefs(lsRemoteOutput: string): Array<{ ref: string; sha: string }> {
@@ -572,15 +757,16 @@ function cloudGateVerdictForRun(
 }
 
 /**
- * POO-628 backend=cnb 的云门分支骨架（判据核对体第二批实现）。读取顺序＝
+ * POO-628 backend=cnb 的云门核对（r3.2 判据核对体，第二批落地）。读取顺序＝
  * 总闸 → cloud_gate 三态 → backend → 核对；走到这里时 mode 一定非 off。
- * 三态分语义（r3.2 第 3 条）：
- *   - 未配 CNB_TOKEN、查不到构建、接口不可达：shadow 下一律 notice 不拦
- *     （双轨期正是 secret 未配时段）；enforce 下拒绝且三态指引各不同。
- *   - 本批（第一批机械面）：核对体未落地——未配 token＝单独拒绝＋配 token
- *     指引；已配 token＝拒绝并提示第二批未落地。两条拒绝都显性，保证不静默放行。
+ * 流程：本地算 tag 树 → CNB API 翻页列构建历史（event=push 承重件；封顶/超时
+ * ＝不可达）→ 对每条 success 记录在被测检出里 rev-parse sha^{tree}（对象缺失
+ * 不作证）→ 树等即放行；全部不中＝拒绝＋换提交重跑轮次指引。
+ * 三态分语义（r3.2 第 3 条）：未配 CNB_TOKEN / 查不到绿证 / 接口不可达——
+ * shadow 下一律 notice 不拦（双轨期正是 secret 未配时段）；enforce 下拒绝且
+ * 三态指引各不同（配 token / 重跑轮次 / 重跑本 job）。
  */
-function cloudGateCnbForRun(mode: 'shadow' | 'enforce', tag: string): void {
+async function cloudGateCnbForRun(mode: 'shadow' | 'enforce', tag: string, commit: string, cwd: string): Promise<void> {
   const token = (process.env.CNB_TOKEN ?? '').trim()
   if (token === '') {
     if (mode === 'enforce') {
@@ -600,11 +786,40 @@ function cloudGateCnbForRun(mode: 'shadow' | 'enforce', tag: string): void {
     )
     return
   }
-  if (mode === 'enforce') {
-    announce('error', '云门 CNB 核对未通过', CNB_GATE_PENDING_BATCH2_MESSAGE, '等待第二批核对体落地后重跑本 job；不要用改 backend 的方式绕过。')
-    process.exit(1)
+  // 本地先算 tag 树（preflight 是全量检出；读不到按不可达口径停）。
+  const tagTreeResult = gitRun(['rev-parse', '--verify', `${commit}^{tree}`], cwd)
+  if (tagTreeResult.exitCode !== 0) {
+    const message = `读不到 tag ${tag} 提交（${commit}）的树哈希（git rev-parse 失败）：${tagTreeResult.stderr.trim()}`
+    if (mode === 'enforce') refuseCloudGate(message, 'tree-mismatch', CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    announce('notice', '云门 CNB 核对读不到（shadow 只记录，不拦；重跑本 job 再核对）', message)
+    return
   }
-  announce('notice', '云门 CNB 核对未执行（shadow 只记录，不拦）', CNB_GATE_PENDING_BATCH2_MESSAGE)
+  const tagTree = tagTreeResult.stdout.trim()
+
+  const fetched = await fetchCnbBuildRecords(globalThis.fetch as CnbFetchLike, token)
+  if (!fetched.ok) {
+    // 接口不可达/封顶截断：shadow 只记录；enforce 拒绝＋「重跑本 job」（沿
+    // CLOUD_GATE_UNREADABLE 口径——这是「读不到」不是「没绿」）。
+    if (mode === 'enforce') refuseCloudGate(fetched.message, 'tree-mismatch', CLOUD_GATE_UNREADABLE_NEXT_STEP)
+    announce('notice', '云门 CNB 核对读不到（shadow 只记录，不拦；重跑本 job 再核对）', fetched.message)
+    return
+  }
+
+  const treeOf = (sha: string): string | null => {
+    const result = gitRun(['rev-parse', '--verify', `${sha}^{tree}`], cwd)
+    return result.exitCode === 0 ? result.stdout.trim() : null // 对象缺失＝不作证
+  }
+  const verdict = evaluateCnbGate({ tag, tagTree, records: fetched.records, treeOf })
+  if (verdict.ok) {
+    if (mode === 'enforce') {
+      announce('notice', '云门 CNB 树校验通过', verdict.message)
+      return
+    }
+    announce('notice', '云门 CNB 树校验通过（shadow 只记录，不拦）', verdict.message)
+    return
+  }
+  if (mode === 'enforce') refuseCloudGate(verdict.message, 'tree-mismatch', CNB_RERUN_ROUND_NEXT_STEP)
+  announce('notice', '云门 CNB 核对无绿证（shadow 只记录，不拦）', verdict.message, CNB_RERUN_ROUND_NEXT_STEP)
 }
 
 async function runCheck(argv: string[]): Promise<void> {
@@ -652,7 +867,7 @@ async function runCheck(argv: string[]): Promise<void> {
   // → 核对。off 在上一步已返回——backend 键不读、零变化（此时非法值也不报）。
   const backend = readCloudGateBackend(values.config)
   if (backend === 'cnb') {
-    cloudGateCnbForRun(cloudGateMode, values.tag!)
+    await cloudGateCnbForRun(cloudGateMode, values.tag!, values.commit!, values.cwd!)
     return
   }
   // backend=github（现状）：两层闸分工（POO-621 r2 第 2 条）——主闸在取号前

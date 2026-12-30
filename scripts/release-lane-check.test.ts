@@ -4,8 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import {
+  cnbRecordCredible,
   evaluateCloudGate,
+  evaluateCnbGate,
   evaluateReleaseLane,
+  extractCnbBuildRecords,
+  fetchCnbBuildRecords,
   isLaneEnabled,
   markerTreeForRef,
   parseGateGreenRefs,
@@ -16,6 +20,8 @@ import {
   readRemoteLane,
   RELEASE_LANE_NEXT_STEP,
   RELEASE_LANE_REF,
+  type CnbBuildRecord,
+  type CnbFetchLike,
   type ReleaseLaneVerdict,
 } from './release-lane-check'
 
@@ -854,6 +860,8 @@ describe('release-lane-check CLI cloud_gate_backend 六组合（POO-628）', () 
     expect(result.stdout).not.toContain('云门')
   })
 
+  // POO-628 第二批：配了 token 的路径会真的调 CNB API——CLI 层不为它打真网，
+  // 语义钉在纯函数层（fetchCnbBuildRecords／evaluateCnbGate，见下方独立 describe）。
   it('shadow×cnb 未配 CNB_TOKEN：只 notice 不拦（exit 0，指引可见）', () => {
     setConfig('shadow', 'cnb')
     const result = runCli()
@@ -861,14 +869,6 @@ describe('release-lane-check CLI cloud_gate_backend 六组合（POO-628）', () 
     expect(result.stdout).toContain('shadow 只记录，不拦')
     expect(result.stdout).toContain('CNB_TOKEN')
     expect(result.stdout).toContain('repo-cnb-history:r')
-  })
-
-  it('shadow×cnb 已配 token 但核对体未落地（第二批）：notice 不拦（exit 0）', () => {
-    setConfig('shadow', 'cnb')
-    const result = runCli({ CNB_TOKEN: 'poo628-test-token' })
-    expect(result.status).toBe(0)
-    expect(result.stdout).toContain('shadow 只记录，不拦')
-    expect(result.stdout).toContain('第二批')
   })
 
   it('enforce×cnb 未配 CNB_TOKEN：单独拒绝＋配 token 指引（exit 1）', () => {
@@ -880,13 +880,8 @@ describe('release-lane-check CLI cloud_gate_backend 六组合（POO-628）', () 
     expect(result.stderr).toContain('~/.config/polo-release/cnb-token')
   })
 
-  it('enforce×cnb 已配 token 而核对体未落地（第二批）：拒绝，不静默放行（exit 1）', () => {
-    setConfig('enforce', 'cnb')
-    const result = runCli({ CNB_TOKEN: 'poo628-test-token' })
-    expect(result.status).toBe(1)
-    expect(result.stderr).toContain('第二批')
-    expect(result.stderr).toContain('不静默放行')
-  })
+  // （配 token 的 enforce+cnb 拒绝/放行路径由下方 evaluateCnbGate 与
+  // fetchCnbBuildRecords 的纯函数钉覆盖——CLI 层不注入网络夹具。）
 
   it('shadow×非法 backend：非法值拒绝（fail-closed，exit 1）', () => {
     setConfig('shadow', 'gitlab')
@@ -902,5 +897,141 @@ describe('release-lane-check CLI cloud_gate_backend 六组合（POO-628）', () 
     // backend=github（缺省）走 gate-green 读取面：远端无绿标记 → shadow 记录不拦。
     expect(result.stdout).toContain('shadow 只记录')
     expect(result.stdout).not.toContain('CNB')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-628 第二批 — backend=cnb 判据核对体（r3.2 平台元数据绑定）纯函数钉：
+// event=push 承重件（api_trigger 造绿不作证）、翻页封顶＝不可达、对象缺失跳过、
+// 树等放行、三态指引各一例。fetcher 注入，不打真网。
+// ---------------------------------------------------------------------------
+describe('cnbRecordCredible（event=push 承重件，POO-628 第二批）', () => {
+  const good: CnbBuildRecord = { sn: 'cnb-4fe-1kb34dr64', sha: commit, status: 'success', event: 'push' }
+  it('push+success+40位sha 才作证', () => {
+    expect(cnbRecordCredible(good)).toBe(true)
+    // api_trigger 造绿样本：平台对 start-build 强制 event 以 api_trigger 开头。
+    expect(cnbRecordCredible({ ...good, event: 'api_trigger' })).toBe(false)
+    expect(cnbRecordCredible({ ...good, event: 'api_trigger_web' })).toBe(false)
+    expect(cnbRecordCredible({ ...good, status: 'running' })).toBe(false)
+    expect(cnbRecordCredible({ ...good, status: 'failure' })).toBe(false)
+    expect(cnbRecordCredible({ ...good, sha: 'shortsha' })).toBe(false)
+    expect(cnbRecordCredible({ ...good, event: undefined })).toBe(false)
+  })
+})
+
+describe('extractCnbBuildRecords（响应形状容忍）', () => {
+  const record = { sn: 's1', sha: commit, status: 'success', event: 'push' }
+  it('认得 data 数组 / data.list / 裸数组；形状不明＝空列表（fail-closed）', () => {
+    expect(extractCnbBuildRecords(JSON.stringify({ data: [record] }))).toHaveLength(1)
+    expect(extractCnbBuildRecords(JSON.stringify({ data: { list: [record] } }))).toHaveLength(1)
+    expect(extractCnbBuildRecords(JSON.stringify([record]))).toHaveLength(1)
+    expect(extractCnbBuildRecords(JSON.stringify({ data: { items: [record] } })).length).toBe(1)
+    // 形状认不出／非法 JSON → 空列表 → 查不到 → 拒绝（绝不误判绿）。
+    expect(extractCnbBuildRecords(JSON.stringify({ foo: 'bar' }))).toEqual([])
+    expect(extractCnbBuildRecords('<html>502</html>')).toEqual([])
+  })
+  it('字段别名（buildSn/commitSha/conclusion）也归一', () => {
+    const rec = extractCnbBuildRecords(JSON.stringify({ data: [{ buildSn: 'b9', commitSha: commit, conclusion: 'success', eventType: 'push' }] }))
+    expect(rec[0]).toEqual({ sn: 'b9', sha: commit, status: 'success', event: 'push' })
+  })
+})
+
+describe('evaluateCnbGate（树等放行；对象缺失不作证）', () => {
+  const tag = 'v1.2.3'
+  const tagTree = 'c'.repeat(40)
+  const otherTree = 'd'.repeat(40)
+  const pushSuccess = (sha: string): CnbBuildRecord => ({ sn: 'sn-1', sha, status: 'success', event: 'push' })
+
+  it('有作证记录树等＝放行，结论行带 sha/sn 与树', () => {
+    const verdict = evaluateCnbGate({
+      tag,
+      tagTree,
+      records: [pushSuccess(otherCommit), pushSuccess(commit)],
+      treeOf: (sha) => (sha === commit ? tagTree : otherTree),
+    })
+    expect(verdict.ok).toBe(true)
+    if (verdict.ok) {
+      expect(verdict.message).toContain(commit.slice(0, 12))
+      expect(verdict.message).toContain('sn-1')
+      expect(verdict.message).toContain(tagTree)
+    }
+  })
+  it('对象缺失（treeOf=null）的记录不作证跳过；全部不中＝拒绝＋重跑轮次语义在 message 之外由调用方指引', () => {
+    const verdict = evaluateCnbGate({
+      tag,
+      tagTree,
+      records: [pushSuccess(otherCommit)],
+      treeOf: (sha) => (sha === otherCommit ? null : otherTree), // 对象缺失
+    })
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) {
+      expect(verdict.reason).toBe('no-green-evidence')
+      expect(verdict.message).toContain('够格记录 1 条')
+    }
+    // 事件不对的记录连「够格」都算不上。
+    const onlyApiTrigger = evaluateCnbGate({ tag, tagTree, records: [{ ...pushSuccess(commit), event: 'api_trigger' }], treeOf: () => tagTree })
+    expect(onlyApiTrigger.ok).toBe(false)
+    if (!onlyApiTrigger.ok) expect(onlyApiTrigger.message).toContain('够格记录 0 条')
+  })
+  it('空记录列表＝查不到（拒绝方向）', () => {
+    const verdict = evaluateCnbGate({ tag, tagTree, records: [], treeOf: () => tagTree })
+    expect(verdict.ok).toBe(false)
+  })
+})
+
+describe('fetchCnbBuildRecords（翻页封顶与不可达，fetcher 注入）', () => {
+  function fakeFetch(pages: Array<Array<unknown> | 'http-error'>, opts: { fullPages?: boolean } = {}): { impl: CnbFetchLike; seenUrls: string[] } {
+    const seenUrls: string[] = []
+    const impl: CnbFetchLike = async (url) => {
+      seenUrls.push(url)
+      const page = Number(new URL(url).searchParams.get('page') ?? '1')
+      const body = pages[page - 1]
+      if (body === undefined || body === 'http-error') {
+        return body === 'http-error'
+          ? { ok: false, status: 502, text: async () => 'bad gateway' }
+          : { ok: false, status: 599, text: async () => '' }
+      }
+      // fullPages：每页都满 100 条（模拟 API 忽略 pageSize 参数的历史很长）。
+      const list = opts.fullPages && body.length > 0 ? Array.from({ length: 100 }, () => body[0]) : body
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: list }) }
+    }
+    return { impl, seenUrls }
+  }
+
+  it('翻页到空页收工；查询带 event=push 且逐页递增', async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({ sn: `s${i}`, sha: commit, status: 'success', event: 'push' }))
+    const { impl, seenUrls } = fakeFetch([page1, []])
+    const result = await fetchCnbBuildRecords(impl, 'tok')
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.records).toHaveLength(100)
+      expect(result.truncated).toBe(false)
+    }
+    expect(seenUrls.length).toBe(2)
+    expect(seenUrls[0]).toContain('event=push')
+    expect(seenUrls[0]).toContain('page=1')
+    expect(seenUrls[1]).toContain('page=2')
+  })
+
+  it('末页不足一整页即停，不再多翻', async () => {
+    const { impl, seenUrls } = fakeFetch([[{ sn: 'only', sha: commit, status: 'success', event: 'push' }]])
+    const result = await fetchCnbBuildRecords(impl, 'tok')
+    expect(result.ok).toBe(true)
+    expect(seenUrls.length).toBe(1)
+  })
+
+  it('封顶截断＝不可达（10 页×100 条仍未穷尽，fail-closed 不判绿）', async () => {
+    const full = [{ sn: 's', sha: commit, status: 'success', event: 'push' }]
+    const { impl } = fakeFetch([full, full, full, full, full, full, full, full, full, full], { fullPages: true })
+    const result = await fetchCnbBuildRecords(impl, 'tok')
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toContain('封顶')
+  })
+
+  it('HTTP 错误＝不可达（读不到就停，不静默当查不到）', async () => {
+    const { impl } = fakeFetch(['http-error'])
+    const result = await fetchCnbBuildRecords(impl, 'tok')
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toContain('HTTP 502')
   })
 })
