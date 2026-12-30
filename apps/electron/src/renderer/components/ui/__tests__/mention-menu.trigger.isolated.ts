@@ -1,0 +1,249 @@
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { I18nextProvider } from 'react-i18next'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import * as React from 'react'
+
+/**
+ * POO-618 定案 — the generic `@` trigger unification and the zero-row faces
+ * (SHF-04 / SHF-06 / SHF-07).
+ *
+ * Trigger: ONE rule with the project-asset popover — `/@([^\s@]{0,100})$/`.
+ * CJK queries match (the old `[\w\-\/.\s]` class dropped the whole menu the
+ * moment a CJK char landed), and a space ENDS the query (the menu closes —
+ * the old Slack-style auto-close branch became dead code and was removed).
+ *
+ * filteredCount: the SAME filterSections pass the menu renders with, exposed
+ * for the composer's key router — a zero-result query must not turn
+ * Enter/Tab/arrows into dead keys.
+ *
+ * Zero-row faces: with no base path the panel offers the clickable
+ * 「设置工作目录后可搜文件」 start (controlled working-directory badge
+ * signal); with a base path a non-clickable 「输入名称搜索文件」 hint.
+ *
+ * Run per-file: `bun test --isolate ./apps/electron/src/renderer/components/ui/__tests__/mention-menu.trigger.isolated.ts`
+ * (the dispatch discipline: a bare `bun test <file>` treats the name as a
+ * FILTER and silently runs nothing for `.isolated.ts` files).
+ */
+
+GlobalRegistrator.register()
+setupI18n()
+
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: '' }))
+mock.module('pdfjs-dist', () => ({ GlobalWorkerOptions: { workerSrc: '' }, getDocument: () => ({}) }))
+mock.module('@/components/ui/skill-avatar', () => ({
+  SkillAvatar: () => React.createElement('span'),
+}))
+
+const { cleanup, fireEvent, render, screen, act } = await import('@testing-library/react')
+const { createElement, useCallback, useRef, useState } = React
+
+const { useInlineMention, InlineMentionMenu } = await import('../mention-menu')
+
+type LoadedSkill = Parameters<typeof useInlineMention>[0]['skills'][number]
+
+function fakeSkill(slug: string, name: string): LoadedSkill {
+  return {
+    slug,
+    metadata: { name, description: `${name} 描述` },
+    content: '',
+    path: `/workspace/skills/${slug}`,
+    source: 'global',
+  } as never
+}
+
+/** Feeds the REAL useInlineMention hook and renders the REAL menu. */
+function Harness(props: {
+  skills: LoadedSkill[]
+  basePath?: string
+  onOpenWorkingDirectory?: () => void
+  handles: { current: ReturnType<typeof useInlineMention> | null }
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const [value, setValue] = useState('')
+  const hook = useInlineMention({
+    inputRef: inputRef as never,
+    skills: props.skills,
+    sources: [],
+    basePath: props.basePath,
+    onSelect: useCallback(() => {}, []),
+  })
+  props.handles.current = hook
+  return createElement(
+    'div',
+    null,
+    createElement('input', {
+      'data-testid': 'feed',
+      value,
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+        const next = event.currentTarget.value
+        const caret = event.currentTarget.selectionStart ?? next.length
+        inputRef.current = {
+          getBoundingClientRect: () => event.currentTarget.getBoundingClientRect(),
+          getCaretRect: () => null,
+          value: next,
+          selectionStart: caret,
+        }
+        setValue(next)
+        hook.handleInputChange(next, caret)
+      },
+    }),
+    createElement(InlineMentionMenu, {
+      open: hook.isOpen,
+      onOpenChange: (open: boolean) => { if (!open) hook.close() },
+      sections: hook.sections,
+      onSelect: useCallback(() => {}, []),
+      filter: hook.filter,
+      position: hook.position,
+      basePath: props.basePath,
+      onOpenWorkingDirectory: props.onOpenWorkingDirectory,
+    }),
+  )
+}
+
+function type(text: string) {
+  const feed = screen.getByTestId('feed') as HTMLInputElement
+  fireEvent.change(feed, { target: { value: text, selectionStart: text.length } })
+}
+
+beforeEach(async () => {
+  await i18n.changeLanguage('en')
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      debugLog: () => {},
+      searchFiles: async () => [],
+    },
+  })
+})
+
+afterEach(cleanup)
+
+describe('POO-618 — the unified generic @ trigger (SHF-07)', () => {
+  it('a CJK query keeps the menu open and filters the skill rows', () => {
+    const handles = { current: null as ReturnType<typeof useInlineMention> | null }
+    render(createElement(I18nextProvider, { i18n }, createElement(Harness, {
+      skills: [fakeSkill('weekly-report', '整理本周周报'), fakeSkill('reviewer', 'Reviewer')],
+      handles,
+    })))
+
+    type('请 @整理')
+    expect(handles.current!.isOpen).toBe(true)
+    // The menu shows the CJK-matched row (FlatRow item), not a closed panel.
+    expect(screen.getByTestId('inline-mention-menu')).toBeTruthy()
+    expect(screen.getByText('整理本周周报')).toBeTruthy()
+    expect(handles.current!.filteredCount).toBe(1)
+  })
+
+  it('a space ENDS the query — the menu closes (Slack-style, 定案行为变化)', () => {
+    const handles = { current: null as ReturnType<typeof useInlineMention> | null }
+    render(createElement(I18nextProvider, { i18n }, createElement(Harness, {
+      skills: [fakeSkill('weekly-report', '整理本周周报')],
+      handles,
+    })))
+
+    type('@整理')
+    expect(handles.current!.isOpen).toBe(true)
+    // The old `[\w\-\/.\s]` class kept multi-word queries alive; the unified
+    // rule treats the space as the query terminator (POO-618 定案).
+    type('@整理 ')
+    expect(handles.current!.isOpen).toBe(false)
+    expect(screen.queryByTestId('inline-mention-menu')).toBeNull()
+  })
+
+  it('a zero-result query stays open but reports filteredCount 0 (no dead keys, SHF-06)', () => {
+    const handles = { current: null as ReturnType<typeof useInlineMention> | null }
+    render(createElement(I18nextProvider, { i18n }, createElement(Harness, {
+      skills: [fakeSkill('reviewer', 'Reviewer')],
+      handles,
+    })))
+
+    type('@zzz')
+    // The hook keeps the panel open (the no-results face renders); the
+    // composer's key router reads filteredCount === 0 and lets Enter send.
+    expect(handles.current!.isOpen).toBe(true)
+    expect(handles.current!.filteredCount).toBe(0)
+    expect(screen.getByText(i18n.t('chat.noResults') as string)).toBeTruthy()
+  })
+})
+
+describe('POO-618 — the zero-row starting faces (SHF-04)', () => {
+  it('no base path → the clickable 「Set a working directory…」 start', () => {
+    const opens: number[] = []
+    const closes: boolean[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: (open: boolean) => closes.push(open),
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      basePath: undefined,
+      onOpenWorkingDirectory: () => opens.push(1),
+    })))
+
+    const row = screen.getByTestId('inline-mention-set-working-dir')
+    expect(row.textContent).toContain(i18n.t('chat.mention.setWorkingDirectory') as string)
+    fireEvent.click(row)
+    // Click = close the menu, then raise the badge signal (host contract).
+    expect(closes).toEqual([false])
+    expect(opens).toHaveLength(1)
+  })
+
+  it('a base path with zero rows → the non-clickable 「Type a name…」 hint', () => {
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: () => {},
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+      basePath: '/tmp/project',
+      onOpenWorkingDirectory: () => {},
+    })))
+
+    expect(screen.getByText(i18n.t('chat.mention.typeToSearchFiles') as string)).toBeTruthy()
+    expect(screen.queryByTestId('inline-mention-set-working-dir')).toBeNull()
+  })
+
+  it('no base path and no badge host → nothing renders (no empty shell)', () => {
+    const { container } = render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: () => {},
+      sections: [],
+      onSelect: () => {},
+      position: { x: 100, y: 100 },
+    })))
+    expect(container.querySelector('[data-testid="inline-mention-menu"]')).toBeNull()
+  })
+
+  it('⌘Enter over a filled menu never picks a row (Q5, panel-side guard)', () => {
+    const selected: string[] = []
+    render(createElement(I18nextProvider, { i18n }, createElement(InlineMentionMenu, {
+      open: true,
+      onOpenChange: () => {},
+      sections: [{
+        id: 'skills',
+        label: 'Skills',
+        items: [{
+          id: 'reviewer',
+          type: 'skill',
+          label: 'Reviewer',
+          skill: fakeSkill('reviewer', 'Reviewer'),
+        }],
+      }],
+      onSelect: (item) => selected.push(item.id),
+      position: { x: 100, y: 100 },
+    })))
+
+    act(() => {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true })
+      document.dispatchEvent(event)
+    })
+    // The panel's own listener yields modifier combos to the composer send.
+    expect(selected).toEqual([])
+    // Plain Enter still picks.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(selected).toEqual(['reviewer'])
+  })
+})
