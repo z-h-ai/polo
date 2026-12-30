@@ -261,6 +261,6 @@ describe('identityEnv（实例身份目录专用环境）', () => {
     const env = identityEnv('/tmp/instance-907/config/connectors/feishu-home/scope-a')
     expect(env.HOME).toBe('/tmp/instance-907/config/connectors/feishu-home/scope-a')
     expect(env.XDG_CONFIG_HOME).toBe('/tmp/instance-907/config/connectors/feishu-home/scope-a/.config')
-    expect(env.PATH).toBe(process.env.PATH)
+    expect(env.PATH).toBe(process.env.PATH ?? '')
   })
 })

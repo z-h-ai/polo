@@ -32,6 +32,7 @@
     "start:win": "bun run build:win && electron .",
     "dev": "vite dev",
     "typecheck": "tsc --noEmit",
+    "typecheck:e2e": "tsc --noEmit -p e2e/live-admin/tsconfig.json",
     "dist:mac": "bun run ../../scripts/electron-dist.ts --platform=darwin --arch=arm64",
     "dist:mac:x64": "bun run ../../scripts/electron-dist.ts --platform=darwin --arch=x64",
     "dist:win": "bun run ../../scripts/electron-dist.ts --platform=win32 --arch=x64",

@@ -27,7 +27,7 @@ import {
   type CdpSession,
   type CdpTargetInfo,
 } from '../cdp.ts'
-import { assertOutsideRepo, buildChildEnv, LiveAdminError, type SessionInfo } from '../launch.ts'
+import { assertOutsideRepo, buildChildEnv, buildInstanceLedger, LiveAdminError, type SessionInfo, writeInstanceLedger } from '../launch.ts'
 import {
   LABELS,
   STAGING_HOSTNAME,
@@ -1573,6 +1573,17 @@ export async function restartPreserveBetween(
     stdio: ['ignore', fd, fd],
     detached: true,
   })
+  // POO-596 D1：实例台账（run/instance.json），R6 指定写在 unref 之前；写失败即失败，
+  // 不静默留一个 stop 收不到的实例（进程本身仍由发现面的二进制路径推断兜住归属）。
+  writeInstanceLedger(buildInstanceLedger({
+    startedBy: 'apps-refactor-tabs.restart-preserve',
+    instanceDir,
+    marker: session.marker,
+    pid: child.pid as number,
+    debugPort: newPort,
+    repoRoot,
+    instance,
+  }))
   child.unref()
 
   let ws = ''

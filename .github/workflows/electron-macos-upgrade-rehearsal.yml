@@ -1,0 +1,190 @@
+name: Electron macOS Upgrade Rehearsal
+
+# POO-597 (REL-BK-03): offline rehearsal for the macOS upgrade-chain fixture.
+# It builds nothing and publishes nothing: both published release artifacts of
+# a tag pair go through the same full validator the release build runs, on
+# real GitHub runners, so fixture failures surface BEFORE a release train
+# depends on them. Manual dispatch only, no secrets, contents: read — the
+# worst a mis-dispatch can do is spend runner minutes and fail. Run it before
+# boarding a release (REL-BK-03 acceptance), not as a release gate.
+#
+# Predecessor facts (version, commitSha, per-arch ZIP sha256, install-app.sh
+# sha256) come from the PREVIOUS release's release-contract.json asset — not
+# from the online-contract preflight, which refuses a version that is not
+# strictly greater than the live one (rehearsing current == live would throw).
+# v0.113.0 is the default predecessor because it is v0.123.0's real chain
+# ancestor with all assets published (v0.122.0 has a tag but no release).
+
+on:
+  workflow_dispatch:
+    inputs:
+      current_tag:
+        description: Released tag whose zip+dmg get rehearsed (must be published)
+        required: true
+        type: string
+        default: "v0.123.0"
+      previous_tag:
+        description: Released tag installed as the upgrade-chain predecessor
+        required: true
+        type: string
+        default: "v0.113.0"
+      legs:
+        description: Which macOS legs to rehearse
+        required: true
+        type: choice
+        default: "both"
+        options:
+          - both
+          - arm64
+          - x64
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    name: macos upgrade rehearsal (${{ matrix.arch }})
+    if: ${{ inputs.legs == 'both' || contains(inputs.legs, matrix.arch) }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Same runners the release build legs use, so queue-time behavior
+          # and the host-arch-derived fixture paths are rehearsed for real.
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    # A leg takes ~10 minutes green; the ceiling only bounds a hung GUI fixture.
+    timeout-minutes: 30
+    env:
+      # Full macOS validation requires the release identity trio
+      # (validate-final-artifacts.sh exits when any is empty). vars, never
+      # secrets — this workflow never signs anything.
+      POLO_AI_RELEASE_MACOS_TEAM_ID: ${{ vars.POLO_AI_RELEASE_MACOS_TEAM_ID }}
+      POLO_AI_RELEASE_MACOS_APP_REQUIREMENT: ${{ vars.POLO_AI_RELEASE_MACOS_APP_REQUIREMENT }}
+      POLO_AI_RELEASE_MACOS_UV_REQUIREMENT: ${{ vars.POLO_AI_RELEASE_MACOS_UV_REQUIREMENT }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate rehearsal inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+          for tag in "$CURRENT_TAG" "$PREVIOUS_TAG"; do
+            [[ "$tag" =~ $semver ]] || { echo "::error::Rehearsal tags must be strict v-prefixed SemVer: $tag"; exit 1; }
+          done
+          [ "$CURRENT_TAG" != "$PREVIOUS_TAG" ] || { echo '::error::Current and previous rehearsal tags must differ'; exit 1; }
+        env:
+          CURRENT_TAG: ${{ inputs.current_tag }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+
+      - name: Checkout the rehearsed release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.current_tag }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.10"
+
+      - name: Read the previous release contract asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$PREVIOUS_TAG")"
+          asset_id="$(jq -r '.assets[] | select(.name == "release-contract.json") | .id' <<<"$release_json")"
+          case "$asset_id" in (''|*[!0-9]*)
+            echo "::error::$PREVIOUS_TAG has no release-contract.json asset"; exit 1;;
+          esac
+          gh api -H 'Accept: application/octet-stream' \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > previous-release-contract.json
+          if [ "$LEG_ARCH" = "arm64" ]; then
+            zip_name="$(jq -r '.artifacts.macosArm64Zip.fileName' previous-release-contract.json)"
+            zip_sha="$(jq -r '.artifacts.macosArm64Zip.sha256' previous-release-contract.json)"
+          else
+            zip_name="$(jq -r '.artifacts.macosZip.fileName' previous-release-contract.json)"
+            zip_sha="$(jq -r '.artifacts.macosZip.sha256' previous-release-contract.json)"
+          fi
+          version="$(jq -r '.version' previous-release-contract.json)"
+          commit_sha="$(jq -r '.commitSha' previous-release-contract.json)"
+          installer_sha="$(jq -r '.installApp.sha256' previous-release-contract.json)"
+          for pair in "zip name:$zip_name" "zip sha256:$zip_sha" "version:$version" \
+            "commit sha:$commit_sha" "installer sha256:$installer_sha"; do
+            value="${pair#*:}"
+            case "$value" in (''|null)
+              echo "::error::Previous release contract is missing its $pair"; exit 1;;
+            esac
+          done
+          {
+            echo "PREVIOUS_ZIP_NAME=$zip_name"
+            echo "PREVIOUS_ZIP_SHA256=$zip_sha"
+            echo "PREVIOUS_RELEASE_VERSION=$version"
+            echo "PREVIOUS_RELEASE_COMMIT_SHA=$commit_sha"
+            echo "PREVIOUS_INSTALLER_SHA256=$installer_sha"
+          } >> "$GITHUB_ENV"
+        env:
+          LEG_ARCH: ${{ matrix.arch }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+
+      - name: Download the published current release zip and dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          gh release download "$CURRENT_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "Polo-AI-${LEG_ARCH}.zip" \
+            --pattern "Polo-AI-${LEG_ARCH}.dmg" \
+            --dir release
+          test -f "release/Polo-AI-${LEG_ARCH}.zip"
+          test -f "release/Polo-AI-${LEG_ARCH}.dmg"
+        env:
+          CURRENT_TAG: ${{ inputs.current_tag }}
+          LEG_ARCH: ${{ matrix.arch }}
+
+      - name: Verify and download the previous release
+        shell: bash
+        run: |
+          bash scripts/preflight-previous-release.sh \
+            --platform macos \
+            --artifact-name "$PREVIOUS_ZIP_NAME" \
+            --output "previous/verified-contract-macos-${LEG_ARCH}.json"
+        env:
+          PREVIOUS_RELEASE_TAG: ${{ inputs.previous_tag }}
+          EXPECTED_PREVIOUS_ARTIFACT_SHA256: ${{ env.PREVIOUS_ZIP_SHA256 }}
+          EXPECTED_PREVIOUS_INSTALLER_SHA256: ${{ env.PREVIOUS_INSTALLER_SHA256 }}
+          POLO_AI_PREVIOUS_ARTIFACT: ${{ github.workspace }}/previous/${{ env.PREVIOUS_ZIP_NAME }}
+          POLO_AI_PREVIOUS_INSTALL_SCRIPT: ${{ github.workspace }}/previous/install-app.sh
+          LEG_ARCH: ${{ matrix.arch }}
+
+      - name: Run the full macOS upgrade rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/rehearsal-full-macos-${LEG_ARCH}.log"
+          bash apps/electron/scripts/validate-final-artifacts.sh \
+            --release-dir "$PWD/release" \
+            --arch "$LEG_ARCH" \
+            --mode full 2>&1 | tee "$log"
+        env:
+          POLO_AI_PREVIOUS_ARTIFACT: ${{ github.workspace }}/previous/${{ env.PREVIOUS_ZIP_NAME }}
+          POLO_AI_PREVIOUS_INSTALL_SCRIPT: ${{ github.workspace }}/previous/install-app.sh
+          POLO_AI_RELEASE_SIGNING_AUDIT_FILE: ${{ runner.temp }}/release-signing-audit-macos-${{ matrix.arch }}.jsonl
+          LEG_ARCH: ${{ matrix.arch }}
+
+      - name: Upload rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-macos-upgrade-rehearsal-${{ matrix.arch }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/rehearsal-full-macos-${{ matrix.arch }}.log
+            ${{ runner.temp }}/release-signing-audit-macos-${{ matrix.arch }}.jsonl
+            previous/verified-contract-macos-${{ matrix.arch }}.json
+          if-no-files-found: ignore
+          retention-days: 14

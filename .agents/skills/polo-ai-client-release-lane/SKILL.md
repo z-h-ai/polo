@@ -137,7 +137,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 
 - GitHub 出问题（构建机器不够／连不上 GitHub）时，用本机把版本发出去；平时闲置不用，启用权在用户（构建连续被平台撤＋重试耗尽→报告→用户点头才切）。
 - 入口：`scripts/local-release-lane.ts`（self-check → build → validate → assemble → publish 甲/乙 → record，默认 dry-run）。**启用配方、一次性环境准备、坑账见 [references/local-backup-lane.md](references/local-backup-lane.md)**；定案与演练清单见卡 POO-589。
-- 硬边界：版本号仍由发号器分配；`--execute` 双保险；win/linux 交叉产物带「未真机验证」标注发布；乙模式远端发号核验记欠账、恢复后补验。
+- 硬边界：版本号仍由发号器分配；`--execute` 双保险；win/linux 交叉产物带「未真机验证」标注发布；老款与新款 mac 交叉产物带「未做启动与升级演练」标注；乙模式远端发号核验记欠账、恢复后补验。
 
 ## 回退整条发号机制
 
