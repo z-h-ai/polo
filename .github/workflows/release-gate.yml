@@ -55,8 +55,10 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  GATE_LOG_DIR: ${{ runner.temp }}/release-gate-logs
+# 注：GATE_LOG_DIR 不能放 workflow 级 env——${{ runner.temp }} 的 runner 上下文在
+# workflow 级不可用，GitHub 会拒收整个文件（actionlint [expression] 报错；实测
+# 首推即 startup failure、0 job）。各判据 job 在自己的 job 级 env 用字面路径
+# /tmp/release-gate-logs（两平台 runner 上 /tmp 都是每次 job 独立的）。
 
 jobs:
   # ── portable：ubuntu 上的同款三段（只记录不判）──────────────────────────
@@ -64,6 +66,8 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 150
+    env:
+      GATE_LOG_DIR: /tmp/release-gate-logs
     steps:
       - name: Checkout (full history)
         uses: actions/checkout@v4
@@ -140,7 +144,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-gate-logs-${{ github.run_id }}-portable
-          path: ${{ runner.temp }}/release-gate-logs
+          path: /tmp/release-gate-logs
           if-no-files-found: warn
 
       # 末步四字段汇总＋树哈希（与本地门禁同一款四字段格式）。
@@ -179,6 +183,8 @@ jobs:
     name: macos
     runs-on: macos-15
     timeout-minutes: 150
+    env:
+      GATE_LOG_DIR: /tmp/release-gate-logs
     outputs:
       tested_sha: ${{ steps.tested_sha.outputs.sha }}
     steps:
@@ -260,7 +266,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-gate-logs-${{ github.run_id }}-macos
-          path: ${{ runner.temp }}/release-gate-logs
+          path: /tmp/release-gate-logs
           if-no-files-found: warn
 
       - name: Four-field summary and tree hash
