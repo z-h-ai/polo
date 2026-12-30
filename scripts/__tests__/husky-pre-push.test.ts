@@ -132,6 +132,19 @@ describe('husky pre-push release lane gate', () => {
     expect(result.stderr).toContain('整个 push 已取消')
   })
 
+  // 前缀边界（复核补钉）：拦截面只到 `refs/release/gate-green/*` 为止——
+  // gate-greenfoo 是普通引用、refs/heads/release/gate-green 是普通分支，都不拦。
+  it('does not block lookalike prefixes: gate-greenfoo refs and the release/gate-green branch', () => {
+    const result = runHook(
+      [
+        `refs/release/gate-greenfoo/${LOCAL_SHA} ${LOCAL_SHA} refs/release/gate-greenfoo/${LOCAL_SHA} ${REMOTE_SHA}\n`,
+        `refs/heads/release/gate-green ${LOCAL_SHA} refs/heads/release/gate-green ${REMOTE_SHA}\n`,
+      ].join(''),
+    )
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+  })
+
   it('reads the repository switch exactly like the CI gate does', () => {
     // The hook reads the switch from the worktree it is pushing from; the CI
     // gate (and the issuer) read the same file. One spelling table for all of
