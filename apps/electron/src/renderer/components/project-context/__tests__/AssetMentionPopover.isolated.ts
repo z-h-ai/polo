@@ -5,7 +5,7 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import * as React from 'react'
 import type { MentionInputElement } from '@/components/ui/mention-menu'
 import type { AssetMentionHit, UseAssetMentionResult } from '../AssetMentionPopover'
-import type { PcSearchResponse } from '@polo-ai/shared/protocol'
+import type { PcAssetListResponse, PcSearchResponse } from '@polo-ai/shared/protocol'
 
 /**
  * POO-196 AssetMentionPopover (isolated happy-dom render): the `@` trigger
@@ -37,6 +37,10 @@ function Harness(props: {
   onPick: (hit: AssetMentionHit) => void
   applied: Array<{ value: string; cursor: number }>
   handles: HarnessHandles
+  /** POO-618: the bare-`@` shelf source (pcListAssets wrapper stand-in). */
+  listDefault?: () => Promise<PcAssetListResponse>
+  /** POO-618: the 「查看全部资料」 exit (project files view switch stand-in). */
+  onOpenLibrary?: () => void
 }) {
   const inputRef = useRef<MentionInputElement | null>(null)
   const [applied, setApplied] = useState({ value: '', cursor: 0 })
@@ -48,6 +52,7 @@ function Harness(props: {
     enabled: true,
     inputRef,
     search: props.search,
+    listDefault: props.listDefault,
     onPick: props.onPick,
     applyInputValue,
   })
@@ -96,7 +101,11 @@ function Harness(props: {
       readOnly: true,
       value: applied.value,
     }),
-    createElement(AssetMentionPopover, { state, onChoose: props.onPick }),
+    createElement(AssetMentionPopover, {
+      state,
+      onChoose: props.onPick,
+      onOpenLibrary: props.onOpenLibrary,
+    }),
   )
 }
 
@@ -110,6 +119,37 @@ const SEARCH_RESPONSE: PcSearchResponse = {
   ],
 }
 
+/** POO-618: a minimal shelf row — only what the fold-out reads (the list
+ * response's existing `assets[].current.processing` is the preparing signal). */
+function makeShelfAsset(id: string, name: string, version: number, processing: 'processing' | 'indexed'): PcAssetListResponse['assets'][number] {
+  return {
+    id,
+    name,
+    uploaderUserId: 'user-1',
+    uploaderDisplayName: null,
+    source: { kind: 'file', note: null },
+    status: 'active',
+    currentVersion: version,
+    revision: version,
+    createdAt: '2026-12-30T00:00:00.000Z',
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    trashedAt: null,
+    trashExpiresAt: null,
+    deletedById: null,
+    current: {
+      version,
+      sizeBytes: 1024,
+      mime: 'text/markdown',
+      createdAt: '2026-12-30T00:00:00.000Z',
+      createdById: 'user-1',
+      createdByName: null,
+      processing,
+      confirmedAt: null,
+      confirmedByUserId: null,
+    },
+  } as never
+}
+
 beforeEach(async () => {
   await i18n.changeLanguage('en')
 })
@@ -117,21 +157,33 @@ afterEach(cleanup)
 
 function mountHarness(options: {
   response?: PcSearchResponse
+  /** Full search override (takes precedence over `response`). */
+  search?: (q: string) => Promise<PcSearchResponse>
   onPick?: (hit: AssetMentionHit) => void
+  listDefault?: () => Promise<PcAssetListResponse>
+  onOpenLibrary?: () => void
 }) {
   const calls: string[] = []
   const applied: Array<{ value: string; cursor: number }> = []
   const picks: AssetMentionHit[] = []
   const handles: HarnessHandles = { state: null }
   const onPick = options.onPick ?? ((hit: AssetMentionHit) => picks.push(hit))
+  const search = options.search
+    ? async (q: string) => {
+      calls.push(q)
+      return options.search!(q)
+    }
+    : makeSearch(options.response ?? SEARCH_RESPONSE, calls)
   const view = render(createElement(
     I18nextProvider,
     { i18n },
     createElement(Harness, {
-      search: makeSearch(options.response ?? SEARCH_RESPONSE, calls),
+      search,
       onPick,
       applied,
       handles,
+      listDefault: options.listDefault,
+      onOpenLibrary: options.onOpenLibrary,
     }),
   ))
   return { calls, applied, picks, handles, view }
@@ -170,19 +222,21 @@ describe('AssetMentionPopover (POO-196)', () => {
     type('@spec')
     await screen.findByTestId('pc-mention-option-asset-1')
 
+    // POO-618: the popover rides the shared FlatPanel family, so the row
+    // highlight contract is `data-selected` (was `data-highlighted` pre-migration).
     // First option highlighted by default.
-    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-selected')).toBe('true')
     fireEvent.click(screen.getByTestId('key-down'))
-    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-highlighted')).toBe('false')
-    expect(screen.getByTestId('pc-mention-option-asset-2').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-selected')).toBe('false')
+    expect(screen.getByTestId('pc-mention-option-asset-2').getAttribute('data-selected')).toBe('true')
     // ↑ back to the first, then ↑ once more wraps around to the last.
     fireEvent.click(screen.getByTestId('key-up'))
-    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-selected')).toBe('true')
     fireEvent.click(screen.getByTestId('key-up'))
-    expect(screen.getByTestId('pc-mention-option-asset-2').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('pc-mention-option-asset-2').getAttribute('data-selected')).toBe('true')
     // One more ↑ returns to the first option for the pick below.
     fireEvent.click(screen.getByTestId('key-up'))
-    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('pc-mention-option-asset-1').getAttribute('data-selected')).toBe('true')
 
     // Enter picks the highlighted option (identity fields; the option may carry
     // display extras like snippet/tags which the draft chip ignores)…
@@ -240,5 +294,174 @@ describe('AssetMentionPopover (POO-196)', () => {
     expect(await screen.findByTestId('pc-mention-error')).toBeTruthy()
     expect(screen.queryByTestId('pc-mention-empty')).toBeNull()
     expect(picks).toHaveLength(0)
+  })
+})
+
+/**
+ * POO-618 定案 Q1/Q3 — the bare-`@` 资料货架 and the three face exits
+ * (SHF-01/02/03). The shelf rides listDefault into the SAME options the
+ * search fills; a failed shelf load falls back to the guide face silently;
+ * the empty/error/preparing faces carry pointer-only exits that never put a
+ * keyboard-selectable row between Enter and the send.
+ */
+describe('AssetMentionPopover POO-618 — shelf and face exits', () => {
+  const SHELF: PcAssetListResponse = {
+    assets: [
+      makeShelfAsset('shelf-1', 'Requirements.md', 4, 'indexed'),
+      makeShelfAsset('shelf-2', 'Dataset.csv', 1, 'processing'),
+    ],
+    canManage: false,
+  }
+
+  it('a bare @ opens the shelf from listDefault without burning a search (SHF-01)', async () => {
+    const listCalls: number[] = []
+    const { calls } = mountHarness({
+      listDefault: () => {
+        listCalls.push(1)
+        return Promise.resolve(SHELF)
+      },
+    })
+
+    type('@')
+    // While the shelf loads the popover shows the searching face.
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('searching')
+    await screen.findByTestId('pc-mention-option-shelf-1')
+
+    // The shelf landed in the option slots (recent-first wire order kept),
+    // and NO query search was burned.
+    expect(listCalls).toHaveLength(1)
+    expect(calls).toEqual([])
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('results')
+    expect(screen.getByTestId('pc-mention-option-shelf-1').textContent).toContain('Requirements.md')
+    expect(screen.getByTestId('pc-mention-option-shelf-1').textContent).toContain('v4')
+    expect(screen.getByTestId('pc-mention-option-shelf-2').textContent).toContain('Dataset.csv')
+    // Enter over the shelf picks the highlighted asset (keyboard parity with
+    // the searched results).
+    fireEvent.click(screen.getByTestId('key-enter'))
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+
+  it('typing swaps the shelf for the search; clearing back to @ reloads the shelf (SHF-02)', async () => {
+    const { calls } = mountHarness({
+      listDefault: () => Promise.resolve(SHELF),
+    })
+
+    type('@')
+    await screen.findByTestId('pc-mention-option-shelf-1')
+
+    // Typing filters through the debounced search and replaces the rows.
+    type('@spec')
+    await act(async () => { await sleep(340) })
+    expect(calls).toEqual(['spec'])
+    await screen.findByTestId('pc-mention-option-asset-1')
+    expect(screen.queryByTestId('pc-mention-option-shelf-1')).toBeNull()
+
+    // Clearing back to the bare @ returns to the shelf.
+    type('@')
+    await screen.findByTestId('pc-mention-option-shelf-1')
+    expect(screen.queryByTestId('pc-mention-option-asset-1')).toBeNull()
+  })
+
+  it('a failed shelf load falls back to the guide face silently (定案: 不打扰)', async () => {
+    mountHarness({
+      listDefault: () => Promise.reject(new Error('down')),
+    })
+
+    type('@')
+    await act(async () => { await sleep(20) })
+    expect(screen.getByTestId('pc-mention-popover').getAttribute('data-face')).toBe('guide')
+    expect(screen.getByTestId('pc-mention-guide')).toBeTruthy()
+    expect(screen.queryByTestId('pc-mention-error')).toBeNull()
+    expect(screen.queryByTestId('pc-mention-searching')).toBeNull()
+  })
+
+  it('the empty face carries the 查看全部资料 exit; Enter still sends over it (SHF-03)', async () => {
+    const libraryJumps: number[] = []
+    mountHarness({
+      response: { degraded: false, hits: [] },
+      onOpenLibrary: () => libraryJumps.push(1),
+    })
+
+    type('@nothing')
+    await act(async () => { await sleep(340) })
+    await screen.findByTestId('pc-mention-empty')
+
+    // Enter over the empty face does NOT pick — the send must keep working
+    // (the exit row is pointer-only, never a keyboard-selectable row).
+    fireEvent.click(screen.getByTestId('key-enter'))
+    expect(screen.getByTestId('pc-mention-popover')).toBeTruthy()
+
+    // The exit button jumps to the library and closes the popover.
+    fireEvent.click(screen.getByTestId('pc-mention-empty-retry'))
+    expect(libraryJumps).toHaveLength(1)
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+
+  it('the error face carries a plain-language reason and a retry that replays the last search', async () => {
+    let attempts = 0
+    const { calls } = mountHarness({
+      search: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('down')
+        return { degraded: false, hits: [{ assetId: 'asset-1', version: 3, name: 'Spec.md', tags: [], snippet: null, score: 0.9 }] }
+      },
+    })
+
+    type('@spec')
+    await act(async () => { await sleep(340) })
+    await screen.findByTestId('pc-mention-error')
+
+    // Retry replays the SAME last non-empty query.
+    fireEvent.click(screen.getByTestId('pc-mention-error-retry'))
+    await screen.findByTestId('pc-mention-option-asset-1')
+    expect(calls).toEqual(['spec', 'spec'])
+  })
+
+  it('the preparing signal (existing current.processing field) adds the library pointer on top of the shelf', async () => {
+    mountHarness({
+      listDefault: () => Promise.resolve(SHELF),
+      onOpenLibrary: () => {},
+    })
+
+    type('@')
+    await screen.findByTestId('pc-mention-option-shelf-1')
+    expect(screen.getByTestId('pc-mention-preparing')).toBeTruthy()
+
+    // The preparing row is NOT keyboard-selectable: ↑↓/Enter still operate
+    // the two asset rows (selectableCount stays 2).
+    expect(screen.getByTestId('pc-mention-option-shelf-1').getAttribute('data-selected')).toBe('true')
+    fireEvent.click(screen.getByTestId('key-enter'))
+    expect(screen.queryByTestId('pc-mention-popover')).toBeNull()
+  })
+
+  it('a shelf with no preparing rows shows no preparing face (无信号不显示)', async () => {
+    mountHarness({
+      listDefault: () => Promise.resolve({
+        assets: [makeShelfAsset('shelf-1', 'Requirements.md', 4, 'indexed')],
+        canManage: false,
+      }),
+    })
+
+    type('@')
+    await screen.findByTestId('pc-mention-option-shelf-1')
+    expect(screen.queryByTestId('pc-mention-preparing')).toBeNull()
+  })
+
+  it('⌘Enter is never a row pick, even over a full shelf (Q5)', () => {
+    const picks: AssetMentionHit[] = []
+    const { handles } = mountHarness({
+      listDefault: () => Promise.resolve(SHELF),
+      onPick: (hit) => picks.push(hit),
+    })
+    type('@')
+    // The shelf is still loading (selectableCount > 0 only after rows land) —
+    // assert against the hook contract directly with rows present.
+    return waitFor(() => {
+      expect(handles.state?.options.length).toBeGreaterThan(0)
+    }).then(() => {
+      const consumed = handles.state!.handleKeyDown({ key: 'Enter', metaKey: true })
+      expect(consumed).toBe(false)
+      expect(picks).toHaveLength(0)
+    })
   })
 })
