@@ -428,6 +428,30 @@ describe('pmListProjects — POO-624 r5 negotiation (the trusted re-read)', () =
     expect('archivedAt' in (response.projects[0] ?? {})).toBe(false)
     expect('members' in (response.projects[0] ?? {})).toBe(false)
   })
+
+  it('a failing re-read fails the WHOLE call through the existing admin-failure face — no partial first answer leaks', async () => {
+    // 复验探针 A: the 'r5' probe answers frozen r1 (re-read fires), then the
+    // 'r4' second read throws an ordinary admin-side failure. The caller
+    // must see the mapped failure, never the first read's frozen body.
+    const calls: string[] = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async (_organizationEnterpriseId: string, contract) => {
+        calls.push(contract ?? '')
+        if (calls.length === 1) return PROJECTS_LIST_RESPONSE
+        throw new AdminError('backend exploded on the fallback read', 'SERVER_ERROR')
+      },
+    })
+
+    try {
+      await pmListProjects(ORG_SCOPE)
+      expect.unreachable()
+    } catch (error) {
+      // SERVER_ERROR maps onto the stable pm_service_unavailable face.
+      expect(errCodeOf(error)).toBe('pm_service_unavailable')
+    }
+    expect(calls).toEqual(['r5', 'r4'])
+  })
 })
 
 describe('pmCreateProject / pmUpdateProject — lightweight lifecycle', () => {

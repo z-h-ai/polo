@@ -467,6 +467,11 @@ export async function pmListProjects(
       // byte-identical to the pre-r5 status quo). The renderer keeps its
       // memberCount 文字门 for those frozen rows.
       if (result.contractVersion !== PROJECT_CONTRACT_VERSION_R5) {
+        // Re-prove the trusted scope BEFORE the second read: an account
+        // switch that landed during the FIRST read must not fire a
+        // redundant 'r4' probe against the wrong session. The post-await
+        // CAS below still guards the FINAL answer.
+        assertOrganizationScopeCurrent(scope)
         result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r4')
       }
       assertOrganizationScopeCurrent(scope)

@@ -409,6 +409,34 @@ describe('POO-624 members preview — 目录缓存卫语句（fail-closed）', (
       { accountId: 42, displayName: null, avatarUrl: null },
     ])).toBeUndefined()
   })
+
+  it('f) 缓存读路径同样去重：手改帧带重复 accountId → 读出 members 保留首个，绝不出现重复 key', () => {
+    // 复验修复: the cache guard VALIDATES members but must not hand the raw
+    // frame on — readProjectDirectoryCache pushes the DEDUPED read so a
+    // hand-edited frame cannot paint the same face twice.
+    const dupFrame = [
+      {
+        id: 'pj-dup',
+        name: '重复帧项目',
+        role: 'member',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        organizationProductSpaceId: CURRENT_ORG_ID,
+        members: [
+          { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+          { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+          { accountId: 'acc-1', displayName: '重复的李明', avatarUrl: '/api/avatars/acc-1' },
+        ],
+      },
+    ]
+    window.localStorage.setItem(cacheKeyOf(ACCOUNT_ID, CURRENT_ORG_ID), JSON.stringify(dupFrame))
+    const cached = readProjectDirectoryCache(ACCOUNT_ID, CURRENT_ORG_ID)
+    expect(cached).not.toBeNull()
+    expect(cached).toHaveLength(1)
+    expect(cached![0]!.members).toEqual([
+      { accountId: 'acc-1', displayName: '李明', avatarUrl: null },
+      { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
+    ])
+  })
 })
 
 // ── Pure helpers ─────────────────────────────────────────────────────────────

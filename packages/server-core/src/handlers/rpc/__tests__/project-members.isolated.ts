@@ -222,7 +222,9 @@ function createHarness() {
 }
 
 interface AdminCalls {
-  listProjects: string[]
+  /** POO-624: (orgId, contract) pairs — the r5 probe and its 'r4' re-read
+   * ride the same seam, so the contract argument is part of the record. */
+  listProjects: Array<{ orgId: string; contract: string | undefined }>
   archiveProject: Array<{ orgId: string; projectId: string }>
   restoreProject: Array<{ orgId: string; projectId: string }>
   listArchivedProjects: string[]
@@ -244,8 +246,11 @@ function recordingAdmin(calls: AdminCalls, overrides: Partial<ProjectMembersAdmi
     throw new Error('not used in this test')
   }
   return {
-    listProjects: async (organizationEnterpriseId: string) => {
-      calls.listProjects.push(organizationEnterpriseId)
+    listProjects: async (organizationEnterpriseId: string, contract?: 'r1' | 'r3' | 'r4' | 'r5') => {
+      calls.listProjects.push({ orgId: organizationEnterpriseId, contract })
+      // POO-624: the frozen r1 body stands in for an old backend — it
+      // answers EVERY negotiation literal the same way, which is exactly
+      // what drives the trusted 'r4' re-read below.
       return PROJECTS_LIST
     },
     createProject: async (organizationEnterpriseId: string, input: Record<string, unknown>) => {
@@ -428,7 +433,15 @@ describe('pm:listProjects / pm:createProject / pm:updateProject', () => {
 
     const response = await invoke(RPC_CHANNELS.projectMembers.LIST_PROJECTS, ORG_SCOPE)
     expect(response).toEqual(PROJECTS_LIST)
-    expect(calls.listProjects).toEqual([ORG_ID])
+    // POO-624 (审查修复 P1 回归): the frozen r1 stub answers the r5 probe
+    // too, so the trusted re-read fires — BOTH reads carry the re-proved
+    // org id ('r5' probe, then the 'r4' fallback), and the caller receives
+    // the second read (the same PROJECTS_LIST here, as with
+    // service.test.ts's pre-r4-backend vector).
+    expect(calls.listProjects).toEqual([
+      { orgId: ORG_ID, contract: 'r5' },
+      { orgId: ORG_ID, contract: 'r4' },
+    ])
   })
 
   it('forwards the create command verbatim — no payer, no invitation fields', async () => {
@@ -941,9 +954,11 @@ describe('pm:ensureDefaultProject (POO-240 U1 — enterprise branch)', () => {
   it('rides the committed-organization scope through the handler and returns the structured result', async () => {
     const calls = emptyCalls()
     setProjectMembersAdminForTests(recordingAdmin(calls, {
-      // Start from an empty list so the command creates.
+      // Start from an empty list so the command creates. The ensure path
+      // reads the list WITHOUT a negotiation argument (service.ts:842 — the
+      // frozen read), so exactly ONE call, contract undefined.
       listProjects: async (organizationEnterpriseId: string) => {
-        calls.listProjects.push(organizationEnterpriseId)
+        calls.listProjects.push({ orgId: organizationEnterpriseId, contract: undefined })
         return {
           contractVersion: PROJECT_CONTRACT_VERSION,
           organizationEnterpriseId,
@@ -962,7 +977,7 @@ describe('pm:ensureDefaultProject (POO-240 U1 — enterprise branch)', () => {
       project: PROJECT_SUMMARY,
       targetProjectId: PROJECT_ID,
     })
-    expect(calls.listProjects).toEqual([ORG_ID])
+    expect(calls.listProjects).toEqual([{ orgId: ORG_ID, contract: undefined }])
     expect(calls.createProject).toEqual([{ orgId: ORG_ID, command: { name: '默认项目' } }])
   })
 

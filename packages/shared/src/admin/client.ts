@@ -1091,9 +1091,11 @@ function contractQuerySuffix(contract?: 'r1' | 'r3' | 'r4' | 'r5'): string {
   if (contract === 'r4') return `?clientProjectContract=${PROJECT_CONTRACT_R4_QUERY_VALUE}`;
   // POO-624 (POL-422 members-summary slice): the SAME negotiation parameter
   // carries the r5 literal — an r5-aware backend upgrades the rows with the
-  // per-project `members` preview and stamps the r5 contractVersion; an
-  // older backend ignores the parameter and answers the frozen r4/r3/r1
-  // wire, which the r5-negotiated union falls back to (键缺席即旧后台).
+  // per-project `members` preview and stamps the r5 contractVersion. The r5
+  // literal is unknown to any OLDER backend — including an r4-aware one —
+  // which answers the FROZEN r1 wire for it (缺 fileEditPolicy/archivedAt/
+  // members); that body falls through the r5-negotiated union's r1 branch,
+  // and the trusted pm service re-reads with 'r4' (补读兜底).
   if (contract === 'r5') return `?clientProjectContract=${PROJECT_CONTRACT_R5_QUERY_VALUE}`;
   return '';
 }

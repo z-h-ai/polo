@@ -283,7 +283,18 @@ export function readProjectDirectoryCache(accountId: string, productSpaceId: str
     const entries: ProjectDirectoryEntry[] = []
     for (const item of parsed) {
       if (!isProjectDirectoryEntry(item)) return null
-      entries.push(item)
+      // POO-624 review: the guard VALIDATES the members preview, but the raw
+      // frame must not pass through as-is — a hand-edited frame carrying a
+      // duplicate accountId would paint the same face twice. Push the
+      // DEDUPED read instead (first occurrence wins, per the same rule the
+      // wire boundary applies); an old frame without the key stays untouched.
+      if (item.members === undefined) {
+        entries.push(item)
+        continue
+      }
+      const members = projectDirectoryMembersOf(item.members)
+      if (members === undefined) return null
+      entries.push({ ...item, members })
     }
     return entries
   } catch {
