@@ -766,8 +766,11 @@ export interface UseInlineSlashCommandReturn {
   handleSelectPrompt: (name: string) => string
   /** POO-402 U4 (rule 16): replaces the `/filter` token with the
    * `[skill:slug] ` mention at the trigger position (the SHARED
-   * insertMentionText path, same as the `$` panel). */
-  handleSelectSkill: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number }
+   * insertMentionText path, same as the `$` panel).
+   * POO-619 COR-04: `triggerStart` rides along so the composer can insert
+   * the badge through the editor's undo-able execCommand path (with no
+   * active trigger it is -1 and the value must not be written back). */
+  handleSelectSkill: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number; triggerStart: number }
 }
 
 export function useInlineSlashCommand({
@@ -999,14 +1002,14 @@ export function useInlineSlashCommand({
   // (insertMentionText over the stored trigger position). With no active
   // trigger nothing is stripped: the current value + caret come back
   // unchanged and the caller must not write them.
-  const handleSelectSkill = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number } => {
+  const handleSelectSkill = React.useCallback((skill: ProjectCallableSkill): { value: string; cursorPosition: number; triggerStart: number } => {
     const { value: currentValue, cursorPosition } = currentInputRef.current
     if (slashStart < 0) {
-      return { value: currentValue, cursorPosition }
+      return { value: currentValue, cursorPosition, triggerStart: -1 }
     }
     const result = insertMentionText(currentValue, cursorPosition, slashStart, composerSkillMentionItem(skill))
     setIsOpen(false)
-    return result
+    return { ...result, triggerStart: slashStart }
   }, [slashStart])
 
   // POO-414 review: an explicit dismiss must also disarm the pinyin-landing

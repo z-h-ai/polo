@@ -90,6 +90,25 @@ export interface RichTextInputHandle {
   getBoundingClientRect: () => DOMRect
   /** Get bounding rect of the current caret/selection position */
   getCaretRect: () => DOMRect | null
+  /**
+   * POO-619 COR-04 — insert ONE mention badge at the caret through
+   * execCommand('insertHTML') so Chromium's native undo stack survives the
+   * pick. `triggerStart` is the model index the replaced `@query` token starts
+   * at; `nextValue`/`nextCaret` are the post-insertion model. Returns false
+   * when the DOM path is unavailable (markup environments, unmappable range,
+   * foreign text shape) — callers then keep the controlled value write.
+   */
+  insertMentionBadge: (spec: { triggerStart: number; nextValue: string; nextCaret: number }) => boolean
+  /**
+   * POO-619 COR-04 — apply a SMALL local text transform (auto-capitalize,
+   * smart-typography) over the model range [start, end) through
+   * execCommand('insertText'): one native undo entry, and the change reaches
+   * the composer through the normal onChange flow instead of a controlled
+   * value write-back (which rebuilt innerHTML and cleared the undo stack).
+   * Returns false when the DOM path is unavailable — callers keep the
+   * controlled write.
+   */
+  applyLocalTextEdit: (edit: { start: number; end: number; replacement: string; caret: number }) => boolean
   /** The underlying div element */
   element: HTMLDivElement | null
 }
@@ -277,13 +296,14 @@ function getCursorPosition(element: HTMLElement, fallback: number = 0): number {
 // Helper: Set cursor position in contenteditable
 // ============================================================================
 
-function setCursorPosition(element: HTMLElement, targetPosition: number): void {
-  const selection = window.getSelection()
-  if (!selection) return
-
+/**
+ * Map a text-model offset (the getTextFromElement coordinate system) to a DOM
+ * position inside the editor. Returns null when the offset cannot be mapped.
+ */
+function findModelPosition(element: HTMLElement, targetPosition: number): { node: Node; offset: number } | null {
   let currentPos = 0
 
-  function findPosition(node: Node): { node: Node; offset: number } | null {
+  function walk(node: Node): { node: Node; offset: number } | null {
     if (node.nodeType === Node.TEXT_NODE) {
       const rawText = node.textContent || ''
       // Filter out zero-width spaces to match text model (ZWS is a DOM-only artifact)
@@ -333,14 +353,21 @@ function setCursorPosition(element: HTMLElement, targetPosition: number): void {
       }
 
       for (let i = 0; i < el.childNodes.length; i++) {
-        const result = findPosition(el.childNodes[i])
+        const result = walk(el.childNodes[i])
         if (result) return result
       }
     }
     return null
   }
 
-  const result = findPosition(element)
+  return walk(element)
+}
+
+function setCursorPosition(element: HTMLElement, targetPosition: number): void {
+  const selection = window.getSelection()
+  if (!selection) return
+
+  const result = findModelPosition(element, targetPosition)
 
   if (result) {
     const range = document.createRange()
@@ -356,6 +383,37 @@ function setCursorPosition(element: HTMLElement, targetPosition: number): void {
     selection.removeAllRanges()
     selection.addRange(range)
   }
+}
+
+/**
+ * Select the text-model range [start, end) as a DOM range (the same
+ * coordinate system findModelPosition maps). Returns false when either
+ * endpoint cannot be mapped — callers fall back to the controlled write.
+ */
+function setModelRange(element: HTMLElement, start: number, end: number): boolean {
+  const selection = window.getSelection()
+  if (!selection) return false
+  const from = findModelPosition(element, start)
+  if (!from) return false
+  const to = end > start ? findModelPosition(element, end) : from
+  if (!to) return false
+  const range = document.createRange()
+  range.setStart(from.node, from.offset)
+  range.setEnd(to.node, to.offset)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  return true
+}
+
+/**
+ * The text the editor currently draws — the same DOM read `handleInput`
+ * performs, minus the event-dependent lone-BR resolution (without an
+ * inputType in hand, a lone BR reads as the empty editor).
+ */
+function readRenderedText(element: HTMLElement): string {
+  const isSingleBreak = element.childNodes.length === 1
+    && element.firstChild?.nodeName === 'BR'
+  return isSingleBreak ? '' : getTextFromElement(element)
 }
 
 // ============================================================================
@@ -545,6 +603,12 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
 
     const skillSlugs = React.useMemo(() => skills.map(s => s.slug), [skills])
     const sourceSlugs = React.useMemo(() => sources.map(s => s.config.slug), [sources])
+    // POO-619 COR-04 — the execCommand-based handle methods render badges with
+    // the SAME lists the value-sync renders with. The handle object stays
+    // stable (deps []), so it reads the latest render context through this
+    // mirror ref.
+    const renderContextRef = React.useRef({ skills, sources, workspaceId, skillSlugs, sourceSlugs })
+    renderContextRef.current = { skills, sources, workspaceId, skillSlugs, sourceSlugs }
 
     // Preload icons for sources and skills
     React.useEffect(() => {
@@ -611,6 +675,92 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
           return null
         }
         return rect
+      },
+      insertMentionBadge: (spec) => {
+        const element = divRef.current
+        if (!element || typeof document.execCommand !== 'function') return false
+        if (spec.triggerStart < 0) return false
+        // This path only understands the ONE-badge shape: the inserted span is
+        // a single mention token followed by its separator space (the
+        // insertMentionText contract). Anything else keeps the controlled
+        // write.
+        const mentionText = spec.nextValue.slice(spec.triggerStart, spec.nextCaret)
+        if (!/^\[[a-z]+:[^\]]+\] $/.test(mentionText)) return false
+        const before = spec.nextValue.slice(0, spec.triggerStart)
+        const after = spec.nextValue.slice(spec.nextCaret)
+        const currentText = readRenderedText(element)
+        const liveCaret = getCursorPosition(element, cursorPositionRef.current)
+        const replaceEnd = Math.max(spec.triggerStart, liveCaret)
+        // The editor must actually draw the text the caller spliced: the
+        // replaced token is [triggerStart, replaceEnd) and both flanks match.
+        if (currentText.slice(0, spec.triggerStart) !== before
+          || currentText.slice(replaceEnd) !== after) {
+          return false
+        }
+
+        // The SAME renderer a full re-render uses — no second HTML source.
+        // The leading ZWS caret-guard is only needed when the badge lands at
+        // the very start of the editable (mid-text the surrounding text node
+        // anchors the caret).
+        const ctx = renderContextRef.current
+        let fragment = textToHTML(mentionText, ctx.skills, ctx.sources, ctx.workspaceId)
+        if (spec.triggerStart > 0 && fragment.startsWith('\u200B')) {
+          fragment = fragment.slice(1)
+        }
+
+        // Bookkeeping BEFORE the insert: the input event execCommand fires
+        // carries the final text into handleInput, whose mention-signature
+        // check must see "unchanged" or it would rebuild innerHTML and wipe
+        // the undo entry being created. Restored when the insert fails.
+        const prevValue = lastValueRef.current
+        const prevSignature = lastMentionSignatureRef.current
+        lastValueRef.current = spec.nextValue
+        lastMentionSignatureRef.current = getMentionSignature(spec.nextValue, ctx.skillSlugs, ctx.sourceSlugs)
+
+        let ok = false
+        try {
+          // A non-empty replaced span selects the old trigger token; an insert
+          // at the caret keeps the live selection (the empty editor's lone-BR
+          // caret host has no model position to select).
+          if (replaceEnd > spec.triggerStart && !setModelRange(element, spec.triggerStart, replaceEnd)) {
+            ok = false
+          } else {
+            ok = document.execCommand('insertHTML', false, fragment)
+          }
+        } catch {
+          ok = false
+        }
+        if (!ok) {
+          lastValueRef.current = prevValue
+          lastMentionSignatureRef.current = prevSignature
+          return false
+        }
+        cursorPositionRef.current = spec.nextCaret
+        pendingCursorRef.current = null
+        setCursorPosition(element, spec.nextCaret)
+        return true
+      },
+      applyLocalTextEdit: (edit) => {
+        const element = divRef.current
+        if (!element || typeof document.execCommand !== 'function') return false
+        // The transforms run while the user is typing — the editor owns focus,
+        // and execCommand targets the focused editable. Anything else is a
+        // shape the controlled fallback handles.
+        if (document.activeElement !== element) return false
+        if (!setModelRange(element, edit.start, edit.end)) return false
+        let ok = false
+        try {
+          ok = document.execCommand('insertText', false, edit.replacement)
+        } catch {
+          ok = false
+        }
+        if (!ok) return false
+        // The command's input event already re-published the transformed text
+        // through onChange/onInput. The native caret lands right after the
+        // replacement; the caller's contract keeps it where typing continued.
+        cursorPositionRef.current = edit.caret
+        setCursorPosition(element, edit.caret)
+        return true
       },
       get element() { return divRef.current },
     }), [])

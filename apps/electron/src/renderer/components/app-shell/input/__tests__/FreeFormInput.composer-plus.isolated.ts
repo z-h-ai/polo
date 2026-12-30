@@ -76,6 +76,12 @@ const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
     }),
     getBoundingClientRect: () => ({ left: 20, top: 600, right: 620, bottom: 660, width: 600, height: 60, x: 20, y: 600, toJSON: () => ({}) }) as unknown as DOMRect,
     getCaretRect: () => ({ left: 40, top: 620, right: 41, bottom: 636, width: 1, height: 16, x: 40, y: 620, toJSON: () => ({}) }) as unknown as DOMRect,
+    // POO-619 COR-04: the real handle exposes the execCommand-based paths;
+    // this stub has no live DOM editor, so they decline (false) and the
+    // composer keeps its controlled-write fallback — the value contract the
+    // assertions below read is unchanged.
+    insertMentionBadge: () => false,
+    applyLocalTextEdit: () => false,
     element: null,
   }))
   return createElement('div', {
