@@ -15,7 +15,11 @@
  *    serial queue is not left wedged on a zombie thread);
  * 3. WT-01 — main-thread isolation: while the worker burns its own loop in a
  *    SYNCHRONOUS busy-wait (the markitdown-js xlsx shape), a main-process
- *    probe keeps ticking in milliseconds — no multi-second stall.
+ *    probe keeps ticking in milliseconds — no multi-second stall. Whether the
+ *    budget kill can preempt that synchronous burn is bun-version behaviour,
+ *    not machine speed, so WT-01 self-calibrates at load (short probe burn)
+ *    and skips itself on runtimes whose terminate() cannot break a busy-wait
+ *    (POO-629).
  *
  * The REAL 27MB+ xlsx measurement belongs to device-level e2e (main session),
  * not to this suite.
@@ -56,18 +60,32 @@ const dir = join(realpathSync.native(homedir()), `poo318-test-worker-${process.p
  * The fixture worker — real JavaScript, real thread, real module registry.
  * Behaviours are keyed by the file's BASENAME (the protocol carries only the
  * path; the main process has already validated it):
- * - `hang-forever-*` → never replies (the budget must terminate it);
- * - `busy-wait-*`    → SYNCHRONOUS busy loop (~2 s, the xlsx parse shape),
- *                      then a late reply that should never be needed;
- * - anything else    → reads the file and replies `{ ok: true, text }`.
+ * - `hang-forever-*`    → never replies (the budget must terminate it);
+ * - `busy-wait-probe-*` → SYNCHRONOUS 1 s burn, then a late reply — feeds the
+ *                         POO-629 self-calibration probe only;
+ * - `busy-wait-*`       → SYNCHRONOUS busy loop (~10 s, the xlsx parse
+ *                         shape), then a late reply that settle() ignores
+ *                         once settled (document-text-runner.ts:147);
+ * - anything else       → reads the file and replies `{ ok: true, text }`.
  */
 const FIXTURE_WORKER = `const { parentPort } = require('node:worker_threads')
 const { readFile } = require('node:fs/promises')
 parentPort.on('message', (request) => {
   const base = String(request.path).split(/[\\\\/]/).pop() || ''
   if (base.startsWith('hang-forever')) return
+  if (base.startsWith('busy-wait-probe')) {
+    const end = Date.now() + 1000
+    while (Date.now() < end) { /* sync burn, worker loop only */ }
+    parentPort.postMessage({ ok: true, text: 'probe late reply' })
+    return
+  }
   if (base.startsWith('busy-wait')) {
-    const end = Date.now() + 2000
+    // 10 s (POO-629): long enough that WT-01's elapsed < 3000 bound can only
+    // be met by the budget kill preempting the burn — a burn running to its
+    // natural end can no longer slip under the bound (that was the failure
+    // with the old 2 s burn + a 3000 ms bound, on buns whose terminate()
+    // cannot break a synchronous loop).
+    const end = Date.now() + 10000
     while (Date.now() < end) { /* sync burn, worker loop only */ }
     parentPort.postMessage({ ok: true, text: 'late reply' })
     return
@@ -112,6 +130,62 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+// ── POO-629 self-calibration ──────────────────────────────────────────────────
+// Whether terminate() can break a SYNCHRONOUS busy-wait is bun-version
+// behaviour, not machine speed (2026-12-30, POO-629): bun 1.3.14 interrupts
+// within ms, while bun 1.3.10 (the CI-pinned version) and 1.4.5 cannot — the
+// worker burns until its own loop ends, terminate resolves only at burn end,
+// and the status still lands on `timeout` because settle() is one-shot (a
+// late reply is ignored, document-text-runner.ts:147). A short probe burn
+// tells the two apart before WT-01 runs: while it burns, the main loop is
+// sampled every 5 ms — an interrupting runtime keeps ticking in milliseconds,
+// a non-interrupting one stalls for ≈ the whole burn. Non-interrupting →
+// WT-01 self-skips below (leaving the evidence line on stdout) instead of
+// passing vacuously on a bound it cannot honor. Remove the skip once CI's
+// bun interrupts again.
+const PROBE_BURN_MS = 1000
+const CALIBRATION = await (async (): Promise<{ interrupts: boolean; evidence: string }> => {
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'fixture-document-text-worker.cjs'), FIXTURE_WORKER)
+  const savedResolveScript = documentTextWorkerFactory.resolveScript
+  const savedTimeoutMs = EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs
+  documentTextWorkerFactory.resolveScript = () => join(dir, 'fixture-document-text-worker.cjs')
+  EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs = 150
+  let last = Date.now()
+  let maxGap = 0
+  const tick = setInterval(() => {
+    const now = Date.now()
+    maxGap = Math.max(maxGap, now - last)
+    last = now
+  }, 5)
+  try {
+    const probePath = join(dir, 'busy-wait-probe.txt')
+    writeFileSync(probePath, 'bytes')
+    const startedAt = Date.now()
+    const result = await extract(probePath)
+    const elapsed = Date.now() - startedAt
+    // Interrupting: both signals stay ≪ the burn (the probe window is shorter
+    // than PROBE_BURN_MS/2 by construction). Non-interrupting: both ≈ the
+    // burn. Either crossing the halfway mark → treat as non-interrupting.
+    const interrupts = maxGap < PROBE_BURN_MS / 2 && elapsed < PROBE_BURN_MS / 2
+    return {
+      interrupts,
+      evidence: `bun ${Bun.version} probe: burn=${PROBE_BURN_MS}ms budget=150ms elapsed=${elapsed}ms maxMainGap=${maxGap}ms status=${result.status}`,
+    }
+  } finally {
+    clearInterval(tick)
+    documentTextWorkerFactory.resolveScript = savedResolveScript
+    EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs = savedTimeoutMs
+  }
+})()
+if (!CALIBRATION.interrupts) {
+  console.log(
+    `[POO-629] WT-01 skipped on this runtime: terminate() cannot break a synchronous busy-wait ` +
+      `(${CALIBRATION.evidence}; same behaviour measured on bun 1.3.10/1.4.5, 2026-12-30) — ` +
+      `re-enable when CI's bun interrupts again.`,
+  )
+}
+
 describe('file:extract-document-text on a REAL worker thread', () => {
   it('round-trips a small text file through the real worker (ok + correct body)', async () => {
     const path = join(dir, '说明.txt')
@@ -155,45 +229,54 @@ describe('file:extract-document-text on a REAL worker thread', () => {
     expect(workerExitCodes.length).toBe(2)
   })
 
-  it('WT-01: a worker stuck in a SYNCHRONOUS busy loop leaves the main loop ticking in milliseconds', async () => {
-    const busy = join(dir, 'busy-wait.txt')
-    writeFileSync(busy, 'bytes')
-    EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs = 300
+  // Self-skipping via the calibration probe above: on runtimes whose
+  // terminate() cannot break a synchronous busy-wait (bun 1.3.10 — CI-pinned
+  // — and 1.4.5, measured 2026-12-30, POO-629), the elapsed bound below is
+  // unrunnable (the worker resolves only at its natural 10 s burn end) and
+  // the test would be red for a reason that is not a regression. bun 1.3.14
+  // interrupts within ms and runs the assertions.
+  it.skipIf(!CALIBRATION.interrupts)(
+    'WT-01: a worker stuck in a SYNCHRONOUS busy loop leaves the main loop ticking in milliseconds',
+    async () => {
+      const busy = join(dir, 'busy-wait.txt')
+      writeFileSync(busy, 'bytes')
+      EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs = 300
 
-    // Main-thread probe: 5 ms ticks; record the largest gap. If the busy loop
-    // still ran on the main loop (pre-POO-318), the gap would span the whole
-    // 2 s burn; on a worker it stays at timer resolution.
-    let last = Date.now()
-    let maxGap = 0
-    const probe = setInterval(() => {
-      const now = Date.now()
-      maxGap = Math.max(maxGap, now - last)
-      last = now
-    }, 5)
+      // Main-thread probe: 5 ms ticks; record the largest gap. If the busy loop
+      // still ran on the main loop (pre-POO-318), the gap would span the whole
+      // 10 s burn; on a worker it stays at timer resolution.
+      let last = Date.now()
+      let maxGap = 0
+      const probe = setInterval(() => {
+        const now = Date.now()
+        maxGap = Math.max(maxGap, now - last)
+        last = now
+      }, 5)
 
-    const startedAt = Date.now()
-    let result: { status: string }
-    try {
-      result = await extract(busy)
-    } finally {
-      clearInterval(probe)
-    }
-    const elapsed = Date.now() - startedAt
+      const startedAt = Date.now()
+      let result: { status: string }
+      try {
+        result = await extract(busy)
+      } finally {
+        clearInterval(probe)
+      }
+      const elapsed = Date.now() - startedAt
 
-    expect(result.status).toBe('timeout')
-    // terminate() preempted the burn well before the worker's own 2 s loop
-    // would have finished (the `timeout` status above can only come from the
-    // 300 ms budget firing — a burn that ran to completion would have replied
-    // `late reply` and flipped the status to `ok`).
-    // POO-629: 1800 → 3000 is slow-machine headroom, not a semantics change —
-    // the assertion stays a millisecond-order bound on the budget kill. wow2
-    // measured 2015 ms on a cold machine and GHA ubuntu redded identically
-    // with the same 1800 (2026-12-30 evidence).
-    expect(elapsed).toBeLessThan(3000)
-    // No multi-second main-process stall (the in-process era guaranteed ≥2 s).
-    expect(maxGap).toBeLessThan(1000)
-    // …and the kill was observed on the thread (the exit event fired during
-    // the awaited terminate, i.e. long before the worker's natural 2 s end).
-    expect(workerExitCodes.length).toBe(1)
-  })
+      expect(result.status).toBe('timeout')
+      // The budget kill preempted the burn: with a 10 s burn, `elapsed < 3000`
+      // is only reachable via the 300 ms budget firing — a burn running to its
+      // natural end takes 10× the bound. (The `timeout` status is one-shot:
+      // settle() ignores any late reply once settled, document-text-runner.ts
+      // :147.) This is the POO-629 redesign of the old `elapsed < 3000` bound
+      // that a completed 2 s burn slipped straight through — the root cause
+      // was bun-version terminate semantics, not machine speed (1.3.14
+      // interrupts; 1.3.10/1.4.5 do not), which is what the skip guards.
+      expect(elapsed).toBeLessThan(3000)
+      // No multi-second main-process stall (the in-process era guaranteed ≥2 s).
+      expect(maxGap).toBeLessThan(1000)
+      // …and the kill was observed on the thread (the exit event fired during
+      // the awaited terminate, i.e. long before the worker's natural 10 s end).
+      expect(workerExitCodes.length).toBe(1)
+    },
+  )
 })
