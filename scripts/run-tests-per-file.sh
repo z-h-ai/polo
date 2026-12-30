@@ -382,8 +382,12 @@ run_one() {
     printf '\n──── retry（POO-595 串行重跑一次）────\n' >> "$logf"
   fi
   local t0="$EPOCHREALTIME"
+  # stdin 一律 /dev/null：worker 自己的 stdin 是配对清单流（herestring），测试
+  # 子进程若继承并读取（CLI/驱动交互类测试会读），会把 worker 还没消费的配对行
+  # 吃掉——被吃文件的循环静默跳过、整段「未执行」（2026-12-29 GT-RN-05 实证：
+  # 1187 文件被啃走 393 个）。测试永不读真实 stdin。
   perl -e 'setpgrp(0, 0); exec @ARGV' -- \
-    "${TEST_BIN_CMD[@]}" test --isolate --timeout=30000 "$test_file" >> "$logf" 2>&1 &
+    "${TEST_BIN_CMD[@]}" test --isolate --timeout=30000 "$test_file" < /dev/null >> "$logf" 2>&1 &
   local pid=$!
   # 登记表：pgid 启动后立刻登记、结束后立刻注销（交接清单）。perl setpgrp 后
   # exec，pgid == pid。

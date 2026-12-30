@@ -19,6 +19,8 @@ const REPO_SCRIPTS = join(import.meta.dir, '..')
 const FAKE_BUN_BODY = [
   '#!/bin/bash',
   'echo "invoked: $*" >> "$FAKE_BUN_LOG"',
+  // POO-595 PFR-10：模拟会读 stdin 的测试子进程（CLI/驱动交互类）。
+  'if [ -n "${FAKE_SLURP_STDIN:-}" ]; then cat > /dev/null 2>/dev/null; fi',
   'case "$*" in',
   '  *zz-hang*)',
   '    [ -n "${FAKE_HANG_IGNORE_TERM:-}" ] && trap \'\' TERM',
@@ -397,4 +399,26 @@ describe('POO-595 每文件独立进程执行器', () => {
     // 4) 六处组杀全部走守卫
     expect(body.match(/kill_group (TERM|KILL) "\$/g)).toHaveLength(6)
   })
+
+  it(
+    'PFR-10: 测试子进程读 stdin 不啃 worker 配对流——30 文件全执行（GT-RN-05 实证回归）',
+    () => {
+      // 2026-12-29 GT-RN-05 实证：真 bun 测试子进程继承 worker 的 herestring
+      // stdin，交互类测试把 worker 尚未消费的配对行吃掉 → 被啃文件整段「未执行」
+      // （1187 文件被啃走 393 个）。修复 = 测试子进程 stdin 一律 /dev/null。
+      // 本用例的假 bun 在每次调用前先 slurp 干 stdin（最坏情形）。
+      const sandbox = makeSandbox('stdin-starve')
+      const files = Array.from({ length: 30 }, (_, i) => `zz-t${String(i + 1).padStart(2, '0')}.test.ts`)
+      const res = runExecutor(sandbox, files.join('\n') + '\n', { FAKE_SLURP_STDIN: '1' })
+      expect(res.status).toBe(0)
+      const rows = readResults(sandbox)
+      expect(rows).toHaveLength(30)
+      for (const row of rows) {
+        expect(row.final).toBe('ok')
+        expect(row.attempts).toBe('1')
+      }
+      expect(pgrepResiduals(sandbox)).toBe('')
+    },
+    { timeout: 120_000 },
+  )
 })
