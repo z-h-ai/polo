@@ -11,6 +11,7 @@ import {
   parseGateGreenRefs,
   parseGateOverrideMessage,
   parseLaneSha,
+  readCloudGateBackend,
   readCloudGateMode,
   readRemoteLane,
   RELEASE_LANE_NEXT_STEP,
@@ -759,5 +760,147 @@ describe('.release-lane.json POO-492 key shapes', () => {
       expect(typeof tag).toBe('string')
       expect(tag).toMatch(/^v[0-9]+\.[0-9]+\.[0-9]+/)
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-628 — 判据绑定面：cloud_gate_backend（github|cnb）六组合语义。
+// 读取顺序＝总闸 → 三态 → backend → 核对；off 不读 backend（零变化）；
+// shadow+cnb 未配 token/查不到/不可达一律 notice 不拦；enforce+cnb 未配
+// CNB_TOKEN＝单独拒绝＋配 token 指引；已配而核对体未落地（第二批）＝拒绝，
+// 保证不静默放行。非法值 fail-closed。
+// ---------------------------------------------------------------------------
+describe('readCloudGateBackend (POO-628 backend key)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'poo628-backend-mode-'))
+  const config = join(dir, '.release-lane.json')
+  it('缺失文件/缺失键＝github（沿用现行为）；两个合法值都解析', () => {
+    expect(readCloudGateBackend(config)).toBe('github')
+    writeFileSync(config, JSON.stringify({ version: 1, enabled: true }))
+    expect(readCloudGateBackend(config)).toBe('github')
+    writeFileSync(config, JSON.stringify({ version: 1, enabled: true, cloud_gate_backend: 'cnb' }))
+    expect(readCloudGateBackend(config)).toBe('cnb')
+    writeFileSync(config, JSON.stringify({ version: 1, enabled: true, cloud_gate_backend: 'github' }))
+    expect(readCloudGateBackend(config)).toBe('github')
+  })
+  it('非法值拒绝（fail-closed，不静默）；文件读不了也拒绝', () => {
+    for (const bad of ['gitee', 'CNB', 'GITHUB', true, 1, null, ['cnb']]) {
+      writeFileSync(config, JSON.stringify({ version: 1, enabled: true, cloud_gate_backend: bad }))
+      expect(() => readCloudGateBackend(config)).toThrow(/非法值/)
+    }
+    writeFileSync(config, '{ "cloud_gate_backend": ')
+    expect(() => readCloudGateBackend(config)).toThrow(/读不了/)
+  })
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+})
+
+describe('release-lane-check CLI cloud_gate_backend 六组合（POO-628）', () => {
+  const script = join(import.meta.dir, 'release-lane-check.ts')
+  let base = ''
+  let work = ''
+  let remote = ''
+  let config = ''
+  let tagCommit = ''
+
+  beforeAll(() => {
+    base = mkdtempSync(join(tmpdir(), 'poo628-backend-cli-'))
+    work = join(base, 'work')
+    remote = join(base, 'remote.git')
+    config = join(base, 'config.json')
+    expect(spawnSync('git', ['init', '-q', '--bare', remote]).status).toBe(0)
+    expect(spawnSync('git', ['init', '-q', '-b', 'main', work]).status).toBe(0)
+    writeFileSync(join(work, 'release.txt'), 'v1\n')
+    git(work, ['add', '.'])
+    git(work, ['-c', 'user.email=gate@test', '-c', 'user.name=gate', 'commit', '-m', 'release content v1'])
+    tagCommit = git(work, ['rev-parse', 'HEAD']).trim()
+    git(work, ['push', '-q', remote, `${tagCommit}:${RELEASE_LANE_REF}`])
+  })
+  afterAll(() => {
+    if (base !== '') rmSync(base, { recursive: true, force: true })
+  })
+
+  function git(cwd: string, args: string[]): string {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`)
+    return result.stdout
+  }
+  function setConfig(mode: string | null, backend: string | null): void {
+    const cfg: Record<string, unknown> = { version: 1, enabled: true }
+    if (mode !== null) cfg.cloud_gate = mode
+    if (backend !== null) cfg.cloud_gate_backend = backend
+    writeFileSync(config, JSON.stringify(cfg))
+  }
+  function runCli(env: Record<string, string> = {}) {
+    const result = spawnSync(
+      'bun',
+      [script, 'check', '--tag', 'v1.2.3', '--commit', tagCommit, '--remote', remote, '--config', config, '--cwd', work],
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env } },
+    )
+    return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
+  }
+
+  it('off×cnb：backend 不读、云门不跑，零变化（exit 0，无云门输出）', () => {
+    setConfig('off', 'cnb')
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('发号道校验通过')
+    expect(result.stdout).not.toContain('云门')
+    expect(result.stdout).not.toContain('CNB')
+  })
+
+  it('off×非法 backend：off 不读 backend，零变化（不因非法值报错）', () => {
+    setConfig('off', 'gitlab')
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).not.toContain('云门')
+  })
+
+  it('shadow×cnb 未配 CNB_TOKEN：只 notice 不拦（exit 0，指引可见）', () => {
+    setConfig('shadow', 'cnb')
+    const result = runCli()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('shadow 只记录，不拦')
+    expect(result.stdout).toContain('CNB_TOKEN')
+    expect(result.stdout).toContain('repo-cnb-history:r')
+  })
+
+  it('shadow×cnb 已配 token 但核对体未落地（第二批）：notice 不拦（exit 0）', () => {
+    setConfig('shadow', 'cnb')
+    const result = runCli({ CNB_TOKEN: 'poo628-test-token' })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('shadow 只记录，不拦')
+    expect(result.stdout).toContain('第二批')
+  })
+
+  it('enforce×cnb 未配 CNB_TOKEN：单独拒绝＋配 token 指引（exit 1）', () => {
+    setConfig('enforce', 'cnb')
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('未配 CNB_TOKEN')
+    expect(result.stderr).toContain('repo-cnb-history:r')
+    expect(result.stderr).toContain('~/.config/polo-release/cnb-token')
+  })
+
+  it('enforce×cnb 已配 token 而核对体未落地（第二批）：拒绝，不静默放行（exit 1）', () => {
+    setConfig('enforce', 'cnb')
+    const result = runCli({ CNB_TOKEN: 'poo628-test-token' })
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('第二批')
+    expect(result.stderr).toContain('不静默放行')
+  })
+
+  it('shadow×非法 backend：非法值拒绝（fail-closed，exit 1）', () => {
+    setConfig('shadow', 'gitlab')
+    const result = runCli()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('cloud_gate_backend 非法值')
+  })
+
+  it('backend 缺失×shadow：github 现状语义不变（gate-green 树等核对路径）', () => {
+    setConfig('shadow', null)
+    const result = runCli()
+    expect(result.status).toBe(0)
+    // backend=github（缺省）走 gate-green 读取面：远端无绿标记 → shadow 记录不拦。
+    expect(result.stdout).toContain('shadow 只记录')
+    expect(result.stdout).not.toContain('CNB')
   })
 })

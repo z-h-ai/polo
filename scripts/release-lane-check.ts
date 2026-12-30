@@ -137,6 +137,42 @@ export function readCloudGateMode(configPath: string = LANE_CONFIG_PATH): CloudG
   throw new Error(`cloud_gate 非法值 ${JSON.stringify(value)}（只认 off|shadow|enforce；缺失=off；非法值拒绝，不静默）`)
 }
 
+// ── POO-628 判据绑定面（POO-621 r3/r3.2）：cloud_gate_backend ────────────────
+// 语义（同步进 .release-lane.json.keys.md 六组合表）：只在 cloud_gate ≠ off 时
+// 被读（off×任意 backend＝不读、零变化）；缺失＝github（沿用现行为）；非法值＝
+// 报错拒绝（fail-closed，不静默）。github＝判据读 GHA release-gate（gate-green
+// 树等核对，现状）；cnb＝判据读 CNB 构建历史元数据（release-gate-cnb.ts 生态，
+// 判据核对体第二批实现；本批先落框架：读键、校验非法值、enforce+cnb 未配
+// CNB_TOKEN＝单独拒绝＋配 token 指引、已配则拒绝并提示第二批未落地——保证
+// 不静默放行）。
+export type CloudGateBackend = 'github' | 'cnb'
+
+export function readCloudGateBackend(configPath: string = LANE_CONFIG_PATH): CloudGateBackend {
+  if (!existsSync(configPath)) return 'github'
+  let config: { cloud_gate_backend?: unknown } | null
+  try {
+    config = JSON.parse(readFileSync(configPath, 'utf8')) as { cloud_gate_backend?: unknown } | null
+  } catch (error) {
+    throw new Error(`读不了 .release-lane.json（${configPath}），cloud_gate_backend 按「读不到就停」拒绝核对：${error instanceof Error ? error.message : String(error)}`)
+  }
+  const value = config?.cloud_gate_backend
+  if (value === undefined) return 'github'
+  if (value === 'github' || value === 'cnb') return value
+  throw new Error(`cloud_gate_backend 非法值 ${JSON.stringify(value)}（只认 github|cnb；缺失=github 沿用现行为；非法值拒绝，不静默）`)
+}
+
+// CNB_TOKEN 凭据双传输（r3.2 第 4 条），同一判定核心：
+//   - CI：GitHub secret `CNB_TOKEN`（electron-release.yml 的 preflight 与
+//     recover-draft 两处 check 步骤经 env 注入，令牌权限＝只读 repo-cnb-history:r）。
+//   - 本机：~/.config/polo-release/cnb-token 令牌文件（权限 600，shell 导出
+//     CNB_TOKEN），或回退 cnb CLI 登录态。
+/** enforce+cnb 未配 token 的单独拒绝与配 token 指引（与「重跑轮次」指引分开）。 */
+export const CNB_TOKEN_NEXT_STEP =
+  '配置 CNB_TOKEN 后重跑本 job：CI 在 GitHub secret 配 CNB_TOKEN（只读 PAT，权限 repo-cnb-history:r）；本机在 ~/.config/polo-release/cnb-token 放令牌文件（权限 600）并导出 CNB_TOKEN，或回退 cnb CLI 登录态。'
+/** enforce+cnb 核对体未落地（第二批）的拒绝措辞——绝不静默放行。 */
+export const CNB_GATE_PENDING_BATCH2_MESSAGE =
+  'backend=cnb 的判据核对体（CNB 构建历史元数据查询）在第二批实现（POO-628 复核后追加派发）；本批框架不核对、不静默放行。'
+
 /** Parse `git ls-remote <remote> 'refs/release/gate-green/*'` output（多行）。 */
 export function parseGateGreenRefs(lsRemoteOutput: string): Array<{ ref: string; sha: string }> {
   const refs: Array<{ ref: string; sha: string }> = []
@@ -445,9 +481,11 @@ function sweepStalePrivateFetchRefs(cwd: string): void {
 }
 
 /**
- * POO-622 云门核对（cloud_gate 非 off 时在发号道校验通过后执行）。全部走 git 面
- * （ls-remote / fetch / rev-parse / show），零新增 API 权限——electron-release.yml
- * preflight 只有 contents: read、checkout 已 fetch-depth: 0，够用（评审实证）。
+ * POO-622 云门核对（cloud_gate 非 off 且 backend=github 时执行，现状路径；
+ * POO-628：backend=cnb 走 cloudGateCnbForRun，判据来源＝release-gate-cnb.ts
+ * 生态）。backend=github 时全部走 git 面（ls-remote / fetch / rev-parse / show），
+ * 零新增 API 权限——electron-release.yml preflight 只有 contents: read、checkout
+ * 已 fetch-depth: 0，够用（评审实证）。
  * 读取面（复核修订 + 复审 P3）：开头清扫残留临时引用；标记先本地解析、缺对象
  * 才 fetch 进一次性私有命名空间（try/finally 必删）；fetch 失败用 ls-remote
  * --exit-code 归因（2＝对象缺失→忽略并提示；其余网络性→unreadable＋「重跑本
@@ -533,6 +571,42 @@ function cloudGateVerdictForRun(
   return { outcome: verdict.ok ? 'pass' : 'fail', verdict, message: verdict.message }
 }
 
+/**
+ * POO-628 backend=cnb 的云门分支骨架（判据核对体第二批实现）。读取顺序＝
+ * 总闸 → cloud_gate 三态 → backend → 核对；走到这里时 mode 一定非 off。
+ * 三态分语义（r3.2 第 3 条）：
+ *   - 未配 CNB_TOKEN、查不到构建、接口不可达：shadow 下一律 notice 不拦
+ *     （双轨期正是 secret 未配时段）；enforce 下拒绝且三态指引各不同。
+ *   - 本批（第一批机械面）：核对体未落地——未配 token＝单独拒绝＋配 token
+ *     指引；已配 token＝拒绝并提示第二批未落地。两条拒绝都显性，保证不静默放行。
+ */
+function cloudGateCnbForRun(mode: 'shadow' | 'enforce', tag: string): void {
+  const token = (process.env.CNB_TOKEN ?? '').trim()
+  if (token === '') {
+    if (mode === 'enforce') {
+      announce(
+        'error',
+        '云门 CNB 核对未通过',
+        `enforce+cnb：未配 CNB_TOKEN，无法核对 tag ${tag} 的 CNB 构建历史（这是「未配置」，不是「没绿」，指引与重跑轮次分开）`,
+        CNB_TOKEN_NEXT_STEP,
+      )
+      process.exit(1)
+    }
+    announce(
+      'notice',
+      '云门 CNB 核对未配置（shadow 只记录，不拦）',
+      `未配 CNB_TOKEN，跳过 tag ${tag} 的 CNB 构建历史核对`,
+      CNB_TOKEN_NEXT_STEP,
+    )
+    return
+  }
+  if (mode === 'enforce') {
+    announce('error', '云门 CNB 核对未通过', CNB_GATE_PENDING_BATCH2_MESSAGE, '等待第二批核对体落地后重跑本 job；不要用改 backend 的方式绕过。')
+    process.exit(1)
+  }
+  announce('notice', '云门 CNB 核对未执行（shadow 只记录，不拦）', CNB_GATE_PENDING_BATCH2_MESSAGE)
+}
+
 async function runCheck(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -574,8 +648,15 @@ async function runCheck(argv: string[]): Promise<void> {
     `${values.ref} == ${verdict.commit}，tag ${verdict.tag} 由发号器发出`,
   )
   if (cloudGateMode === 'off') return
-  // 两层闸分工（POO-621 r2 第 2 条）：主闸在取号前（会话等云门绿再收尾，含树
-  // 预演），这里的机器闸在 preflight——tag 已推后拦纪律违规。
+  // POO-628 读取顺序（六组合语义，keys.md）：总闸 → cloud_gate 三态 → backend
+  // → 核对。off 在上一步已返回——backend 键不读、零变化（此时非法值也不报）。
+  const backend = readCloudGateBackend(values.config)
+  if (backend === 'cnb') {
+    cloudGateCnbForRun(cloudGateMode, values.tag!)
+    return
+  }
+  // backend=github（现状）：两层闸分工（POO-621 r2 第 2 条）——主闸在取号前
+  // （会话等云门绿再收尾，含树预演），这里的机器闸在 preflight——tag 已推后拦纪律违规。
   const gate = cloudGateVerdictForRun(values.remote!, values.tag!, values.commit!, values.cwd!)
   if (gate.outcome === 'pass') {
     announce('notice', '云门树校验通过', gate.message)
