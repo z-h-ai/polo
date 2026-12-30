@@ -22,6 +22,7 @@ import {
   readOpenExternalCount,
   readProtocolHandler,
   resolveInstanceDir,
+  seedAuthPartitionsForPlan,
   stopIsolatedClient,
   terminateLaunched,
   toFailureResult,
@@ -35,6 +36,9 @@ import {
 import { resolveLoginProfile } from './login.ts'
 import { redactSecrets, sleep, type CdpSession } from './cdp.ts'
 import { CONNECTOR_IDENTITIES_DIR_ENV } from './connector-identity-paths.ts'
+import { resolveFixtureAuthPartitionDir, resolveInstanceAuthPartitionDir } from './connector-auth-partition.ts'
+import type { SeedPlan } from './connector-identity-fixture.ts'
+import { Database } from 'bun:sqlite'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..')
 
@@ -1164,5 +1168,275 @@ describe('readOpenExternalCount（open-external.jsonl 记录数）', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+// ------------------------------------------------------------------ POO-588
+
+/** 受控 Cookies 库（真实 Chrome 纪元 1601 微秒；名与值是诱饵串，只用来断言输出卫生）。 */
+function makeCookiesFile(dir: string, atMs: number): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const db = new Database(join(dir, 'Cookies'))
+  try {
+    db.exec('CREATE TABLE cookies (name TEXT NOT NULL, value TEXT NOT NULL, host_key TEXT NOT NULL, expires_utc INTEGER NOT NULL)')
+    db.query('INSERT INTO cookies (name, value, host_key, expires_utc) VALUES (?, ?, ?, ?)')
+      .run('DECOY-COOKIE-NAME-3f1', 'DECOY-COOKIE-VALUE-7d3', '.feishu.cn', (atMs + 11_644_473_600_000) * 1000)
+  } finally {
+    db.close()
+  }
+}
+
+/** 造一份可收尾的合成会话现场（pid 999999 不存在，terminateLaunched 按 not-running 收）。 */
+function makeSessionInstance(repoRoot: string, instance: number): string {
+  const instanceDir = resolveInstanceDir(repoRoot, instance)
+  mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+  const session = {
+    schema_version: 1,
+    instance,
+    repo_root: repoRoot,
+    head: 'deadbeef',
+    main_bundle_sha256: 'x',
+    admin_url: 'http://127.0.0.1:9/',
+    admin_url_source: 'fake-admin',
+    account_profile: 'fake',
+    pid: 999999,
+    debug_port: 0,
+    cdp_ws_url: '',
+    profile_dir: instanceDir,
+    marker: join(instanceDir, 'run', 'launch-wrapper.cjs'),
+    user_data_dir: join(instanceDir, 'user-data'),
+    fake_admin_pid: null,
+    handler_before: { supported: false, schemes: {} },
+    other_instances_at_launch: [],
+    connector_identities_dir: null,
+    started_at: new Date().toISOString(),
+  }
+  writeFileSync(join(instanceDir, 'session.json'), `${JSON.stringify(session)}\n`, { mode: 0o600 })
+  return instanceDir
+}
+
+describe('seedAuthPartitionsForPlan（POO-588 步骤 4.6：分区播种，夹具缺失不阻塞）', () => {
+  const planOf = (identitiesDir: string, platforms: string[]): SeedPlan => ({ identitiesDir, platforms, accountRecords: new Map() })
+
+  test('夹具分区存在 → 整目录拷进实例分区（session 路径），记 seeded:true', () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-seedauth-'))
+    try {
+      const identitiesDir = join(base, 'identities')
+      const fixturePartition = resolveFixtureAuthPartitionDir(identitiesDir, 'feishu')
+      mkdirSync(fixturePartition, { recursive: true, mode: 0o700 })
+      writeFileSync(join(fixturePartition, 'Cookies'), 'fixture-cookies', { mode: 0o600 })
+      const instanceDir = join(base, 'instance-907')
+      mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+
+      const out = seedAuthPartitionsForPlan(instanceDir, planOf(identitiesDir, ['feishu', 'dingtalk']))
+
+      // 只播支持平台（分区夹具只覆盖飞书）：dingtalk 不进结果也不播种。
+      expect(out).toHaveLength(1)
+      expect(out[0].platform).toBe('feishu')
+      expect(out[0].seeded).toBe(true)
+      expect(out[0].detail).toContain(fixturePartition)
+      expect(readFileSync(join(resolveInstanceAuthPartitionDir(instanceDir), 'Cookies'), 'utf8')).toBe('fixture-cookies')
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('夹具分区缺失 → 记 seeded:false 与原因，不抛错也不建半截分区（D3）', () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-seedauth-miss-'))
+    try {
+      const instanceDir = join(base, 'instance-907')
+      mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+      const out = seedAuthPartitionsForPlan(instanceDir, planOf(join(base, 'identities'), ['feishu']))
+      expect(out).toHaveLength(1)
+      expect(out[0].seeded).toBe(false)
+      expect(out[0].detail).toContain('授权窗登录态夹具不存在，先登录一次采集')
+      expect(existsSync(resolveInstanceAuthPartitionDir(instanceDir))).toBe(false)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('计划里没有支持平台 → 空结果（不读盘不报错）', () => {
+    const out = seedAuthPartitionsForPlan('/no-such', planOf('/no-such-identities', ['dingtalk', 'wecom']))
+    expect(out).toEqual([])
+  })
+})
+
+describe('stopIsolatedClient 收尾回采（POO-588：rmSync 之前，与是否 --purge 无关）', () => {
+  test('有会话分支：先回采分区进夹具再 purge 删除实例（夹具里有实例内容即证明顺序正确）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-repo-'))
+    const identitiesDir = join(base, 'identities')
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = identitiesDir
+    try {
+      const instanceDir = makeSessionInstance(repoRoot, 915)
+      makeCookiesFile(resolveInstanceAuthPartitionDir(instanceDir), Date.now() + 3 * 24 * 3600_000)
+      const result = await stopIsolatedClient({ instance: 915, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(true)
+      expect(result.purged).toBe(true)
+      // 实例目录已删，但夹具分区已拿到实例那份（回采发生在 rmSync 之前）。
+      expect(existsSync(instanceDir)).toBe(false)
+      const fixturePartition = resolveFixtureAuthPartitionDir(identitiesDir, 'feishu')
+      expect(existsSync(join(fixturePartition, 'Cookies'))).toBe(true)
+      expect(result.recaptured_auth_partition.status).toBe('recaptured')
+      expect(result.recaptured_auth_partition.detail).toContain(fixturePartition)
+      expect(result.recaptured_auth_partition.detail).not.toContain('DECOY-COOKIE')
+      // 实例没有连接器身份：身份回采如实 skipped（也不真跑 lark-cli）。
+      expect(result.recaptured_connectors.status).toBe('skipped')
+      expect(result.recaptured_connectors.detail).toContain('实例里没有连接器身份')
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('有会话分支：实例分区过期 → 不覆盖夹具（kept-fixture 带原因），purge 照常', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-exp-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-exp-repo-'))
+    const identitiesDir = join(base, 'identities')
+    const fixturePartition = resolveFixtureAuthPartitionDir(identitiesDir, 'feishu')
+    mkdirSync(fixturePartition, { recursive: true, mode: 0o700 })
+    writeFileSync(join(fixturePartition, 'Cookies'), 'fixture-original', { mode: 0o600 })
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = identitiesDir
+    try {
+      const instanceDir = makeSessionInstance(repoRoot, 916)
+      makeCookiesFile(resolveInstanceAuthPartitionDir(instanceDir), Date.now() - 3600_000)
+      const result = await stopIsolatedClient({ instance: 916, repoRoot, purge: true })
+      expect(result.recaptured_auth_partition.status).toBe('kept-fixture')
+      expect(result.recaptured_auth_partition.detail).toContain('验活不过')
+      expect(result.recaptured_auth_partition.detail).toContain('已过期')
+      expect(readFileSync(join(fixturePartition, 'Cookies'), 'utf8')).toBe('fixture-original')
+      expect(existsSync(instanceDir)).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('会话文件记录的夹具根优先于 stop 时刻的环境变量（播种根写进 session.json，回采不重解析）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-root-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-root-repo-'))
+    // launch 播种用的根记在会话文件里；stop 时刻的环境变量指到另一个根。
+    const seededRoot = join(base, 'identities-at-launch')
+    const envRoot = join(base, 'identities-at-stop')
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = envRoot
+    try {
+      const instanceDir = makeSessionInstance(repoRoot, 919)
+      const sessionFile = join(instanceDir, 'session.json')
+      const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as Record<string, unknown>
+      session.connector_identities_dir = seededRoot
+      writeFileSync(sessionFile, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600 })
+      makeCookiesFile(resolveInstanceAuthPartitionDir(instanceDir), Date.now() + 3 * 24 * 3600_000)
+
+      const result = await stopIsolatedClient({ instance: 919, repoRoot, purge: true })
+
+      expect(result.recaptured_auth_partition.status).toBe('recaptured')
+      // 回采落在会话记录的根（launch 播种那份），环境变量指到的根分毫未动。
+      expect(existsSync(join(resolveFixtureAuthPartitionDir(seededRoot, 'feishu'), 'Cookies'))).toBe(true)
+      expect(existsSync(envRoot)).toBe(false)
+      expect(existsSync(instanceDir)).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('无会话分支（not-running）同样先回采再 purge；purge=false 时实例目录保留', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-nosess-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-nosess-repo-'))
+    const identitiesDir = join(base, 'identities')
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = identitiesDir
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 917)
+      mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+      makeCookiesFile(resolveInstanceAuthPartitionDir(instanceDir), Date.now() + 3 * 24 * 3600_000)
+
+      const kept = await stopIsolatedClient({ instance: 917, repoRoot, purge: false })
+      expect(kept.had_session).toBe(false)
+      expect(kept.quit_via).toBe('not-running')
+      expect(kept.recaptured_auth_partition.status).toBe('recaptured')
+      expect(existsSync(join(resolveFixtureAuthPartitionDir(identitiesDir, 'feishu'), 'Cookies'))).toBe(true)
+      expect(existsSync(instanceDir)).toBe(true) // 不 purge 就不删
+
+      const purged = await stopIsolatedClient({ instance: 917, repoRoot, purge: true })
+      expect(purged.recaptured_auth_partition.status).toBe('recaptured')
+      expect(existsSync(instanceDir)).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('ACR-04 基线：实例目录不在、无身份无分区时 stop 照常成功，两项回采如实 skipped', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-base-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-auth-base-repo-'))
+    const identitiesDir = join(base, 'identities')
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = identitiesDir
+    try {
+      const result = await stopIsolatedClient({ instance: 918, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(true)
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
+      expect(result.open_external_count).toBe(0)
+      expect(result.recaptured_connectors).toEqual({ status: 'skipped', detail: '实例里没有连接器身份，未回采' })
+      expect(result.recaptured_auth_partition).toEqual({ status: 'skipped', detail: '实例里没有授权窗登录态分区，未回采' })
+      // 夹具根不该被凭空建出来（skipped 不写盘）。
+      expect(existsSync(identitiesDir)).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('接线钉源：两个 stop 分支都在 rmSync 之前回采，且回采不拦收尾（兜底压 kept-fixture）', () => {
+    const source = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
+    // 每个分支：readOpenExternalCount → recaptureForStop → rmSync 的顺序。
+    const blocks = source.match(/const openExternalCount = readOpenExternalCount\(instanceDir\)[\s\S]*?rmSync\(instanceDir/g) ?? []
+    expect(blocks).toHaveLength(2)
+    for (const block of blocks) {
+      expect(block.indexOf('recaptureForStop')).toBeGreaterThan(-1)
+      expect(block.indexOf('recaptureForStop')).toBeLessThan(block.indexOf('rmSync(instanceDir'))
+    }
+    // 兜底：回采内部的意外错误只记类名，收尾与 purge 不被拦。
+    expect(source).toContain('回采未完成（内部错误：')
+    // 夹具根以 launch 播种时记进会话文件的为准：launch 写、stop 读（回采侧不按
+    // stop 时刻的环境变量重解析，错根回采会顶掉用户真实夹具）。
+    expect(source).toContain('connector_identities_dir: connectorIdentitiesDir,')
+    expect(source).toContain('recaptureForStop(instanceDir, session.connector_identities_dir)')
+    expect(source).toContain('resolveFixtureAuthPartitionDir(identitiesDir, platform)')
   })
 })

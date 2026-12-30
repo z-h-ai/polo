@@ -22,12 +22,13 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { LiveAdminError } from './live-admin-error.ts'
 import { CONNECTOR_IDENTITIES_DIR_ENV, resolveConnectorIdentitiesDir } from './connector-identity-paths.ts'
 
@@ -147,6 +148,43 @@ function isSkippedName(name: string, isDirectory: boolean): boolean {
 }
 
 /**
+ * 整体替换一个夹具目录（POO-588 回采用；先验活再写，验活由调用方负责）：
+ * - 先把来源整目录拷进目标同层的临时目录（拷贝失败在这里显形，目标分毫未动）；
+ * - 再把现有目标原子换名让位、临时目录换名补位（同层 rename，原子）；
+ * - 全程包在 try 里：拷贝、让位、补位任一步失败都清掉暂存目录；让位已发生的把旧目标
+ *   换回原位——任何失败路径都不破坏目标现状，也不把整份凭据副本留在 `.<dest>-…tmp`。
+ * 临时目录名以 .tmp 结尾，落在 isSkippedName 的跳过名单里，不会被后续拷贝带进实例。
+ */
+export function replaceIdentityTreeAtomically(
+  src: string,
+  dest: string,
+  rename: (from: string, to: string) => void = renameSync,
+): void {
+  const parent = dirname(dest)
+  const suffix = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`
+  const stagedDir = join(parent, `.${basename(dest)}-new-${suffix}.tmp`)
+  const previousDir = join(parent, `.${basename(dest)}-old-${suffix}.tmp`)
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  let movedAside = false
+  try {
+    copyIdentityTree(src, stagedDir)
+    if (existsSync(dest)) {
+      rename(dest, previousDir) // 旧夹具整体让位（同层换名，原子）
+      movedAside = true
+    }
+    rename(stagedDir, dest)
+  } catch (error) {
+    // 任一步失败：暂存目录清掉；旧夹具已让位的换回原位，夹具维持调用前的现状。
+    rmSync(stagedDir, { recursive: true, force: true })
+    if (movedAside) {
+      try { rename(previousDir, dest) } catch { /* 换回也失败时只能让错误显形 */ }
+    }
+    throw error
+  }
+  rmSync(previousDir, { recursive: true, force: true })
+}
+
+/**
  * 读一份账号记录，只收集 connectorId === platform 的行进合并缓冲（F6）。
  * 记录形状与产品侧一致（packages/shared/src/connectors/storage.ts）：
  * `{ version, spaces: { <spaceId>: ConnectionInstance[] } }`。spaces 缺失或
@@ -262,8 +300,11 @@ function writeMergedAccountRecord(
  * 文件用 copyFileSync 后按源权限 chmod（保留权限，身份文件含凭据不放宽）；
  * 软链不跟随（lstat 语义：链接条目不会进目录/文件分支），原样复制链接本身，同名先删再建；
  * 每层跳过 locks/ 目录与 *.tmp.* 临时文件（审查 P3-2：夹具采集可能带上运行残渣）。
+ *
+ * POO-588：连接器授权窗登录态分区夹具（connector-auth-partition.ts）的播种与回采
+ * 复用同一份拷贝语义，这里改为导出（原仅本文件内部使用）。
  */
-function copyIdentityTree(src: string, dest: string): void {
+export function copyIdentityTree(src: string, dest: string): void {
   mkdirSync(dest, { recursive: true, mode: 0o700 })
   chmodSync(dest, 0o700)
   for (const entry of readdirSync(src, { withFileTypes: true })) {
