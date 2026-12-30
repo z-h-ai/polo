@@ -68,6 +68,13 @@
  *                   输出卫生（审查 P2-2）：tokenStatus 走白名单、时间经 Date.parse 校验后
  *                   toISOString，detail/notes 只含平台、状态、ISO 时间、白名单版本串与固定文案，
  *                   CLI 原文/令牌/结果内容一律不透传。
+ *                   同一项内追加授权窗登录态夹具（POO-588）的离线验活：夹具分区 =
+ *                   <夹具根>/feishu/auth-partition/（唯一出处
+ *                   apps/electron/e2e/live-admin/connector-auth-partition.ts，只读 Cookies 的
+ *                   有效期字段、不解密不读值）。缺失 → pass「无授权窗登录态夹具（首次使用先
+ *                   登录一次采集）」；有效 → pass 报最早过期时间；已过期 → pass 但明确提示
+ *                   处置（重新登录一次采集，只影响需要授权窗登录态的旅程）；读不出 → pass 写明
+ *                   可能原因。与 lark-cli 保活共用「永远不阻塞 + try/catch 兜底」。
  *   acceptance-browser（POO-547）
  *                   解析测试专用浏览器 Chrome for Testing（缺则自动装进
  *                   ~/Library/Caches/polo-acceptance/；装成功或缓存可用 = pass；失败且无
@@ -105,6 +112,8 @@ import {
   connectorCliPathFor,
   resolveConnectorIdentitiesDir,
 } from '../apps/electron/e2e/live-admin/connector-identity-paths.ts'
+// POO-588：授权窗登录态夹具的验活口径在分区模块（与 launch 播种/回采共用同一份）。
+import { inspectFixtureAuthPartition } from '../apps/electron/e2e/live-admin/connector-auth-partition.ts'
 
 // 原样再导出：既有导入方（scripts/__tests__/e2e-preflight.test.ts 等）不变。
 export { CONNECTOR_IDENTITIES_DIR_ENV, resolveConnectorIdentitiesDir }
@@ -1434,7 +1443,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         },
   )
 
-  // ── 第 7 项：连接器身份夹具保活（POO-546；夹具只影响需要已连接状态的旅程，永不阻塞） ──
+  // ── 第 7 项：连接器身份夹具保活（POO-546）+ 授权窗登录态夹具验活（POO-588）；永不阻塞 ──
   // 审查 P3-6：整项包兜底——任何意外抛错（夹具目录读不到、JSON 炸了等）都落成
   // pass + 固定文案，绝不让整次预检因第 7 项退出 2。错误只报类名，不带消息原文。
   let connectorIdentity: ConnectorIdentityInspection
@@ -1454,7 +1463,23 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     }
   }
   for (const note of connectorIdentity.notes) logLine(log, note)
-  items.push({ id: 'connector-identity', status: connectorIdentity.status, detail: connectorIdentity.detail })
+  // 授权窗登录态夹具（POO-588）追加在同一项里（预检保持八项，D5）：只读验活、永不阻塞，
+  // 状态不参与裁决——分区夹具任何状态都只改 detail，不把本项推离 pass/autofixed。
+  let authPartitionDetail = ''
+  try {
+    const authPartition = inspectFixtureAuthPartition({ identitiesDir: options.connectorIdentitiesDir })
+    for (const note of authPartition.notes) logLine(log, note)
+    authPartitionDetail = authPartition.detail
+  } catch (error) {
+    const errName = error instanceof Error ? error.name : 'Unknown'
+    logLine(log, `# auth-partition internal error: ${errName}`)
+    authPartitionDetail = '授权窗登录态夹具检查未完成（内部错误）'
+  }
+  items.push({
+    id: 'connector-identity',
+    status: connectorIdentity.status,
+    detail: authPartitionDetail ? `${connectorIdentity.detail}；${authPartitionDetail}` : connectorIdentity.detail,
+  })
 
   // ── 第 8 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
   const stubEnvValue = process.env[ACCEPTANCE_BROWSER_STUB_ENV]

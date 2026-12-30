@@ -33,7 +33,17 @@ import {
 } from './cdp.ts'
 import { startFakeAdmin, type FakeAdminHandle } from './fake-admin.ts'
 // POO-546：连接器身份夹具播种（--seed-connectors；在实例目录重建后、拉起任何进程之前调用）。
-import { applySeedConnectorIdentities, assertSeedableIdentities } from './connector-identity-fixture.ts'
+import { applySeedConnectorIdentities, assertSeedableIdentities, type SeedPlan } from './connector-identity-fixture.ts'
+// POO-588：授权窗登录态分区夹具（同一旗标播种、同一收尾时机回采）与 lark-cli 身份收尾回采。
+import {
+  AUTH_PARTITION_PLATFORMS,
+  recaptureAuthPartition,
+  resolveFixtureAuthPartitionDir,
+  resolveInstanceAuthPartitionDir,
+  seedAuthPartition,
+  type RecaptureOutcome,
+} from './connector-auth-partition.ts'
+import { recaptureConnectors } from './connector-identity-recapture.ts'
 // POO-546 审查修复（P3-4/P3-5）：夹具根解析走 connector-identity-paths.ts（与预检同一份规则），
 // LiveAdminError 抽到独立模块、这里原样再导出保持既有导入方不变。
 import { resolveConnectorIdentitiesDir } from './connector-identity-paths.ts'
@@ -119,6 +129,39 @@ export interface LaunchEvidence {
   open_external_guard: OpenExternalGuardDiag
 }
 
+/** 分区播种的逐平台结果（POO-588；夹具分区缺失不阻塞，只记原因——D3 分级口径）。 */
+export interface SeededAuthPartition {
+  platform: string
+  seeded: boolean
+  /** 只含路径与原因短语；不抛错时这里说明为什么没播。 */
+  detail: string
+}
+
+/**
+ * 授权窗登录态分区的逐平台播种（POO-588，步骤 4.6；--seed-connectors 才走到这里）：
+ * 在播种计划的支持平台里逐个尝试——夹具分区存在就整目录拷进实例；缺失记
+ * `seeded:false` 与原因，绝不抛错（D3：分区夹具有「首次采集前必然不存在」的生命周期，
+ * 硬错误会打断 POO-546 已验收的既有用法，缺夹具的路径正好是首次采集入口）。
+ */
+export function seedAuthPartitionsForPlan(instanceDir: string, plan: SeedPlan): SeededAuthPartition[] {
+  const supported = (AUTH_PARTITION_PLATFORMS as readonly string[]).filter((platform) => plan.platforms.includes(platform))
+  const out: SeededAuthPartition[] = []
+  for (const platform of supported) {
+    const fixturePartitionDir = resolveFixtureAuthPartitionDir(plan.identitiesDir, platform)
+    if (!existsSync(fixturePartitionDir)) {
+      out.push({ platform, seeded: false, detail: '授权窗登录态夹具不存在，先登录一次采集' })
+      continue
+    }
+    seedAuthPartition({ instanceDir, fixtureDir: fixturePartitionDir })
+    out.push({
+      platform,
+      seeded: true,
+      detail: `已从 ${fixturePartitionDir} 播种进 ${resolveInstanceAuthPartitionDir(instanceDir)}`,
+    })
+  }
+  return out
+}
+
 export interface LaunchResult {
   ok: true
   instance: number
@@ -134,6 +177,8 @@ export interface LaunchResult {
   other_instances_at_launch: number[]
   /** 本次播种进实例 config/connectors 的平台名（--seed-connectors 才非空；POO-546）。 */
   seeded_connectors: string[]
+  /** 授权窗登录态分区的逐平台播种结果（--seed-connectors 才非空数组；POO-588）。 */
+  seeded_auth_partitions: SeededAuthPartition[]
   evidence: LaunchEvidence
 }
 
@@ -150,6 +195,10 @@ export interface StopResult {
   profile_dir: string
   /** open-external.jsonl 记录数（POO-544）：wrapper 把 openExternal 拦成录制不真开；缺文件按 0。 */
   open_external_count: number
+  /** 连接器身份（lark-cli）收尾回采结果（POO-548/588；rmSync 之前、与是否 --purge 无关）。 */
+  recaptured_connectors: RecaptureOutcome
+  /** 授权窗登录态分区收尾回采结果（POO-588；同上）。 */
+  recaptured_auth_partition: RecaptureOutcome
 }
 
 export interface FailureResult {
@@ -1222,6 +1271,12 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
   // 只做拷贝与合并写入（解析已在 3.9 的播种计划里完成，G4），不再读夹具。
   const seededConnectors = seedPlan ? applySeedConnectorIdentities(instanceDir, seedPlan) : []
 
+  // 4.6) 授权窗登录态分区播种（POO-588，同一旗标播两份夹具）：lark-cli 身份播完随后逐个
+  // 支持的平台尝试分区播种。分区夹具缺失不阻塞（D3：它有「首次采集前必然不存在」的生命
+  // 周期，硬错误会打断 POO-546 已验收的既有用法），只记进结果并提示先采集一次；非支持
+  // 平台不播种（分区机制未验证，POO-588「不做」）。
+  const seededAuthPartitions = seedPlan ? seedAuthPartitionsForPlan(instanceDir, seedPlan) : []
+
   // 5) 证据目录（可选；--evidence-dir 或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）。
   const evidenceDir: string | null = pickEvidenceDir(options.evidenceDir)
   if (evidenceDir) {
@@ -1442,6 +1497,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         handler_before: handlerBefore,
         other_instances_at_launch: others.map((o) => o.pid),
         seeded_connectors: seededConnectors,
+        seeded_auth_partitions: seededAuthPartitions,
         evidence,
       }
       if (evidenceDir) {
@@ -1480,6 +1536,31 @@ function gitHead(repoRoot: string): string {
 
 // ------------------------------------------------------------------ 收尾
 
+/**
+ * 收尾回采（POO-588，承 POO-548；两个 stop 分支共用，rmSync 之前调用）：lark-cli 身份与
+ * 授权窗登录态分区「存在即采、先验活再写」，与是否 --purge 无关（D4）。实例目录不存在或
+ * 里面没有可采物 → 全部 skipped 不报错（ACR-04）；回采本身的意外错误不拦收尾——夹具保持
+ * 原样，错误只记类名（与预检第 7 项的兜底同规）。
+ */
+function recaptureForStop(instanceDir: string): { recapturedConnectors: RecaptureOutcome; recapturedAuthPartition: RecaptureOutcome } {
+  const identitiesDir = resolveConnectorIdentitiesDir()
+  const safe = (run: () => RecaptureOutcome, label: string): RecaptureOutcome => {
+    try {
+      return run()
+    } catch (error) {
+      const name = error instanceof Error ? error.name : 'Unknown'
+      return { status: 'kept-fixture', detail: `${label}回采未完成（内部错误：${name}），夹具保持原样` }
+    }
+  }
+  return {
+    recapturedConnectors: safe(() => recaptureConnectors(instanceDir, identitiesDir), '连接器身份'),
+    recapturedAuthPartition: safe(
+      () => recaptureAuthPartition(instanceDir, resolveFixtureAuthPartitionDir(identitiesDir, 'feishu')),
+      '授权窗登录态分区',
+    ),
+  }
+}
+
 export async function stopIsolatedClient(options: StopOptions): Promise<StopResult> {
   const repoRoot = resolveRepoRoot(options.repoRoot, false)
   const instance = options.instance ?? INSTANCE_DEFAULT
@@ -1509,6 +1590,8 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
         }, wrapperMarker)
       : { quit_via: 'not-running', signaled_pids: [], descendants_cleaned: [], no_residual_process: true }
     const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
+    // 收尾回采（POO-588）：rmSync 之前把实例里还活着的身份与授权窗登录态分区采回夹具。
+    const recapture = recaptureForStop(instanceDir)
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
     }
@@ -1523,6 +1606,8 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
       purged: options.purge,
       profile_dir: options.purge ? '(已删除)' : instanceDir,
       open_external_count: openExternalCount,
+      recaptured_connectors: recapture.recapturedConnectors,
+      recaptured_auth_partition: recapture.recapturedAuthPartition,
     }
     if (options.evidenceDir) {
       const dir = resolve(options.evidenceDir)
@@ -1549,6 +1634,9 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
   const stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
 
   const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
+  // 收尾回采（POO-588）：此刻客户端进程已退出（terminateLaunched 完成）、rmSync 尚未执行，
+  // 实例里的分区与身份就是这个实例运行期间最新的一份；验活只能离线做（读文件判据）。
+  const recapture = recaptureForStop(instanceDir)
   if (options.purge) {
     rmSync(instanceDir, { recursive: true, force: true })
   }
@@ -1564,6 +1652,8 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     purged: options.purge,
     profile_dir: options.purge ? '(已删除)' : instanceDir,
     open_external_count: openExternalCount,
+    recaptured_connectors: recapture.recapturedConnectors,
+    recaptured_auth_partition: recapture.recapturedAuthPartition,
   }
   if (options.evidenceDir) {
     const dir = resolve(options.evidenceDir)
