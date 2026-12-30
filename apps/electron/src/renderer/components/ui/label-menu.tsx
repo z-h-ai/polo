@@ -17,6 +17,17 @@ import {
 import type { LabelConfig } from '@polo-ai/shared/labels'
 import { createLabelMenuItems, filterItems, segmentScore, type LabelMenuItem } from './label-menu-utils'
 import { getStatusLabel, getStatusIconStyle, type SessionStatus } from '@/config/session-status-config'
+import {
+  FlatFooter,
+  FlatPanel,
+  FLAT_FOOTER_RESERVE,
+  flatBottomAbove,
+  flatLeftAligned,
+  flatListMaxHeight,
+  type FlatRow,
+  type FlatSection,
+} from './flat-panel'
+import { clampComposerPanelWidth } from './composer-panel-geometry'
 
 export { createLabelMenuItems, filterItems, type LabelMenuItem } from './label-menu-utils'
 
@@ -41,16 +52,23 @@ export interface InlineLabelMenuProps {
   activeStateId?: string
   /** Callback when a state is selected */
   onSelectState?: (stateId: string) => void
+  /**
+   * POO-618 规则 12 — the composer card (FreeFormInput's containerRef): the
+   * panel pins to its top edge and matches its width; without a card rect
+   * the caret anchor (`position`) stays the fallback.
+   */
+  composerRef?: React.RefObject<HTMLElement | null>
+  /** POO-397 规则 01 — the composer container's live width. */
+  composerWidth?: number
 }
 
 // ============================================================================
-// Shared Styles (matching slash-command-menu and mention-menu)
+// Shared Styles
 // ============================================================================
 
-const MENU_CONTAINER_STYLE = 'overflow-hidden rounded-lg bg-background text-foreground shadow-modal-small'
-const MENU_LIST_STYLE = 'max-h-[240px] overflow-y-auto py-1'
-const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2.5 rounded-md mx-1 px-2 py-1.5 text-[14px]'
-const MENU_ITEM_SELECTED = 'bg-foreground/5'
+/** Outer height budget of the scroll list — the caret-anchor fallback's
+ *  vertical clamp needs the number as a constant. */
+const LABEL_MENU_MAX_HEIGHT = 240
 
 // ============================================================================
 // Filter utilities
@@ -102,6 +120,8 @@ export function InlineLabelMenu({
   states = [],
   activeStateId,
   onSelectState,
+  composerRef,
+  composerWidth,
 }: InlineLabelMenuProps) {
   const menuRef = React.useRef<HTMLDivElement>(null)
   const listRef = React.useRef<HTMLDivElement>(null)
@@ -157,6 +177,9 @@ export function InlineLabelMenu({
           break
         case 'Enter':
         case 'Tab':
+          // POO-618 Q5 (useFlatPanelKeyboard L4 同款): modifier combos belong
+          // to app/system shortcuts (⌘Enter sends) — never a row pick.
+          if (e.metaKey || e.ctrlKey || e.altKey) return
           e.preventDefault()
           if (showAddLabel) {
             onAddLabel?.(filter)
@@ -202,134 +225,128 @@ export function InlineLabelMenu({
   // R-AT: registered unconditionally (rules of hooks); self-gates on `open`.
   useCloseOnViewportResize(open, () => onOpenChange(false))
 
+  // POO-618 规则 12 — card-following geometry, the same set as the slash/$
+  // panels; without a card rect the caret anchor stays the fallback.
+  const [panelPos, setPanelPos] = React.useState<{ left: number; bottom: number; width: number; listMax: number } | null>(null)
+  React.useLayoutEffect(() => {
+    if (!open) {
+      setPanelPos(null)
+      return
+    }
+    const reserve = filter === '' ? FLAT_FOOTER_RESERVE : 0
+    const rect = composerRef?.current?.getBoundingClientRect()
+    if (rect) {
+      const width = clampComposerPanelWidth(rect.width > 0 ? rect.width : composerWidth)
+      setPanelPos({
+        left: flatLeftAligned(rect.left, width),
+        bottom: flatBottomAbove(rect.top),
+        width,
+        listMax: flatListMaxHeight(rect.top, reserve),
+      })
+      return
+    }
+    const width = clampComposerPanelWidth(composerWidth)
+    setPanelPos({
+      left: clampFloatLeft(position.x, width),
+      bottom: clampFloatBottom(position.y, LABEL_MENU_MAX_HEIGHT),
+      width,
+      listMax: flatListMaxHeight(position.y, reserve),
+    })
+  }, [open, filter, composerRef, composerWidth, position.x, position.y])
+
   // Hide if not open, or if no items and no "Add New Label" fallback
-  if (!open || (totalItemCount === 0 && !showAddLabel)) return null
+  if (!open || (totalItemCount === 0 && !showAddLabel) || !panelPos) return null
 
-  // R-AT: viewport clamps + body portal (see viewport-portal.tsx)
-  const bottomPosition = clampFloatBottom(position.y, 240)
-  const leftPosition = clampFloatLeft(position.x, 260)
-
-  // Whether to show section headers (only when both states and labels are present)
-  const showSectionHeaders = filteredStates_.length > 0 && filteredItems.length > 0
+  // POO-618 规则 11 — the panel body is the shared flat panel. PURE form
+  // migration: the keyboard contract above and every selection callback keep
+  // their previous behavior; only the rendering layer changed.
+  const flatSections: FlatSection[] = []
+  if (showAddLabel) {
+    flatSections.push({
+      id: 'labels',
+      title: '',
+      rows: [{
+        kind: 'tail',
+        id: 'add-new-label',
+        testid: 'label-menu-add-new',
+        icon: <Plus className="h-4 w-4" aria-hidden="true" />,
+        name: t('sidebarMenu.addNewLabel'),
+        run: () => {
+          onAddLabel?.(filter)
+          onOpenChange(false)
+        },
+      }],
+    })
+  } else {
+    if (filteredStates_.length > 0) {
+      flatSections.push({
+        id: 'states',
+        title: t('sidebar.statuses'),
+        rows: filteredStates_.map((state): FlatRow => {
+          const isActive = state.id === activeStateId
+          return {
+            kind: 'item',
+            id: `state:${state.id}`,
+            icon: (
+              <span
+                className="flex h-4 w-4 items-center [&>svg]:h-full [&>svg]:w-full [&>img]:h-full [&>img]:w-full [&>span]:text-sm"
+                style={getStatusIconStyle(state)}
+              >
+                {state.icon}
+              </span>
+            ),
+            name: getStatusLabel(state, t),
+            trailing: isActive
+              ? <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              : undefined,
+            run: () => {
+              onSelectState?.(state.id)
+              onOpenChange(false)
+            },
+          }
+        }),
+      })
+    }
+    if (filteredItems.length > 0) {
+      flatSections.push({
+        id: 'labels',
+        title: t('sidebar.labels'),
+        rows: filteredItems.map((item): FlatRow => ({
+          kind: 'item',
+          id: `label:${item.id}`,
+          icon: <LabelIcon label={item.config} size="lg" />,
+          name: item.label,
+          description: item.parentPath || undefined,
+          run: () => {
+            onSelect(item.id)
+            onOpenChange(false)
+          },
+        })),
+      })
+    }
+  }
 
   return (
     <ViewportPortal>
       <div
         ref={menuRef}
         data-inline-menu
-        className={cn('fixed z-dropdown', MENU_CONTAINER_STYLE, className)}
-        style={{ left: leftPosition, bottom: bottomPosition, minWidth: 200, maxWidth: 260 }}
+        data-testid="inline-label-menu"
+        className={cn('fixed z-dropdown', className)}
+        style={{
+          left: panelPos.left,
+          bottom: panelPos.bottom,
+          width: panelPos.width,
+        }}
       >
-      <div ref={listRef} className={MENU_LIST_STYLE}>
-        {showAddLabel ? (
-          /* "Add New Label" fallback row when nothing matches the filter */
-          <div
-            data-selected="true"
-            onClick={() => {
-              onAddLabel?.(filter)
-              onOpenChange(false)
-            }}
-            className={cn(MENU_ITEM_STYLE, MENU_ITEM_SELECTED)}
-          >
-            <div className="shrink-0 text-muted-foreground">
-              <Plus className="h-3.5 w-3.5" />
-            </div>
-            <span className="text-[14px]">{t("sidebarMenu.addNewLabel")}</span>
-          </div>
-        ) : (
-          <>
-            {/* ── States section ── */}
-            {filteredStates_.length > 0 && (
-              <>
-                {showSectionHeaders && (
-                  <div className="px-3 pt-1.5 pb-1 text-[14px] font-medium text-muted-foreground/60 uppercase tracking-wider">
-                    {t("sidebar.statuses")}
-                  </div>
-                )}
-                {filteredStates_.map((state, index) => {
-                  const isSelected = index === selectedIndex
-                  const isActive = state.id === activeStateId
-                  return (
-                    <div
-                      key={`state-${state.id}`}
-                      data-selected={isSelected}
-                      onClick={() => {
-                        onSelectState?.(state.id)
-                        onOpenChange(false)
-                      }}
-                      onMouseEnter={() => setSelectedIndex(index)}
-                      className={cn(
-                        MENU_ITEM_STYLE,
-                        isSelected && MENU_ITEM_SELECTED,
-                        isActive && 'bg-foreground/7',
-                      )}
-                    >
-                      {/* State icon with resolved color */}
-                      <span
-                        className="shrink-0 flex items-center w-4 h-4 [&>svg]:w-full [&>svg]:h-full [&>img]:w-full [&>img]:h-full [&>span]:text-sm"
-                        style={getStatusIconStyle(state)}
-                      >
-                        {state.icon}
-                      </span>
-                      <div className="flex-1 min-w-0 truncate">{getStatusLabel(state, t)}</div>
-                      {/* Checkmark on active state */}
-                      {isActive && (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                      )}
-                    </div>
-                  )
-                })}
-              </>
-            )}
-
-            {/* ── Separator between sections ── */}
-            {showSectionHeaders && (
-              <div className="my-1 mx-2 border-t border-border/40" />
-            )}
-
-            {/* ── Labels section ── */}
-            {filteredItems.length > 0 && (
-              <>
-                {showSectionHeaders && (
-                  <div className="px-3 pt-1.5 pb-1 text-[14px] font-medium text-muted-foreground/60 uppercase tracking-wider">
-                    {t("sidebar.labels")}
-                  </div>
-                )}
-                {filteredItems.map((item, index) => {
-                  // Offset index by state count for unified selectedIndex
-                  const flatIndex = filteredStates_.length + index
-                  const isSelected = flatIndex === selectedIndex
-                  return (
-                    <div
-                      key={item.id}
-                      data-selected={isSelected}
-                      onClick={() => {
-                        onSelect(item.id)
-                        onOpenChange(false)
-                      }}
-                      onMouseEnter={() => setSelectedIndex(flatIndex)}
-                      className={cn(
-                        MENU_ITEM_STYLE,
-                        isSelected && MENU_ITEM_SELECTED
-                      )}
-                    >
-                      {/* Label icon */}
-                      <LabelIcon label={item.config} size="lg" />
-                      {/* Label name with optional parent path */}
-                      <div className="flex-1 min-w-0 truncate">
-                        {item.parentPath && (
-                          <span className="text-muted-foreground">{item.parentPath}</span>
-                        )}
-                        <span>{item.label}</span>
-                      </div>
-                    </div>
-                  )
-                })}
-              </>
-            )}
-          </>
-        )}
-      </div>
+        <FlatPanel
+          listRef={listRef}
+          sections={flatSections}
+          selectedIndex={selectedIndex}
+          onHoverIndex={setSelectedIndex}
+          footer={filter === '' ? <FlatFooter /> : undefined}
+          listMaxHeight={panelPos.listMax}
+        />
       </div>
     </ViewportPortal>
   )

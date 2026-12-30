@@ -81,8 +81,10 @@ export type FlatRow =
   /** 组尾动作行（添加技能到项目… / 新建常用提示词…）；无 run = 置灰。 */
   | { kind: 'tail'; id: string; icon: React.ReactNode; name: string; run?: () => void; testid?: string }
   /** 加载中 / 加载失败 / 空态说明；`retryLabel` 必填（调用方传 i18n 文案），
-   *  与 `retry` 同给时渲染重试按钮。 */
-  | { kind: 'status'; id: string; text: string; retryLabel: string; retry?: () => void; testid?: string }
+   *  与 `retry` 同给时渲染重试按钮；`retryTestid` 可选——缺省由 `testid`
+   *  派生（`-retry` 后缀），动作名与「重试」不同时显式给（POO-618 P3-12：
+   *  空货架的出口按钮是「查看全部资料」，不是重试）。 */
+  | { kind: 'status'; id: string; text: string; retryLabel: string; retry?: () => void; testid?: string; retryTestid?: string }
 
 export interface FlatSection {
   id: string
@@ -138,7 +140,7 @@ function FlatRowView({
         {row.retry && (
           <button
             type="button"
-            data-testid={`${row.testid ?? 'flat-status'}-retry`}
+            data-testid={row.retryTestid ?? `${row.testid ?? 'flat-status'}-retry`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={row.retry}
             className="shrink-0 rounded-md px-2 py-0.5 text-[13px] font-medium text-foreground hover:bg-foreground/5"
