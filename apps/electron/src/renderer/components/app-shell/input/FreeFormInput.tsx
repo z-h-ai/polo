@@ -85,7 +85,7 @@ import { FileSelectionReferenceChips } from '@/components/file-editor/FileSelect
 import type { FileSelectionReference } from '@polo-ai/shared/protocol'
 import type { FileAttachment, LoadedSource, LoadedSkill } from '../../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
-import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
+import type { PcAssetListResponse, PcSearchResponseCompat } from '@polo-ai/shared/protocol'
 import { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES, type PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import {
@@ -220,6 +220,16 @@ export interface FollowUpInputItem {
   color?: string
 }
 
+/** Review r2: the no-follow-ups default must be identity-stable — a fresh
+ * `[]` per render recreated submitMessage every render and re-subscribed the
+ * craft:submit-input listener (hosts that don't pass followUpItems, e.g.
+ * the project landing composer). The same class of leak ships with the
+ * `sources` / `skills` defaults, which sit in submitMessage's dependency
+ * chain (skills transitively through badgeSkills). */
+const NO_FOLLOW_UP_ITEMS: FollowUpInputItem[] = []
+const NO_SOURCES: LoadedSource[] = []
+const NO_SKILLS: LoadedSkill[] = []
+
 export interface FreeFormInputProps {
   /** Placeholder text(s) for the textarea - can be array for rotation */
   placeholder?: string | string[]
@@ -312,11 +322,23 @@ export interface FreeFormInputProps {
     // POO-261 review fix (F11): the transport answers the r1 compat union
     // (legacy frozen shape when the wire is older, scoped shape otherwise).
     search: (q: string) => Promise<PcSearchResponseCompat>
+    /**
+     * POO-618 定案 Q1 — the 资料货架 default list (pcListAssets wrapped by
+     * ChatDisplay: view 'active', limit 20). A bare `@` opens with this
+     * shelf; absent → the popover keeps its plain guide face.
+     */
+    listDefault?: () => Promise<PcAssetListResponse>
   }
   /** POO-196: picked project-asset references queued for this session's composer. */
   projectAssetRefsValue?: ProjectAssetMentionDraft[]
-  /** Callback when a draft project-asset reference is removed (send clears the rest). */
+  /** Callback when a draft project-asset reference is removed by the user (send clears the rest). */
   onProjectAssetRefsChange?: (references: ProjectAssetMentionDraft[]) => void
+  /**
+   * POO-618 定案 Q3 — the 「查看全部资料」 exit: switches the session view to
+   * the project files pane (ChatPage's existing `projectTab` entry). Absent
+   * renders the exit rows without the jump button.
+   */
+  onOpenProjectFilesView?: () => void
   /** When true, removes container styling (shadow, bg, rounded) - used when wrapped by InputContainer */
   unstyled?: boolean
   /** Callback when component height changes (for external animation sync) */
@@ -481,13 +503,14 @@ export function FreeFormInput({
   projectAssetMention,
   projectAssetRefsValue,
   onProjectAssetRefsChange,
+  onOpenProjectFilesView,
   unstyled = false,
   onHeightChange,
   onFocusChange,
-  sources = [],
+  sources = NO_SOURCES,
   enabledSourceSlugs = [],
   onSourcesChange,
-  skills = [],
+  skills = NO_SKILLS,
   labels = [],
   sessionLabels = [],
   onLabelAdd,
@@ -500,7 +523,7 @@ export function FreeFormInput({
   disableSend = false,
   isEmptySession = false,
   contextStatus,
-  followUpItems = [],
+  followUpItems = NO_FOLLOW_UP_ITEMS,
   onFollowUpClick,
   onFollowUpIndexClick,
   compactMode = false,
@@ -1332,7 +1355,20 @@ export function FreeFormInput({
     onSelect: handleMentionSelect,
     // Use workspace slug (not UUID) for SDK skill qualification
     workspaceId: workspaceSlug,
+    // POO-618 P2-5: same source as the menu's onOpenWorkingDirectory below —
+    // the start face's tail row exists only when the badge can actually open.
+    canOpenWorkingDirectory: !!onWorkingDirectoryChange,
   })
+
+  // POO-618 定案 Q2 — the zero-content non-project start: the generic `@`
+  // menu's 「设置工作目录后可搜文件」 row closes the menu and opens the
+  // toolbar working-directory badge popover through this CONTROLLED open
+  // signal (an incrementing counter — never a global DOM query).
+  const [workingDirectoryOpenSignal, setWorkingDirectoryOpenSignal] = React.useState(0)
+  const openWorkingDirectoryFromMentionMenu = React.useCallback(() => {
+    inlineMention.close()
+    setWorkingDirectoryOpenSignal((signal) => signal + 1)
+  }, [inlineMention])
 
   // POO-196: latest project-asset reference callback (no stale closure; the
   // draft itself is read through the prop in submitMessage).
@@ -1416,6 +1452,9 @@ export function FreeFormInput({
     enabled: !!projectAssetMention,
     inputRef: richInputRef,
     search: projectAssetMention?.search ?? (async () => ({ degraded: false, hits: [] })),
+    // POO-618 定案 Q1: the 资料货架 — a bare `@` pulls the project's default
+    // list into the popover before any query exists.
+    listDefault: projectAssetMention?.listDefault,
     onPick: handleProjectAssetPick,
     applyInputValue: handleProjectAssetPickApply,
     extraSections: assetMentionExtraSections,
@@ -1491,6 +1530,36 @@ export function FreeFormInput({
     [skills, composerSkills],
   )
 
+  // POO-619 COR-04 — every "one mention badge at the caret" pick lands here:
+  // the editor inserts the badge through execCommand('insertHTML') so
+  // Chromium's native undo stack survives the pick (the old controlled
+  // write-back rebuilt innerHTML and wiped it — ⌘Z after selecting an @ item
+  // did nothing or swallowed the draft). The editor falls back to the old
+  // controlled write when the DOM path is unavailable (markup environments),
+  // and the value still flows through setInput/syncToParent then. POO-619 r2:
+  // a NO-TRIGGER result (triggerStart -1, e.g. the `$`/`/` hooks' closed-state
+  // snapshot) means nothing was spliced — writing it back would wipe the
+  // draft, so the function returns before both writes.
+  const applyMentionInsertion = React.useCallback((result?: { value: string; cursorPosition: number; triggerStart: number }) => {
+    // POO-619 r2: no trigger resolved (or nothing spliced) → no write-back.
+    if (!result || result.triggerStart < 0 || !result.value) return
+    const appliedUndoable = !!richInputRef.current?.insertMentionBadge({
+      triggerStart: result.triggerStart,
+      nextValue: result.value,
+      nextCaret: result.cursorPosition,
+    })
+    setInput(result.value)
+    syncToParent(result.value)
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      // The undo-able insert already positioned the caret after the badge;
+      // only the controlled-write fallback needs the explicit reposition.
+      if (!appliedUndoable) {
+        richInputRef.current?.setSelectionRange(result.cursorPosition, result.cursorPosition)
+      }
+    }, 0)
+  }, [syncToParent, richInputRef])
+
   // Insert ONE skill mention at the live caret through the shared
   // insertMentionText path (used by both the `$` panel and the 「+」 pick).
   const insertComposerSkillAtCaret = React.useCallback((skill: ProjectCallableSkill) => {
@@ -1501,13 +1570,8 @@ export function FreeFormInput({
     // insertion contract, no hand-rolled second copy).
     const item = composerSkillMentionItem(skill)
     const { value: nextValue, cursorPosition } = insertMentionText(liveValue, liveCursor, liveCursor, item)
-    setInput(nextValue)
-    syncToParent(nextValue)
-    setTimeout(() => {
-      richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
-    }, 0)
-  }, [richInputRef, syncToParent])
+    applyMentionInsertion({ value: nextValue, cursorPosition, triggerStart: liveCursor })
+  }, [richInputRef, applyMentionInsertion])
 
   // D5 `$` selection: the hook returns the spliced value + caret; apply,
   // persist and refocus. The panel's onSelect lands HERE.
@@ -1541,16 +1605,8 @@ export function FreeFormInput({
   }, [plusMenuOpen, plusDrawerOpen, inlineSkill.isOpen, inlineSlash.isOpen])
 
   const handleInlineSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
-    const { value: nextValue, cursorPosition } = inlineSkill.handleSelect(skill)
-    if (nextValue) {
-      setInput(nextValue)
-      syncToParent(nextValue)
-    }
-    setTimeout(() => {
-      richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
-    }, 0)
-  }, [inlineSkill, syncToParent, richInputRef])
+    applyMentionInsertion(inlineSkill?.handleSelect(skill))
+  }, [applyMentionInsertion, inlineSkill])
 
   // D1 「引用项目文件」: insert `@` at the caret and hand the trigger to the
   // EXISTING project-file popover (assetMention) — no second file picker.
@@ -1863,6 +1919,18 @@ export function FreeFormInput({
     }
   }
 
+  // POO-618 review r2 — the close callbacks are ALL stable (useCallback with
+  // stable deps; the slash/skill ones transitively through
+  // disarmLandingRerun's [] deps). submitMessage consumes THESE instead of
+  // the per-render hook result objects, so its own identity — and the
+  // craft:submit-input listener subscription in the effect below — stays
+  // put across unrelated re-renders (a focus flip used to re-subscribe).
+  const closeAssetMention = assetMention.close
+  const closeInlineMention = inlineMention.close
+  const closeInlineSlash = inlineSlash.close
+  const closeInlineLabel = inlineLabel.close
+  const closeInlineSkill = inlineSkill.close
+
   // Submit message - backend handles queueing and interruption
   const submitMessage = React.useCallback(() => {
     const hasContent = input.trim() || attachments.length > 0 || followUpItems.length > 0
@@ -1880,6 +1948,19 @@ export function FreeFormInput({
     // markers untouched. Click, Enter/⌘Enter and programmatic
     // craft:submit-input all pass through this single gate.
     if (submitGate && !submitGate()) return false
+
+    // POO-618 P0-1: a send is a commit — every floating panel closes in the
+    // SAME beat as the draft clears (asset popover, generic @, slash, #, $,
+    // 「+」 menu/drawer). The refused paths above (empty draft, disabled,
+    // submitGate rejection, disableSend) keep the panels: the user is still
+    // composing. Enter/⌘Enter/click/programmatic sends all ride this path.
+    closeAssetMention()
+    closeInlineMention()
+    closeInlineSlash()
+    closeInlineLabel()
+    closeInlineSkill()
+    setPlusMenuOpen(false)
+    if (compactMode) setPlusDrawerOpen(false)
 
     // Parse all @mentions (skills, sources, folders). POO-306 D3: the skill
     // slugs include the project callable skills the composer can insert, so
@@ -1935,7 +2016,7 @@ export function FreeFormInput({
     })
 
     return true
-  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue])
+  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue, fileSelectionRefsValue, closeAssetMention, closeInlineMention, closeInlineSlash, closeInlineLabel, closeInlineSkill, setPlusMenuOpen, setPlusDrawerOpen, compactMode])
 
   // Listen for craft:submit-input events (simulate pressing the Send button)
   React.useEffect(() => {
@@ -1969,18 +2050,36 @@ export function FreeFormInput({
       return
     }
 
+    // POO-618 定案 Q5: ⌘/Ctrl+Enter is the SEND shortcut at every moment —
+    // every floating panel (asset popover, generic @, slash, #, $, 「+」)
+    // yields to it and the combo falls straight through to the send gate
+    // below. (The panels' own listeners carry the matching guard so they
+    // don't swallow or double-handle the released combo.)
+    const modifierEnter = e.key === 'Enter' && (e.metaKey || e.ctrlKey)
+
     // POO-196: the @ project-asset popover owns navigation/selection keys
     // while it floats — route keydowns there FIRST.
-    if (assetMention.handleKeyDown(e)) {
+    if (!modifierEnter && assetMention.handleKeyDown(e)) {
       e.preventDefault()
       return
     }
 
     // Don't submit when mention menu is open AND has visible content
     if (inlineMention.isOpen) {
-      // Only intercept navigation/selection keys if menu actually shows items or is loading
-      const hasVisibleContent = inlineMention.sections.some(s => s.items.length > 0) || inlineMention.isSearching
-      if (hasVisibleContent && (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      // POO-618 P2-6: a Tab with the menu open never moves focus out of the
+      // composer — with rows the menu's listener picks the highlighted row,
+      // without them the key is swallowed here (it used to escape through the
+      // zero-row fall-through and blur the draft). POO-619 r2: Shift+Tab is
+      // NOT this Tab — its app-level semantic is the permission/plan tier
+      // switch (the placeholder copy), so it falls through.
+      if (e.key === 'Tab' && !e.shiftKey) e.preventDefault()
+      // POO-618 Q6 + P2-5: the router reads the FILTERED row count (same
+      // source the menu renders with) and the start face's tail row — with
+      // zero rows and no tail, Enter/Tab/arrows fall through to the send
+      // gate (POO-618 定案 Q6: a no-result Enter sends); with the tail they
+      // belong to the menu's own listener (Enter/Tab raise the badge).
+      const hasVisibleContent = inlineMention.filteredCount > 0 || inlineMention.selectableTail
+      if (!modifierEnter && hasVisibleContent && (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         // These keys are handled by the InlineMentionMenu component
         return
       }
@@ -1993,7 +2092,7 @@ export function FreeFormInput({
 
     // Don't submit when slash command menu is open - let it handle the Enter key
     if (inlineSlash.isOpen) {
-      if (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (!modifierEnter && (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey) || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         // These keys are handled by the InlineSlashCommand component
         return
       }
@@ -2006,7 +2105,7 @@ export function FreeFormInput({
 
     // Don't submit when label menu is open - let it handle navigation keys
     if (inlineLabel.isOpen) {
-      if (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (!modifierEnter && (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey) || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         return
       }
       if (e.key === 'Escape') {
@@ -2020,7 +2119,7 @@ export function FreeFormInput({
     // to it (the panel's document listener acts; Enter must NOT send). This
     // branch sits AFTER the slash/label branches and BEFORE the send gate.
     if (inlineSkill.isOpen) {
-      if (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (!modifierEnter && (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey) || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         return
       }
       if (e.key === 'Escape') {
@@ -2031,9 +2130,20 @@ export function FreeFormInput({
     }
 
     // POO-306 D1: while the 「+」 menu floats, its keys route to the menu's
-    // own document listener — never to the send gate.
+    // own document listener — never to the send gate. POO-618 Q5: ⌘/Ctrl+Enter
+    // is the exception — the old branch preventDefault'ed even that combo,
+    // deadlocking the send while the panel was open. POO-619 r2 实际语义:
+    // while the panel floats the FOCUS sits on the panel, so the composer
+    // never sees the panel rows' keys here — Shift+Enter reaches the panel's
+    // own listener (the vaul drawer handles its own keys the same way); this
+    // branch is the composer-side belt for the moments the editor still owns
+    // the event. POO-619 r2 P2-3: Shift+Tab stays an app-level key too — its
+    // semantic is the permission/plan tier switch (placeholder copy), never a
+    // swallowed Tab.
     if (plusMenuOpen) {
-      if (['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) {
+      const shiftNewline = e.key === 'Enter' && e.shiftKey
+      const shiftTab = e.key === 'Tab' && e.shiftKey
+      if (!modifierEnter && !shiftNewline && !shiftTab && ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) {
         e.preventDefault()
         return
       }
@@ -2108,8 +2218,11 @@ export function FreeFormInput({
     }
   }, [syncToParent, sources, optimisticSourceSlugs, onSourcesChange])
 
-  // Handle input with cursor position (for menu detection)
-  const handleRichInput = React.useCallback((value: string, cursorPosition: number) => {
+  // Handle input with cursor position (for menu detection). POO-619 r2:
+  // `inputType` rides along from the editor — history frames
+  // (historyUndo/historyRedo) replay the restored text and must NOT re-run
+  // the transforms below, or ⌘Z loops against them forever.
+  const handleRichInput = React.useCallback((value: string, cursorPosition: number, inputType?: string) => {
     const nextValue = coerceInputText(value)
 
     // Update inline slash command state
@@ -2134,12 +2247,33 @@ export function FreeFormInput({
     // trigger rule; closes itself when nothing matches).
     inlineSkill.handleInputChange(nextValue, cursorPosition)
 
+    // POO-619 r2: a ⌘Z/⌘⇧Z restore replays the restored text through this
+    // handler. Re-applying auto-capitalize / smart typography on it would
+    // fight the user's undo (⌘Z can never win the loop). The hook feeds above
+    // stay; only the transforms skip.
+    const isHistoryRestore = inputType === 'historyUndo' || inputType === 'historyRedo'
+
     // Auto-capitalize first letter (but not for slash commands, @mentions, or #labels)
     // Only if autoCapitalisation setting is enabled
     let newValue = nextValue
-    if (autoCapitalisation && nextValue.length > 0 && nextValue.charAt(0) !== '/' && nextValue.charAt(0) !== '@' && nextValue.charAt(0) !== '#') {
+    if (!isHistoryRestore && autoCapitalisation && nextValue.length > 0 && nextValue.charAt(0) !== '/' && nextValue.charAt(0) !== '@' && nextValue.charAt(0) !== '#') {
       const capitalizedFirst = nextValue.charAt(0).toUpperCase()
       if (capitalizedFirst !== nextValue.charAt(0)) {
+        // POO-619 COR-04: apply through the editor's execCommand path so the
+        // native undo stack survives (the old controlled write-back rebuilt
+        // innerHTML and cleared it — ⌘Z could not undo the capitalization).
+        // The editor's input event re-publishes the transformed text through
+        // the normal onChange flow. Falls back to the write when the DOM path
+        // is unavailable (markup environments).
+        const applied = richInputRef.current?.applyLocalTextEdit({
+          start: 0,
+          end: 1,
+          replacement: capitalizedFirst,
+          caret: cursorPosition,
+        })
+        if (applied) {
+          return
+        }
         newValue = capitalizedFirst + nextValue.slice(1)
         // Set cursor position BEFORE state update so it's used when useEffect syncs the value
         richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
@@ -2149,9 +2283,25 @@ export function FreeFormInput({
       }
     }
 
+    if (isHistoryRestore) {
+      return
+    }
+
     // Apply smart typography (-> to →, etc.)
     const typography = applySmartTypography(nextValue, cursorPosition)
     if (typography.replaced) {
+      // POO-619 COR-04: same undo-able path as the auto-capitalize above.
+      if (typography.start !== undefined && typography.end !== undefined && typography.replacement !== undefined) {
+        const applied = richInputRef.current?.applyLocalTextEdit({
+          start: typography.start,
+          end: typography.end,
+          replacement: typography.replacement,
+          caret: typography.cursor,
+        })
+        if (applied) {
+          return
+        }
+      }
       newValue = typography.text
       // Set cursor position BEFORE state update so it's used when useEffect syncs the value
       richInputRef.current?.setSelectionRange(typography.cursor, typography.cursor)
@@ -2189,21 +2339,12 @@ export function FreeFormInput({
   // typed `/filter` with the `[skill:slug] ` mention (the hook's
   // handleSelectSkill splices at the `/` trigger) — apply, persist, refocus
   // with the caret right after the inserted badge. Same close-out shape as
-  // handleInlineSkillSelect.
+  // handleInlineSkillSelect. L1 + POO-619 r2: the slashStart<0 branch returns
+  // the UNCHANGED snapshot with triggerStart -1 — applyMentionInsertion's
+  // guard refuses it (no trigger, no write-back), so the draft is untouched.
   const handleInlineSlashSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
-    const { value: nextValue, cursorPosition } = inlineSlash.handleSelectSkill(skill)
-    // L1: the slashStart<0 branch returns the UNCHANGED snapshot and its
-    // contract says the caller must not write it back — same guard as the
-    // `$` panel's handleInlineSkillSelect above.
-    if (nextValue) {
-      setInput(nextValue)
-      syncToParent(nextValue)
-    }
-    setTimeout(() => {
-      richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
-    }, 0)
-  }, [inlineSlash, syncToParent, richInputRef])
+    applyMentionInsertion(inlineSlash?.handleSelectSkill(skill))
+  }, [applyMentionInsertion, inlineSlash])
 
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
@@ -2223,15 +2364,8 @@ export function FreeFormInput({
 
   // Handle inline mention selection (inserts appropriate mention text)
   const handleInlineMentionSelect = React.useCallback((item: MentionItem) => {
-    const { value: newValue, cursorPosition } = inlineMention.handleSelect(item)
-    setInput(newValue)
-    syncToParent(newValue)
-    // Focus input and restore cursor position after badge renders
-    setTimeout(() => {
-      richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
-    }, 0)
-  }, [inlineMention, syncToParent])
+    applyMentionInsertion(inlineMention?.handleSelect(item))
+  }, [applyMentionInsertion, inlineMention])
   inlineMentionSelectRef.current = handleInlineMentionSelect
 
   // POO-196 review R-1: the asset popover's skill/source rows insert with the
@@ -2243,15 +2377,8 @@ export function FreeFormInput({
     const element = richInputRef.current
     const liveValue = element?.value ?? input
     const liveCursor = element ? element.selectionStart : liveValue.length
-    const { value: newValue, cursorPosition } = inlineMention.handleSelectAt(liveValue, liveCursor, item)
-    setInput(newValue)
-    syncToParent(newValue)
-    // Focus input and restore cursor position after badge renders
-    setTimeout(() => {
-      richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
-    }, 0)
-  }, [inlineMention, syncToParent, input])
+    applyMentionInsertion(inlineMention?.handleSelectAt(liveValue, liveCursor, item))
+  }, [applyMentionInsertion, inlineMention, input])
   inlineMentionSelectAtRef.current = handleInlineMentionSelectAt
 
   // Handle inline label selection (removes the #label text from input)
@@ -2367,7 +2494,9 @@ export function FreeFormInput({
 
         {/* Inline Mention Autocomplete (skills, sources, files) — suppressed
             while the POO-196 asset popover owns the same `@` caret: the two
-            never float at once (consensus S-11). */}
+            never float at once (consensus S-11). POO-618: a flat panel pinned
+            to the composer card; the zero-row faces (working-directory start /
+            type-to-search hint) ride the basePath + controlled badge signal. */}
         <InlineMentionMenu
           open={inlineMention.isOpen && !assetMention.isOpen}
           onOpenChange={(open) => !open && inlineMention.close()}
@@ -2376,15 +2505,22 @@ export function FreeFormInput({
           filter={inlineMention.filter}
           position={inlineMention.position}
           workspaceId={workspaceId}
-          maxWidth={280}
-          isSearching={inlineMention.isSearching}
+          composerRef={containerRef}
+          composerWidth={composerWidth}
+          basePath={workingDirectory}
+          onOpenWorkingDirectory={onWorkingDirectoryChange ? openWorkingDirectoryFromMentionMenu : undefined}
         />
 
-        {/* POO-196: @ project-asset mention popover (project sessions only) */}
+        {/* POO-196: @ project-asset mention popover (project sessions only) —
+            POO-618: the bare-`@` shelf, the three face exits and the flat
+            panel form pinned to the composer card. */}
         <AssetMentionPopover
           state={assetMention}
           onChoose={(hit) => assetMention.choose(hit)}
           onChooseExtra={(item) => item.pick()}
+          onOpenLibrary={onOpenProjectFilesView}
+          composerRef={containerRef}
+          composerWidth={composerWidth}
         />
 
         {/* POO-402 U3: the inline `$` skill panel (project composer only —
@@ -2471,7 +2607,8 @@ export function FreeFormInput({
             : undefined}
         />
 
-        {/* Inline Label & State Autocomplete (#labels / #states) */}
+        {/* Inline Label & State Autocomplete (#labels / #states) — POO-618:
+            pure form migration to the flat panel pinned to the composer card. */}
         <InlineLabelMenu
           open={inlineLabel.isOpen}
           onOpenChange={(open) => !open && inlineLabel.close()}
@@ -2483,6 +2620,8 @@ export function FreeFormInput({
           states={inlineLabel.states}
           activeStateId={inlineLabel.activeStateId}
           onSelectState={handleInlineStateSelect}
+          composerRef={containerRef}
+          composerWidth={composerWidth}
         />
 
         {/* Controlled EditPopover for "Add New Label" — opens when user selects
@@ -2874,6 +3013,9 @@ export function FreeFormInput({
               sessionFolderPath={sessionFolderPath}
               isEmptySession={false}
               workspaceId={workspaceId}
+              // P1-4: the compact drawer opens through the same controlled
+              // signal as the desktop badge — the `@` start face's tail row.
+              openSignal={workingDirectoryOpenSignal}
             />
           )}
           </div>
@@ -3016,6 +3158,7 @@ export function FreeFormInput({
               sessionFolderPath={sessionFolderPath}
               isEmptySession={isEmptySession}
               workspaceId={workspaceId}
+              openSignal={workingDirectoryOpenSignal}
             />
           )}
           </div>
@@ -3176,17 +3319,33 @@ function WorkingDirectoryBadge({
   sessionFolderPath,
   isEmptySession = false,
   workspaceId,
+  openSignal = 0,
 }: {
   workingDirectory?: string
   onWorkingDirectoryChange: (path: string) => void
   sessionFolderPath?: string
   isEmptySession?: boolean
   workspaceId?: string
+  /**
+   * POO-618 定案 Q2 — controlled open signal from the composer's floats: an
+   * increment that differs from the last seen value opens the popover once.
+   * The generic `@` menu's 「设置工作目录后可搜文件」 row raises it (no
+   * global DOM queries).
+   */
+  openSignal?: number
 }) {
   const { t } = useTranslation()
   const [popoverOpen, setPopoverOpen] = React.useState(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
   const closePopover = React.useCallback(() => setPopoverOpen(false), [])
+  const lastOpenSignalRef = React.useRef(openSignal)
+
+  React.useEffect(() => {
+    if (openSignal !== lastOpenSignalRef.current) {
+      lastOpenSignalRef.current = openSignal
+      setPopoverOpen(true)
+    }
+  }, [openSignal])
 
   const {
     homeDir,

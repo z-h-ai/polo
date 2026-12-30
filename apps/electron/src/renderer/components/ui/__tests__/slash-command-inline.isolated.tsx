@@ -192,3 +192,32 @@ describe('/ 面板 — 内置分组不变', () => {
     expect(screen.getByTestId('prompt-picker-row')).toBeTruthy()
   })
 })
+
+// ============================================================================
+// POO-619 r2 (P1) — the `/` panel's own Enter/Tab listener must let
+// Shift+Enter break a line in the draft, exactly like the @ / # menus and the
+// flat panels: no preventDefault, no row pick, panel stays open. Rendered
+// through the REAL InlineSlashCommand with the REAL section builder.
+// ============================================================================
+describe('/ 面板 Shift+Enter 放行（POO-619 r2 P1）', () => {
+  it('Shift+Enter neither picks nor preventDefaults; plain Enter still picks', () => {
+    const handlers = renderPanel({ withCard: true, composerWidth: 600 })
+    expect(document.querySelector('[data-inline-menu]')).toBeTruthy()
+
+    const event = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    fireEvent(document, event)
+    // The modifier combo was NOT a row pick: nothing selected, nothing closed,
+    // and the default (a newline in the draft) was not swallowed.
+    expect(handlers.commands).toEqual([])
+    expect(handlers.prompts).toEqual([])
+    expect(handlers.folders).toEqual([])
+    expect(handlers.openChanges).toEqual([])
+    expect(event.defaultPrevented).toBe(false)
+    expect(document.querySelector('[data-inline-menu]')).toBeTruthy()
+
+    // Sanity: with the same armed listener a PLAIN Enter still picks.
+    fireEvent.keyDown(document, { key: 'Enter' })
+    expect(handlers.openChanges).toEqual([false])
+    expect(handlers.commands.length + handlers.prompts.length + handlers.folders.length).toBeGreaterThan(0)
+  })
+})

@@ -1,0 +1,42 @@
+# POO-628 — 平台守卫清单（darwin-only）：本清单内的测试文件在非 darwin 平台
+# （Linux／CNB 测试主力段，POO-621 r3/r3.1）从测试泳道与逐文件隔离段剔除，
+# 让 Linux/CNB 段产出干净红名单；darwin 平台零变化（守卫不生效）。
+#
+# 定稿方法＝GHA 首跑红名单逐文件开内容核对（run 52753817881 portable 段首跑
+# ＋ run 52778769130 release/pre-v0.125.0 云门 portable 段，两条红名单取并集
+# 逐文件核对），确凿 mac 语义才进清单；可疑不进、列于下方「待 Linux 实跑归因」。
+#
+# 格式（沿 scripts/test-lane-heavy.txt 的注释先例）：逐行「仓库相对路径 # 归因注释」；
+# 整行 # 开头为注释行，空行忽略。清单 blob（git rev-parse HEAD:<本文件>）随
+# 泳道输出打印进构建日志，并进双轨轮次记录（口径变更＝重新起算，POO-621 r3.2）。
+apps/electron/e2e/live-admin/acceptance-browser.test.ts # 真 PlistBuddy/Info.plist（CFBundleIdentifier）校验＋Chrome for Testing .app 夹具＋ditto 下载安装族；Linux 上解析即判 ACCEPTANCE_BROWSER_NOT_FOR_TESTING（run 52753817881/52778769130 红名单错误体逐条实证）
+apps/electron/e2e/live-admin/packaged-login.test.ts # 打包登录观测面＝macOS 专属工具链：dscacheutil 主机解析（Linux 无此命令→localhost 解析 0 条红）、lsof 连接差分、Safari/Chrome 进程行夹具（run 52778769130 错误体实证）
+apps/electron/src/main/__tests__/browser-pane-manager.file-tabs.test.ts # 测试缺陷（断言写死 'Show in Finder'，产品代码本身平台感知——getFileManagerName() mac=Finder/Linux=File Manager）待修测试，暂列守卫（run 52778769130 labels 差异实证）
+packages/shared/src/agent/__tests__/claude-delegate.test.ts # POO-425 授权模型路径围栏：macOS /var→/private/var 符号链接别名规范化语义（Linux 的 /tmp 无别名可消灭→写回断言必红；测试注释自证该语义）；置信度较低（仅一条断言依赖 mac tmpdir 别名），r3 点名路径围栏族故保留
+packages/shared/src/agent/core/__tests__/local-access-scope-whole-machine.test.ts # POO-425 授权模型：~/Library、~/Library/Containers/com.apple.mail、~/Library/Mail 等 darwin 目录语义（内容逐用例钉死，内容实证）
+packages/shared/src/agent/core/__tests__/local-access-scope.test.ts # POO-425 授权模型：/System/Volumes/Data/Users 等 darwin 卷路径语义（内容实证）
+scripts/local-release-lane.test.ts # 本机发版链＝macOS 发版语义：security find-identity -v -p codesigning 钥匙串解析、Developer ID/公证凭据面（内容实证；Linux 无 security 工具）
+#
+# —— 待 Linux 实跑归因（红因可疑：Linux 测试缺陷／GHA 环境泄漏／负载抖动；不进守卫，CNB 首轮实跑后逐条归因再定去留）——
+#   packages/server-core/src/project-context/__tests__/line-text.test.ts                    两个 run 均「重试后通过」＝负载抖动（评审实录）
+#   packages/server-core/src/runtime/__tests__/canonical-skills-managed-filter.test.ts      两个 run 均「重试后通过」＝抖动（评审实录）
+#   packages/server-core/src/runtime/__tests__/managed-skill-enablement.test.ts             mtimeMs 毫秒精度断言（r3.1「1ms 时间戳」测试缺陷族）
+#   packages/server-core/src/project-context/__tests__/upload-diag.test.ts                  断言写死 syscall=stat，Linux 是 statx＝测试缺陷（评审实录）
+#   packages/session-tools-core/src/runtime/sandbox-env.test.ts                             UV_CACHE_DIR 被 GHA setup-uv 步泄漏＝环境问题（CNB 无此步，大概率本来就绿）
+#   packages/shared/src/agent/__tests__/canonical-skill-read-first.test.ts                  GHA ubuntu 预装 pwsh→looksLikePowerShell 深路径要 validator root 未设而抛错；本机 mac 无 pwsh 走短路＝环境×测试初始化缺陷
+#   packages/shared/src/agent/__tests__/canonical-skill-read.test.ts                        同上（PowerShell validator root）
+#   packages/shared/src/agent/__tests__/mode-manager-path-boundary.test.ts                  同上（PowerShell validator root）
+#   packages/shared/src/agent/backend/__tests__/read-patterns.test.ts                       同上（parseReadCommand→parseCommand 链）
+#   packages/shared/src/agent/__tests__/skill-read-match.test.ts                            realpath 规范化匹配，红因待实跑（疑同 pwsh 链）
+#   packages/shared/src/config/__tests__/config-recovery.test.ts                            内容无 mac 语义，红因待实跑
+#   packages/shared/tests/mode-manager.test.ts                                              pwsh 可用面打开更多代码路径，红因待实跑
+#   apps/electron/e2e/live-admin/connector-identity-fixture.test.ts                         symlink ENOENT（r3.1 测试缺陷族）
+#   scripts/__tests__/e2e-preflight.test.ts                                                 注入式 runner 跨平台设计，红因待实跑
+#   scripts/install-app-shell.test.ts                                                       测的是 Linux 安装器（shell PATH/AppImage），绝非 darwin-only；红因待实跑
+#   scripts/release-lane-check.test.ts                                                      纯 git 面，跨平台；红因待实跑
+#
+# —— 性能预算哨兵（不进清单；负责人裁决：哨兵保留在门禁，预算按 CNB/Linux 实测校准后回写）——
+#   packages/shared/src/agent/core/__tests__/catastrophic-command.test.ts                   1500ms 预算
+#   packages/server-core/src/handlers/rpc/files.extract-document-text.worker.test.ts        1800ms/1000ms 预算
+#
+# journeys 泳道不进守卫（首跑绿）；日后红了在测试层加平台 skip（POO-621 r3.1 第 4 条）。

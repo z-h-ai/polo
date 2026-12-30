@@ -35,9 +35,20 @@
 #   FAST_TEST_BUDGET_SECS  wall budget covering first attempts + retry,
 #                          default 5400; on breach partial results are written
 #                          and the run exits 1
+#   FAST_TEST_PER_TEST_TIMEOUT_MS  per-test assertion timeout handed to bun as
+#                          --timeout, default 30000 = the pre-POO-629 constant
+#                          verbatim (zero change when unset). Slow machines set
+#                          e.g. 90000 for the slow cases that carry NO explicit
+#                          timeout of their own and future slow-machine cases —
+#                          an in-test `{ timeout: ... }` overrides this CLI
+#                          flag (reviewer-verified), so gate-cache GATE-09 is
+#                          NOT governed by it: that test sets its own
+#                          `{ timeout: 90_000 }` (wow2 90 s single-test
+#                          evidence, 2026-12-30, POO-629).
 #
-# Per-file command (unchanged, single variable = process boundary):
-#   <test-bin> test --isolate --timeout=30000 <path>
+# Per-file command (single variable = process boundary; with the knob unset
+# the line is byte-identical to the pre-POO-629 constant):
+#   <test-bin> test --isolate --timeout=${FAST_TEST_PER_TEST_TIMEOUT_MS:-30000} <path>
 #
 # Exit codes: 0 all green (after retry) | 1 some file still red / fewer files
 # executed than listed / empty manifest / budget breached | 2 usage or config
@@ -74,7 +85,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$LIST_SRC" ] || { echo "!! 缺 --list。用法：run-tests-per-file.sh --list <file>|- [--worktree <dir>] [--log-dir <dir>]" >&2; exit 2; }
 
-# ── 环境变量校验（只此四个；正整数否则回落并 warning）────────────────────────
+# ── 环境变量校验（只此五个：POO_LANE_TEST_BIN 走绝对路径规则，其余四个正整数
+#    否则回落并 warning）──────────────────────────────────────────────────────
 # POO_LANE_TEST_BIN：未设置=默认 bun（不校验）；显式设置必须是绝对路径（相对名
 # exit 2——会走 PATH 解析，可能跑进别人的假解释器；与两处既有泳道入口同规）。
 TEST_BIN="bun"
@@ -90,23 +102,36 @@ if [ -n "${POO_LANE_TEST_BIN:-}" ]; then
 fi
 read -r -a TEST_BIN_CMD <<< "$TEST_BIN"
 
+# 0[0-9]*：前导零形态（00/000）四个旋钮一并拒绝——`00` 是全数字，会穿过旧的
+# `0` 分支，且各有静默失效形态（POO-629 终轮复核实证，2026-12-30）：JOBS=00
+# 在 `[ -lt ]` 里当 0 → 零 worker，第一处 $((block % JOBS)) 即除零，脚本当场
+# 死亡（exit 1、无汇总无结果，预算看门狗成孤儿）；TIMEOUT_SECS/BUDGET_SECS=00
+# 落到 `sleep 00`＝sleep 0 → 看门狗/预算立刻开火＝每个文件都 timeout / 预算
+# 秒破；PER_TEST_TIMEOUT_MS 的 00 经 bun 把 --timeout=0 当无上限＝静默关掉单
+# 测试超时。
 JOBS="${FAST_TEST_JOBS:-3}"
 case "$JOBS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_JOBS='$JOBS' 不是正整数，回落 3" >&2
     JOBS=3 ;;
 esac
 TIMEOUT_SECS="${FAST_TEST_TIMEOUT_SECS:-180}"
 case "$TIMEOUT_SECS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_TIMEOUT_SECS='$TIMEOUT_SECS' 不是正整数，回落 180" >&2
     TIMEOUT_SECS=180 ;;
 esac
 BUDGET_SECS="${FAST_TEST_BUDGET_SECS:-5400}"
 case "$BUDGET_SECS" in
-  ''|*[!0-9]*|0)
+  ''|*[!0-9]*|0|0[0-9]*)
     echo "── warning: FAST_TEST_BUDGET_SECS='$BUDGET_SECS' 不是正整数，回落 5400" >&2
     BUDGET_SECS=5400 ;;
+esac
+PER_TEST_TIMEOUT_MS="${FAST_TEST_PER_TEST_TIMEOUT_MS:-30000}"
+case "$PER_TEST_TIMEOUT_MS" in
+  ''|*[!0-9]*|0|0[0-9]*)
+    echo "── warning: FAST_TEST_PER_TEST_TIMEOUT_MS='$PER_TEST_TIMEOUT_MS' 不是正整数，回落 30000" >&2
+    PER_TEST_TIMEOUT_MS=30000 ;;
 esac
 
 # ── 路径解析：--worktree/--log-dir 相对路径按调用方 cwd 转绝对（R4）；必须在
@@ -169,7 +194,7 @@ while IFS= read -r entry || [ -n "$entry" ]; do
 done < "$MANIFEST_PATH"
 
 TOTAL="${#FILES[@]}"
-echo "── per-file: $TOTAL 文件 | jobs=$JOBS | timeout=${TIMEOUT_SECS}s | budget=${BUDGET_SECS}s | test-bin=$TEST_BIN"
+echo "── per-file: $TOTAL 文件 | jobs=$JOBS | timeout=${TIMEOUT_SECS}s | budget=${BUDGET_SECS}s | per-test-timeout=${PER_TEST_TIMEOUT_MS}ms | test-bin=$TEST_BIN"
 if [ "$TOTAL" -eq 0 ]; then
   echo "!! 清单为空——空清单是红（失效显性），不按绿处理（POO-595 R1）" >&2
   exit 1
@@ -387,7 +412,7 @@ run_one() {
   # 吃掉——被吃文件的循环静默跳过、整段「未执行」（2026-12-29 GT-RN-05 实证：
   # 1187 文件被啃走 393 个）。测试永不读真实 stdin。
   perl -e 'setpgrp(0, 0); exec @ARGV' -- \
-    "${TEST_BIN_CMD[@]}" test --isolate --timeout=30000 "$test_file" < /dev/null >> "$logf" 2>&1 &
+    "${TEST_BIN_CMD[@]}" test --isolate --timeout="$PER_TEST_TIMEOUT_MS" "$test_file" < /dev/null >> "$logf" 2>&1 &
   local pid=$!
   # 登记表：pgid 启动后立刻登记、结束后立刻注销（交接清单）。perl setpgrp 后
   # exec，pgid == pid。

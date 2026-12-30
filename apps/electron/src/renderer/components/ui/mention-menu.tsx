@@ -1,11 +1,11 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+import { FolderOpen } from 'lucide-react'
 // POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
 // in many component-test harnesses; the context module is pure React and
 // safe to load real everywhere (same discipline as the drawer shim).
 import { useRegisterBodyLayer } from '@polo-ai/ui/context'
 import { cn } from '@/lib/utils'
-import { FadingText } from '@/components/ui/fading-text'
 import { SkillAvatar } from '@/components/ui/skill-avatar'
 import { SourceAvatar } from '@/components/ui/source-avatar'
 import {
@@ -16,6 +16,18 @@ import {
 } from '@/components/ui/viewport-portal'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
 import { creatorSkillHasStaleSafetyStatus } from '@/lib/creator-skill-safety-display'
+import {
+  FlatFooter,
+  FlatPanel,
+  FlatSkillIcon,
+  FLAT_FOOTER_RESERVE,
+  flatBottomAbove,
+  flatLeftAligned,
+  flatListMaxHeight,
+  type FlatRow,
+  type FlatSection,
+} from '@/components/ui/flat-panel'
+import { clampComposerPanelWidth } from '@/components/ui/composer-panel-geometry'
 import type { LoadedSkill, LoadedSource, FileSearchResult } from '../../../shared/types'
 import { AGENTS_PLUGIN_NAME } from '@polo-ai/shared/skills/types'
 
@@ -50,25 +62,39 @@ export interface InlineMentionMenuProps {
   filter?: string
   position: { x: number; y: number }
   workspaceId?: string
-  maxWidth?: number
   className?: string
-  /** Whether file search is in progress */
-  isSearching?: boolean
+  /**
+   * POO-618 规则 12 — the composer card (FreeFormInput's containerRef): the
+   * panel pins to its top edge and matches its width. Without a card rect
+   * the caret anchor (`position`) is the fallback.
+   */
+  composerRef?: React.RefObject<HTMLElement | null>
+  /** POO-397 规则 01 — the composer container's live width. */
+  composerWidth?: number
+  /**
+   * POO-618 定案 Q2 — the working-directory base path the file search runs
+   * against. With zero rows it decides the starting face: present → a
+   * non-clickable 「输入名称搜索文件」 hint; absent → the clickable
+   * 「设置工作目录后可搜文件」 entry (onOpenWorkingDirectory).
+   */
+  basePath?: string
+  /**
+   * POO-618 定案 Q2 — opens the toolbar working-directory badge popover.
+   * The host closes this menu first; the badge opens through a controlled
+   * open signal (no global DOM queries).
+   */
+  onOpenWorkingDirectory?: () => void
 }
 
 // ============================================================================
 // Shared Styles
 // ============================================================================
 
-const MENU_CONTAINER_STYLE = 'overflow-hidden rounded-lg bg-background text-foreground shadow-modal-small'
-const MENU_LIST_STYLE = 'max-h-[240px] overflow-y-auto py-1'
-/** Outer height budget of the scroll list — the vertical clamp needs the
- *  number as a constant, not only inside the Tailwind class. */
+/** Outer height budget of the scroll list — the caret-anchor fallback's
+ *  vertical clamp needs the number as a constant. */
 const MENTION_MENU_MAX_HEIGHT = 240
-const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-3 rounded-md mx-1 px-2 py-1.5 text-[14px]'
-const MENU_ITEM_SELECTED = 'bg-foreground/5'
-// Type badge shown to the right of each item label (e.g. "Skill", "Source")
-const MENU_TYPE_BADGE = 'rounded-sm shadow-minimal bg-background px-1.5 py-0.5 text-[14px] text-muted-foreground shrink-0'
+// Type badge shown beside each skill/source label (e.g. "Skill", "Source")
+const MENU_TYPE_BADGE = 'rounded-sm shadow-minimal bg-background px-1.5 py-0.5 text-[12px] leading-none text-muted-foreground shrink-0'
 const MENU_REVOKED_BADGE = 'bg-destructive/10 text-destructive'
 
 // ============================================================================
@@ -214,9 +240,21 @@ export function isValidMentionTrigger(textBeforeCursor: string, atPosition: numb
   return /\s/.test(charBefore) || /[("']/.test(charBefore)
 }
 
-/** The trailing `@query` token this menu triggers on (shared by
- *  `handleInputChange` and `handleSelectAt` so both agree on the trigger). */
-const INLINE_MENTION_TRIGGER = /@([\w\-\/.\s]{0,100})?$/
+/**
+ * The trailing `@query` token this menu triggers on (shared by
+ * `handleInputChange` and `handleSelectAt` so both agree on the trigger).
+ *
+ * POO-618 定案 — ONE `@` rule everywhere: any run of non-whitespace,
+ * non-`@` characters may follow the trigger, so a bare `@`, CJK text
+ * (`@中文`) and slugs match alike (the old `[\w\-\/.\s]` class dropped the
+ * whole menu the moment a CJK char landed — SHF-07). A space therefore
+ * ENDS the query (Slack-style); multi-word file queries retired with the
+ * old class on purpose.
+ *
+ * P2-8: exported as THE shared trigger constant — the project-asset popover
+ * matches the exact same rule instead of a drifted copy.
+ */
+export const INLINE_MENTION_TRIGGER = /@([^\s@]{0,100})$/
 
 /**
  * Builds the post-selection composer value: the `@query` token starting at
@@ -285,8 +323,11 @@ export function InlineMentionMenu({
   filter = '',
   position,
   workspaceId,
-  maxWidth = 280,
   className,
+  composerRef,
+  composerWidth,
+  basePath,
+  onOpenWorkingDirectory,
 }: InlineMentionMenuProps) {
   const { t } = useTranslation()
   const menuRef = React.useRef<HTMLDivElement>(null)
@@ -303,10 +344,18 @@ export function InlineMentionMenu({
     setSelectedIndex(0)
   }, [filter])
 
+  // POO-618 P2-5 — the zero-row start face's tail row (「设置工作目录后可搜文件」)
+  // is the ONE selectable row of the zero-item faces (the # menu's 新建标签行
+  // precedent): present only on a bare start with no base path and a badge
+  // host. The keyboard listener must cover it, or Enter over the face is a
+  // dead key / falls through to the send gate.
+  const hasSelectableTail = !filter && !basePath && !!onOpenWorkingDirectory
+
   // Keyboard navigation
-  // Don't attach listener when no items - allows Enter to propagate to input handler
+  // Don't attach listener when nothing is selectable — allows Enter to
+  // propagate to the input handler (rows, or the start face's tail row).
   React.useEffect(() => {
-    if (!open || flatItems.length === 0) return
+    if (!open || (flatItems.length === 0 && !hasSelectableTail)) return
 
     const handleKeyDown = (e: KeyboardEvent) => {
       // R-AT: IME composition keys belong to the input method — Enter/arrows
@@ -315,18 +364,40 @@ export function InlineMentionMenu({
       switch (e.key) {
         case 'ArrowDown':
           e.preventDefault()
-          setSelectedIndex(prev => (prev < flatItems.length - 1 ? prev + 1 : 0))
+          // Review r2 (label-menu 的 if (!showAddLabel) 先例): with fewer
+          // than two item rows there is nothing to walk — a bare start with
+          // only the tail row must NOT let the wrap-around compute -1 and
+          // kill the tail's highlight.
+          if (flatItems.length > 1) {
+            setSelectedIndex(prev => (prev < flatItems.length - 1 ? prev + 1 : 0))
+          }
           break
         case 'ArrowUp':
           e.preventDefault()
-          setSelectedIndex(prev => (prev > 0 ? prev - 1 : flatItems.length - 1))
+          if (flatItems.length > 1) {
+            setSelectedIndex(prev => (prev > 0 ? prev - 1 : flatItems.length - 1))
+          }
           break
         case 'Enter':
         case 'Tab':
+          // POO-618 Q5 (useFlatPanelKeyboard L4 同款): modifier combos belong
+          // to app/system shortcuts (⌘Enter sends) — never a row pick, and
+          // the composer's released ⌘Enter must not be swallowed here.
+          if (e.metaKey || e.ctrlKey || e.altKey) return
+          // POO-619 COR-03: Shift+Enter inserts a newline in the draft (and
+          // Shift+Tab is focus traversal) — never a row pick. Covers the
+          // start face's tail row too (r2 review: Shift+Enter over the tail
+          // activated it instead of breaking the line).
+          if (e.shiftKey) return
           e.preventDefault()
           if (flatItems[selectedIndex]) {
             onSelect(flatItems[selectedIndex])
             onOpenChange(false)
+          } else if (hasSelectableTail) {
+            // The start face's tail row: the same action its click runs —
+            // close the menu first (the host contract), then raise the badge.
+            onOpenChange(false)
+            onOpenWorkingDirectory?.()
           }
           break
         case 'Escape':
@@ -338,7 +409,7 @@ export function InlineMentionMenu({
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, flatItems, selectedIndex, onSelect, onOpenChange])
+  }, [open, flatItems, selectedIndex, onSelect, onOpenChange, hasSelectableTail, onOpenWorkingDirectory])
 
   // Close on click outside
   React.useEffect(() => {
@@ -367,109 +438,147 @@ export function InlineMentionMenu({
   // change invalidates the stored caret anchor — close rather than linger.
   useCloseOnViewportResize(open && flatItems.length > 0, () => onOpenChange(false))
 
-  if (!open) return null
+  // POO-618 规则 12 — card-following geometry, the same set as the slash/$
+  // panels; without a card rect the caret anchor stays the fallback. The
+  // fallback geometry is also the LAZY INITIAL state so markup environments
+  // (renderToStaticMarkup runs no effects) still render the panel with the
+  // safe-default width — the layout effect refines it on mount.
+  const computePanelPos = React.useCallback(() => {
+    const reserve = filter === '' ? FLAT_FOOTER_RESERVE : 0
+    const rect = composerRef?.current?.getBoundingClientRect()
+    if (rect) {
+      const width = clampComposerPanelWidth(rect.width > 0 ? rect.width : composerWidth)
+      return {
+        left: flatLeftAligned(rect.left, width),
+        bottom: flatBottomAbove(rect.top),
+        width,
+        listMax: flatListMaxHeight(rect.top, reserve),
+      }
+    }
+    const width = clampComposerPanelWidth(composerWidth)
+    return {
+      left: clampFloatLeft(position.x, width),
+      bottom: clampFloatBottom(position.y, MENTION_MENU_MAX_HEIGHT),
+      width,
+      listMax: flatListMaxHeight(position.y, reserve),
+    }
+  }, [filter, composerRef, composerWidth, position.x, position.y])
 
-  // R-AT: clamp to the viewport. The panel ancestor (client-material-reading
-  // backdrop-filter) is a fixed containing block, so this component must be
-  // portaled to body for these viewport coordinates to mean the viewport.
-  const bottomPosition = clampFloatBottom(position.y, MENTION_MENU_MAX_HEIGHT)
-  const leftPosition = clampFloatLeft(position.x, maxWidth)
+  const [panelPos, setPanelPos] = React.useState(computePanelPos)
+  React.useLayoutEffect(() => {
+    if (!open) return
+    setPanelPos(computePanelPos())
+  }, [open, computePanelPos])
+
+  if (!open || !panelPos) return null
+
+  // POO-618 规则 11 — the panel body is the shared flat panel. Keyboard
+  // behavior keeps its own listener above (render-layer-only migration).
+  const rows: FlatRow[] = flatItems.map((item) => {
+    const run = () => {
+      onSelect(item)
+      onOpenChange(false)
+    }
+    if (item.type === 'skill') {
+      // Creator-safety badge surface (POO-306): revoked keeps the destructive
+      // red semantics, stale keeps the amber warn — same copy as before.
+      const revoked = item.skill?.creatorInstallation?.lastKnownStatus === 'revoked'
+      const stale = !revoked && item.skill && creatorSkillHasStaleSafetyStatus(item.skill)
+      return {
+        kind: 'item' as const,
+        id: `skill:${item.id}`,
+        icon: item.skill
+          ? <SkillAvatar skill={item.skill} size="sm" workspaceId={workspaceId} />
+          : <FlatSkillIcon icon={undefined} />,
+        name: item.label,
+        tag: (
+          <span className={cn(MENU_TYPE_BADGE, revoked && MENU_REVOKED_BADGE)}>
+            {revoked
+              ? t('creatorSkills.safety.revoked')
+              : stale ? t('creatorSkills.safety.stale') : t('common.skill')}
+          </span>
+        ),
+        description: item.description || undefined,
+        title: item.description ? `${item.label} — ${item.description}` : item.label,
+        run,
+      }
+    }
+    if (item.type === 'source') {
+      return {
+        kind: 'item' as const,
+        id: `source:${item.id}`,
+        icon: item.source
+          ? <SourceAvatar source={item.source} size="sm" />
+          : <FlatSkillIcon icon={undefined} />,
+        name: item.label,
+        tag: <span className={MENU_TYPE_BADGE}>{t('common.source')}</span>,
+        description: item.description || undefined,
+        run,
+      }
+    }
+    // file / folder: name + parent directory as the grey description.
+    const parentDir = item.file?.relativePath ? getParentDir(item.file.relativePath) : ''
+    return {
+      kind: 'item' as const,
+      id: `${item.type}:${item.id}`,
+      icon: item.type === 'folder' ? <FolderMenuIcon /> : <FileMenuIcon name={item.label} />,
+      name: item.label,
+      description: parentDir || item.description || undefined,
+      run,
+    }
+  })
+
+  // POO-618 定案 Q2 — the zero-row faces. A filter with no hits keeps the
+  // plain no-results line; a bare start either points at typing (base path
+  // set) or offers the working-directory entry (none set — the clickable
+  // start the non-project empty composer gets).
+  if (flatItems.length === 0) {
+    if (filter) {
+      rows.push({ kind: 'status', id: 'mention-no-results', text: t('chat.noResults'), retryLabel: '' })
+    } else if (!basePath && onOpenWorkingDirectory) {
+      rows.push({
+        kind: 'tail',
+        id: 'mention-set-working-dir',
+        testid: 'inline-mention-set-working-dir',
+        icon: <FolderOpen className="h-4 w-4" aria-hidden="true" />,
+        name: t('chat.mention.setWorkingDirectory'),
+        run: () => {
+          // Close the menu first (the host contract), then raise the badge.
+          onOpenChange(false)
+          onOpenWorkingDirectory()
+        },
+      })
+    } else if (basePath) {
+      rows.push({ kind: 'status', id: 'mention-type-to-search', text: t('chat.mention.typeToSearchFiles'), retryLabel: '' })
+    }
+  }
+  // Nothing selectable AND no starting face (no base path, no badge host):
+  // render nothing rather than an empty shell.
+  if (rows.length === 0) return null
+
+  const flatSections: FlatSection[] = [{ id: 'mentions', title: '', rows }]
 
   return (
     <ViewportPortal>
       <div
         ref={menuRef}
         data-inline-menu
-        className={cn('fixed z-dropdown', MENU_CONTAINER_STYLE, className)}
+        data-testid="inline-mention-menu"
+        className={cn('fixed z-dropdown', className)}
         style={{
-          left: leftPosition,
-          bottom: bottomPosition,
-          width: maxWidth,
-          maxWidth,
+          left: panelPos.left,
+          bottom: panelPos.bottom,
+          width: panelPos.width,
         }}
       >
-      {/* Menu header — sticky above scroll area */}
-      <div className="px-3 py-1.5 text-[14px] font-medium text-muted-foreground border-b border-foreground/5">
-        {t('chat.mentionFilesSkillsSources')}
-      </div>
-
-      <div ref={listRef} className={MENU_LIST_STYLE}>
-        {flatItems.length === 0 && filter && (
-          <div className="px-3 py-2 text-[14px] text-muted-foreground/60">{t('chat.noResults')}</div>
-        )}
-        {flatItems.map((item, itemIndex) => {
-          const isSelected = itemIndex === selectedIndex
-
-          return (
-            <div
-              key={`${item.type}-${item.id}`}
-              data-selected={isSelected}
-              onClick={() => {
-                onSelect(item)
-                onOpenChange(false)
-              }}
-              onMouseEnter={() => setSelectedIndex(itemIndex)}
-              className={cn(
-                MENU_ITEM_STYLE,
-                isSelected && MENU_ITEM_SELECTED
-              )}
-            >
-              {/* Icon based on type */}
-              <div className="shrink-0">
-                {item.type === 'skill' && item.skill && (
-                  <SkillAvatar skill={item.skill} size="sm" workspaceId={workspaceId} />
-                )}
-                {item.type === 'source' && item.source && (
-                  <SourceAvatar source={item.source} size="sm" />
-                )}
-                {item.type === 'folder' && (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" className="text-muted-foreground">
-                    <path d="M20.5 10C20.5 9.07003 20.5 8.60504 20.3978 8.22354C20.1204 7.18827 19.3117 6.37962 18.2765 6.10222C17.895 6 17.43 6 16.5 6H13.1008C12.4742 6 12.1609 6 11.8739 5.91181C11.6824 5.85298 11.5009 5.76572 11.3353 5.65295C11.0871 5.48389 10.8914 5.23926 10.5 4.75L10.4095 4.63693C10.107 4.25881 9.9558 4.06975 9.7736 3.92674C9.54464 3.74703 9.27921 3.61946 8.99585 3.55294C8.77037 3.5 8.52825 3.5 8.04402 3.5C6.60485 3.5 5.88527 3.5 5.32008 3.74178C4.61056 4.0453 4.0453 4.61056 3.74178 5.32008C3.5 5.88527 3.5 6.60485 3.5 8.04402V10M9.46502 20.5H14.535C16.9102 20.5 18.0978 20.5 18.9301 19.8113C19.7624 19.1226 19.9846 17.9559 20.429 15.6227L20.8217 13.5613C21.1358 11.9121 21.2929 11.0874 20.843 10.5437C20.393 10 19.5536 10 17.8746 10H6.12537C4.44643 10 3.60696 10 3.15704 10.5437C2.70713 11.0874 2.8642 11.9121 3.17835 13.5613L3.57099 15.6227C4.01541 17.9559 4.23763 19.1226 5.06992 19.8113C5.90221 20.5 7.08981 20.5 9.46502 20.5Z"/>
-                  </svg>
-                )}
-                {item.type === 'file' && (
-                  <FileMenuIcon name={item.label} />
-                )}
-              </div>
-
-              {/* Label and optional path/badge */}
-              {(item.type === 'file' || item.type === 'folder') ? (
-                <>
-                  {/* File/folder: filename then parent path fading out on overflow */}
-                  <span className="shrink-0">{item.label}</span>
-                  {item.file?.relativePath && getParentDir(item.file.relativePath) && (
-                    <FadingText className="text-[14px] text-muted-foreground min-w-0 opacity-50" fadeWidth={20}>
-                      {getParentDir(item.file.relativePath)}
-                    </FadingText>
-                  )}
-                </>
-              ) : (
-                <>
-                  {/* Skill/source: label with type badge */}
-                  <div className="flex-1 min-w-0">
-                    <span className="truncate block">{item.label}</span>
-                  </div>
-                  <span className={cn(
-                    MENU_TYPE_BADGE,
-                    item.type === 'skill'
-                      && item.skill?.creatorInstallation?.lastKnownStatus === 'revoked'
-                      && MENU_REVOKED_BADGE,
-                  )}>
-                    {item.type === 'skill' && item.skill?.creatorInstallation?.lastKnownStatus === 'revoked'
-                      ? t('creatorSkills.safety.revoked')
-                      : item.type === 'skill'
-                        && item.skill
-                        && creatorSkillHasStaleSafetyStatus(item.skill)
-                        ? t('creatorSkills.safety.stale')
-                        : item.type === 'skill' ? t('common.skill') : t('common.source')}
-                  </span>
-                </>
-              )}
-            </div>
-          )
-        })}
-
-      </div>
+        <FlatPanel
+          listRef={listRef}
+          sections={flatSections}
+          selectedIndex={selectedIndex}
+          onHoverIndex={setSelectedIndex}
+          footer={filter === '' ? <FlatFooter /> : undefined}
+          listMaxHeight={panelPos.listMax}
+        />
       </div>
     </ViewportPortal>
   )
@@ -502,6 +611,15 @@ function getFileIconType(name: string): 'code' | 'image' | 'generic' {
   if (CODE_EXTENSIONS.has(ext)) return 'code'
   if (IMAGE_EXTENSIONS.has(ext)) return 'image'
   return 'generic'
+}
+
+/** Folder row icon (the same outline the old row markup inlined). */
+function FolderMenuIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" className="text-muted-foreground">
+      <path d="M20.5 10C20.5 9.07003 20.5 8.60504 20.3978 8.22354C20.1204 7.18827 19.3117 6.37962 18.2765 6.10222C17.895 6 17.43 6 16.5 6H13.1008C12.4742 6 12.1609 6 11.8739 5.91181C11.6824 5.85298 11.5009 5.76572 11.3353 5.65295C11.0871 5.48389 10.8914 5.23926 10.5 4.75L10.4095 4.63693C10.107 4.25881 9.9558 4.06975 9.7736 3.92674C9.54464 3.74703 9.27921 3.61946 8.99585 3.55294C8.77037 3.5 8.52825 3.5 8.04402 3.5C6.60485 3.5 5.88527 3.5 5.32008 3.74178C4.61056 4.0453 4.0453 4.61056 3.74178 5.32008C3.5 5.88527 3.5 6.60485 3.5 8.04402V10M9.46502 20.5H14.535C16.9102 20.5 18.0978 20.5 18.9301 19.8113C19.7624 19.1226 19.9846 17.9559 20.429 15.6227L20.8217 13.5613C21.1358 11.9121 21.2929 11.0874 20.843 10.5437C20.393 10 19.5536 10 17.8746 10H6.12537C4.44643 10 3.60696 10 3.15704 10.5437C2.70713 11.0874 2.8642 11.9121 3.17835 13.5613L3.57099 15.6227C4.01541 17.9559 4.23763 19.1226 5.06992 19.8113C5.90221 20.5 7.08981 20.5 9.46502 20.5Z"/>
+    </svg>
+  )
 }
 
 /** Renders the appropriate file icon based on extension (code, image, or generic) */
@@ -557,6 +675,13 @@ export interface UseInlineMentionOptions {
   onSelect: (item: MentionItem) => void
   /** Workspace ID for fully-qualified skill names */
   workspaceId?: string
+  /**
+   * POO-618 P2-5 — whether the host can open the working-directory badge
+   * (the zero-row start face's tail row action). Mirrors the
+   * InlineMentionMenu's onOpenWorkingDirectory presence so the hook's
+   * `selectableTail` and the menu's rendered face agree on one source.
+   */
+  canOpenWorkingDirectory?: boolean
 }
 
 export interface UseInlineMentionReturn {
@@ -564,11 +689,29 @@ export interface UseInlineMentionReturn {
   filter: string
   position: { x: number; y: number }
   sections: MentionSection[]
-  /** Whether file search is in progress */
-  isSearching: boolean
+  /**
+   * POO-618 Q6 — the row count AFTER the same `filterSections` pass the menu
+   * renders with (same-source filtering). The composer's key router reads
+   * THIS instead of the unfiltered sections, so a zero-result `@query` lets
+   * Enter/Tab/arrows fall through to send instead of dying on the keys.
+   */
+  filteredCount: number
+  /**
+   * POO-618 P2-5 — true while the zero-row start face's tail row
+   * (「设置工作目录后可搜文件」) is the menu's one selectable row: menu open,
+   * bare start (no filter), no base path, and a badge host. The composer's
+   * key router reads `filteredCount > 0 || selectableTail` so Enter/Tab
+   * activate the tail (menu-side listener) instead of dying or sending.
+   */
+  selectableTail: boolean
   handleInputChange: (value: string, cursorPosition: number) => void
   close: () => void
-  handleSelect: (item: MentionItem) => { value: string; cursorPosition: number }
+  /**
+   * POO-619 COR-04 — the result also carries `triggerStart` (the model index
+   * the replaced `@query` token starts at) so the composer can insert the
+   * badge through the editor's undo-able execCommand path.
+   */
+  handleSelect: (item: MentionItem) => { value: string; cursorPosition: number; triggerStart: number }
   /**
    * Select from an EXPLICIT live value/caret instead of this hook's committed
    * snapshot. POO-196 review R-1: the project-asset popover's extra skill/source
@@ -580,7 +723,7 @@ export interface UseInlineMentionReturn {
     value: string,
     cursorPosition: number,
     item: MentionItem,
-  ) => { value: string; cursorPosition: number }
+  ) => { value: string; cursorPosition: number; triggerStart: number }
 }
 
 export function useInlineMention({
@@ -590,6 +733,7 @@ export function useInlineMention({
   basePath,
   onSelect,
   workspaceId,
+  canOpenWorkingDirectory,
 }: UseInlineMentionOptions): UseInlineMentionReturn {
   const [isOpen, setIsOpen] = React.useState(false)
   const [filter, setFilter] = React.useState('')
@@ -670,10 +814,11 @@ export function useInlineMention({
     currentInputRef.current = { value, cursorPosition }
 
     const textBeforeCursor = value.slice(0, cursorPosition)
-    // Match @ followed by up to 100 chars (word chars, hyphens, slashes, dots, and spaces).
-    // Spaces are allowed so users can type filenames with spaces (e.g. @app availability.md).
-    // The menu auto-closes when a space produces no matches (Slack-style behavior).
-    const atMatch = textBeforeCursor.match(/@([\w\-\/.\s]{0,100})?$/)
+    // POO-618 定案 — ONE trigger rule with the project-asset popover: any run
+    // of non-whitespace, non-`@` characters. CJK queries match (SHF-07); a
+    // space ENDS the query (the regex stops matching, the menu closes — the
+    // old Slack-style auto-close branch became dead code and was removed).
+    const atMatch = textBeforeCursor.match(INLINE_MENTION_TRIGGER)
 
     // Check if this is a valid @ mention trigger
     const matchStart = atMatch ? textBeforeCursor.lastIndexOf('@') : -1
@@ -681,28 +826,6 @@ export function useInlineMention({
 
     if (isValidTrigger) {
       const filterText = atMatch[1] || ''
-
-      // Slack-style auto-close: if the query contains a space and the file cache is
-      // populated but produces zero matches, close the menu. This prevents the
-      // "infinite spaces" problem while still allowing multi-word queries like
-      // "app availability.md". Skills/sources rarely have spaces in names, so
-      // file cache is the authoritative signal here.
-      if (filterText.includes(' ') && fileCache.current.length > 0) {
-        const fileMatches = filterCacheResults(fileCache.current, filterText)
-        if (fileMatches.length === 0) {
-          setIsOpen(false)
-          setFilter('')
-          setCommittedFilter('')
-          setAtStart(-1)
-          if (fileSearchTimeout.current) {
-            clearTimeout(fileSearchTimeout.current)
-            fileSearchTimeout.current = null
-          }
-          setFileResults([])
-          fileCache.current = []
-          return
-        }
-      }
 
       setAtStart(matchStart)
       setFilter(filterText)
@@ -777,7 +900,7 @@ export function useInlineMention({
     }
   }, [inputRef, basePath])
 
-  const handleSelect = React.useCallback((item: MentionItem): { value: string; cursorPosition: number } => {
+  const handleSelect = React.useCallback((item: MentionItem): { value: string; cursorPosition: number; triggerStart: number } => {
     let result = ''
     let newCursorPosition = 0
 
@@ -799,7 +922,7 @@ export function useInlineMention({
     setFileResults([])
     fileCache.current = []
 
-    return { value: result, cursorPosition: newCursorPosition }
+    return { value: result, cursorPosition: newCursorPosition, triggerStart: atStart }
   }, [onSelect, atStart, workspaceId])
 
   const close = React.useCallback(() => {
@@ -816,7 +939,7 @@ export function useInlineMention({
     fileCache.current = []
   }, [])
 
-  const handleSelectAt = React.useCallback((value: string, cursorPosition: number, item: MentionItem): { value: string; cursorPosition: number } => {
+  const handleSelectAt = React.useCallback((value: string, cursorPosition: number, item: MentionItem): { value: string; cursorPosition: number; triggerStart: number } => {
     // Recompute the trigger from the value the caller passes: this hook's own
     // snapshot is stale whenever another `@` surface owned the caret. When no
     // trigger resolves (the asset trigger accepts characters this menu does
@@ -830,15 +953,28 @@ export function useInlineMention({
     const inserted = insertMentionText(value, cursorPosition, triggerStart, item, workspaceId)
     onSelect(item)
     close()
-    return inserted
+    return { ...inserted, triggerStart }
   }, [onSelect, close, workspaceId])
+
+  // POO-618 Q6: the composer's key router reads the SAME filtered count the
+  // menu renders with — one source for "does the menu have rows".
+  const filteredCount = React.useMemo(
+    () => flattenItems(filterSections(sections, committedFilter)).length,
+    [sections, committedFilter],
+  )
+
+  // POO-618 P2-5: the zero-row start face's tail row is selectable — same
+  // inputs the InlineMentionMenu renders the face from (bare start, badge
+  // host), so the composer's key router and the panel never disagree.
+  const selectableTail = isOpen && committedFilter === '' && !basePath && !!canOpenWorkingDirectory
 
   return {
     isOpen,
     filter: committedFilter,
     position,
     sections,
-    isSearching: false,
+    filteredCount,
+    selectableTail,
     handleInputChange,
     close,
     handleSelect,
