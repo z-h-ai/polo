@@ -467,6 +467,49 @@ describe('POO-306 `$` skill panel at the composer level', () => {
 })
 
 // ============================================================================
+// POO-618 Q5 — ⌘/Ctrl+Enter is the SEND shortcut at every moment: every
+// floating panel branch (asset popover, generic @, slash, #, $) and the 「+」
+// panel branch yield the modifier combo straight to the send gate. The 「+」
+// branch previously preventDefault'ed even ⌘Enter (a dead send while the
+// panel floated).
+// ============================================================================
+describe('POO-618 ⌘Enter — panels yield to the send shortcut (SHF-05)', () => {
+  it('⌘Enter with the `$` panel open sends the draft and does NOT pick a skill row', async () => {
+    const { handlers } = harness()
+    typeComposerText('正文 $fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+
+    fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Enter', metaKey: true })
+    // The send went through — once, with the untouched draft.
+    expect(handlers.submissions).toHaveLength(1)
+    expect(handlers.submissions[0]?.message).toContain('正文')
+    // The modifier combo was NOT a row pick: no mention got inserted.
+    expect(composerValue()).not.toContain('[skill:')
+  })
+
+  it('⌘Enter with the 「+」 panel open sends (the old dead-send branch is gone)', () => {
+    const { handlers } = harness()
+    typeComposerText('带正文的草稿')
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    expect(screen.getByTestId('composer-plus-panel')).toBeTruthy()
+
+    fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Enter', metaKey: true })
+    expect(handlers.submissions).toHaveLength(1)
+  })
+
+  it('plain Enter with a panel open still belongs to the panel (no send)', async () => {
+    const { handlers } = harness()
+    typeComposerText('正文 $fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+
+    fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Enter' })
+    expect(handlers.submissions).toHaveLength(0)
+    // The panel picked the highlighted row instead.
+    expect(composerValue()).toContain('[skill:release-checklist]')
+  })
+})
+
+// ============================================================================
 // 修正单 2 N1 — the callable directory's in-flight dedup is scope-keyed.
 // Lives in THIS card-listed composer suite (the directory atom is the
 // composer's data source; no separate atom test file is in the card's file
