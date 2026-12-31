@@ -197,6 +197,19 @@ ${AUTH_HELPERS_SRC}
   return { ok:true, selectorVersion:__VER, clicked:__text(btn).trim().slice(0,24) };
 })`
 
+/**
+ * 授权按钮矩形中心（U8 活页实证：scope-authorization 页吃合成冒泡点击不生效——
+ * run1b 06 记「已点」而页面纹丝不动）。真实点击走 cdp.clickAt 的 Input 事件，
+ * 本函数只负责找按钮交中心点。
+ */
+const AUTHORIZE_BUTTON_RECT_SRC = `(function(args){
+${AUTH_HELPERS_SRC}
+  var btn = __buttonByText(${JSON.stringify([...AUTH_CONSENT_WORDS])});
+  if (!btn) return __fail('authorize_button_not_found', document.body);
+  var r = btn.getBoundingClientRect();
+  return { ok:true, selectorVersion:__VER, x:r.x+r.width/2, y:r.y+r.height/2, label:__text(btn).trim().slice(0,24) };
+})`
+
 /** 创建页上的「选择已有应用」入口（ACC-02 固定验收机器人路）。 */
 export const AUTH_SELECT_EXISTING_WORDS = ['选择已有应用', '选择已有'] as const
 
@@ -240,6 +253,7 @@ const AUTH_PAGE_FNS: Record<string, string> = {
   writeCreateName: WRITE_CREATE_NAME_SRC,
   clickCreate: CLICK_CREATE_SRC,
   clickAuthorize: CLICK_AUTHORIZE_SRC,
+  authorizeButtonRect: AUTHORIZE_BUTTON_RECT_SRC,
   clickSelectExisting: CLICK_SELECT_EXISTING_SRC,
   pickExistingApp: PICK_EXISTING_APP_SRC,
   appIdFromLocation: APP_ID_FROM_LOCATION_SRC,

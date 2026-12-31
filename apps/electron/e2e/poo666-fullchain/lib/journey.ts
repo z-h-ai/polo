@@ -11,7 +11,7 @@ import { join, dirname } from 'node:path'
 import { execSync } from 'node:child_process'
 import { LiveAdminError, resolveInstanceDir } from '../../live-admin/launch.ts'
 import { connectorCliPathFor, resolveConnectorIdentitiesDir } from '../../live-admin/connector-identity-paths.ts'
-import { evaluate, listTargets, sleep, type CdpClient, type CdpSession } from '../../live-admin/cdp.ts'
+import { clickAt, evaluate, listTargets, sleep, type CdpClient, type CdpSession } from '../../live-admin/cdp.ts'
 import { runPreflight } from '../../../../../scripts/e2e-preflight.ts'
 import {
   attachAuthWindow,
@@ -439,16 +439,23 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     const deadline = Date.now() + 60_000
     let clicked = false
+    let clickedLabel = ''
     while (Date.now() < deadline) {
       const page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
       if (page?.page === 'consent') {
-        const r = await evalOn(auth, authPageFn('clickAuthorize'))
-        clicked = r.ok === true
-        if (clicked) break
+        // U8 活页实证：scope-authorization 页吃合成冒泡点击不生效（06 记「已点」而
+        // 页面不动）——取按钮中心走真实 Input 鼠标点击。
+        const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
+        if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
+          await clickAt(auth, rect.x, rect.y)
+          clicked = true
+          clickedLabel = String(rect.label ?? '')
+          break
+        }
       }
       await sleep(1_000)
     }
-    const check = makeCheck('06', 'authorize_clicked', clicked, clicked ? '已点授权/同意' : '授权页未出现或按钮点不到（等待 60s 上限）')
+    const check = makeCheck('06', 'authorize_clicked', clicked, clicked ? `已点授权/同意（真实点击：${clickedLabel}）` : '授权页未出现或按钮点不到（等待 60s 上限）')
     if (!clicked) return fail(1, '授权页未出现或授权按钮点击失败', undefined, [check])
     return { checks: [check] }
   }
@@ -743,8 +750,14 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
         const pick = await evalOn(auth, authPageFn('pickExistingApp', { name: opts.fixedBot }))
         if (pick.ok === true) {
           checks.push(makeCheck('18', 'fixed_bot_selected', true, `按名选中固定机器人（${String(pick.picked).slice(0, 40)}）`))
-          const authBtn = await evalOn(auth, authPageFn('clickAuthorize'))
-          authorized = authBtn.ok === true
+          const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
+          if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
+            await clickAt(auth, rect.x, rect.y)
+            authorized = true
+          } else {
+            const authBtn = await evalOn(auth, authPageFn('clickAuthorize'))
+            authorized = authBtn.ok === true
+          }
         }
       } else if (authorized) {
         break
