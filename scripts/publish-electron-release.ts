@@ -335,9 +335,16 @@ async function inventory(path: string): Promise<Record<string, string>> {
   return result
 }
 
-async function sameContents(left: string, right: string): Promise<boolean> {
+/** POO-628 终轮（授权修）：键序无关比较。inventory 键序＝readdir 序（卷相关）
+ *  ——runner 卷上同目录两次 readdir 的序不保证一致，此前 JSON.stringify 直比
+ *  曾把幂等重试随机判成「contents differ」（run cnb-71u-1kb4oeqeb 实录 4 用例
+ *  红；本机 APFS/容器 overlay 的名字 hash 序恒同故不可复现）。按键排序后比较：
+ *  内容差异（缺键/多键/哈希不同）照旧判 false，安全性质不变。导出供回归钉。 */
+export async function sameContents(left: string, right: string): Promise<boolean> {
   const [leftInventory, rightInventory] = await Promise.all([inventory(left), inventory(right)])
-  return JSON.stringify(leftInventory) === JSON.stringify(rightInventory)
+  const serialized = (inv: Record<string, string>): string =>
+    JSON.stringify(Object.keys(inv).sort().map((key) => [key, inv[key]]))
+  return serialized(leftInventory) === serialized(rightInventory)
 }
 
 async function readLatestContract(electronRoot: string): Promise<ParsedReleaseContract | undefined> {
