@@ -312,6 +312,14 @@ export interface AuditLine {
   risk: 'standard' | 'high'
   /** summarizeArgs-generated one-liner, ≤200 chars, never raw args/secrets. */
   summary: string
+  /**
+   * Structured summary i18n key (review P2-7):
+   * `capability.<id>.summary.<leaf>`, all seven locales. `summary` stays
+   * the server-rendered zh fallback so old consumers keep working.
+   */
+  summaryKey?: string
+  /** Interpolation params for `summaryKey`; values are string | number only. */
+  summaryParams?: Record<string, string | number>
   outcome:
     | 'allowed'
     | 'denied'
@@ -322,6 +330,18 @@ export interface AuditLine {
     | 'failed'
   errorCode?: string
   durationMs: number
+}
+
+/**
+ * Response of `extAccess:auditTail` (C3). `filePath` is the SERVER-resolved
+ * real audit file path — it honors `POLO_AI_CONFIG_DIR`; the renderer must
+ * not assemble `~/.polo-ai` paths itself (review P2-4, AGENTS.md「每次都要
+ * 守的 #2」：路径不由前端猜).
+ */
+export interface AuditTailResponse {
+  lines: AuditLine[]
+  /** Absolute path of the audit JSONL file the tail came from. */
+  filePath?: string
 }
 
 /**
@@ -379,6 +399,14 @@ export interface CapabilityConfirmRequest {
   capabilityId: string
   titleKey: string
   summary: string
+  /**
+   * Structured summary i18n key (review P2-7):
+   * `capability.<id>.summary.<leaf>`, all seven locales. `summary` stays
+   * the server-rendered zh fallback so old consumers keep working.
+   */
+  summaryKey?: string
+  /** Interpolation params for `summaryKey`; values are string | number only. */
+  summaryParams?: Record<string, string | number>
   source: CapabilitySource
   pairId: string
   pairName?: string
