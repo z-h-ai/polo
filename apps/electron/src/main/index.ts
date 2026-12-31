@@ -1714,10 +1714,16 @@ app.whenReady().then(async () => {
             // one-shot semantics: never rewrites an existing marker.
             try {
               const { readConnectorInstances } = await import('@polo-ai/shared/connectors/storage')
+              const { isMessagingConnectorId } = await import('@polo-ai/shared/connectors')
               const { getSetupEntry, updateSetupEntry } = await import('@polo-ai/shared/config')
               const key = createProductSpaceContextKey(sweepAccountId as never, sweepSpaceId as never)
+              // POO-635/636: MESSAGING rows only (same predicate as the
+              // connectors:GET lazy backfill — one rule, two sites) — an
+              // 应用连接 never counts as 连过消息通道, the first-run SETUP
+              // window stays (TCB-03 / 易错③).
               if (getSetupEntry(key).connectedOnceAt === undefined
-                && readConnectorInstances(sweepAccountId, sweepSpaceId).some(row => row.status === 'connected')) {
+                && readConnectorInstances(sweepAccountId, sweepSpaceId)
+                  .some(row => row.status === 'connected' && isMessagingConnectorId(row.connectorId))) {
                 updateSetupEntry(key, { connectedOnceAt: Date.now() })
               }
               // POO-516 R3.5 裁决: 升级用户自动补跑一次认识（有已连数据来源

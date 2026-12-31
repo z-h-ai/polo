@@ -6783,6 +6783,27 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  /**
+   * POO-635 card B (评审修订 2): reload sources for every session bound to ONE
+   * trusted scope (accountId × ProductSpace) — the public seam the
+   * 应用连接 (tool connector) flows call after a seat's credential/instance
+   * row changed, so LIVE sessions pick the new/removed MCP server up at once.
+   * Mirrors reloadSourcesForWorkspace's discipline: processing sessions are
+   * skipped (their next turn rebuilds fresh), agent-less sessions are no-ops
+   * (reloadSessionSources returns early).
+   */
+  async reloadSourcesForScope(scope: { accountId: string; productSpaceId: string }): Promise<void> {
+    for (const [_, managed] of this.sessions) {
+      if (managed.accountId === scope.accountId && managed.productSpaceId === scope.productSpaceId) {
+        if (managed.isProcessing) {
+          sessionLog.info(`Skipping source reload for session ${managed.id} (processing)`)
+          continue
+        }
+        await this.reloadSessionSources(managed)
+      }
+    }
+  }
+
   private broadcastSourcesChanged(workspaceId: string, sources: LoadedSource[]): void {
     if (!this.eventSink) return
     this.eventSink(RPC_CHANNELS.sources.CHANGED, { to: 'workspace', workspaceId }, workspaceId, sources)

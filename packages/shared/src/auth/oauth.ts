@@ -8,6 +8,13 @@ import type { PreparedOAuthFlow, OAuthExchangeParams, OAuthExchangeResult } from
 
 export interface OAuthConfig {
   mcpUrl: string; // Full MCP URL including path (e.g., https://mcp.polo.ai/my/mcp)
+  /**
+   * POO-635 card B (评审修订 9): the client_name sent during DYNAMIC
+   * registration. Absent → the module default (CLIENT_NAME) — every existing
+   * constructor is untouched; the tool-connector flow passes 'Polo AI'
+   * explicitly (card E's operations registry).
+   */
+  clientName?: string;
 }
 
 export interface OAuthTokens {
@@ -45,6 +52,14 @@ export class PoloOAuth {
   private server: Server | null = null;
   private callbacks: OAuthCallbacks;
   private sessionContext?: OAuthSessionContext;
+  /**
+   * POO-635 card B (评审修订 5): the pending callback's rejector and the
+   * 5-minute watchdog, hoisted from startCallbackServer's locals to instance
+   * fields so cancel() can settle BOTH — otherwise a cancelled flow leaves
+   * authenticate() awaiting a promise nobody will ever settle.
+   */
+  private rejectPendingCode?: (error: Error) => void;
+  private callbackTimeout?: ReturnType<typeof setTimeout>;
 
   constructor(config: OAuthConfig, callbacks: OAuthCallbacks, sessionContext?: OAuthSessionContext) {
     this.config = config;
@@ -77,7 +92,7 @@ export class PoloOAuth {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        client_name: CLIENT_NAME,
+        client_name: this.config.clientName ?? CLIENT_NAME,
         redirect_uris: [redirectUri],
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
@@ -87,7 +102,10 @@ export class PoloOAuth {
 
     if (!response.ok) {
       const error = await response.text();
-      throw new Error(`Failed to register OAuth client: ${error}`);
+      // POO-635 card B (评审修订 4): a TYPED error carrying the HTTP status —
+      // the authenticate() fallback ladder checks 401/403 on exactly this
+      // type; a plain Error would make the fallback unreachable.
+      throw new McpClientRegistrationError(`Failed to register OAuth client: ${error}`, response.status);
     }
 
     return response.json() as Promise<{
@@ -209,8 +227,10 @@ export class PoloOAuth {
     }
   }
 
-  // Start the OAuth flow
-  async authenticate(): Promise<{ tokens: OAuthTokens; clientId: string }> {
+  // Start the OAuth flow. POO-635 card B: `options.clientId` (a DECLARED
+  // static client from the package declaration) overrides dynamic
+  // registration entirely.
+  async authenticate(options?: { clientId?: string }): Promise<{ tokens: OAuthTokens; clientId: string }> {
     this.callbacks.onStatus('Fetching OAuth server configuration...');
 
     // 1. Get server metadata — no port dependency
@@ -247,20 +267,35 @@ export class PoloOAuth {
       throw error;
     }
 
-    // 4. Register client if endpoint available — now has the bound port
+    // 4. Resolve the client id. Order (POO-635 card B): a DECLARED static
+    //    clientId (options) skips registration entirely; otherwise dynamic
+    //    registration when the endpoint exists — with the 401/403 fallback to
+    //    the default public client (评审修订 4, mirrors prepareMcpOAuth's
+    //    shouldFallbackToDefaultMcpClient ladder); otherwise the default.
     let clientId: string;
-    if (metadata.registration_endpoint) {
+    if (options?.clientId) {
+      clientId = options.clientId;
+      this.callbacks.onStatus(`Using declared client ID: ${clientId}`);
+    } else if (metadata.registration_endpoint) {
       this.callbacks.onStatus(`Registering client at ${metadata.registration_endpoint}...`);
       try {
         const client = await this.registerClient(metadata.registration_endpoint, port);
         clientId = client.client_id;
         this.callbacks.onStatus(`Registered as client: ${clientId}`);
       } catch (error) {
-        // Clean up the callback server if registration fails
-        this.stopServer();
-        const msg = error instanceof Error ? error.message : 'Unknown error';
-        this.callbacks.onStatus(`Client registration failed: ${msg}`);
-        throw error;
+        if (shouldFallbackToDefaultMcpClient(error)) {
+          // Dynamic client registration can be intentionally gated by
+          // providers (401/403 for unapproved clients) — fall back to the
+          // default public client and PROCEED (the callback server stays up).
+          clientId = 'polo-ai';
+          this.callbacks.onStatus('Client registration gated — using default client ID: polo-ai');
+        } else {
+          // Clean up the callback server if registration fails
+          this.stopServer();
+          const msg = error instanceof Error ? error.message : 'Unknown error';
+          this.callbacks.onStatus(`Client registration failed: ${msg}`);
+          throw error;
+        }
       }
     } else {
       // Use a default client ID for public clients
@@ -318,16 +353,31 @@ export class PoloOAuth {
   ): Promise<{ port: number; codePromise: Promise<string> }> {
     // Set up the deferred code promise — resolved/rejected by the request handler
     let resolveCode: (code: string) => void;
-    let rejectCode: (error: Error) => void;
+    let rejectCodeRaw: (error: Error) => void;
     const codePromise = new Promise<string>((resolve, reject) => {
       resolveCode = resolve;
-      rejectCode = reject;
+      rejectCodeRaw = reject;
     });
 
     const timeout = setTimeout(() => {
       this.stopServer();
       rejectCode(new Error('OAuth timeout - no callback received'));
     }, 300000); // 5 minute timeout
+
+    // POO-635 card B (评审修订 5): hoist the watchdog and the pending-code
+    // rejector onto the instance so cancel() can settle a LIVE flow. The
+    // wrapper self-clears both fields, so every existing reject path (the
+    // timeout, error/state/no-code callbacks, server errors) leaves no
+    // dangling rejector behind — a settled flow can never be rejected twice.
+    this.callbackTimeout = timeout;
+    let rejectCode: (error: Error) => void;
+    rejectCode = (error: Error) => {
+      clearTimeout(timeout);
+      this.callbackTimeout = undefined;
+      this.rejectPendingCode = undefined;
+      rejectCodeRaw(error);
+    };
+    this.rejectPendingCode = rejectCode;
 
     // Try binding on each candidate port in the range
     for (let port = CALLBACK_PORT_START; port <= CALLBACK_PORT_END; port++) {
@@ -387,6 +437,8 @@ export class PoloOAuth {
           }));
 
           clearTimeout(timeout);
+          this.callbackTimeout = undefined;
+          this.rejectPendingCode = undefined;
           this.stopServer();
           resolveCode(code);
         } else {
@@ -419,6 +471,8 @@ export class PoloOAuth {
         if (!isAddressInUse) {
           // Unexpected error — clean up and propagate
           clearTimeout(timeout);
+          this.callbackTimeout = undefined;
+          this.rejectPendingCode = undefined;
           throw err instanceof Error ? err : new Error(String(err));
         }
       }
@@ -426,6 +480,8 @@ export class PoloOAuth {
 
     // All ports exhausted
     clearTimeout(timeout);
+    this.callbackTimeout = undefined;
+    this.rejectPendingCode = undefined;
     throw new Error(
       `All OAuth callback ports (${CALLBACK_PORT_START}-${CALLBACK_PORT_END}) are in use. Please restart the application.`
     );
@@ -438,9 +494,19 @@ export class PoloOAuth {
     }
   }
 
-  // Cancel the OAuth flow
+  // Cancel the OAuth flow. POO-635 card B (评审修订 5): a cancel must settle
+  // the LIVE flow — stop the server AND reject the outstanding code promise
+  // (clearing the 5-minute watchdog), so authenticate() fails fast with
+  // 'OAuth flow cancelled' instead of hanging forever after a cancel.
   cancel(): void {
     this.stopServer();
+    if (this.callbackTimeout !== undefined) {
+      clearTimeout(this.callbackTimeout);
+      this.callbackTimeout = undefined;
+    }
+    const reject = this.rejectPendingCode;
+    this.rejectPendingCode = undefined;
+    reject?.(new Error('OAuth flow cancelled'));
   }
 }
 

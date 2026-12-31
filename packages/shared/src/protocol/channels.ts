@@ -278,6 +278,19 @@ export const RPC_CHANNELS = {
      * claim code — issued for the CALLING scope, 10-minute TTL, one-shot,
      * rate-limited; null when the row is claimed/not connected/non-messaging. */
     CLAIM_CODE: 'connectors:claimCode',
+    /** POO-635 card B: connect ONE 应用连接 (tool connector) seat — the
+     * renderer hands the seat id + its wizard field values; Main validates,
+     * materializes the transport request, probes the real endpoint and (only
+     * on success) writes the credential + the connected row. */
+    CONNECT_TOOL: 'connectors:connectTool',
+    /** POO-635 card B: the oauth-seat sub-flow — Main opens the browser, the
+     * localhost callback lands the code, and the promise resolves when the
+     * token exchange finished and validation may run (评审修订 8: resolve =
+     * 授权完成进入校验步, reject = user cancel or chain failure). */
+    START_TOOL_OAUTH: 'connectors:startToolOAuth',
+    /** POO-635 card B: cancel the in-flight oauth sub-flow of ONE seat —
+     * rejects its pending callback promise and stops the flow. */
+    CANCEL_TOOL_OAUTH: 'connectors:cancelToolOAuth',
     /** Main → renderer push after every instance change (payload:
      * ConnectorInstancesChanged — the full scope instance list). */
     CHANGED: 'connectors:changed',
