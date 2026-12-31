@@ -464,18 +464,26 @@ describe('user-store — 进程内新鲜度与副本纪律', () => {
     resetStoreFile();
     const created = saveUserSubAgent(draft({ name: '甲条目' }));
     if (!created.ok) throw new Error('fixture failed');
+    // POO-628 终轮整秒钉（与 managed-skill-enablement/canonical-skills 同族，
+    // 修法同「首次读取前钉整秒、之后回拨同一整秒」先例）：缓存键与回拨目标
+    // 必须是**同一个可精确往返的值**。此前取首写真实 mtime（毫秒时间戳）回拨
+    // —— mtimeMs/1000 的 double 对 .123 这类值略小于真值，ext4 纳秒存储＋
+    // floor(ms) 读回掉 1ms（run cnb-n13-1kb59nom8 实录 Expected …123 /
+    // Received …122，本机 APFS 恒绿不可复现）；钉到整秒后数值秒 double 精确、
+    // 任意 FS 精确往返。检测力不变：首次 list 前钉定 ⇒ 进程内缓存键＝该整秒；
+    // 二写后回拨同一整秒 ⇒ 盘上键＝快照键，旧实现（写后不刷缓存）仍会命中
+    // 旧值而红。
+    const pinnedMs = Math.floor(Date.now() / 1000) * 1000;
+    utimesSync(getUserSubAgentsStorePath(), pinnedMs / 1000, pinnedMs / 1000);
     expect(listUserSubAgents().agents.map(def => def.name)).toEqual(['甲条目']);
-    const firstStat = statSync(getUserSubAgentsStorePath());
     // 同毫秒、同字节长度的整体覆盖（同条目改名等长）：写后 stat 刷缓存防旧值命中。
     saveUserSubAgent(draft({ id: created.agent.id, name: '乙条目', expectedRevision: 1 }));
-    // T3（审查）：把盘上 mtime 强制回拨到**首写**时刻（名字等长 ⇒ size 不
-    // 变）——制造与首写快照完全相同的 stat 键。若写后不刷缓存（旧实现的
-    // 失效形状：快照还停在 (同键, 甲)），这里会命中旧值读出「甲条目」而红；
-    // 现实现写后无条件重刷（且存重解析后的文件），读到的必是新值。
-    // 注意：Date 形式的 utimesSync 只恢复到整毫秒，缓存键 mtimeMs 带亚毫
-    // 秒——必须用数值秒回拨才能真造出「同 stat 键」（复查 T3 修法）。
-    utimesSync(getUserSubAgentsStorePath(), firstStat.atimeMs / 1000, firstStat.mtimeMs / 1000);
-    expect(statSync(getUserSubAgentsStorePath()).mtimeMs).toBe(firstStat.mtimeMs);
+    // T3（审查）：把盘上 mtime 强制回拨到**首次 list 缓存**的同一整秒（名字
+    // 等长 ⇒ size 不变）——制造与快照完全相同的 stat 键。若写后不刷缓存
+    // （旧实现的失效形状：快照还停在 (同键, 甲)），这里会命中旧值读出「甲
+    // 条目」而红；现实现写后无条件重刷（且存重解析后的文件），读到的必是新值。
+    utimesSync(getUserSubAgentsStorePath(), pinnedMs / 1000, pinnedMs / 1000);
+    expect(statSync(getUserSubAgentsStorePath()).mtimeMs).toBe(pinnedMs);
     expect(listUserSubAgents().agents.map(def => def.name)).toEqual(['乙条目']);
     assertStorePathInSandbox();
   });
