@@ -280,8 +280,16 @@ const MAIN_BUNDLE_FILE = 'main.cjs'
  * the office-conversion libraries now live in the worker chunk, and the budget
  * pins the result so the weight cannot creep back. Decimal MB (36,000,000
  * bytes): a 40 MB fake file fails with room to spare (PERFM-07).
+ *
+ * 2026-12-31 re-measurement (POO-666 U8 unblock, baseline dev@ee52ccf2f):
+ * the Feishu connector phase 2 (POO-663/664/665 — reaction feedback,
+ * inbound merge/enrich, media port, worker respawn) plus the external-access
+ * capability surface (POO-668) legitimately add main-process code — measured
+ * 36,280,803 bytes (36,000,000 budget + 280,803 over, 0.78%; markitdown-js
+ * stays out of the main bundle — office conversion still worker-only).
+ * ×1.05 → 38,094,843, rounded → 38,100,000. Next perf batch re-baselines.
  */
-export const MAIN_BUNDLE_MAX_BYTES = 36_000_000
+export const MAIN_BUNDLE_MAX_BYTES = 38_100_000
 
 /**
  * POO-413 (PERF-M4, review M2) — the office-conversion library marker.
