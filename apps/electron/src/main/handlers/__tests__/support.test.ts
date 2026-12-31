@@ -36,6 +36,9 @@ function createPorts(overrides: Partial<SupportHandlerPorts> = {}): SupportHandl
     readDiagTail: () => ['{"event":"app_start","version":"0.33.2"}', HOSTILE_LINE],
     readRecentFailures: () => FAILURES,
     readDelegateRecords: () => [],
+    // POO-260 U-C4 (D13): tests pin the memory-records source so the package
+    // is deterministic (the production default reads the real config dir).
+    readMemoryRecords: () => [],
     diagLog: () => ({ enabled: true, path: '/tmp/poo226-test/logs/diag.log' }),
     inspectCredentialStore: async () => ({ status: 'ready' }),
     appInfo: () => ({ version: '0.33.2', build: 'dev', os: 'darwin', osRelease: '25.6.0', arch: 'arm64', packaged: false }),
@@ -157,6 +160,9 @@ describe('supportPreviewReport (OBS-FB-02)', () => {
 
     const defaults = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, 'garbage')) as any
     expect(defaults.draft.category).toBe('bug')
+    // POO-260 U-C4 (D13): the memory-records row rides the same untickable
+    // diag-tail family. The pinned empty source here yields no memory rows;
+    // a dedicated POO-260 assertion covers the row family below.
     expect(defaults.draft.attachments.map((attachment: any) => attachment.name)).toEqual(['diag-tail.ndjson'])
   })
 
@@ -203,6 +209,27 @@ describe('supportPreviewReport (OBS-FB-02)', () => {
     expect(preview.items.some((item: any) => item.name === 'delegate-records.ndjson')).toBe(true)
   })
 
+  it('POO-260 U-C4 (D13): includeDiagTail on ships the redacted memory-records row (keywords never travel)', async () => {
+    const entries = [
+      { ts: 1, kind: 'skip', outcome: 'turn_undone', ids: ['S:g1:1'] },
+      { ts: 2, kind: 'extract', outcome: 'ok', ids: ['S:g2:1'], keywords: ['排期', '绝不出本机'], cost: 0.01, usage: { total: 3 } },
+    ] as const
+    const { handler } = await register({ readMemoryRecords: () => entries })
+    const preview = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, { includeDiagTail: true })) as any
+    const names = preview.draft.attachments.map((attachment: any) => attachment.name)
+    expect(names).toContain('memory-records.ndjson')
+    const attachment = preview.draft.attachments[names.indexOf('memory-records.ndjson')]
+    expect(attachment.contentType).toBe('application/x-ndjson')
+    const lines = attachment.content.trimEnd().split('\n')
+    expect(lines).toHaveLength(2)
+    const parsed = lines.map((line: string) => JSON.parse(line))
+    // newest first; ONLY ts/kind/outcome/ids — keywords/cost/usage stripped.
+    expect(parsed[0]).toEqual({ ts: 2, kind: 'extract', outcome: 'ok', ids: ['S:g2:1'] })
+    expect(parsed[1]).toEqual({ ts: 1, kind: 'skip', outcome: 'turn_undone', ids: ['S:g1:1'] })
+    expect(attachment.content).not.toContain('绝不出本机')
+    expect(preview.items.some((item: any) => item.name === 'memory-records.ndjson')).toBe(true)
+  })
+
   it('POO-533 (M8): includeDiagTail off ships NO delegate-records attachment', async () => {
     const entry = {
       v: 1, delegateId: 'd', kind: 'delegate' as const, status: 'completed', startedAt: 1,
@@ -228,7 +255,9 @@ describe('supportPreviewReport (OBS-FB-02)', () => {
     const preview = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, {})) as any
     expect(preview.draft.lastFailedRequestId).toBe('req_5f2c9a3e-1b4d-4c8e-9a0f-2b3c4d5e6f70')
     // Only the offered id skips them: the attachment still carries every entry.
-    expect(preview.items[1]).toMatchObject({ name: 'recent-failures.json', entries: 4 })
+    // (POO-260 U-C4: assert by NAME — the untickable row family may interleave
+    // delegate-records/memory-records between diag-tail and recent-failures.)
+    expect(preview.items.find((item: any) => item.name === 'recent-failures.json')).toMatchObject({ name: 'recent-failures.json', entries: 4 })
     expect(preview.draft.attachments[1].content).toContain('req_report_429')
     expect(preview.draft.attachments[1].content).toContain('req_probe_timeout')
   })
