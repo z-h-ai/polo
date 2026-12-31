@@ -223,3 +223,18 @@ export function readMemoryLogForFeedback(sessionId: string, options?: { limit?: 
   const limit = options?.limit ?? 200;
   return matched.length > limit ? matched.slice(matched.length - limit) : matched;
 }
+
+/**
+ * 反馈附件（支持报告）读取面：全量记录的同一脱敏视图（支持报告不绑定单一
+ * 会话，同 delegate-records 族「读已登记会话的盘上尾部」的跨会话口径）。
+ * 输出形状与 readMemoryLogForFeedback 完全一致——keywords 原文不出本机。
+ */
+export function readMemoryLogForFeedbackAllSessions(options?: { limit?: number }): MemoryFeedbackLogEntry[] {
+  const matched = readMemoryLogEntries().map(entry => {
+    const feedback: MemoryFeedbackLogEntry = { ts: entry.ts, kind: entry.kind, outcome: entry.outcome };
+    if (entry.ids && entry.ids.length > 0) feedback.ids = entry.ids;
+    return feedback;
+  });
+  const limit = options?.limit ?? 200;
+  return matched.length > limit ? matched.slice(matched.length - limit) : matched;
+}

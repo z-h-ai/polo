@@ -608,10 +608,14 @@ export class MemoryAdminClient {
 
   /**
    * POST …/search — 预召回与工具共用；供 Agent 时另带 `scope/sinceDays`。
-   * 故障抛错（`MemoryUnavailable` 等），绝不返回空 hits 代替故障。
+   * `keywords`（POO-260 U0 契约增补，新字段全可选）：客户端已抽取的关键词
+   * 数组——服务端只做字符集校验、不再抽取（防分隔字被二次切碎）；给定时
+   * 优先于 `query`。故障抛错（`MemoryUnavailable` 等），绝不返回空 hits
+   * 代替故障。
    */
   async searchMemory(productSpaceId: string, input: {
     query: string
+    keywords?: string[]
     layer?: MemoryEntryLayer
     projectId?: string
     limit?: number

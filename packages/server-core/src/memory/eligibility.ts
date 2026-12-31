@@ -55,3 +55,21 @@ export function computeMemoryEligibility(input: MemoryEligibilityInput): boolean
   if (input.automationRun === true) return false;
   return true;
 }
+
+/**
+ * 不合格原因（skip 行 outcome；P-D3-4 断言 `source:internal` 字面量）。
+ * 与 computeMemoryEligibility 同一门序；合格返回 'eligible'。
+ * `switch:unknown`：缓存无行（尚未有过服务端裁决）——保守按不合格，
+ * 绝不用「未知」伪造开（缓存绝不覆盖服务端裁决）。
+ */
+export function memoryEligibilityReason(input: MemoryEligibilityInput): string {
+  if (!input.operationsEnabled) return 'operations:off';
+  if (input.userSwitchEnabled !== true) return input.userSwitchEnabled === false ? 'switch:off' : 'switch:unknown';
+  if (!input.accountId) return 'signed-out';
+  if (!input.sessionProductSpaceId || input.sessionProductSpaceId !== input.activeProductSpaceId) return 'space-fence';
+  if (!isMemoryEligibleTurnSource(input.activeTurnSource)) return `source:${input.activeTurnSource ?? 'internal'}`;
+  if (input.hidden === true) return 'hidden';
+  if (input.isMini === true) return 'mini';
+  if (input.automationRun === true) return 'automation-run';
+  return 'eligible';
+}

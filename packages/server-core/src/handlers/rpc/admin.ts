@@ -119,6 +119,7 @@ import {
   refreshMemorySpaceSwitchCache,
   setMemoryCapabilitiesFetcher,
 } from '../../memory/switch-cache'
+import { setMemoryAdminSessionFactory } from '../../memory/session-funnel'
 import {
   MemoryAdminClient,
   MemoryDisabledError,
@@ -1484,6 +1485,27 @@ export function registerAdminHandlers(
   // Once-per-process; the listener itself is synchronous registration and the
   // refresh inside is fire-and-forget + single-flight + silent.
   installMemorySwitchScopeListener()
+
+  // POO-260 U-C4/C5: 提取排水的生产客户端工厂——与 capabilities 取数器同一
+  // 鉴权链路（ensureValidTokens 的 bearer 交给 MemoryAdminClient 的 fetch
+  // transport）。未登录 → null（排水跳过）；SessionManager 只见本工厂接口。
+  setMemoryAdminSessionFactory(async scope => {
+    try {
+      const adminUrl = requireAdminUrl()
+      const manager = getCredentialManager()
+      const tokenResult = await ensureValidTokens(adminUrl, manager, sessions, deps)
+      if (!tokenResult.tokens) return null
+      return new MemoryAdminClient({
+        adminUrl,
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+        accessToken: tokenResult.tokens.accessToken,
+      })
+    } catch {
+      // 鉴权链路故障按「本次不可用」处理：排水方按 MemoryUnavailable 语义退避。
+      return null
+    }
+  })
 
   // The Main-side switch transaction verifies the target space against the
   // account's contract-validated visible list (server-authoritative). The

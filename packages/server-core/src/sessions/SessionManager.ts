@@ -13,8 +13,19 @@ import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate
 import type { DelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
 import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback, summarizeForLog, type DelegateLogEntry } from '../../../shared/src/agent/delegate/log'
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
-import { delegatePolicyMatches, getAdminDelegatePolicy } from '@polo-ai/shared/config'
+import { delegatePolicyMatches, getAdminDelegatePolicy, getAdminPersonalMemory, getMemorySpaceSwitch } from '@polo-ai/shared/config'
+import { MemoryAdminClient, MemoryUnavailable, type MemorySearchHit } from '@polo-ai/shared/admin/memory-admin-client'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
+// POO-260 U-C4/C5/C7: 记忆接缝——SessionManager 只留漏斗/注入/事件，
+// 记忆逻辑全部在 ../memory/*（防体量冲突，见锁定 Plan §8 风险表）。
+import { computeMemoryEligibility, memoryEligibilityReason, type MemoryEligibilityInput } from '../memory/eligibility'
+import { appendMemoryLog, readMemoryLogForFeedback, type MemoryLogEntry } from '../memory/internal-log'
+import { appendPendingRecord, type MemoryTurnExit } from '../memory/pending-queue'
+import { MemoryExtractor, type MemoryExtractionClient, type MemoryExtractorHost } from '../memory/extractor'
+import { PreRecallEngine, type PreRecallResult } from '../memory/recall'
+import type { MemoryCaptureState, MemoryRound, NoteTurnBoundaryInput } from '../memory/turn-boundary'
+import { noteTurnBoundary, nextBoundarySeq } from '../memory/turn-boundary'
+import { getMemoryAdminSessionFactory } from '../memory/session-funnel'
 import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 每回合目录）。
 // POO-610（C3）：结算观察不再接线（一期整个关掉自动攒——不再喂引擎），
@@ -1486,6 +1497,13 @@ interface ManagedSession {
   lastFinalMessageId?: string
   // Turn baseline: last final assistant message ID at turn start (runtime-only, not persisted)
   turnStartFinalMessageId?: string
+  // POO-260 U-C4（D3 r2 机制 1～2）——记忆漏斗运行时字段，不持久化：
+  // 回合起点登记（提交段写入），中断轮的排除范围与首轮快照起点由此定位。
+  memoryRound?: MemoryRound
+  // 每会话采集水位（settled＋excluded）；undefined＝会话尚无合格边界。
+  memoryCapture?: MemoryCaptureState
+  // 边界序号（同代自增、换代归 1——先交接后硬停的竞态下 seq=2）。
+  memoryBoundarySeq?: { generation: number; seq: number }
   // POO-479 unit 4 — no-motion watchdog (plan Q6). Armed from the turn's
   // `prompt_dispatched` (pi-agent.ts enqueues it right after writing the
   // prompt); ANY later event cancels it; at NO_MOTION_RESEND_TIMEOUT_MS an
@@ -12251,6 +12269,9 @@ export class SessionManager implements ISessionManager {
           // the turn without onProcessingStopped — consume the pending title
           // here (exactly once; no-op when the turn already streamed text).
           this.consumePendingTitleGeneration(managed)
+          // POO-260 U-C4: 授权交接也是轮终点（不走 onProcessingStopped）——
+          // 边界漏斗在此登记（快照到暂停点，用户答复后续跑续采）。
+          this.noteMemoryTurnBoundary(managed, 'handoff:auth')
 
           // POO-134 F2: a pending permission handoff pauses the Goal RIGHT
           // NOW (clock folds immediately — never charges the time the user
@@ -16292,6 +16313,16 @@ export class SessionManager implements ISessionManager {
         this.setProcessing(managed, true)
         managed.streamingText = ''
         managed.processingGeneration++
+        // POO-260 U-C4 机制 1（回合起点登记，提交段内一行）：首次启用的快照
+        // 起点、中断轮的排除范围都按本轮起点定位。续跑重入（resumePendingAgent
+        // Turn 以 existingMessageId 复用已持久化答复）也走这里——startMsgId
+        // 落在复用的答复消息上。运行时字段，不持久化。
+        managed.memoryRound = {
+          generation: managed.processingGeneration,
+          startMsgId: turnUserMessageId ?? existingMessageId ?? null,
+          startedAt: managed.lastMessageAt,
+        }
+        managed.memoryBoundarySeq = undefined
         // A new turn starts a NEW question lifecycle — a prior stop/archive
         // tombstone no longer applies to this generation.
         managed.questionLifecycleTombstone = undefined
@@ -16396,6 +16427,10 @@ export class SessionManager implements ISessionManager {
       // The turn has claimed its processing generation — the reservation is
       // consumed; isProcessing now gates subsequent callers.
       turnStarted = true
+      // POO-260 U-C7（D6 预召回）：与后续发送前工作并行发起（fire-and-forget
+      // promise，装配点 await 截止）。资格门在 begin 内（mini/hidden/来源/
+      // 围栏/开关）；此处之后到装配点之间的既有异步工作与检索重叠。
+      this.beginMemoryPreRecall(managed, message, invocationSource)
     } finally {
       if (holdsReservation) {
         this.releaseTurnStartReservation(managed, sessionId, turnStarted)
@@ -16968,6 +17003,17 @@ export class SessionManager implements ISessionManager {
         managed.pendingProjectModelContext = undefined
         effectiveMessage = `${effectiveMessage}\n\n${buildProjectModelContextReminder(pendingProject.block)}`
         sessionLog.info(`PC_INJECT_MODEL_CONTEXT docs=${pendingProject.docs} bytes=${pendingProject.bytes}`)
+      }
+
+      // POO-260 U-C7（D6 预召回注入）：项目块之后追加记忆块——一次性
+      // system-reminder（引擎内已围栏），当轮有效、不落盘、compact 后不补
+      // （「落盘/补注」由不触碰持久化保证：本块只进 effectiveMessage）。
+      // pm_disabled/pm_feature_disabled/超时/熔断 → 引擎回 null，无块无告知行
+      // （用户主动关与故障静默语义见 D6）；不可达 → 引擎回告知行。
+      const memoryRecallBlock = await this.awaitMemoryPreRecall()
+      if (memoryRecallBlock) {
+        effectiveMessage = `${effectiveMessage}\n\n${memoryRecallBlock}`
+        sessionLog.info(`MEMORY_RECALL_INJECT outcome=${this.lastMemoryRecallResult?.outcome ?? 'unknown'} ids=${this.lastMemoryRecallResult?.injectedIds.length ?? 0} elapsed=${this.lastMemoryRecallResult?.elapsedMs ?? 0}ms`)
       }
 
       // POO-358 (rule 17): a RESTRICTED turn tells the model ONCE — one line
@@ -18926,6 +18972,11 @@ export class SessionManager implements ISessionManager {
     // (fire-and-forget — never blocks the turn settlement; the throttle and
     // the failure-keeps-old-value rule live in refreshTopicSummaryThrottled).
     this.scheduleTopicSummaryRefresh(managed)
+    // POO-260 U-C4（D3 r2 机制 3）：回合边界漏斗主挂点——complete/interrupted/
+    // error/timeout 四出口同点分类（合格建采集记录并调度 15s 排水；不合格写
+    // skip；中断排除本轮 assistant 产物）。同步、整体 try/catch，失败只留内部
+    // 记录与日志。
+    this.noteMemoryTurnBoundary(managed, reason)
     // POO-424: a turn that did not complete normally leaves its in-flight
     // billing runs interrupted — close them so they stop occupying the
     // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
@@ -19967,6 +20018,8 @@ export class SessionManager implements ISessionManager {
       // the turn without onProcessingStopped — consume the pending title here
       // (exactly once; no-op when the turn already streamed text).
       this.consumePendingTitleGeneration(managed)
+      // POO-260 U-C4: 提问交接的边界登记（P-D3-1/2 的交接侧出口）。
+      this.noteMemoryTurnBoundary(managed, 'handoff:question')
 
       // POO-134 F2: a structured-question handoff pauses the Goal RIGHT NOW
       // (clock folds immediately). The structured answer below resumes it.
@@ -23008,6 +23061,9 @@ export class SessionManager implements ISessionManager {
         managed.agent.interruptForHandoff(AbortReason.PlanModeRequested)
         this.setProcessing(managed, false)
         this.consumePendingTitleGeneration(managed)
+        // POO-260 U-C4: 计划确认超时的中断交接同样是不走 onProcessingStopped
+        // 的轮终点——边界漏斗在此登记（交接续跑由计划续跑重入承接）。
+        this.noteMemoryTurnBoundary(managed, 'handoff:plan_timeout')
         this.sendEvent({ type: 'complete', sessionId: managed.id, tokenUsage: managed.tokenUsage }, managed.workspace.id)
       }
       this.sendEvent({
@@ -23450,6 +23506,327 @@ export class SessionManager implements ISessionManager {
     managed.pendingTitleGeneration = undefined
     sessionLog.info(`Triggering deferred title generation for session ${managed.id}`)
     void this.generateTitle(managed, pending.userMessage, pending.initialTitle)
+  }
+
+  // =========================================================================
+  // POO-260 U-C4/C5/C7 — personal-memory funnel（D3 r2 机制 1～6 ＋ D6 预召回）。
+  // SessionManager 只留接缝：资格输入装配、四处出口的边界登记、提取/预召回
+  // host、memory_notice info 行；记忆逻辑全部在 ../memory/*（Plan §8 风险表：
+  // 接缝纯函数化，防本文件体量冲突）。
+  // =========================================================================
+
+  /** 记忆资格输入（D12 全与门）。缓存无行＝未知 → 保守不合格（switch:unknown）。 */
+  private memoryEligibilityInput(managed: ManagedSession, source: InvocationSource | undefined): MemoryEligibilityInput {
+    const accountId = managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? null
+    let userSwitchEnabled: boolean | undefined
+    if (accountId && managed.productSpaceId) {
+      userSwitchEnabled = getMemorySpaceSwitch(
+        createProductSpaceContextKey(accountId as never, managed.productSpaceId as never),
+      )?.enabled
+    }
+    return {
+      operationsEnabled: getAdminPersonalMemory(),
+      userSwitchEnabled: userSwitchEnabled ?? false,
+      accountId,
+      sessionProductSpaceId: managed.productSpaceId,
+      activeProductSpaceId: getRuntimeActiveProductSpace(),
+      activeTurnSource: source,
+      hidden: managed.hidden,
+      isMini: managed.systemPromptPreset === 'mini',
+      automationRun: Boolean(managed.triggeredBy?.automationRunId) && Boolean(managed.projectId),
+    }
+  }
+
+  /** 记忆空间三元组（内部记录与队列记录的 spaceKey）。 */
+  private memorySpaceKeyFor(managed: ManagedSession): { accountId: string; productSpaceId: string; projectId?: string } | null {
+    const accountId = managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId
+    if (!accountId || !managed.productSpaceId) return null
+    return {
+      accountId,
+      productSpaceId: managed.productSpaceId,
+      ...(managed.projectId ? { projectId: managed.projectId } : {}),
+    }
+  }
+
+  /**
+   * 边界漏斗（机制 3）：主挂点 onProcessingStopped 与三交接出口都走这里。
+   * 同步、整体 try/catch——记忆模块抛错绝不影响回合收尾（U-C3 Proof 纪律）。
+   * 记录落盘（同步 append）成功才调度 15s 排水；写盘失败写 skip 记录，内容
+   * 由下一个合格边界带走。
+   */
+  noteMemoryTurnBoundary(managed: ManagedSession, exit: MemoryTurnExit, sourceOverride?: InvocationSource): void {
+    try {
+      const source = sourceOverride ?? managed.activeTurnSource
+      const eligibility = this.memoryEligibilityInput(managed, source)
+      const spaceKey = this.memorySpaceKeyFor(managed)
+      const messages = managed.messages.map(message => ({
+        id: message.id,
+        role: message.role,
+        timestamp: message.timestamp,
+        ...(message.content !== undefined ? { content: message.content } : {}),
+        ...(message.isIntermediate !== undefined ? { isIntermediate: message.isIntermediate } : {}),
+        ...(message.isQueued !== undefined ? { isQueued: message.isQueued } : {}),
+        ...(message.toolName !== undefined ? { toolName: message.toolName } : {}),
+        ...(message.toolStatus !== undefined ? { toolStatus: message.toolStatus } : {}),
+      }))
+      const seq = nextBoundarySeq(managed.memoryBoundarySeq, managed.processingGeneration)
+      const input: NoteTurnBoundaryInput = {
+        sessionId: managed.id,
+        generation: managed.processingGeneration,
+        seq,
+        exit,
+        source,
+        eligible: spaceKey !== null && computeMemoryEligibility(eligibility),
+        eligibilityReason: memoryEligibilityReason(eligibility),
+        spaceKey: spaceKey ?? { accountId: eligibility.accountId ?? '', productSpaceId: managed.productSpaceId ?? '' },
+        messages,
+        round: managed.memoryRound ?? null,
+        capture: managed.memoryCapture,
+        now: Date.now(),
+      }
+      const result = noteTurnBoundary(input)
+      managed.memoryCapture = result.capture
+      managed.memoryBoundarySeq = { generation: managed.processingGeneration, seq }
+      for (const entry of result.logEntries) appendMemoryLog(entry)
+      if (result.record) {
+        if (appendPendingRecord(result.record)) {
+          this.memoryExtractor.noteBoundaryRecorded(managed.id)
+        } else {
+          appendMemoryLog({
+            v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
+            ...(spaceKey ? { spaceKey } : {}), outcome: 'queue_write_failed', ids: [result.record.id],
+          })
+        }
+      }
+    } catch (error) {
+      sessionLog.warn(`[memory] boundary note failed for session ${managed.id} (exit=${exit}):`, error)
+    }
+  }
+
+  /** 提取排水 host（懒建；存活复核只读内存态，完成走 runHeadlessCompletion）。 */
+  private memoryExtractorHostOnce: MemoryExtractorHost | null = null
+  private memoryExtractorOnce: MemoryExtractor | null = null
+  private get memoryExtractor(): MemoryExtractor {
+    if (!this.memoryExtractorOnce) {
+      const manager = this
+      const host: MemoryExtractorHost = {
+        now: () => Date.now(),
+        setTimer: (fn, ms) => {
+          const timer = setTimeout(fn, ms)
+          timer.unref?.()
+          return timer
+        },
+        clearTimer: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        getSessionView: sessionId => {
+          const managed = manager.sessions.get(sessionId)
+          if (!managed) return { exists: false, messageIds: new Set<string>() }
+          return {
+            exists: true,
+            messageIds: new Set(managed.messages.map(message => message.id)),
+          }
+        },
+        runCompletion: async input => {
+          const workspaceRootPath = manager.runtimeWorkspace?.rootPath ?? ''
+          const text = await manager.runHeadlessCompletion({
+            workspaceRootPath,
+            prompt: input.prompt,
+            mini: true,
+            purpose: 'memory-extract',
+            ...(input.billingScope ? { billingScope: input.billingScope } : {}),
+          })
+          // 用量取数依赖后端 runMiniCompletion 的 usage 通道（批 2 未接）：
+          // D13 不变量由 extractor 侧兜底（无用量 → cost:null/unavailable）。
+          return { text }
+        },
+        getClient: spaceKey => manager.buildMemoryExtractionClient(spaceKey),
+        appendLog: entry => appendMemoryLog(entry),
+        emitNotice: (sessionId, appliedTitles, unchangedCount, digestWritten) => {
+          manager.emitMemoryNoticeLine(sessionId, appliedTitles, unchangedCount, digestWritten)
+        },
+      }
+      this.memoryExtractorHostOnce = host
+      this.memoryExtractorOnce = new MemoryExtractor(host)
+      // 启动恢复排水（机制 6 触发）：队列里的待完成记录排空一次。
+      this.memoryExtractorOnce.recover()
+    }
+    return this.memoryExtractorOnce
+  }
+
+  /** 记忆 API 客户端（真实传输接 admin 鉴权链路；未装配/未登录 → 抛 MemoryUnavailable）。 */
+  private buildMemoryExtractionClient(spaceKey: { accountId: string; productSpaceId: string; projectId?: string }): MemoryExtractionClient {
+    const factory = getMemoryAdminSessionFactory()
+    if (!factory) throw new MemoryUnavailable('memory admin session factory unavailable')
+    const clientPromise = factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+    const resolve = async (): Promise<MemoryAdminClient> => {
+      const resolved = await clientPromise
+      if (!resolved) throw new MemoryUnavailable('not signed in')
+      return resolved
+    }
+    return {
+      searchCandidates: async keywords => {
+        const resolved = await resolve()
+        const response = await resolved.searchMemory(spaceKey.productSpaceId, {
+          query: '',
+          keywords,
+          limit: 20,
+        })
+        return response.hits.map(hit => ({
+          id: hit.id,
+          ...(hit.title !== undefined ? { title: hit.title } : {}),
+          body: hit.body,
+          ...(hit.category !== undefined ? { category: hit.category } : {}),
+        }))
+      },
+      listOngoing: async () => {
+        const resolved = await resolve()
+        const list = await resolved.listEntries(spaceKey.productSpaceId, {
+          category: 'ongoing',
+          status: 'active',
+          limit: 30,
+          ...(spaceKey.projectId ? { projectId: spaceKey.projectId } : {}),
+        })
+        return list.entries.map(entry => ({
+          id: entry.id,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          body: entry.body,
+        }))
+      },
+      listSuppressions: async () => {
+        const resolved = await resolve()
+        return await resolved.listSuppressions(spaceKey.productSpaceId)
+      },
+      batchApply: async input => {
+        const resolved = await resolve()
+        return await resolved.batchApplyEntries(spaceKey.productSpaceId, {
+          items: input.items,
+          ...(input.digest ? { digest: input.digest } : {}),
+          sourceKeyPrefix: input.sourceKeyPrefix,
+        })
+      },
+    }
+  }
+
+  /** memory_notice info 行（「已记住：……」；不进模型上下文，纯用户面提示）。 */
+  private emitMemoryNoticeLine(sessionId: string, appliedTitles: string[], unchangedCount: number, digestWritten: boolean): void {
+    try {
+      const managed = this.sessions.get(sessionId)
+      if (!managed) return
+      const parts: string[] = []
+      if (appliedTitles.length > 0) parts.push(i18n.t('memory.notice.saved', { count: appliedTitles.length, titles: appliedTitles.join('、') }))
+      if (unchangedCount > 0) parts.push(i18n.t('memory.notice.unchanged', { count: unchangedCount }))
+      if (digestWritten) parts.push(i18n.t('memory.notice.digest'))
+      const message = parts.filter(part => part.length > 0).join(' ')
+      if (!message) return
+      this.sendEvent({
+        type: 'info',
+        sessionId,
+        message,
+        statusType: 'memory_notice',
+        level: 'info',
+      }, managed.workspace.id)
+    } catch (error) {
+      sessionLog.warn(`[memory] notice emit failed for session ${sessionId}:`, error)
+    }
+  }
+
+  /** 预召回引擎（进程级一个；熔断/自适应状态随进程）。 */
+  private preRecallEngineOnce: PreRecallEngine | null = null
+  private get preRecallEngine(): PreRecallEngine {
+    if (!this.preRecallEngineOnce) {
+      const manager = this
+      this.preRecallEngineOnce = new PreRecallEngine({
+        async searchByKeywords(input) {
+          const scope = manager.currentRecallScope
+          if (!scope) throw new Error('RECALL_SCOPE_MISSING')
+          const factory = getMemoryAdminSessionFactory()
+          if (!factory) throw new MemoryUnavailable('memory admin session factory unavailable')
+          const client = await factory({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
+          if (!client) throw new MemoryUnavailable('not signed in')
+          const response = await client.searchMemory(scope.productSpaceId, {
+            query: '',
+            keywords: input.keywords,
+            ...(input.projectId ? { projectId: input.projectId } : {}),
+            limit: 24,
+          })
+          return response.hits as MemorySearchHit[] as import('../memory/recall').RecallHit[]
+        },
+      }, {
+        log: entry => appendMemoryLog(entry),
+      })
+    }
+    return this.preRecallEngineOnce
+  }
+
+  /** 当前预召回轮的空间语境（sendMessage 装配；run 前设置，run 后清）。 */
+  private currentRecallScope: { accountId: string; productSpaceId: string; projectId?: string } | null = null
+
+  /**
+   * sendMessage 的预召回接缝：资格合格时并行发起（fire-and-forget promise），
+   * 装配点 await 截止。返回 null＝本轮无块（超时/熔断/disabled/无命中）。
+   */
+  private beginMemoryPreRecall(managed: ManagedSession, message: string, invocationSource: InvocationSource): void {
+    try {
+      const eligibility = this.memoryEligibilityInput(managed, invocationSource)
+      const spaceKey = this.memorySpaceKeyFor(managed)
+      // 子智能体/mini 回合不召回（D6）；资格门同沉淀（desktop/messaging×围栏）。
+      if (!spaceKey || !computeMemoryEligibility(eligibility)) {
+        this.pendingMemoryRecall = Promise.resolve(null)
+        return
+      }
+      this.currentRecallScope = spaceKey
+      const isFirstUserMessage = managed.messages.every(candidate => candidate.role !== 'user' || candidate.isIntermediate === true || candidate.isQueued === true)
+      this.pendingMemoryRecall = this.preRecallEngine
+        .run({
+          sessionId: managed.id,
+          turnId: `g${managed.processingGeneration}`,
+          spaceKey,
+          userMessage: message,
+          isFirstUserMessage,
+        })
+        .then((result: PreRecallResult) => {
+          this.lastMemoryRecallResult = result
+          return result.block ?? null
+        })
+        .catch(() => {
+          this.lastMemoryRecallResult = undefined
+          return null
+        })
+        .finally(() => {
+          this.currentRecallScope = null
+        })
+    } catch (error) {
+      sessionLog.warn(`[memory] pre-recall start failed for session ${managed.id}:`, error)
+      this.pendingMemoryRecall = Promise.resolve(null)
+    }
+  }
+
+  private pendingMemoryRecall: Promise<string | null> = Promise.resolve(null)
+  private lastMemoryRecallResult: PreRecallResult | undefined
+
+  /** 装配点取回预召回块（带兜底截止——引擎自身有 deadline，这里再兜一层）。 */
+  private async awaitMemoryPreRecall(): Promise<string | null> {
+    try {
+      return await Promise.race([
+        this.pendingMemoryRecall,
+        new Promise<null>(resolve => {
+          const timer = setTimeout(() => resolve(null), SessionManager.MEMORY_RECALL_AWAIT_CAP_MS)
+          timer.unref?.()
+        }),
+      ])
+    } catch {
+      return null
+    }
+  }
+
+  /** 装配点兜底截止（引擎 deadline 800/400ms＋调度余量）。 */
+  private static readonly MEMORY_RECALL_AWAIT_CAP_MS = 1_500
+
+  /** 本轮「参考了」行的数据（注入 ∪ 工具命中）；sendMessage 注入点后读取。 */
+  takeMemoryReferencesForTurn(): Array<{ id: string; title?: string }> {
+    const result = this.lastMemoryRecallResult
+    this.lastMemoryRecallResult = undefined
+    if (!result || result.outcome !== 'injected') return []
+    return result.injectedIds.map(id => ({ id }))
   }
 
   // -------------------------------------------------------------------------

@@ -23,6 +23,7 @@
 
 import { extractMemoryKeywords } from '@polo-ai/shared/memory/keywords';
 import { isMemorySuppressed, type SuppressionLike } from '@polo-ai/shared/memory/matcher';
+import { MemoryDisabledError, MemoryFeatureDisabledError } from '@polo-ai/shared/admin/memory-admin-client';
 import {
   MEMORY_DIGEST_MAX_CHARS,
   MEMORY_DRAIN_DELAY_MS,
@@ -468,6 +469,16 @@ export class MemoryExtractor {
     try {
       applied = await client.batchApply({ items: batchItems, ...(digestPayload ? { digest: digestPayload } : {}), sourceKeyPrefix: leadId });
     } catch (error) {
+      if (error instanceof MemoryDisabledError || error instanceof MemoryFeatureDisabledError) {
+        // 关态写（pm_disabled＝用户已关 / pm_feature_disabled＝运营未配）：
+        // 重试无意义——整组落墓碑丢弃，不退避（服务端是唯一权威，开关重开后
+        // 的内容由后续边界新采）。
+        for (const record of group) {
+          appendPendingStateLine('done', record.id, this.host.queueOptions);
+          this.host.appendLog(this.skipEntry(record, error instanceof MemoryDisabledError ? 'pm_disabled' : 'pm_feature_disabled'));
+        }
+        return;
+      }
       this.failGroup(group, error, completion.cost, completion.usage);
       return;
     }

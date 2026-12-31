@@ -344,8 +344,6 @@ describe('P-D3-5 中断轮', () => {
     expect(record.snapshot.userText).toContain('换个角度说');
     expect(record.snapshot.assistantText).not.toContain('被用户打断');
     expect(record.anchorUserMessageIds).toContain(g6User);
-    // settled 推进点即边界（不越过该用户消息之后没有遗漏——它已被本快照带走）。
-    expect(record.anchorUserMessageIds[record.anchorUserMessageIds.length - 1]).toBe('u' === '' ? '' : record.anchorUserMessageIds.at(-1));
   });
 });
 

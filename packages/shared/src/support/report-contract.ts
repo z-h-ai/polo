@@ -324,6 +324,56 @@ export function buildDelegateRecordsAttachment(
   };
 }
 
+// ---------------------------------------------------------------------------
+// POO-260 U-C4 (D13): the memory-records attachment — the personal-memory
+// internal log rides the SAME untickable row family as the delegate records
+// (disk-first, redacted, capped). Red line: the feedback view carries ONLY
+// ts/kind/outcome/ids — keywords derive from private chat messages and never
+// leave the machine (readMemoryLogForFeedback is the only reader).
+// ---------------------------------------------------------------------------
+
+export const SUPPORT_REPORT_MEMORY_RECORDS_ATTACHMENT_NAME = 'memory-records.ndjson';
+export const SUPPORT_REPORT_MEMORY_RECORDS_MAX_ENTRIES = 50;
+export const SUPPORT_REPORT_MEMORY_RECORDS_MAX_BYTES = 8 * 1024;
+
+/** 反馈附件口径的内存记录行（server-core readMemoryLogForFeedback 的输出形状）。 */
+export interface MemoryRecordFeedbackLine {
+  ts: number
+  kind: string
+  outcome: string
+  ids?: string[]
+}
+
+/** NDJSON，最新在前；先裁条数再裁字节（同 buildDelegateRecordsAttachment）。 */
+export function buildMemoryRecordsAttachment(
+  entries: readonly MemoryRecordFeedbackLine[],
+  options: { maxEntries?: number; maxBytes?: number } = {},
+): SupportReportAttachment | null {
+  if (entries.length === 0) return null;
+  const maxEntries = options.maxEntries ?? SUPPORT_REPORT_MEMORY_RECORDS_MAX_ENTRIES;
+  const maxBytes = options.maxBytes ?? SUPPORT_REPORT_MEMORY_RECORDS_MAX_BYTES;
+  const lines: string[] = [];
+  let bytes = 0;
+  for (const entry of [...entries].reverse()) {
+    if (lines.length >= maxEntries) break;
+    const line = JSON.stringify({
+      ts: entry.ts,
+      kind: entry.kind,
+      outcome: redactDiagText(String(entry.outcome ?? '')),
+      ...(Array.isArray(entry.ids) && entry.ids.length > 0 ? { ids: entry.ids.map(id => redactDiagText(String(id))) } : {}),
+    });
+    if (bytes + line.length + 1 > maxBytes) break;
+    lines.push(line);
+    bytes += line.length + 1;
+  }
+  if (lines.length === 0) return null;
+  return {
+    name: SUPPORT_REPORT_MEMORY_RECORDS_ATTACHMENT_NAME,
+    contentType: 'application/x-ndjson',
+    content: normalizeSupportReportText(`${lines.join('\n')}\n`),
+  };
+}
+
 /**
  * Requests the feedback flow itself makes: submitting a report, the public
  * probe behind the diagnostics page's connectivity row, and — POO-343 review

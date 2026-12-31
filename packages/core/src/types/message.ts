@@ -437,7 +437,7 @@ export interface Message {
   // as the remnant divider, never a chat bubble.
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined' | 'memory_notice';
   /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
@@ -580,7 +580,7 @@ export interface StoredMessage {
   // union above).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined' | 'memory_notice';
   /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to (persisted for reload). */
