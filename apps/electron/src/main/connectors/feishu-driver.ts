@@ -128,8 +128,28 @@ export type FeishuConnectOutcome =
     }
 
 export interface FeishuConnectHooks {
-  /** Fired once, when `config init --new` surfaces the authorization URL. */
+  /**
+   * The authorization page URL is ready to open. Fires ONCE PER PAGE: the
+   * create stage's page, EVERY login-round re-issue, and the message stage's
+   * 补开页 all ride this hook (the host opens each in the auth window).
+   */
   onVerificationUrl?: (url: string) => void
+  /**
+   * POO-663 U3 (FCONN-01): the create stage (`config init --new`) settled
+   * WITHOUT failure — exit 0, or a non-zero exit whose state probe found the
+   * app configured — and the user-scope login stage is about to start. The
+   * host tears the create-page auth window down and swaps in a fresh one; the
+   * login page's own URL arrives right after through `onVerificationUrl`.
+   * Fires AT MOST ONCE per connect, synchronously BEFORE the first
+   * `runLoginRound()`. Failure paths, the login-start path (no init stage)
+   * and the already-authorized path never fire it. Hook exceptions are
+   * swallowed — a broken host must not fail the connect.
+   *
+   * PRESENCE of this hook also arms the swap deadline below
+   * (`swapLoginPageDeadlineMs`): without a host to swap the window, the old
+   * single-window behavior is kept byte-identical.
+   */
+  onCreateStageDone?: () => void
   /**
    * POO-513 U5: message-stage channel health transitions. PRESENCE of this
    * hook ENABLES the message stage after the identity is ready — without it
@@ -219,7 +239,24 @@ export interface FeishuDriverOptions {
    * stay fast; the cap math itself is unchanged.
    */
   retryBackoffInitialMs?: number
+  /**
+   * POO-663 U3: the swap deadline — how long the flow waits after the create
+   * stage settled for the login page URL to arrive before declaring a visible
+   * failure (「工具出错，再试一次」) instead of hanging the swallowed window
+   * silently. Production 30s; tests shrink it. Armed ONLY when the host
+   * provided `onCreateStageDone` (no host swap → no deadline).
+   */
+  swapLoginPageDeadlineMs?: number
 }
+
+/**
+ * POO-663 U3: production swap deadline (30s). Expiry settles
+ * failed/cli_error UNLESS the current round already admitted its URL, the
+ * exchange started, or the backoff ladder owns the next round (network
+ * lapses stay unlimited per POO-577; the deadline re-arms when the next
+ * round actually starts).
+ */
+const SWAP_LOGIN_PAGE_DEADLINE_MS = 30_000
 
 const PLATFORM_KEY = `${process.platform}-${process.arch}`
 
@@ -777,6 +814,96 @@ export class FeishuConnectorDriver {
     // 'close' events can both fire for one failed spawn; without this flag
     // they would chain TWO concurrent round chains.
     let loginRoundScheduled = false
+    // ------------------------------------------------------------------
+    // POO-663 U3: the auth-window swap (create page → login page) and its
+    // deadline. The flow itself never touches windows — it only SIGNALS the
+    // host (onCreateStageDone, right before the first login round) and keeps
+    // a bounded deadline so a swapped-away window whose login page never
+    // arrives fails VISIBLY (工具出错 → 再试一次) instead of hanging forever.
+    // ------------------------------------------------------------------
+    const swapDeadlineMs = this.options.swapLoginPageDeadlineMs ?? SWAP_LOGIN_PAGE_DEADLINE_MS
+    /** The deadline exists ONLY when a host actually swaps the window. */
+    const swapDeadlineArmed = typeof hooks.onCreateStageDone === 'function'
+    /** The create stage settled and the host hook fired (the swap is happening). */
+    let createStageSettled = false
+    let swapDeadlineTimer: ReturnType<typeof setTimeout> | null = null
+    /**
+     * The LIVE round's page URL (the plan's 兜底只认「被采纳」的 URL). Hoisted
+     * to flow scope so the deadline callback can read it; reset at each round
+     * start — the ladder's between-rounds gap is exempted via
+     * `loginRoundScheduled`, not via stale round state.
+     */
+    let admittedRoundUrl: string | null = null
+    /**
+     * The LIVE round's device-code exchange flag (POO-577 shape, hoisted for
+     * the deadline callback; reset at each round start — per-round read, no
+     * sticky flag).
+     */
+    let exchangeStarted = false
+    /** The LIVE round's L1 child — the session's transient slot races the poll loop. */
+    let currentL1: ChildProcess | null = null
+    /** The most recent classified login-stage step failure (the deadline's detail bucket). */
+    let lastLoginStepClass: FeishuStepErrorClass | null = null
+    const clearSwapDeadline = (): void => {
+      if (swapDeadlineTimer) {
+        clearTimeout(swapDeadlineTimer)
+        swapDeadlineTimer = null
+      }
+    }
+    const armSwapDeadline = (): void => {
+      if (!swapDeadlineArmed) return
+      clearSwapDeadline()
+      swapDeadlineTimer = setTimeout(() => {
+        swapDeadlineTimer = null
+        if (session.finished) return
+        // The backoff ladder owns the next round (a network lapse — POO-577
+        // keeps it unlimited until cancel): NOT a settle. And the ladder is
+        // not an endpoint — runLoginRound re-arms this deadline when the next
+        // round actually starts.
+        if (loginRoundScheduled) {
+          console.error('[feishu-driver] swap deadline hit while a login round is already scheduled — the backoff ladder owns the wait')
+          return
+        }
+        // The current round made progress (its page was admitted / the
+        // device-code exchange is running) — the wait is legitimate.
+        if (admittedRoundUrl !== null || exchangeStarted) return
+        // Best-effort SIGTERM of the CURRENT L1 before settling: the poll
+        // loop keeps overwriting the session's transient-child slot, so the
+        // session cleanup alone cannot be relied on to kill it.
+        if (currentL1 && currentL1.exitCode === null && currentL1.signalCode === null) {
+          try {
+            currentL1.kill('SIGTERM')
+          } catch {
+            // Already gone.
+          }
+        }
+        session.finish({
+          outcome: 'failed',
+          reason: 'cli_error',
+          detail: feishuStepClassToDetail(lastLoginStepClass ?? 'indeterminate'),
+          message: `login page never arrived within ${swapDeadlineMs}ms after the create stage (auth window swap deadline)`,
+          durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+        })
+      }, swapDeadlineMs)
+      swapDeadlineTimer.unref?.()
+    }
+    // Every exit path (connected / cancelled / failed / quit) stops the timer.
+    session.onFinish(clearSwapDeadline)
+    /**
+     * POO-663 U3: the create stage ended without failure — log the settle
+     * (FCONN-02 取数: this line and the later「login page admitted」line
+     * bracket the window-swap gap), notify the host, and start the deadline.
+     */
+    const noteCreateStageDone = (initExitCode: number | null): void => {
+      console.error(`[feishu-driver] create stage settled (init exit ${initExitCode ?? 'unknown'}) after ${Math.round((this.options.now?.() ?? Date.now()) - startedAt)}ms — swapping the auth window`)
+      createStageSettled = true
+      try {
+        hooks.onCreateStageDone?.()
+      } catch {
+        // A broken host hook must not fail the connect itself.
+      }
+      armSwapDeadline()
+    }
     /**
      * POO-577 U4-E: the next login round after a lapsed page — backoff 1s →
      * 30s cap (doubling). The session's cancel (or any settle) wakes the
@@ -804,6 +931,9 @@ export class FeishuConnectorDriver {
      */
     const stepFailure = (stepClass: FeishuStepErrorClass, message: string): void => {
       console.error(`[feishu-driver] ${message} (step class: ${stepClass})`)
+      // POO-663 U3: the deadline settle's detail bucket follows the MOST
+      // RECENT classified step (Plan interface spec: lastLoginStepClass).
+      lastLoginStepClass = stepClass
       if (session.finished) return
       const failNow = (): void => {
         session.finish({
@@ -834,6 +964,12 @@ export class FeishuConnectorDriver {
     const runLoginRound = (): void => {
       if (session.finished) return
       loginRounds += 1
+      // POO-663 U3: fresh per-round state for the swap deadline (per-round
+      // read, no sticky flags), and the deadline re-arms for THIS round — a
+      // ladder-exempted expiry must not leave the following round unwatched.
+      admittedRoundUrl = null
+      exchangeStarted = false
+      if (createStageSettled) armSwapDeadline()
       // Each round opens ITS OWN page (create → authorize walks page 1 then
       // page 2; an expired/denied round re-issues a fresh page). This is
       // deliberately NOT the init-stage URL slot above — that one only ever
@@ -841,7 +977,6 @@ export class FeishuConnectorDriver {
       // silently drop every following page. One page PER round: pipe chunks
       // can split the envelope mid-URL, so a partial match yields to a
       // longer extraction of the SAME url and only that fires the hook.
-      let admittedRoundUrl: string | null = null
       const admitRoundUrl = (found: string | null): void => {
         if (!found) return
         if (!isAllowedFeishuAuthUrl(found)) return
@@ -869,7 +1004,6 @@ export class FeishuConnectorDriver {
       }
       let roundOut = ''
       let deviceCode: string | null = null
-      let exchangeStarted = false
       const startExchange = (): void => {
         if (session.finished || exchangeStarted || !deviceCode) return
         exchangeStarted = true
@@ -922,6 +1056,9 @@ export class FeishuConnectorDriver {
         return
       }
       session.attachTransientChild(l1)
+      // POO-663 U3: the deadline's best-effort SIGTERM targets THIS child
+      // (the poll loop overwrites the session's transient slot above).
+      currentL1 = l1
       l1.on('error', (error) => {
         // POO-577 U4-E: a spawn-level failure is a classified system step.
         if (session.finished) return
@@ -1073,6 +1210,11 @@ export class FeishuConnectorDriver {
                 return
               }
               console.error('[feishu-driver] init closed without exit 0 but the app is configured — chaining auth login')
+              // POO-663 U3: a non-zero init exit whose state probe found the
+              // app configured is ALSO a settled create stage — the host
+              // swaps the window here too (acceptance 2: the swap lands
+              // before the login URL).
+              noteCreateStageDone(code)
               runLoginRound()
             } catch {
               // Probe infrastructure failure — fall back to the honest failure.
@@ -1090,7 +1232,10 @@ export class FeishuConnectorDriver {
         }
         // POO-486 smoothness chain: app creation settled — fire the user-scope
         // auth login page immediately (page 2 opens; the user never returns to
-        // Polo between the two steps).
+        // Polo between the two steps). POO-663 U3: the host swaps the auth
+        // window BEFORE the login round opens the new page (FCONN-01) — the
+        // stale create page has nothing left to show.
+        noteCreateStageDone(code)
         runLoginRound()
       })
     }
@@ -1773,11 +1918,17 @@ export function parseAuthStatusAuthorized(stdout: string): boolean {
 
 /**
  * POO-513 U5: the connecting USER's platform identity from the
- * `auth status --json` envelope (`identities.user.open_id` / `user_id` —
- * the fields Plan §1.4 pins for the master-owner backfill). Tolerant by
- * contract: an unparsable envelope or missing fields answer undefined
- * fields, never a throw — the row simply carries no owner and the
- * orchestrator backfills at startup (FCHAT-08).
+ * `auth status --json` envelope. POO-663 U1 (FCONN-03): the REAL lark-cli
+ * (≥1.0.98, verified live) answers the CAMEL spellings
+ * `identities.user.openId` (+ `userName`) — the snake_case `open_id` /
+ * `user_id` from the older documented shape still parse, camelCase wins.
+ * Tolerant by contract: an unparsable envelope or missing fields answer
+ * undefined fields, never a throw — the row simply carries no owner and the
+ * orchestrator backfills at startup (FCONN-06/07 pairing fallback).
+ *
+ * NO deep search, deliberately: the envelope also carries
+ * `identities.bot.openId`, and a scan beyond the `identities.user` block
+ * would make the BOT's id the owner.
  */
 export function parseAuthStatusOwner(stdout: string): { openId?: string; userId?: string } | null {
   let parsed: unknown
@@ -1796,8 +1947,15 @@ export function parseAuthStatusOwner(stdout: string): { openId?: string; userId?
   const identities = (parsed as { identities?: { user?: Record<string, unknown> } }).identities
   const user = identities?.user
   if (!user || typeof user !== 'object') return null
-  const openId = typeof user['open_id'] === 'string' && user['open_id'].trim() ? user['open_id'].trim() : undefined
-  const userId = typeof user['user_id'] === 'string' && user['user_id'].trim() ? user['user_id'].trim() : undefined
+  const readId = (fields: string[]): string | undefined => {
+    for (const field of fields) {
+      const value = user[field]
+      if (typeof value === 'string' && value.trim()) return value.trim()
+    }
+    return undefined
+  }
+  const openId = readId(['openId', 'open_id'])
+  const userId = readId(['userId', 'user_id'])
   if (!openId && !userId) return null
   return { ...(openId ? { openId } : {}), ...(userId ? { userId } : {}) }
 }
