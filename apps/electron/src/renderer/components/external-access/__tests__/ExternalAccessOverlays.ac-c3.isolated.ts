@@ -179,6 +179,25 @@ describe('ExternalAccessOverlays — AC-C3-5 high-risk confirmation', () => {
     expect(screen.getByTestId('ext-access-confirm-source').textContent).toBe('Conversation')
     await act(async () => { firePush('confirmResolved', { requestId: 'confirm-0003', outcome: 'denied' }) })
   })
+
+  // POO-673 C6 (summaryKey 渲染贯通): a payload carrying the structured key
+  // renders the CURRENT locale's leaf copy (not the server-rendered zh
+  // fallback); the fallback path is covered by the first test above.
+  it('renders the structured summaryKey per locale when the payload carries it', async () => {
+    renderHost()
+    await act(async () => {
+      firePush('confirmRequested', confirmRequest({
+        requestId: 'confirm-0004',
+        summaryKey: 'capability.connector.feishu.connect.summary.default',
+        summaryParams: { name: 'acme' },
+      }))
+    })
+    expect(screen.getByTestId('ext-access-confirm-summary').textContent)
+      .toBe(i18n.t('capability.connector.feishu.connect.summary.default', { name: 'acme' }))
+    // English, not the server fallback string riding `summary`.
+    expect(screen.getByTestId('ext-access-confirm-summary').textContent).not.toBe('connect feishu workspace "acme"')
+    await act(async () => { firePush('confirmResolved', { requestId: 'confirm-0004', outcome: 'approved' }) })
+  })
 })
 
 describe('ExternalAccessOverlays — AC-C3-10 pairing request across windows', () => {

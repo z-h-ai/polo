@@ -219,7 +219,12 @@ function AuditBlock({ lines, filePath }: { lines: AuditLine[]; filePath: string 
                   <td className="py-1.5 pr-3 text-muted-foreground">{t(sourceLabelKey(line.source))}</td>
                   <td className="py-1.5 pr-3 font-mono">{line.capability}</td>
                   <td className="py-1.5 pr-3">{t(auditOutcomeKey(line.outcome))}</td>
-                  <td className="py-1.5 text-muted-foreground">{line.summary}</td>
+                  {/* POO-673 C6: prefer the structured per-locale summary key
+                      (C0's `capability.<id>.summary.*` family); `summary` is
+                      the server-rendered fallback for old lines without it. */}
+                  <td className="py-1.5 text-muted-foreground">
+                    {line.summaryKey ? t(line.summaryKey, line.summaryParams) : line.summary}
+                  </td>
                 </tr>
               ))}
             </tbody>

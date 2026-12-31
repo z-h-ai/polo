@@ -144,7 +144,12 @@ function ExtAccessConfirmOverlay({ request, onAnswer, onDismiss }: {
           </div>
           <div className="flex items-start justify-between gap-3">
             <span className="shrink-0 text-muted-foreground">{t('externalAccess.confirm.field.summary')}</span>
-            <span className="min-w-0 text-right break-words text-muted-foreground" data-testid="ext-access-confirm-summary">{request.summary}</span>
+            {/* POO-673 C6: the structured summary key resolves per locale when
+                present (C0's seven-locale `capability.<id>.summary.*` family);
+                `summary` stays the server-rendered fallback for old payloads. */}
+            <span className="min-w-0 text-right break-words text-muted-foreground" data-testid="ext-access-confirm-summary">
+              {request.summaryKey ? t(request.summaryKey, request.summaryParams) : request.summary}
+            </span>
           </div>
           <div className="flex items-center justify-between gap-3">
             <span className="text-muted-foreground">{t('externalAccess.confirm.field.source')}</span>
