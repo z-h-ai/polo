@@ -71,7 +71,7 @@ export async function waitAuthWindowGone(cdp: CdpClient, opts: { timeoutMs?: num
 // 授权窗 page functions（自包含源码串；失败返回结构化 {ok:false, failedAt, sample}）
 // ---------------------------------------------------------------------------
 
-export const AUTH_SELECTOR_VERSION = '2026-12-29'
+export const AUTH_SELECTOR_VERSION = '2026-12-31'
 
 const AUTH_HELPERS_SRC = [
   'var __VER=' + JSON.stringify(AUTH_SELECTOR_VERSION) + ';',
@@ -119,8 +119,14 @@ const AUTH_HELPERS_SRC = [
 export const AUTH_CONSENT_WORDS = ['授权', '同意', '开通并授权', '确认授权'] as const
 export const AUTH_CREATE_WORDS = ['创建', '创建应用'] as const
 
-/** 创建页名称输入框候选（版本化；活页校准 U8 钉死第一候选）。 */
+/**
+ * 创建页名称输入框候选（版本化）。U8 活页校准（2026-12-31，instance-66 实探）钉死：
+ * 真实输入框 = `input.ud__native-input[type="text"]`，占位符是应用类型名
+ * （如「悟知的飞书 CLI」，不含「名称」字样——旧候选 placeholder*=名称 全不中）；
+ * 预填值由 663 代改写为「<用户名>的Polo AI」。
+ */
 export const AUTH_NAME_INPUT_SELECTORS = [
+  'input.ud__native-input[type="text"]',
   '.app-create-input',
   'input[placeholder*="应用名称"]',
   'input[placeholder*="名称"]',

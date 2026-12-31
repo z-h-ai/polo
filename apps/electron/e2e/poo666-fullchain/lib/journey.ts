@@ -17,6 +17,7 @@ import {
   attachAuthWindow,
   authPageFn,
   classifyAuthPage,
+  isAuthWindowUrl,
   stabilityHolds,
   waitAuthWindowGone,
 } from './auth-window-drive.ts'
@@ -57,11 +58,13 @@ import {
   appIdFromAuthUrl,
   assertDeletable,
   diffAppLists,
+  tenantMatches,
   threeSourceMatch,
   type AdminApp,
 } from './feishu-admin-cleanup.ts'
 import {
   CONNECT_SETTLE_TIMEOUT_MS,
+  MARKER_PREFIX,
   T1_NEEDLE,
   T1_TEXT,
   T2_EXPECTED_CONTAINS,
@@ -304,21 +307,34 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   const stepConnectNewStart = async (): Promise<ScriptStepOutcome> => {
     const { cdp, main } = await runtime()
     const checks: CheckRecord[] = []
-    await clickConnectPlus(main)
-    checks.push(makeCheck('04', 'connect_plus_clicked', true, '已点「+」，卡片转 connecting'))
+    // 续跑容忍：驱动已在 connecting（授权窗开着）时不重复点「+」（再点会打断进行中的流）。
+    const card = await readCardStatus(main)
+    if (card.status === 'connecting') {
+      checks.push(makeCheck('04', 'connect_plus_clicked', true, '卡片已在 connecting（续跑：驱动流程进行中，不重复点「+」）'))
+    } else {
+      await clickConnectPlus(main)
+      checks.push(makeCheck('04', 'connect_plus_clicked', true, '已点「+」，卡片转 connecting'))
+    }
     const exclude = await mainTargetId()
     const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     checks.push(makeCheck('04', 'auth_window_attached', true, `授权窗已按 URL 附着（${auth.target.url.slice(0, 80)}）`))
-    const deadline = Date.now() + 30_000
+    // U8 活页实证：驱动流会先经过 device-code 验证页（URL 带 user_code、有「授权」类
+    // 按钮）再换到创建页——不能「见到非 unknown 页就放行」，必须专等 create 页；
+    // 90s 上限＝device-code 停留（CLI 官方流自动重发）＋页面渲染余量。
+    const deadline = Date.now() + 90_000
     let page: ReturnType<typeof classifyAuthPage> = null
     while (Date.now() < deadline) {
       page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
-      if (page && page.page !== 'unknown') break
+      if (page?.page === 'create') break
+      if (page?.page === 'login') {
+        return fail(3, '授权窗出现二维码/登录页——授权窗登录态夹具②不可用，请用户登录一次后重跑 next', 'auth_window_login',
+          [...checks, makeCheck('04', 'auth_window_attached', false, '授权窗落在登录页（登录态缺失）')])
+      }
       await sleep(800)
     }
-    if (!page || page.page === 'login') {
-      return fail(3, '授权窗出现二维码/登录页——授权窗登录态夹具②不可用，请用户登录一次后重跑 next', 'auth_window_login',
-        [...checks, makeCheck('04', 'auth_window_attached', false, '授权窗落在登录页（登录态缺失）')])
+    if (!page || page.page !== 'create') {
+      return fail(1, `创建页未出现（90s 内最后分类=${page?.page ?? 'unknown'}，URL=${(await listTargets(cdp)).find((t) => isAuthWindowUrl(t.url))?.url.slice(0, 100) ?? '无'}）——授权窗页面形状见 auth-window-appid.json 与探针样本`, undefined,
+        [...checks, makeCheck('04', 'auth_window_attached', false, '创建页专等超时（中间页见 journey 注释）')])
     }
     recordChecks(checks)
     return { checks: [] }
@@ -602,16 +618,25 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     }
     const urlMeta = readJsonSafe(join(paths.feishuDir, 'auth-window-appid.json'))
     const urlAppId = typeof urlMeta?.appId === 'string' ? urlMeta.appId : null
-    const matched = apps.find((a) => a.id === created.appId)
+    // 活页实证（2026-12-31）：清单行 DOM 无 id——后台侧 id 来自详情页 URL（detailAppId），
+    // 行 id 有值（未来改版）则优先行 id。
+    const detailAppId = typeof (h05?.extracted as Record<string, unknown> | undefined)?.detailAppId === 'string'
+      ? String((h05!.extracted as Record<string, unknown>).detailAppId)
+      : null
     const marked = apps.filter((a) => a.name.includes(state.marker))
-    const threeSourceOk = threeSourceMatch(created.appId, urlAppId, matched?.id ?? null)
-    // URL 源取不到时的替代三源（Plan 实测项）：H01/H05 清单里带本 run 标记者恰一条且 id 与身份一致。
-    const altSourceOk = urlAppId === null && marked.length === 1 && marked[0]!.id === created.appId
+    const matched = apps.find((a) => a.id !== '' && a.id === created.appId)
+      ?? marked.map((a) => ({ ...a, id: a.id || detailAppId || '' })).find((a) => a.id === created.appId)
+      ?? null
+    const adminId = matched?.id && matched.id !== '' ? matched.id : null
+    const threeSourceOk = threeSourceMatch(created.appId, urlAppId, adminId)
+    // 替代三源（Plan 实测项，URL 源取不到时）：带标记行恰一条 且（行 id 或 详情页 id）与身份一致。
+    const altSourceOk = urlAppId === null && marked.length === 1
+      && (marked[0]!.id === created.appId || detailAppId === created.appId)
     const ok = threeSourceOk || altSourceOk
     const check = makeCheck('15', 'cleanup_resolve_three_source', ok,
       ok
-        ? `三源核对通过（身份=${created.appId}；URL=${urlAppId ?? 'null→替代源'}；后台=${matched?.id ?? '无'}；带标记 ${marked.length} 条）`
-        : `三源不匹配：身份=${created.appId} URL=${urlAppId} 后台=${matched?.id ?? '无'} 带标记 ${marked.length} 条——不发销毁 handoff`)
+        ? `三源核对通过（身份=${created.appId}；URL=${urlAppId ?? 'null→替代源'}；后台=${adminId ?? '无'}[detail=${detailAppId ?? '无'}]；带标记 ${marked.length} 条）`
+        : `三源不匹配：身份=${created.appId} URL=${urlAppId} 后台=${adminId ?? '无'}[detail=${detailAppId ?? '无'}] 带标记 ${marked.length} 条——不发销毁 handoff`)
     if (!ok) return fail(5, '三源 appId 核对不通过——不发销毁 handoff（红线：绝不按名直接删）', undefined, [check])
     if (!matched) return fail(5, '后台清单找不到本 run 应用（按 id）', undefined, [check])
     const assert = assertDeletable(matched, { appId: created.appId, name: created.name, marker: state.marker, runId: created.runId }, { currentRunId: state.runId })
@@ -815,15 +840,15 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
           browser: 'zcode-iab',
           url: 'https://www.feishu.cn/messenger/（已登录的 ZCode 内置浏览器标签页，claimTab 接管）',
           actions: [
-            { kind: 'eval', name: 'detectLoginState', source: pageFn('detectLoginState'), note: '先识别登录态；未登录 → status=login_required' },
+            { kind: 'eval', name: 'detectLoginState', source: pageFn('detectLoginState'), note: '先识别登录态；未登录 → status=login_required（logged_in 判据 2026-12-31 已按活页校准扩到 Avatar/用户名/消息列表）' },
             { kind: 'navigate', url: `https://${opts.adminBase}/admin/appCenter/manage`, note: '另开标签页到后台应用清单（租户域必须=adminBase，不等即 NEED_USER:iab_wrong_tenant，不枚举清单）' },
-            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage'), note: '第 1 页' },
+            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage'), note: '第 1 页（行=tr.ud__table-row；行 DOM 无 app id——活页实证，id 记空串）' },
             { kind: 'eval', name: 'adminPagination', source: adminPageFn('adminPagination'), note: '读分页' },
             { kind: 'eval', name: 'adminGotoPage', source: adminPageFn('adminGotoPage', { page: '<N>' }), note: '逐页翻到 adminPagination.pages，逐页 adminListPage' },
           ],
           inputs: { adminBase: opts.adminBase, markerPrefix: 'POO666-' },
-          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={loginState, tenantHost, apps:[{id,name}] 全页合并}）`,
-          expect: '登录态 logged_in 且 tenantHost=adminBase；异常时 status=login_required/failed 并附 sample（快照）',
+          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={loginState, tenantHost, apps:[{id,name}] 全页合并——id 取行 DOM 得不到就空串，名字必须逐条结构化进数组，不要只写在叙述里}）`,
+          expect: '登录态 logged_in 且 tenantHost=adminBase；apps 数组必须结构化全页合并（preListApps 差分基线靠它）；异常时 status=login_required/failed 并附 sample（快照）',
         }
       case 'H02-chat-text':
         return chatHandoff(step.num, step.handoff!, 'https://www.feishu.cn/messenger/（按带标记名点 feed 卡）',
@@ -851,13 +876,16 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
           browser: 'zcode-iab',
           url: `https://${opts.adminBase}/admin/appCenter/manage（应用清单）`,
           actions: [
-            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage') },
+            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage'), note: '第 1 页起逐页（行 DOM 无 id，先合并全部行）' },
             { kind: 'eval', name: 'adminPagination', source: adminPageFn('adminPagination') },
             { kind: 'eval', name: 'adminGotoPage', source: adminPageFn('adminGotoPage', { page: '<N>' }) },
+            { kind: 'eval', name: 'adminOpenDetailByName', source: adminPageFn('adminOpenDetailByName', { name: state.botName }), note: '按带标记全名打开本 run 应用详情页（行是 JS 点击；这是后台侧 id 的唯一来源——活页实证）' },
+            { kind: 'eval', name: 'appIdFromLocation', source: adminPageFn('appIdFromLocation'), note: '详情页 URL 提取 appId，写进 extracted.detailAppId（三源之三）' },
+            { kind: 'navigate', url: `https://${opts.adminBase}/admin/appCenter/manage`, note: '返回清单页' },
           ],
-          inputs: { marker: state.marker, expectName: state.botName, note: '只读页（resolve），不做任何停用/删除动作' },
-          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={apps:[{id,name}]} 全页合并）`,
-          expect: '按带标记全名精确匹配取 {id,name}；三源核对由脚本做',
+          inputs: { marker: state.marker, expectName: state.botName, note: '只读页（resolve），不做任何停用/删除动作；详情页只打开读取不动开关' },
+          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={apps:[{id,name}] 全页合并, detailAppId}）`,
+          expect: '按带标记全名精确匹配取 {id,name}；detailAppId 来自详情页 URL；三源核对由脚本做',
         }
       case 'H05-admin-cleanup-destroy':
         return {
@@ -939,6 +967,29 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   }
 
   return {
+    // agent 结果结构化后处理：H01 的专项检查（ACC_MAP 已登记但通用处理器不产）与
+    // preListApps 落地（清理差分基线；行 DOM 无 id 时条目 id=''，差分按名兜底）。
+    processAgentResult: (step, result, state) => {
+      if (step.num !== '03') return null
+      const extracted = (result.extracted ?? {}) as Record<string, unknown>
+      const rawApps = Array.isArray(extracted.apps) ? (extracted.apps as AdminApp[]) : []
+      const apps = rawApps.filter((a) => a && typeof a.name === 'string' && a.name.length > 0)
+      const loginState = String(extracted.loginState ?? '')
+      const tenantHost = String(extracted.tenantHost ?? '')
+      const marked = apps.filter((a) => a.name.includes(MARKER_PREFIX))
+      const fixedInList = opts.fixedBot ? apps.some((a) => a.name === opts.fixedBot) : false
+      const checks: CheckRecord[] = [
+        makeCheck('03', 'iab_login_ok', loginState === 'logged_in', `飞书网页版登录态=${loginState || '未回传'}（browser=zcode-iab）`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+        makeCheck('03', 'tenant_domain_match', tenantMatches(tenantHost, opts.adminBase), `后台租户域=${tenantHost || '未回传'}（期望 ${opts.adminBase}）`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+        makeCheck('03', 'admin_list_enumerated', apps.length > 0, `后台清单枚举 ${apps.length} 个应用${rawApps.length !== apps.length ? `（回传 ${rawApps.length} 条，坏形状剔除 ${rawApps.length - apps.length} 条）` : ''}`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+        makeCheck('03', 'no_orphan_marked_apps', marked.length === 0,
+          marked.length === 0 ? '清单无 POO666- 标记残留（干净起步）' : `发现历史标记应用：${marked.map((a) => `${a.name}(${a.id || '无id'})`).join('、')}——默认只报告，--delete-orphans 才删`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+      ]
+      if (opts.fixedBot) {
+        checks.push(makeCheck('03', 'fixed_bot_in_list', fixedInList, `固定验收机器人「${opts.fixedBot}」${fixedInList ? '在列' : '不在清单'}`, ['agent/03-H01-iab-precheck-and-admin-list.json']))
+      }
+      return { checks, statePatch: { preListApps: apps } }
+    },
     runScriptStep: async (step, state) => {
       // preflight 子命令：步骤 01 完成即收口（不自动起实例——起实例是 next 的步骤 02）。
       if (opts.stopAfterStepNum === step.num && step.num !== '21') {

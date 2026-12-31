@@ -288,6 +288,15 @@ export interface JourneyDeps {
   runScriptStep(step: StepDef, state: JourneyState, paths: EvidencePaths): Promise<ScriptStepOutcome>
   /** agent 步的 handoff 内容构建（真实实现造 page function 内联源码）。 */
   buildHandoff(step: StepDef, state: JourneyState, paths: EvidencePaths): Handoff
+  /**
+   * agent 结果的结构化后处理（可选；真实实现在 journey.ts——H01 的专项检查与
+   * preListApps 落地）。返回的 checks 追加进流水、statePatch 合并进 state。
+   */
+  processAgentResult?(
+    step: StepDef,
+    result: AgentResult,
+    state: JourneyState,
+  ): { checks?: Array<{ acc: string; phase: string; name: string; ok: boolean | null; detail: string; evidence: string[] }>; statePatch?: Partial<Pick<JourneyState, 'preListApps' | 'fixedBot'>> } | null
   /** 旅程收尾（step 21 之后或 stop 时）：写 results.json / REPORT.md。 */
   finalize(state: JourneyState, paths: EvidencePaths, exitCode: number, needUser: string | null): Promise<void>
 }
@@ -412,6 +421,18 @@ export async function nextStep(paths: EvidencePaths, deps: JourneyDeps): Promise
       evidence: [agentFile],
     }])
     state.agentSteps[step.num] = result.status
+    // 结构化后处理（H01 专项检查与 preListApps 由 journey 提供；login_required 先于它短路）。
+    if (deps.processAgentResult && result.status !== 'login_required') {
+      const extra = deps.processAgentResult(step, result, state)
+      if (extra?.checks?.length) appendChecks(paths, extra.checks)
+      if (extra?.statePatch) {
+        state = {
+          ...state,
+          ...(extra.statePatch.preListApps !== undefined ? { preListApps: extra.statePatch.preListApps } : {}),
+          ...(extra.statePatch.fixedBot !== undefined ? { fixedBot: extra.statePatch.fixedBot } : {}),
+        }
+      }
+    }
     if (result.status === 'login_required') {
       state.stepIndex += 1
       saveState(paths, state)

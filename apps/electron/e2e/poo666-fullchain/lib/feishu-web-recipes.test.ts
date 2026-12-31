@@ -59,7 +59,8 @@ describe('page function 可解析性', () => {
   it('源码内嵌选择器版本号（失败结构可溯源）', () => {
     const src = pageFn('chatSnapshot')
     expect(src).toContain(SELECTOR_VERSION)
-    expect(SELECTOR_VERSION).toBe('2026-12-29')
+    // 2026-12-31：U8 活页校准升版（detectLoginState logged_in 判据扩到 Avatar/用户名/消息列表）。
+    expect(SELECTOR_VERSION).toBe('2026-12-31')
   })
 
   it('未知 page function 名在生成期抛错', () => {

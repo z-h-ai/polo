@@ -1,22 +1,30 @@
 <!doctype html>
-<!-- POO-666 DOM 样本（脱敏合成）：授权窗创建页（config init --new 的验证页）。
-     名称输入框预填「<用户名>的Polo AI」（663 前提），主按钮「创建」。
-     选择器版本 2026-12-29；创建页选择器与写入手法（原生 setter + input 事件）待 U8 活页校准。 -->
+<!-- POO-666 DOM 样本（U8 活页校准 2026-12-31，按 instance-66 授权窗实探形状合成）：
+     飞书开放平台「创建飞书 CLI 应用」页。真实形状：名称输入框 = input.ud__native-input
+     （占位符是应用类型名「悟知的飞书 CLI」，不含「名称」字样），预填值由 663 代改写为
+     「<用户名>的Polo AI」；主按钮「创建」，另有「选择已有应用」入口（ACC-02 固定路）。
+     名字/占位符均为脱敏合成占位。选择器版本 2026-12-31。 -->
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>创建应用 - 飞书开放平台</title></head>
+<head><meta charset="utf-8"><title>飞书开放平台</title></head>
 <body>
+  <div class="open-platform-header">
+    <span>客户案例</span><span>应用中心</span><span>开发文档</span><span>开发者后台</span>
+  </div>
   <div class="app-create-page">
-    <h1 class="page-title">创建企业自建应用</h1>
-    <form class="app-create-form">
-      <label class="form-label" for="app-name-input">应用名称</label>
-      <input id="app-name-input" class="app-create-input" type="text" value="悟知的Polo AI" maxlength="32" placeholder="请输入应用名称">
-      <label class="form-label" for="app-desc-input">应用描述</label>
-      <input id="app-desc-input" class="app-desc-input" type="text" value="" placeholder="选填">
-    </form>
+    <h1 class="page-title">创建飞书 CLI 应用</h1>
+    <div class="form-row">
+      <span class="form-label">头像</span><span class="required">*</span>
+    </div>
+    <div class="form-row">
+      <span class="form-label">名称</span><span class="required">*</span>
+      <input class="ud__native-input uke3gve u78gxlw" type="text" value="悟知的Polo AI" maxlength="32" placeholder="悟知的飞书 CLI">
+    </div>
+    <div class="form-tip">创建后，自动完成所有配置</div>
     <div class="form-actions">
-      <button class="ud__button" id="cancelBtn">取消</button>
-      <button class="ud__button ud__button-primary" id="createBtn">创建</button>
+      <button class="ud__button" id="createBtn">创建</button>
+      <button class="ud__button" id="selectExistingBtn">选择已有应用</button>
     </div>
   </div>
+  <input type="file" style="display:none">
 </body>
 </html>

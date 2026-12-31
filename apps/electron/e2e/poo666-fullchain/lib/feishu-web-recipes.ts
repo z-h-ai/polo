@@ -17,7 +17,7 @@
  */
 
 /** 选择器版本号：选择器集合的整体版本，页内失败结构与快照都带它。 */
-export const SELECTOR_VERSION = '2026-12-29'
+export const SELECTOR_VERSION = '2026-12-31'
 
 // ---------------------------------------------------------------------------
 // 候选选择器（版本化；活页校准的唯一修改点）
@@ -27,8 +27,11 @@ const S = {
   tooltip: '[role="tooltip"]',
   tooltipNeedle: '新版本邀您参与内测',
   // 登录态：二维码/登录表单 出现 = login_required；头像出现 = logged_in。
+  // U8 活页校准（2026-12-31）：真实头像 = img[aria-label="Avatar"]；logged_in 判据
+  // 扩到用户名元素与消息/feed 列表存在性（avatar 启发式在真实页面返回 unknown 的补丁）。
   loginMarkers: '[class*="qrcode" i], [class*="qr-code" i], img[src*="qrcode"], [class*="login-form" i]',
-  loggedInMarkers: '[class*="avatar" i]:not(img[class*="avatar" i])',
+  loggedInMarkers:
+    'img[aria-label="Avatar"], [class*="avatar" i]:not(img[class*="avatar" i]), [class*="userName" i], [class*="user-name" i], [class*="session_item" i], [class*="session-item" i], [class*="feed-item" i]',
   // feed 卡（左侧消息列表项）。
   feedItem: '.feed-item, [class*="feed-item"], [class*="session-item"], [class*="chat-item"]',
   // 输入框：contenteditable（走 cua 点击 + 键入，禁直接 set 值）。
