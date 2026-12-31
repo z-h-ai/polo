@@ -250,6 +250,17 @@ describe('invokeCapability 总闸', () => {
     expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_unavailable' })
   })
 
+  it('app-level 超时：confirm_timeout 审计 + 结果码（AC-C1-5 三路径闭合）', async () => {
+    seedApprovedPair()
+    // 呈现器不回应——服务层独有计时器按短时限结算 timeout。
+    const confirmations = new AppLevelConfirmationService({ present: () => {}, defaultTimeoutMs: 60 })
+    configureCapabilityGate({ confirmations })
+    registerEcho('connector.feishu.connect')
+    const result = await invoke({ id: 'connector.feishu.connect', caller: cliCaller(), confirm: appConfirm() })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_TIMEOUT' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_timeout', errorCode: 'EXT_ACCESS_CONFIRM_TIMEOUT' })
+  })
+
   it('app-level 呈现器缺失（未装配 confirmations）→ confirm_unavailable', async () => {
     seedApprovedPair()
     configureCapabilityGate({ confirmations: undefined })
