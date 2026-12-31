@@ -24,6 +24,9 @@ export const TOOL_CONNECTOR_UI_I18N_KEYS: readonly string[] = [
   'connector.market.section.messaging',
   // Failure bucket (POO-635: 新增「密钥无效/过期」桶，七语).
   'connector.fail.detail.keyInvalid',
+  // Tool failure reasons (POO-636 评审 P2-3: reason 专属句，卡 C 消费).
+  'connector.fail.reason.authExpired',
+  'connector.fail.reason.toolOauthFailed',
   // Tool card.
   'connector.tool.card.connect',
   'connector.tool.card.connected',

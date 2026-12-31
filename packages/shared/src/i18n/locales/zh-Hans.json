@@ -1028,6 +1028,8 @@
   "connector.fail.detail.qrExpired": "二维码已过期，请重新连接。",
   "connector.fail.detail.toolError": "{{name}}连接没完成：官方组件出了问题，请稍后再试。",
   "connector.fail.generic": "连接没有完成，请稍后再试。",
+  "connector.fail.reason.authExpired": "授权已过期，请重新连接以继续使用。",
+  "connector.fail.reason.toolOauthFailed": "授权失败，需重新连接。",
   "connector.fail.retry": "再试一次",
   "connector.fail.spawnFailed": "无法启动连接程序，请稍后再试。",
   "connector.feishu.authorizeOpening": "正在打开飞书授权页，请在 Polo 窗口里扫码并确认授权。",

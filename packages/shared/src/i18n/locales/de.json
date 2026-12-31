@@ -1028,6 +1028,8 @@
   "connector.fail.detail.qrExpired": "Der QR-Code ist abgelaufen. Bitte neu verbinden.",
   "connector.fail.detail.toolError": "Die {{name}}-Verbindung wurde nicht abgeschlossen — es gab ein Problem mit der offiziellen Komponente. Bitte später erneut versuchen.",
   "connector.fail.generic": "Die Verbindung wurde nicht abgeschlossen. Bitte später erneut versuchen.",
+  "connector.fail.reason.authExpired": "Die Autorisierung ist abgelaufen. Bitte neu verbinden, um sie weiter zu nutzen.",
+  "connector.fail.reason.toolOauthFailed": "Die Autorisierung ist fehlgeschlagen. Bitte neu verbinden.",
   "connector.fail.retry": "Erneut versuchen",
   "connector.fail.spawnFailed": "Das Verbindungsprogramm ließ sich nicht starten. Bitte später erneut versuchen.",
   "connector.feishu.authorizeOpening": "Die Feishu-Autorisierungsseite wird geöffnet — im Polo-Fenster scannen und bestätigen.",

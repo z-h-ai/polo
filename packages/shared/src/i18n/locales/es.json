@@ -1028,6 +1028,8 @@
   "connector.fail.detail.qrExpired": "El código QR ha caducado. Vuelve a conectar para intentarlo.",
   "connector.fail.detail.toolError": "La conexión con {{name}} no se completó: hubo un problema con el componente oficial. Inténtalo de nuevo más tarde.",
   "connector.fail.generic": "La conexión no se completó. Inténtalo más tarde.",
+  "connector.fail.reason.authExpired": "La autorización ha caducado. Vuelve a conectar para seguir utilizándola.",
+  "connector.fail.reason.toolOauthFailed": "La autorización falló. Vuelve a conectar.",
   "connector.fail.retry": "Reintentar",
   "connector.fail.spawnFailed": "No se pudo iniciar el programa de conexión. Inténtalo más tarde.",
   "connector.feishu.authorizeOpening": "Abriendo la página de autorización de Feishu: escanea y confirma en la ventana de Polo.",

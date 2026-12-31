@@ -1026,6 +1026,8 @@
   "connector.fail.detail.qrExpired": "The QR code expired. Reconnect to try again.",
   "connector.fail.detail.toolError": "The {{name}} connection didn't finish — something went wrong with its official component. Please try again later.",
   "connector.fail.generic": "The connection didn't finish. Please try again later.",
+  "connector.fail.reason.authExpired": "The authorization has expired. Please reconnect to keep using it.",
+  "connector.fail.reason.toolOauthFailed": "The authorization failed. Please reconnect.",
   "connector.fail.retry": "Try again",
   "connector.fail.spawnFailed": "Couldn't start the connector program. Please try again later.",
   "connector.feishu.authorizeOpening": "Opening the Feishu authorization page — scan and confirm in the Polo window.",

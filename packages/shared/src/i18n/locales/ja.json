@@ -1028,6 +1028,8 @@
   "connector.fail.detail.qrExpired": "QRコードの有効期限が切れました。もう一度接続してください。",
   "connector.fail.detail.toolError": "{{name}}との接続が完了しませんでした：公式コンポーネントに問題が発生しました。しばらくしてからもう一度お試しください。",
   "connector.fail.generic": "接続が完了しませんでした。しばらくしてからもう一度お試しください。",
+  "connector.fail.reason.authExpired": "認証の有効期限が切れました。継続して利用するには、もう一度接続してください。",
+  "connector.fail.reason.toolOauthFailed": "認証に失敗しました。もう一度接続してください。",
   "connector.fail.retry": "もう一度試す",
   "connector.fail.spawnFailed": "接続プログラムを起動できませんでした。しばらくしてからもう一度お試しください。",
   "connector.feishu.authorizeOpening": "Feishu の認証ページを開いています。Polo ウィンドウ内でスキャンして認証してください。",

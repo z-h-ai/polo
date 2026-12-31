@@ -233,6 +233,28 @@ describe('tool connector package consistency (POO-635/636)', () => {
     expect(codes(qingflow)).toContain('ENDPOINT_MISSING_FOR_VERIFIED')
   })
 
+  it('rejects a missing or malformed probe (P2-2: PROBE_STATUS_UNKNOWN)', () => {
+    // The market filter reads pkg.probe.status directly, so a declaration
+    // without a probe (or with a status outside the three valid values)
+    // must fail validation, never slip through as an implicit "pending".
+    const base = BY_ID.get('tianyancha')!
+    const tampered = (patch: Partial<Record<string, unknown>>): string[] => {
+      const pkg = structuredClone(base)
+      Object.assign(pkg, patch)
+      return validateToolConnectorPackage(pkg).map(code => code as string)
+    }
+
+    // probe 整体缺失.
+    expect(tampered({ probe: undefined })).toContain('PROBE_STATUS_UNKNOWN')
+    // status 不是 'verified' | 'pending' | 'blocked' 之一.
+    expect(tampered({ probe: { status: 'unverified' } })).toContain('PROBE_STATUS_UNKNOWN')
+    expect(tampered({ probe: {} })).toContain('PROBE_STATUS_UNKNOWN')
+    // 'blocked' IS a valid status (probing concluded the seat cannot ship).
+    expect(tampered({ probe: { status: 'blocked' } })).not.toContain('PROBE_STATUS_UNKNOWN')
+    // The verified+endpoint happy path still validates clean.
+    expect(tampered({ probe: { status: 'verified' } })).toEqual([])
+  })
+
   it('has every manifest key in all seven locales (评审修订 5 × TCA-04)', () => {
     for (const [lang, locale] of Object.entries(LOCALES)) {
       const missing = TOOL_CONNECTOR_I18N_KEYS.filter(key => typeof locale[key] !== 'string' || locale[key].length === 0)
@@ -310,5 +332,24 @@ describe('tool connector package consistency (POO-635/636)', () => {
 
   it('refuses to materialize an endpoint-less seat (only verified seats connect)', () => {
     expect(() => materializeRequest(BY_ID.get('yuanbao-search')!)).toThrow(/TOOL_CONNECTOR_ENDPOINT_MISSING/)
+  })
+
+  it('passes $ replacement patterns in the key value through verbatim (P2-1)', () => {
+    // A string replacer would interpret $&, $$, $`, $' in the VALUE as
+    // replacement patterns and corrupt secrets like `pa$$word` → `pa$word`
+    // or `abc$&def` → `abc{{value}}def`. The fn replacer keeps them intact.
+    const value = 'pa$$word$&x$`y$\'z'
+
+    // Bare default template (天眼查 rides Authorization with no template).
+    const bare = materializeRequest(BY_ID.get('tianyancha')!, { apiKey: value })
+    if (bare.type === 'http') expect(bare.headers['Authorization']).toBe(value)
+
+    // Explicit Bearer template takes the same fn-replacer path.
+    const templated = structuredClone(BY_ID.get('qichacha')!)
+    if (templated.auth.kind === 'apikey') {
+      templated.auth.injections = [{ kind: 'header', fieldId: 'apiKey', name: 'Authorization', template: 'Bearer {{value}}' }]
+    }
+    const bearer = materializeRequest(templated, { apiKey: value })
+    if (bearer.type === 'http') expect(bearer.headers['Authorization']).toBe(`Bearer ${value}`)
   })
 })

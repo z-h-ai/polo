@@ -1040,6 +1040,8 @@
   "connector.fail.detail.qrExpired": "Kod QR wygasł. Połącz ponownie, aby spróbować.",
   "connector.fail.detail.toolError": "Połączenie z {{name}} nie zostało ukończone — wystąpił problem z oficjalnym komponentem. Spróbuj ponownie później.",
   "connector.fail.generic": "Połączenie nie zostało ukończone. Spróbuj ponownie później.",
+  "connector.fail.reason.authExpired": "Autoryzacja wygasła. Połącz ponownie, aby móc dalej korzystać.",
+  "connector.fail.reason.toolOauthFailed": "Autoryzacja nie powiodła się. Połącz ponownie.",
   "connector.fail.retry": "Spróbuj ponownie",
   "connector.fail.spawnFailed": "Nie udało się uruchomić programu łączącego. Spróbuj ponownie później.",
   "connector.feishu.authorizeOpening": "Otwieram stronę autoryzacji Feishu — zeskanuj i potwierdź w oknie Polo.",

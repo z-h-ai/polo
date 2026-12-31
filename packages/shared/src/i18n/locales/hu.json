@@ -1028,6 +1028,8 @@
   "connector.fail.detail.qrExpired": "A QR-kód lejárt. Kérjük, csatlakozzon újra.",
   "connector.fail.detail.toolError": "A(z) {{name}} kapcsolat nem fejeződött be: probléma lépett fel a hivatalos komponenssel. Kérjük, próbálja újra később.",
   "connector.fail.generic": "A csatlakozás nem fejeződött be. Próbálja újra később.",
+  "connector.fail.reason.authExpired": "Az engedélyezés lejárt. Kérjük, csatlakozzon újra a további használathoz.",
+  "connector.fail.reason.toolOauthFailed": "Az engedélyezés nem sikerült. Kérjük, csatlakozzon újra.",
   "connector.fail.retry": "Próbálja újra",
   "connector.fail.spawnFailed": "A csatlakozási programot nem lehetett elindítani. Próbálja újra később.",
   "connector.feishu.authorizeOpening": "Megnyílik a Feishu hitelesítési oldal — szkennelj és erősítsd meg a Polo ablakában.",

@@ -189,7 +189,7 @@ export type ToolConnectorEndpoint =
  * the oauth branch to the package so an unverified seat can never reach the
  * market by「猜成非 oauth」.
  */
-export interface ToolConnectorOAuthProbe {
+export interface ToolConnectorProbe {
   status: 'verified' | 'pending' | 'blocked'
   /** How the probe passed: declared client / dynamic registration / polo-ai fallback. */
   via?: 'static' | 'dynamic' | 'fallback'
@@ -223,7 +223,7 @@ export interface ToolConnectorPackage {
    * listing anyway). A verified seat MUST have one.
    */
   endpoint?: ToolConnectorEndpoint
-  probe: ToolConnectorOAuthProbe
+  probe: ToolConnectorProbe
 }
 
 /** All 16 first-batch declarations, in POO-635 首批清单 seat order. */
@@ -320,6 +320,7 @@ export type ToolConnectorValidationError =
   | 'INJECTION_ENV_STDIO_ONLY'
   | 'INJECTION_QUERY_HTTP_ONLY'
   | 'NAME_KEY_SHAPE'
+  | 'PROBE_STATUS_UNKNOWN'
   | 'SOURCE_NOTE_FORBIDDEN_ON_OFFICIAL'
   | 'SOURCE_NOTE_REQUIRED'
   | 'TAGLINE_KEY_SHAPE'
@@ -409,6 +410,13 @@ export function validateToolConnectorPackage(pkg: ToolConnectorPackage): readonl
     }
   }
 
+  // POO-636 评审 P2-2: the probe is load-bearing — the market filter reads
+  // pkg.probe.status, so a missing probe or a status outside the three
+  // valid values is a malformed declaration, never silently "pending".
+  const probeStatus = pkg.probe?.status
+  if (probeStatus !== 'verified' && probeStatus !== 'pending' && probeStatus !== 'blocked') {
+    errors.push('PROBE_STATUS_UNKNOWN')
+  }
   if (pkg.probe?.status === 'verified' && !endpoint) errors.push('ENDPOINT_MISSING_FOR_VERIFIED')
 
   return errors
@@ -466,7 +474,10 @@ export function materializeRequest(
         const value = values?.[injection.fieldId]
         if (value === undefined || value === '') continue
         if (injection.kind === 'header') {
-          headers[injection.name] = (injection.template ?? HEADER_TEMPLATE_FIELD).replaceAll(HEADER_TEMPLATE_FIELD, value)
+          // The replacer MUST be a function: a string replacer interprets
+          // `$` patterns in the VALUE ($&, $$, $`, $'), so a secret like
+          // `pa$$word` would be silently corrupted into `pa$word`.
+          headers[injection.name] = (injection.template ?? HEADER_TEMPLATE_FIELD).replaceAll(HEADER_TEMPLATE_FIELD, () => value)
         } else {
           url = `${url}${url.includes('?') ? '&' : '?'}${encodeURIComponent(injection.name)}=${encodeURIComponent(value)}`
         }

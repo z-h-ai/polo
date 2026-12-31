@@ -56,7 +56,7 @@ export {
   type ToolConnectorId,
   type ToolConnectorInjection,
   type ToolConnectorIconId,
-  type ToolConnectorOAuthProbe,
+  type ToolConnectorProbe,
   type ToolConnectorPackage,
   type ToolConnectorRequest,
   type ToolConnectorTrustOrigin,
