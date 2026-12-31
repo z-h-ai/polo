@@ -1044,10 +1044,11 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
     await screen.findByTestId('pc-list-progress-line', {}, { timeout: 3000 })
     await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 3000 })
     expect(harness.listCalls.at(-1)).toMatchObject({ q: 'spec' })
-    // 负载预算：listDelayMs 450 真实定时器 + 三段 3s 等待链，共享开发机高负载
-    // （load≥5.7）下会超过默认 5s 用例预算（isolated sweep 记录 75s 后红；
-    // 单文件与专项低负载 sweep 恒绿），放宽到 30s——断言与等待语义不变。
-  }, 30000)
+    // 负载预算：listDelayMs 450 真实定时器 + 三段 3s 等待链。CNB runner 渲染
+    // 环境慢于开发机：run cnb-71u-1kb4oeqeb 实录本用例 70s 完成（run cnb-fbk-
+    // 1kb4lfttp 同位 ~68s，此前 30s 用例预算在 runner 上两次红；本机与专项
+    // 低负载 sweep 恒绿秒级）——放宽到 120s，断言与等待语义不变。
+  }, 120000)
 
   it('a cache miss borrows the previous rows DEGRADED (half-transparent, inert) until the truth lands', async () => {
     const harness = makeHarness({ listDelayMs: 450 })
