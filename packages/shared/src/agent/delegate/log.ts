@@ -25,8 +25,52 @@ export type DelegateLogCapability = 'read' | 'write' | 'bash';
 /**
  * POO-556 脑库：具名引用解析到的层。与 log 模块其余字段一样在此独立
  * 声明以保持零依赖（与 library/types.ts 的 SubAgentLayer 同形）。
+ * POO-608：加 'user'（自建条目）。
  */
-export type DelegateLogAgentLayer = 'builtin' | 'project' | 'personal';
+export type DelegateLogAgentLayer = 'builtin' | 'project' | 'personal' | 'user';
+
+/**
+ * POO-608：条目来源（与 library/types.ts 的 SubAgentSource 同形，独立声明
+ * 保持零依赖）。日志归因与上线后查写操作（§9 缓解）按 source 汇总。
+ */
+export type DelegateLogAgentSource = 'builtin' | 'delivered' | 'user' | 'deposit';
+
+/**
+ * POO-608：七种内建工具的裸名（与 toolset.ts 的 BrainToolKind 同形，独立
+ * 声明保持零依赖）——{@link DelegateLogEntry.tools} 的词表。
+ */
+export type DelegateLogBrainTool = 'read' | 'grep' | 'find' | 'ls' | 'edit' | 'write' | 'bash';
+
+/**
+ * POO-609（C2）：一次运行按工具种类的调用次数（与 contract.ts 的
+ * DelegateToolCallCounts 同形，独立声明保持零依赖）。按**尝试**计数——
+ * 在执行或拒绝之前就加一，被拒的调用也留痕；`proxy` 桶聚合全部数据源
+ * 代理工具调用。局限照实：`bash` 的次数说明不了那条命令有没有写东西。
+ */
+export type DelegateLogToolCallCounts = Partial<Record<DelegateLogBrainTool | 'proxy', number>>;
+
+/** {@link DelegateLogToolCallCounts} 键的运行时词表（类型无运行时存在物）。 */
+const TOOL_CALL_COUNT_KEYS: ReadonlySet<string> = new Set<string>([
+  'read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'proxy',
+]);
+
+/**
+ * POO-609（审查 R4）：toolCalls 的键过词表（七种内建名 + 'proxy'），计数
+ * 值非有限非负数的键一并剥掉——wire/磁盘来的计数不可信，协议外键绝不因
+ * 出现在载荷里就进日志与附件。返回 undefined = 没有合法键（不产生空键）。
+ * 入日志（协调器结算/迟到合并）与出附件（toAttachmentEntry）两个入口岸
+ * 共用。
+ */
+export function sanitizeToolCallCounts(raw: unknown): DelegateLogToolCallCounts | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: DelegateLogToolCallCounts = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!TOOL_CALL_COUNT_KEYS.has(key)) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;
+    out[key as keyof DelegateLogToolCallCounts] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /** 花费分项（元）。 */
 export interface DelegateLogCost {
@@ -66,8 +110,22 @@ export interface DelegateLogEntry {
   upgrade?: boolean;
   /** POO-553 第二裁定：本脑的工具面档位（核对脑子恒 'read'）。 */
   capability?: DelegateLogCapability;
-  /** POO-556 脑库：具名引用解析到的层（内置 / 项目层 / 个人层）。 */
+  /** POO-556 脑库：具名引用解析到的层（内置 / 项目层 / 个人层 / 用户自建）。 */
   agentLayer?: DelegateLogAgentLayer;
+  /** POO-608：条目来源（builtin/delivered/user/deposit；上线后按它汇总查写操作）。 */
+  agentSource?: DelegateLogAgentSource;
+  /** POO-608：条目 id（不进模型上下文，只做日志关联键）。 */
+  agentId?: string;
+  /** POO-608：钉档后实际生效的内建清单（{@link DelegateLogBrainTool} 词表；
+   *  匿名派发按档位展开）。C2 装配接线后开始写入。 */
+  tools?: DelegateLogBrainTool[];
+  /** POO-609（C2）：本 run 按工具种类的调用次数（{@link DelegateLogToolCallCounts}
+   *  ——按尝试计数，被拒也留痕）。三个来源：worker 正常交回经 settleRun 带
+   *  出；取消/超时与 worker 崩溃结算落主进程本地已见的部分尝试（审查 R1，
+   *  生产里只有代理工具经主进程，通常只有 proxy 桶）；迟到交回经
+   *  `recordLateResult` 与原行**逐桶取较大值**合并写成关联修正行（同一次
+   *  尝试两侧各计一次，相加会翻倍——worker 计数是累计的，取 max 精确）。 */
+  toolCalls?: DelegateLogToolCallCounts;
   /** 实际服务的型号（BD-17：与请求的可能不同，如实记录）。 */
   modelActual?: string;
 
@@ -164,6 +222,16 @@ export interface DelegateRecordAttachmentEntry {
   tierResolved?: string;
   upgrade?: boolean;
   capability?: DelegateLogCapability;
+  /**
+   * POO-609（C2，2026-12-29 用户定案＝进）：条目来源的**类别枚举**——上线
+   * 后按 source 汇总查写操作（§9 缓解）。`agent` 名与 `agentId` 不进附件
+   * （外发内容的边界：只发枚举与次数，不发名字与任何自由文本）。
+   */
+  agentSource?: DelegateLogAgentSource;
+  /**
+   * POO-609（C2，2026-12-29 用户定案＝进）：各工具的调用次数（整数计数）。
+   */
+  toolCalls?: DelegateLogToolCallCounts;
   modelActual?: string;
   usage?: DelegateLogEntry['usage'];
   cost?: DelegateLogCost;
@@ -206,6 +274,14 @@ export function toAttachmentEntry(entry: DelegateLogEntry, redact: (text: string
   if (entry.tierResolved !== undefined) out.tierResolved = entry.tierResolved;
   if (entry.upgrade !== undefined) out.upgrade = entry.upgrade;
   if (entry.capability !== undefined) out.capability = entry.capability;
+  // POO-609（C2，已获准）：附件白名单加两项——agentSource（类别枚举）与
+  // toolCalls（整数计数）。`agent` 名、`agentId` 与 `tools` 清单不进附件
+  // （外发内容边界：枚举＋次数，无名字、无自由文本）。
+  if (entry.agentSource !== undefined) out.agentSource = entry.agentSource;
+  // POO-609（审查 R4）：出站的 toolCalls 键再过一遍词表——日志行可能来自
+  // 磁盘（手改/旧版本），协议外键不出附件。
+  const toolCalls = sanitizeToolCallCounts(entry.toolCalls);
+  if (toolCalls !== undefined) out.toolCalls = toolCalls;
   if (entry.modelActual !== undefined) out.modelActual = entry.modelActual;
   if (entry.usage !== undefined) out.usage = entry.usage;
   if (entry.cost !== undefined) out.cost = entry.cost;

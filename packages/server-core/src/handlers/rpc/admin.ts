@@ -1,6 +1,8 @@
 import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@polo-ai/shared/admin/member-circle-admission-guard'
 import { parseDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy'
 import { parseCompactionAutomation } from '@polo-ai/shared/admin/compaction-automation'
+import { parseOfficialSubAgents } from '@polo-ai/shared/admin/official-sub-agents'
+import { writeOfficialSubAgentsCache } from '@polo-ai/shared/admin/official-sub-agents-cache'
 import {setBrowserPolicyReader} from '../../runtime/browser-policy'
 import { paymentHandoffUrl } from './payment-handoff'
 import {
@@ -111,7 +113,7 @@ import {
   type LlmConnection,
 } from '@polo-ai/shared/config'
 import { CredentialStorageError, getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
-import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { machineWordDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import {
   ArtifactInstanceIdSchema,
   CatalogEntryIdSchema,
@@ -5326,6 +5328,41 @@ async function syncAdminConnections(args: {
         // only the literal `true` stores the switch; anything else clears it
         // and the feature stays off (fail closed, 运营不配即关).
         setAdminCompactionAutomation(parseCompactionAutomation(response.compactionAutomation))
+        // POO-611: consume the optional official sub-agents roster. Lenient
+        // per-entry parse — an absent/malformed field writes an empty cache
+        // (built-in roster applies, no diag); a wrong version lands
+        // `unsupported_version`; bad entries are dropped one by one so a
+        // single broken entry never takes down the rest. The roster lives in
+        // its OWN device-level cache file — deliberately NOT via
+        // setAdminDelegatePolicy / config.json, so a roster change never
+        // rebuilds the coordinator (live-read: the next turn reads the new
+        // cache).
+        // POO-610 (C4 review hand-off ③): the try is NARROWED to parse +
+        // cache-write only; the outcome diag moved AFTER the try so a diag
+        // write failure can never be misattributed as `write_failed`.
+        // `write_failed` carries a `errorSummary` machine word + errno/syscall
+        // via machineWordDiagSummary (brain_library_write precedent — the
+        // cache-write error messages embed local paths, so the message itself
+        // never travels). A parse/write failure lands one diag line and never
+        // fails the sync.
+        let rosterDiag: { outcome: 'unsupported_version' | 'fallback_all_invalid' | 'dropped_invalid'; count: number } | undefined
+        try {
+          const parsedRoster = parseOfficialSubAgents(response.officialSubAgents)
+          writeOfficialSubAgentsCache(parsedRoster?.agents ?? [])
+          if (parsedRoster && parsedRoster.outcome !== 'ok') {
+            rosterDiag = { outcome: parsedRoster.outcome, count: parsedRoster.count }
+          }
+        } catch (error) {
+          writeDiagEvent({
+            event: 'sub_agents_sync',
+            outcome: 'write_failed',
+            count: 0,
+            errorSummary: machineWordDiagSummary('write_failed', error),
+          })
+        }
+        if (rosterDiag) {
+          writeDiagEvent({ event: 'sub_agents_sync', outcome: rosterDiag.outcome, count: rosterDiag.count })
+        }
       }, { phase: 'compute-connection-commit', productSpaceId: requestedSpaceId }),
     )
     if (!applied.applied) throw new AdminSessionChangedError()

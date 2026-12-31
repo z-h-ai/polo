@@ -1,34 +1,17 @@
 /**
  * POO-560 脑库卡 E — 主进程接线（brain-library-service）测试
  *
- * 覆盖派发卡测试清单：
- * - scope fail-closed 写：缺 accountId / productSpaceId 不写（目录只含
- *   内置——resolver 返回空、目录 undefined）；开关关不写；项目会话写项目
- *   层、非项目写个人层（POLO_AI_CONFIG_DIR 临时目录 + 临时工作区根）。
- * - 往返同源：会话写入（workspaceId = managed.workspace.id 口径）后用同
- *   一 scope 三元组经 store / resolver 读到（卡 E 头号风险「scope 键两头
- *   不同源」的闭合测试）。
- * - 目录：沉淀后 buildSubAgentCatalogForTurn 带 <sub_agents> 且含沉淀名
- *   （可解析名——catalog 印名与协调器解析同名的跨卡契约由卡 D 测试钉）；
- *   无沉淀时 undefined（chatOptions 不带键，字节与改前相同）。
- * - resolver 活读的排序/去重面：项目层在前、个人层在后、按名去重。
- * - observeDelegateRun 幂等：同一 delegateId 喂两次只计一次（含迟到
- *   correction 关联行同 id 被挡）；不同 id 正常累计到触发。
- * - E 审查收口（P2-1）：projectId 非法形状视为无项目层（回落个人层）——
- *   回合 prep 不失败（目录 undefined）、结算照常沉淀个人层、不再每候选落
- *   save_failed diag；目录整体 try/catch（坏 workspaceRoot 形状 →
- *   undefined 不抛）。
- * - E 审查收口（P2-2/P3）+ F 审查收口（P3）：diag 脱路径（save_failed 的
- *   errorSummary 是固定机器词，message 一概不透传——store 写侧校验消息内
- *   嵌条目名；delete/observe 走 pathless，含路径 → '[omitted]'）、观察者
- *   自身异常落 observe_failed 一条（不抛进结算路径）。
- *
- * 「钩子位置与真实日志行投影」（SessionManager appendLog 钩子喂
- * observeDelegateSettlement、真实 completeRun(completed) 触发沉淀 → 下一次
- * dispatch 命中）在 delegate-coordinator-agent.test.ts 的端到端用例覆盖
- * （真协调器 + 夹具 appendLog 接钩子）。管理面 RPC 在卡 F。
+ * POO-610（C3 来源解耦）改版后本文件只钉**保留面**：
+ * - 可信 scope 推导（结算观察用；fail-closed 不变）；
+ * - 结算观察喂引擎的单元语义（observeDelegateSettlement **保留导出、无生
+ *   产调用方**——SessionManager 已不再接线，R1 退役；幂等/门槛/淘汰/diag
+ *   姿态照旧在单元层钉住，断言 deposit 门控的旧用例按 r2 ③ C3 与 §5.2 判
+ *   过时改写并注明）。
+ * C3 的新面（resolver=生效官方在前＋自建在后、目录只装自建、readOnlyNote、
+ * 同名遮蔽、写侧保留名动态传参、活读）在 sub-agents-service.test.ts；设备
+ * 级存储在 shared 的 user-store.test.ts。
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -58,6 +41,9 @@ const {
   resetBrainLibraryServiceForTests,
 } = await import('../brain-library-service.ts');
 const { listAgents, personalLibraryFilePath, projectLibraryFilePath } = await import('@polo-ai/shared/agent/delegate/library/store.ts');
+const userStoreModule = await import('@polo-ai/shared/agent/delegate/library/user-store.ts');
+const { getUserSubAgentsStorePath, listUserSubAgents, resetUserSubAgentStoreForTests, saveUserSubAgent } = userStoreModule;
+const { getOfficialSubAgentsCachePath, resetOfficialSubAgentsCacheForTests, writeOfficialSubAgentsCache } = await import('@polo-ai/shared/admin/official-sub-agents-cache.ts');
 
 const ACCOUNT = 'acc-e-1';
 const SPACE = 'ps-e-1';
@@ -70,12 +56,23 @@ beforeAll(() => {
 afterAll(() => {
   if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
   else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+  resetUserSubAgentStoreForTests();
+  resetOfficialSubAgentsCacheForTests();
   rmSync(sandboxConfigDir, { recursive: true, force: true });
   rmSync(sandboxWorkspaceRoot, { recursive: true, force: true });
 });
 
 beforeEach(() => {
   resetBrainLibraryServiceForTests();
+  // C3 新面（自建存储 / 官方清单缓存）每用例回「未配置」起点，互不串味。
+  resetUserSubAgentStoreForTests();
+  resetOfficialSubAgentsCacheForTests();
+  try {
+    rmSync(getUserSubAgentsStorePath(), { force: true });
+  } catch {}
+  try {
+    rmSync(getOfficialSubAgentsCachePath(), { force: true });
+  } catch {}
 });
 
 /**
@@ -229,7 +226,7 @@ describe('scope fail-closed 写', () => {
 });
 
 describe('往返同源（会话写 → 同 scopeKey 读）', () => {
-  it('observe 写入后 store/resolver 用同一三元组读到同一沉淀条目', () => {
+  it('observe 写入后 store 用同一三元组读到同一沉淀条目；沉淀退出解析面（C3）', () => {
     const input = sessionInput();
     const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
     observeDelegateSettlement({
@@ -238,49 +235,29 @@ describe('往返同源（会话写 → 同 scopeKey 读）', () => {
       depositEnabled: DEPOSIT_ON,
       engineParamsOverrides: TRIGGER_NOW,
     });
-    // store 侧：同一 (accountId, productSpaceId, workspaceId) 读到。
+    // store 侧：同一 (accountId, productSpaceId, workspaceId) 读到（文件保留
+    // 给二期——一期只是不再显示、不再喂入后可见）。
     const stored = listAgents('personal', personalScope);
     expect(stored).toHaveLength(1);
     expect(stored[0]!.name).toBe('核对引用');
     expect(stored[0]!.capability).toBe('read');
     expect(stored[0]!.tier).toBe('runner');
     expect(stored[0]!.layer).toBe('personal');
-    // resolver 侧（活的读闭包，同会话 scope）读到同一条。
-    const resolver = createBrainLibraryAgentsResolver({ ...input, depositEnabled: DEPOSIT_ON });
+    // 断言过时改写依据（r2 ③ C3，§5.2）：旧断言「resolver 读到沉淀条目」——
+    // C3 起 resolver 无参、返回生效官方在前＋启用自建在后，沉淀条目（source
+    // 'deposit'）退出解析面；同一沉淀发生后 resolver 只给官方兜底两条。
+    const resolver = createBrainLibraryAgentsResolver();
     const listed = resolver();
-    expect(listed).toHaveLength(1);
-    expect(listed[0]!.id).toBe(stored[0]!.id);
-  });
-
-  it('resolver 排序与去重：项目层在前、个人层在后、同名只留首个', () => {
-    const projectId = freshProjectId();
-    const projectInput = sessionInput({ projectId });
-    const personalWs = freshWorkspaceId();
-    const personalInput = sessionInput({ workspaceId: personalWs });
-    // 项目层与非项目会话各沉淀一条同名条目（分属两层文件）。
-    observeDelegateSettlement({
-      ...projectInput,
-      entry: completedEntry({ title: '整理纪要' }),
-      depositEnabled: DEPOSIT_ON,
-      engineParamsOverrides: TRIGGER_NOW,
-    });
-    observeDelegateSettlement({
-      ...personalInput,
-      entry: completedEntry({ title: '整理纪要', delegateId: 'd-2', turnId: 'turn-e-2', sessionId: 'sess-e-2' }),
-      depositEnabled: DEPOSIT_ON,
-      engineParamsOverrides: TRIGGER_NOW,
-    });
-    const resolver = createBrainLibraryAgentsResolver({ ...projectInput, depositEnabled: DEPOSIT_ON });
-    const listed = resolver();
-    expect(listed).toHaveLength(1); // 同名去重：项目层遮个人层
-    expect(listed[0]!.layer).toBe('project');
-    // 个人层条目仍在自己的文件里（去重只影响 resolver 视图，不删数据）。
-    expect(listAgents('personal', { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: personalWs })).toHaveLength(1);
+    expect(listed.map(def => def.source)).toEqual(['builtin', 'builtin']);
+    expect(listed.map(def => def.name)).toEqual(['探查', '通用']);
   });
 });
 
-describe('每回合目录（ChatOptions.subAgentCatalog）', () => {
-  it('沉淀后目录带 <sub_agents> 且含沉淀名与能力徽标', () => {
+describe('resolver（C3：官方在前＋自建在后；沉淀退出）', () => {
+  it('沉淀条目不进 resolver（deposit=true 且有自动条目也不进）：清单恒官方两条起', () => {
+    // 断言过时改写依据：r2 ③ C3「一期整个关掉自动攒：不再自动存，已自动
+    // 存的也不再出现在主智能体面前」——旧断言（沉淀条目可经 resolver 引用）
+    // 作废；验收 SA-C3-01。沉淀照常落盘（文件保留给二期，listAgents 钉住）。
     const input = sessionInput();
     observeDelegateSettlement({
       ...input,
@@ -288,33 +265,47 @@ describe('每回合目录（ChatOptions.subAgentCatalog）', () => {
       depositEnabled: DEPOSIT_ON,
       engineParamsOverrides: TRIGGER_NOW,
     });
-    const catalog = buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON });
-    expect(catalog).toBeDefined();
-    expect(catalog!).toContain('<sub_agents>');
-    expect(catalog!).toContain('</sub_agents>');
-    expect(catalog!).toContain('核对引用');
-    expect(catalog!).toContain('read-only');
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    expect(listAgents('personal', personalScope)).toHaveLength(1); // 沉淀照常落盘
+    const listed = createBrainLibraryAgentsResolver()();
+    expect(listed.map(def => def.source)).toEqual(['builtin', 'builtin']);
+    expect(listed.some(def => def.source === 'deposit')).toBe(false);
   });
 
-  it('无沉淀时目录 undefined（chatOptions 不带键，字节与改前相同）', () => {
-    const input = sessionInput();
-    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON })).toBeUndefined();
-  });
-
-  it('开关关 / 无可信 scope：目录 undefined（resolver 空数组）', () => {
-    const input = sessionInput();
-    observeDelegateSettlement({
-      ...input,
-      entry: completedEntry(),
-      depositEnabled: DEPOSIT_ON,
-      engineParamsOverrides: TRIGGER_NOW,
-    });
-    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_OFF })).toBeUndefined();
-    expect(buildSubAgentCatalogForTurn({ ...input, accountId: undefined, depositEnabled: DEPOSIT_ON })).toBeUndefined();
-    expect(createBrainLibraryAgentsResolver({ ...input, accountId: undefined, depositEnabled: DEPOSIT_ON })()).toEqual([]);
-    expect(createBrainLibraryAgentsResolver({ ...input, depositEnabled: DEPOSIT_OFF })()).toEqual([]);
+  it('官方清单三种状态（未配置 / 下发 N 条 / 下发但全部非法）resolver 都以官方开头、自建随后', () => {
+    // 验收 SA-C3-05 的 resolver 半边（目录字节相同在 sub-agents-service.test.ts）：
+    // 未配置 → 兜底两条；下发 1 条 → 该条；下发全部非法 → 兜底两条。自建
+    // 条目在三种状态下都排在官方之后。
+    resetOfficialSubAgentsCacheForTests();
+    try {
+      rmSync(getOfficialSubAgentsCachePath(), { force: true });
+    } catch {}
+    saveUserSubAgentForTest('自建甲');
+    // 存储纪律：自建写入落点在沙箱临时目录内（写用例收尾断言）。
+    expect(getUserSubAgentsStorePath().startsWith(sandboxConfigDir)).toBe(true);
+    expect(createBrainLibraryAgentsResolver()().map(def => def.name)).toEqual(['探查', '通用', '自建甲']);
+    writeOfficialSubAgentsCache([{ id: 'ag-svc1111111', name: '定方案', description: 'd', tier: 'gatekeeper', tools: { mode: 'custom', names: ['read'] }, brief: 'b' }]);
+    expect(createBrainLibraryAgentsResolver()().map(def => def.name)).toEqual(['定方案', '自建甲']);
+    writeOfficialSubAgentsCache([{ id: 'BAD', name: '' } as never]);
+    expect(createBrainLibraryAgentsResolver()().map(def => def.name)).toEqual(['探查', '通用', '自建甲']);
+    // 官方清单变化不写 adminDelegatePolicy → 协调器不重建（静态半边在
+    // admin.test.ts 的 setAdminDelegatePolicy 守卫），活读即生效。
   });
 });
+
+/** 自建条目夹具（本文件仅 resolver 交叉用例使用；细节面在 user-store.test.ts）。 */
+function saveUserSubAgentForTest(name: string): void {
+  const result = saveUserSubAgent({
+    name,
+    description: `${name}的一句话说明`,
+    tier: 'gatekeeper',
+    tools: { mode: 'custom', names: ['read', 'grep', 'find', 'ls'] },
+    brief: 'User-created entry for service wiring tests.',
+    enabled: true,
+    expectedRevision: listUserSubAgents().revision,
+  });
+  if (!result.ok) throw new Error(`fixture save failed: ${JSON.stringify(result.issues)}`);
+}
 
 describe('observeDelegateRun 幂等（结算观察喂引擎）', () => {
   it('同一 delegateId 喂两次只计一次：不到门槛不沉淀；第二个不同 id 达到门槛', () => {
@@ -469,7 +460,7 @@ describe('E 审查收口：projectId 形状校验与 diag 姿态', () => {
     offDiag?.();
   });
 
-  it('P2-1：projectId 非法形状视为无项目层（回落个人层）——prep 不失败、结算不落 save_failed', () => {
+  it('P2-1：projectId 非法形状视为无项目层（回落个人层）——结算不落 save_failed、沉淀退出解析面（C3 改写）', () => {
     const badProjectId = '../../etc/passwd';
     const input = sessionInput({ projectId: badProjectId });
     const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
@@ -477,8 +468,6 @@ describe('E 审查收口：projectId 形状校验与 diag 姿态', () => {
     const trusted = deriveTrustedBrainLibraryScope(input);
     expect(trusted?.layer).toBe('personal');
     expect(trusted?.scope).toEqual({ accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId });
-    // 回合 prep 不失败（无沉淀 → undefined，不抛 store 的路径守卫错）。
-    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON })).toBeUndefined();
     // 结算照常沉淀个人层；项目层文件不存在；diag 无 save_failed（修复前
     // store 路径守卫会对每个候选抛错 → 每候选一条 save_failed）。
     observeDelegateSettlement({
@@ -488,30 +477,43 @@ describe('E 审查收口：projectId 形状校验与 diag 姿态', () => {
       engineParamsOverrides: TRIGGER_NOW,
     });
     expect(listAgents('personal', personalScope)).toHaveLength(1);
-    // 沉淀后回合 prep 照常经个人层出目录（非法 projectId 不挡读路径）。
-    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON })).toContain('核对引用');
+    // 断言过时改写依据（r2 ③ C3，§5.2）：旧断言「目录 undefined 不抛」由
+    // 目录的作用域输入保证——C3 起目录无 scope 输入（只读自建存储），本
+    // 用例的主信号是 brainWrites 为空；resolver 侧沉淀条目不可见（验收
+    // SA-C3-01）。
+    expect(createBrainLibraryAgentsResolver()().some(def => def.source === 'deposit')).toBe(false);
     expect(brainWrites()).toEqual([]);
   });
 
-  it('P2-1：目录整体 try/catch——坏 workspaceRoot 形状降级 undefined，不抛进回合 prep', () => {
-    const projectId = freshProjectId();
-    const input = sessionInput({ projectId });
-    observeDelegateSettlement({
-      ...input,
-      entry: completedEntry(),
-      depositEnabled: DEPOSIT_ON,
-      engineParamsOverrides: TRIGGER_NOW,
-    });
-    // 合法 root：目录正常产出。
-    const catalog = buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON });
-    expect(catalog).toContain('<sub_agents>');
-    // 坏形状 root：项目层读在 store 抛错 → 目录降级 undefined（不抛）。
-    expect(buildSubAgentCatalogForTurn({
-      ...input,
-      workspaceRoot: 123 as unknown as string,
-      depositEnabled: DEPOSIT_ON,
-    })).toBeUndefined();
-    expect(brainWrites()).toEqual([]); // 展示面降级不是写失败
+  it('P2-1：目录整体 try/catch——读依赖抛意外时真调用降级 undefined，resolver 不受牵连（T2）', () => {
+    // C3 改写：目录不再吃 scope/root（坏 workspaceRoot 用例随输入面作废）。
+    // T2（审查）：旧用例没调 buildSubAgentCatalogForTurn——本用例**真调用**
+    // 并触发 catch：目录的读依赖（listUserSubAgents）经 bun mock.module 注
+    // 入抛错实现（brain-library-service 是活绑定，原地改写对它生效）。原地
+    // 改写会把 user-store 的 namespace 对象本身换掉——还原必须用**mock 前
+    // 捕获的实函数快照**（finally 还原，不影响本文件其余用例——它们持有
+    // import 时捕获的函数引用）。断言降级 undefined（catalog 无输入可断言
+    // 非法 JSON——读侧宽容折叠为空不抛，唯有注入能到达 catch）。
+    const realUserStoreExports = { ...userStoreModule };
+    mock.module('@polo-ai/shared/agent/delegate/library/user-store.ts', () => ({
+      ...realUserStoreExports,
+      listUserSubAgents: () => {
+        throw new Error('injected user-store read failure');
+      },
+    }));
+    try {
+      expect(buildSubAgentCatalogForTurn()).toBeUndefined();
+      expect(buildSubAgentCatalogForTurn({ readOnlyNote: true })).toBeUndefined(); // 只读信封同样降级
+    } finally {
+      mock.module('@polo-ai/shared/agent/delegate/library/user-store.ts', () => realUserStoreExports);
+    }
+    // 还原后：corrupt 档让 listUserSubAgents 折叠为空（不抛）——目录与
+    // resolver 都降级，绝不打断回合 prep；目录零条目且非只读 → undefined。
+    writeFileSync(getUserSubAgentsStorePath(), '{not-json', 'utf8');
+    expect(listUserSubAgents().storeState).toBe('corrupt');
+    expect(createBrainLibraryAgentsResolver()().map(def => def.source)).toEqual(['builtin', 'builtin']);
+    expect(buildSubAgentCatalogForTurn()).toBeUndefined();
+    expect(brainWrites()).toEqual([]); // 读侧降级不是写失败
   });
 
   it('P2-2/P3：diag 脱路径——save_failed 的 errorSummary 是固定机器词，message（含路径与条目名）一概不透传', () => {

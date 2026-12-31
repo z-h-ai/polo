@@ -388,6 +388,7 @@ const SETTINGS_ICONS: Record<SettingsSubpage, string> = {
   'account-security': 'ShieldCheck',
   notifications: 'Bell',
   conversation: 'MessageSquare',
+  'sub-agents': 'Bot',
   about: 'Info',
   // POO-391: the lock distinguishes 权限 from 账号与安全 (both used ShieldCheck
   // in the same nine-row navigator). The assistant-scope permissions page

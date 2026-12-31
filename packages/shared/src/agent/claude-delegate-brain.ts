@@ -25,6 +25,8 @@ import { SESSION_TOOL_REGISTRY } from '@polo-ai/session-tools-core';
 import {
   DELEGATE_CONNECTOR_TOOLS,
   DELEGATE_PROJECT_CONTEXT_TOOLS,
+  capabilityBuiltinTools,
+  type BrainToolKind,
   delegateProxyToolName,
 } from './delegate/toolset.ts';
 
@@ -53,17 +55,66 @@ export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 export const DELEGATE_BRAIN_SDK_WRITE_TOOLS = ['Edit', 'Write'] as const;
 export const DELEGATE_BRAIN_SDK_SHELL_TOOLS = ['Bash'] as const;
 
-/** 档位 → SDK 工具面（与 shared 的 capabilityBuiltinTools 同构）。 */
+/** 档位 → SDK 工具面（与 shared 的 capabilityBuiltinTools 同构）。POO-609（C2）起
+ * 是清单版的薄包装（缺省 `tools` 的请求按档位展开——SA-C2-09 的通道兜底）。 */
 export function sdkBrainToolsForCapability(capability: 'read' | 'write' | 'bash'): readonly string[] {
-  switch (capability) {
-    case 'write':
-      return [...DELEGATE_BRAIN_SDK_READ_TOOLS, ...DELEGATE_BRAIN_SDK_WRITE_TOOLS];
-    case 'bash':
-      return [...DELEGATE_BRAIN_SDK_READ_TOOLS, ...DELEGATE_BRAIN_SDK_WRITE_TOOLS, ...DELEGATE_BRAIN_SDK_SHELL_TOOLS];
-    case 'read':
-    default:
-      return [...DELEGATE_BRAIN_SDK_READ_TOOLS];
+  return sdkBrainToolsForKinds(capabilityBuiltinTools(capability));
+}
+
+// ============================================================
+// POO-609（C2）— 内建工具名（BrainToolKind）→ Claude SDK 工具名映射
+// ============================================================
+
+/**
+ * 七种内建工具的 Claude SDK 对应名。通道常量（POO-553 起 0.2.123 的既成事
+ * 实，本卡只把它写成因名映射）：
+ * - `read→Read`、`grep→Grep`、`edit→Edit`、`write→Write`、`bash→Bash`；
+ * - `find→Glob`：SDK 的文件查找工具是 Glob（模式匹配找文件）；
+ * - `ls→undefined`：SDK 没有 `LS` 工具，目录列举由 Glob 承担——**静默剥
+ *   掉、不列幻影名 `LS`**（派发方裁决：也不做声明句替换，声明句与通道无
+ *   关；方案 §5.1/§8 口径「由找文件工具承担」）。
+ */
+export const DELEGATE_BRAIN_SDK_TOOL_BY_KIND: Record<BrainToolKind, string | undefined> = {
+  read: 'Read',
+  grep: 'Grep',
+  find: 'Glob',
+  ls: undefined,
+  edit: 'Edit',
+  write: 'Write',
+  bash: 'Bash',
+};
+
+/** Claude SDK 工具面的规范序（去重后按此序输出——装配与围栏 matcher 同源）。 */
+const DELEGATE_BRAIN_SDK_CANONICAL_ORDER: readonly string[] = [
+  ...DELEGATE_BRAIN_SDK_READ_TOOLS,
+  ...DELEGATE_BRAIN_SDK_WRITE_TOOLS,
+  ...DELEGATE_BRAIN_SDK_SHELL_TOOLS,
+];
+
+/**
+ * POO-609（C2）：内建清单 → Claude SDK 工具名清单（规范序、去重——
+ * `find` 与 `ls` 共用 Glob 的通道常量在成对出现时只装一个）。未知名在
+ * toolset 的 builtinToolKinds 已剔除，到不了这里。
+ */
+export function sdkBrainToolsForKinds(kinds: readonly BrainToolKind[]): string[] {
+  const granted = new Set<string>();
+  for (const kind of kinds) {
+    const sdk = DELEGATE_BRAIN_SDK_TOOL_BY_KIND[kind];
+    if (sdk) granted.add(sdk);
   }
+  return DELEGATE_BRAIN_SDK_CANONICAL_ORDER.filter(name => granted.has(name));
+}
+
+/**
+ * POO-609（C2）：按**已授予 SDK 名**收窄的排除名单——Edit/Write/Bash 在
+ * 显式 tools 数组里之后，从 belt-and-braces 名单里让位（结构性收窄靠显式
+ * tools 数组；本名单只兜底）。Task/Agent 嵌套、宿主会话域工具、网络工具
+ * （WebFetch/WebSearch 工具面；bash 的联网走命令）在任何授予面都结构性
+ * 排除。
+ */
+export function delegateBrainDisallowedToolsForGranted(grantedSdkTools: readonly string[]): readonly string[] {
+  const granted: ReadonlySet<string> = new Set(grantedSdkTools);
+  return DELEGATE_BRAIN_DISALLOWED_TOOLS.filter((name) => !granted.has(name));
 }
 
 /**
@@ -129,15 +180,12 @@ export const DELEGATE_BRAIN_DISALLOWED_TOOLS: readonly string[] = [
 ];
 
 /**
- * POO-553 第二裁定：按档位收窄的排除名单——Edit/Write/Bash 随档位进入
- * 显式 tools 数组后，从 belt-and-braces 名单里让位（结构性收窄靠显式
- * tools 数组；本名单只兜底）。Task/Agent 嵌套、宿主会话域工具、网络
- * 工具（WebFetch/WebSearch 工具面；bash 档的联网走命令）在任何档位都
- * 结构性排除。
+ * POO-553 第二裁定：按档位收窄的排除名单（POO-609 C2 起是
+ * {@link delegateBrainDisallowedToolsForGranted} 的档位薄包装——缺省
+ * `tools` 的请求按档位展开）。
  */
 export function delegateBrainDisallowedToolsFor(capability: 'read' | 'write' | 'bash'): readonly string[] {
-  const granted: ReadonlySet<string> = new Set(sdkBrainToolsForCapability(capability));
-  return DELEGATE_BRAIN_DISALLOWED_TOOLS.filter((name) => !granted.has(name));
+  return delegateBrainDisallowedToolsForGranted([...sdkBrainToolsForCapability(capability)]);
 }
 
 /** 脑子可见的数据源工具族开关（与主会话当回合的旗标同源，缺省=不可见）。 */
@@ -184,24 +232,26 @@ export interface DelegateBrainReadVerdict {
  * 所以除拒绝「前后空白」形式外，还必须让围栏校验的字符串等于工具执行
  * 的字符串，与 Pi 的「校验后写回」同语义；0.2.123 二进制已确认尊重
  * updatedInput）。纪律与 Pi 的 assertBrainReadPath 一致：拒空字节、拒
- * ~/$HOME 展开形式、界外拒绝、逐段 lstat 拒符号链接。POO-553 第二裁定：
- * write/bash 档的 Edit/Write 走同一围栏（写界外照拒），Bash 不拦（命令
- * 不是路径参数）。
+ * ~/$HOME 展开形式、界外拒绝、逐段 lstat 拒符号链接。POO-609（C2 审查
+ * R5）：护栏范围由**已授予 SDK 名**派生（不再看 request.capability——
+ * 档位与清单可能不一致，授予清单才是真相）：已授予的文件工具（读三件与
+ * Edit/Write）在栏内，Bash 不拦（命令不是路径参数），未授予的工具对脑子
+ * 结构性不存在、无须护栏。缺省参数＝只读三件（无清单的既有直调形状）。
  */
 export function guardDelegateBrainReadPath(
   toolName: string,
   input: Record<string, unknown>,
   cwd: string,
-  capability: 'read' | 'write' | 'bash' = 'read',
+  grantedSdkTools: readonly string[] = DELEGATE_BRAIN_SDK_READ_TOOLS,
 ): DelegateBrainReadVerdict {
-  // 护栏范围：内建读工具恒在栏内；POO-553 第二裁定后 write/bash 档的
-  // Edit/Write 走同一文件围栏（校验串＝执行串）。代理工具
-  // （delegate_proxy_*）与 Bash（命令不是路径参数；cwd 钉在 query 的
+  // 护栏范围 = 已授予 SDK 名里的文件工具（读三件 + Edit/Write）。代理工
+  // 具（delegate_proxy_*）与 Bash（命令不是路径参数；cwd 钉在 query 的
   // cwd，与主会话 bash 同一姿态）不在此列。
+  const granted: ReadonlySet<string> = new Set(grantedSdkTools);
   const guarded = new Set<string>([
     ...DELEGATE_BRAIN_SDK_READ_TOOLS,
-    ...(capability === 'read' ? [] : DELEGATE_BRAIN_SDK_WRITE_TOOLS),
-  ]);
+    ...DELEGATE_BRAIN_SDK_WRITE_TOOLS,
+  ].filter((name) => granted.has(name)));
   if (!guarded.has(toolName)) return {};
   const pathArgKeys = ['file_path', 'path', 'file', 'cwd', 'dir', 'directory'];
   let updatedInput: Record<string, unknown> | undefined;

@@ -37,7 +37,7 @@ import {
 import { PM_LOCAL_ERROR_CODES, type PmLocalErrorCode } from './project-members-codes'
 import { SESSION_PROJECT_ERROR_CODES, type SessionProjectErrorCode } from './session-project'
 import { MYAPPS_LOCAL_ERROR_CODES, type MyAppsLocalErrorCode } from './my-apps-codes'
-import { BRAIN_LIBRARY_ERROR_CODES, type BrainLibraryErrorCode } from './brain-library-codes'
+import { SUB_AGENTS_ERROR_CODES, type SubAgentErrorCode } from './sub-agent-codes'
 
 // ---------------------------------------------------------------------------
 // Message envelope
@@ -146,7 +146,7 @@ export type ErrorCode =
   | ProjectErrorCode
   | SessionProjectErrorCode
   | MyAppsLocalErrorCode
-  | BrainLibraryErrorCode
+  | SubAgentErrorCode
 
 /**
  * Every code the transport preserves across the wire. This set MUST stay in
@@ -237,11 +237,13 @@ export const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   // and the renderer's "the active space changed" recovery copy can never
   // branch.
   ...MYAPPS_LOCAL_ERROR_CODES,
-  // BrainLibraryErrorCode (POO-561): the brain-library management channels'
-  // own boundary codes (scope gate, offline/space read-only, builtin
-  // undeletable, parameter/data-state outcomes). All raised Main-side; the
-  // renderer's per-code recovery copy needs them to survive the transport.
-  ...BRAIN_LIBRARY_ERROR_CODES,
+  // SubAgentErrorCode (POO-612 C5a): the sub-agents settings channels' own
+  // boundary codes (payload shape, not-found / revision conflict, store
+  // unusable / write failed, offline read-only). All raised Main-side; the
+  // renderer's per-code recovery copy (C5b) needs them to survive the
+  // transport — field-level draft failures ride the ok:false issues[] result,
+  // never these codes.
+  ...SUB_AGENTS_ERROR_CODES,
 ])
 
 export function isErrorCode(value: unknown): value is ErrorCode {

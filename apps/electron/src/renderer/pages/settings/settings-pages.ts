@@ -38,6 +38,9 @@ import PreferencesPage from './PreferencesPage'
 const ProfileSettingsPage = lazy(() => import('./ProfileSettingsPage'))
 const NotificationsSettingsPage = lazy(() => import('./NotificationsSettingsPage'))
 const ConversationSettingsPage = lazy(() => import('./ConversationSettingsPage'))
+// POO-613: the「子智能体」section joins the other Polo-scope lazy pages —
+// never through the settings index barrel (first-screen closure).
+const SubAgentsSettingsPage = lazy(() => import('./SubAgentsSettingsPage'))
 const AboutSettingsPage = lazy(() => import('./AboutSettingsPage'))
 
 /**
@@ -61,6 +64,7 @@ export const SETTINGS_PAGE_COMPONENTS: Record<Exclude<SettingsSubpage, 'diagnost
   'account-security': AccountSecuritySettingsPage,
   notifications: NotificationsSettingsPage,
   conversation: ConversationSettingsPage,
+  'sub-agents': SubAgentsSettingsPage,
   about: AboutSettingsPage,
   'permission-grants': PermissionGrantsSettingsPage,
   appearance: AppearanceSettingsPage,

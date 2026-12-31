@@ -258,6 +258,8 @@ test('W-START/W-TOOL: brain starts with the tier header, one tool loop, one stru
     expect(result.result.text).toContain('two risk clauses located')
     expect(result.result.model).toBe('delegate-brain-model')
     expect(result.result.usage).toBeDefined()
+    // POO-609（C2 / SA-C2-08 wire 层）：一次数据源代执行 → proxy 桶计一。
+    expect(result.result.toolCalls).toEqual({ proxy: 1 })
     // H9/protocol: exactly one tool round-trip, via the PREFIXED proxy name
     // (阻塞 6 端到端：worker 发 delegate_proxy_ 前缀名，主进程复判认得、
     // 代执行真实走通——上游收到的工具结果证明全链路通）。
@@ -817,6 +819,44 @@ test('W-BASH-EXEC (P1-4): a bash-capability brain REALLY executes a command in t
     expect(toolTexts).toHaveLength(1)
     expect(toolTexts[0]).toContain('delegated-bash-ran-42')
     expect(toolTexts[0]).not.toContain('DELEGATE_BASH_CATASTROPHIC_DENIED')
+    // POO-609（C2 / SA-C2-08 wire 层）：一次 bash 尝试计一；文件工具无键。
+    expect(result.result.toolCalls).toEqual({ bash: 1 })
+  })
+}, 60_000)
+
+// POO-609（C2，C1 审查移交项）：非 app-sandbox 策略下，只读档 worker 的实
+// 际授予清单就是 request.tools 的四读——声明句一致，系统提示词**不被改写**
+// （逐字节相等，无 REDUCED 说明）。C1 的过渡桥曾把同形状映射成「四读＋bash」
+// 的枚举句改写提示词（delegate-run.ts:206 不看档位），C2 按生效清单算 shell
+// 后该改写消失——本用例在旧实现下必红、在 C2 实现下恒绿。
+test('W-PROMPT-READONLY (C1 移交/POO-609): non-sandbox policy leaves a read-only brain prompt byte-identical', async () => {
+  const brainBodies: any[] = []
+  const readonlyPrompt = [
+    'You are a one-shot research sub-brain working on a single delegated item.',
+    brainToolDisclosureLine({ kinds: ['read', 'grep', 'find', 'ls'] }),
+    'You cannot create sessions, automations, subscriptions, or ask the user questions.',
+  ].join('\n')
+  await withDelegateWorker({
+    // 缺省 init：非 app-sandbox（includeBuiltinReadTools/includeBuiltinBashTools 双开）。
+    upstream: ({ body }) => {
+      const toolNames = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name))
+      if (toolNames.includes('read')) {
+        brainBodies.push(body)
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'readonly ok', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('main'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-readonly-prompt', request: { prompt: 'p-readonly', systemPrompt: readonlyPrompt, tier: 'runner', modelId: 'delegate-brain-model', capability: 'read' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-readonly-prompt', 30_000)
+    expect(result.result.status).toBe('completed')
+    expect(brainBodies).toHaveLength(1)
+    // system 消息逐字节相等（openai-completions 把 systemPrompt 放 messages
+    // 的 system/developer 角色——pi-ai providers/openai-completions.js:578）。
+    const messages = (brainBodies[0]!.messages ?? []) as Array<{ role: string; content: unknown }>
+    const sys = messages.find(m => m.role === 'system' || m.role === 'developer')
+    expect(sys?.content).toBe(readonlyPrompt)
+    expect(JSON.stringify(brainBodies[0])).not.toContain('REDUCED')
   })
 }, 60_000)
 
@@ -850,6 +890,8 @@ test('W-BASH-CATASTROPHIC (P1-3): a catastrophic command is DENIED non-interacti
     // 拒绝标记进工具消息（isError 形态），脑子看到后自行收尾；家目录还在。
     expect(toolTexts).toHaveLength(1)
     expect(toolTexts[0]).toContain('DELEGATE_BASH_CATASTROPHIC_DENIED')
+    // POO-609（C2）：按尝试计数——被拒的 bash 调用同样计一（执行或拒绝前加一）。
+    expect(result.result.toolCalls).toEqual({ bash: 1 })
   })
 }, 60_000)
 
@@ -857,9 +899,10 @@ test('W-SANDBOX-DEGRADE (P2-9/P1-4): app-sandbox removes bash AND file tools; th
   const brainBodies: string[] = []
   // 协调器形状的系统提示词（第二行是 bash 档声明句——真实生产形状；
   // brainToolDisclosureLine 与协调器 buildBrainSystemPrompt 同源）。
+  // POO-608：声明句输入改收内建清单（七件全选＝旧 bash 档的句子，逐字节不变）。
   const brainSystemPrompt = [
     'You are a one-shot research sub-brain working on a single delegated item.',
-    brainToolDisclosureLine({ fileRead: true, fileWrite: true, shell: true }),
+    brainToolDisclosureLine({ kinds: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'] }),
     'You cannot create sessions, automations, subscriptions, or ask the user questions.',
   ].join('\n')
   await withDelegateWorker({

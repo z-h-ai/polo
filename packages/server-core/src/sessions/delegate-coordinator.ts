@@ -58,18 +58,26 @@ import {
   getModelPricing,
   getHighestPricing,
 } from '@polo-ai/shared/agent/delegate/budget';
-import { judgeDelegateToolRequest } from '@polo-ai/shared/agent/delegate/toolset';
+import { judgeDelegateToolRequest, capabilityBuiltinTools, SUB_AGENT_TOOL_NAME_SET, DELEGATE_BUILTIN_READ_TOOLS, delegateLogicalToolName, type BrainToolKind } from '@polo-ai/shared/agent/delegate/toolset';
 import {
   summarizeForLog,
+  sanitizeToolCallCounts,
   DELEGATE_RETURN_SUMMARY_CHARS,
   DELEGATE_TASK_SUMMARY_CHARS,
   type DelegateLogEntry,
 } from '@polo-ai/shared/agent/delegate/log';
 import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy';
 import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
-import { brainToolDisclosureLine, grantedSurfaceForCapability } from '@polo-ai/shared/agent/delegate/brain-prompt';
+import { brainToolDisclosureLine } from '@polo-ai/shared/agent/delegate/brain-prompt';
+import { isDelegateReadOnlyGate } from '@polo-ai/shared/agent/delegate/contract';
+import {
+  deriveDelegateCapabilityFromTools,
+  resolveSubAgentToolKinds,
+  stripDelegateWriteShellTools,
+} from '@polo-ai/shared/agent/delegate/library/normalize';
 import { BUILTIN_SUB_AGENTS } from '@polo-ai/shared/agent/delegate/library/builtin-agents';
-import type { SubAgentDefinition } from '@polo-ai/shared/agent/delegate/library/types';
+import type { SubAgentDefinition, SubAgentToolSelection } from '@polo-ai/shared/agent/delegate/library/types';
+import type { DelegateToolCallCounts } from '@polo-ai/shared/agent/delegate/contract';
 
 // ============================================================
 // 类型
@@ -79,13 +87,16 @@ import type { SubAgentDefinition } from '@polo-ai/shared/agent/delegate/library/
 export type DelegateSubactivityEvent = import('@polo-ai/shared/agent/delegate/contract').DelegateSubactivityEvent;
 
 /** 脑子运行通道的交回（worker 协议 delegate_result 的 result 形状；r7 起
- *  词表含 cancelled——只带用量的回包，正常在途路径已被本地结算先到）。 */
+ *  词表含 cancelled——只带用量的回包，正常在途路径已被本地结算先到）。
+ *  POO-609（C2）：toolCalls 是 worker 按尝试计的工具调用次数，经 settleRun
+ *  落进 delegate-log。 */
 export interface WorkerRunOutcome {
   status: DelegateStatus;
   text: string;
   usage?: DelegateUsage;
   /** 实际服务的型号（BD-17）。 */
   model?: string;
+  toolCalls?: DelegateToolCallCounts;
   failure?: { code: string; message: string };
 }
 
@@ -144,26 +155,28 @@ export interface DelegateCoordinatorDeps {
   executeBrainTool: (logicalName: string, args: Record<string, unknown>, ctx: { permissionMode?: string; sessionId: string }) => Promise<{ content: string; isError: boolean }>;
   /** delegate-log.jsonl 的 append（调用方负责 I/O）。 */
   appendLog: (entry: DelegateLogEntry) => void;
+  /** POO-609（审查 R4）：出词表 source 条目的丢弃记录（宿主日志；未注入
+   *  则不打）。只记这一眼——其余坏形状维持静默丢弃口径。 */
+  debug?: (message: string) => void;
   /** `delegate_run` 诊断事件（计数与排障用；不带任务文本）。 */
   emitDiagEvent?: (fields: { status: 'started' | 'settled' | 'rejected'; tier?: string; code?: string }) => void;
   /** 型号是否支持工具调用（能力未知 = undefined，不拦）。 */
   supportsToolCalls?: (modelId: string) => boolean | undefined;
   /**
-   * POO-556 卡 B：脑库具名引用的项目层/个人层解析源——沉淀条目（来源层看
-   * {@link SubAgentDefinition.layer}）。契约三点（卡 B 审查收尾 P3-2）：
-   * - 开关门控归 resolver：`brainLibrary.deposit !== true` 时返回空数组
-   *   （条目不可引用、不进目录）；
-   * - 返回顺序 = 项目层在前、个人层在后，并按名去重（同名条目项目层遮
-   *   个人层——协调器取首个命中）；
+   * POO-556 卡 B：脑库具名引用的解析源。POO-610（C3）起注入清单是解析的
+   * **无参权威**：生产注入是 brain-library-service 的无参活的读 resolver
+   * （每次调用现查）——生效官方在前（未配置/回落时即内置两条）＋未被遮蔽
+   * 的启用自建在后；同名遮蔽归 resolver 拼装（见 brain-library-service.ts），
+   * 协调器不再有 POO-609 审查 R2 的过渡
+   * 护栏（对不含内置层条目的清单缀兜底两条——C3 落地即删，C2 复查移交的
+   * 删除条件成立），注入清单直接权威。resolver 抛错或返回非数组照旧整体
+   * 回落兜底两条；缺省不注入仍＝只有内置可引用。其余契约：
+   * - 返回顺序即权威顺序，同名取首个命中；
    * - 未知名清单由协调器按 libraryCatalogMaxBytes 预算截断（「…and N
    *   more」；展示预算非能力上限）。
-   * 内置名不经本依赖（协调器先查 BUILTIN_SUB_AGENTS，未命中才调用——
-   * P3-1：内置命中省一次目录调用）。POO-560 卡 E 起 SessionManager 注入
-   * 真库的活的读 resolver（每次调用现读两层库文件；开关门控、可信 scope
-   * 推导与条目自过滤归 resolver——见 brain-library-service.ts）；缺省不
-   * 注入仍＝只有内置可引用。返回值不信任：resolver
-   * 抛错或返回坏形状按「无目录/坏条目丢弃」处理（P2-2：try 罩整个解析块
-   * + 逐条形状校验，坏条目不进解析也不进可用名清单），绝不打断派发。
+   * 返回值不信任：resolver 抛错或返回坏形状按「无目录/坏条目丢弃」处理
+   * （P2-2：try 罩整个解析块 + 逐条形状校验，坏条目不进解析也不进可用名
+   * 清单），绝不打断派发。
    */
   listLibraryAgents?: () => readonly SubAgentDefinition[];
 }
@@ -185,8 +198,9 @@ export interface DelegateCoordinator {
   /** worker 崩溃：全部在途脑子按失败结算（FR-14）。POO-553：不再有排队
    *  态——每个脑子派发即起跑，本出口就是对全部在途者结算。 */
   failAllQueuedAndRunning(reason: string): void;
-  /** 阻塞 8：迟到的 delegate_result 补记账（用量进内部记录）。 */
-  recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string }): void;
+  /** 阻塞 8：迟到的 delegate_result 补记账（用量进内部记录）。POO-609
+   *  （审查 R1）：迟到的 toolCalls 同样收——与原行计数合并成修正行。 */
+  recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string; toolCalls?: DelegateToolCallCounts }): void;
   /** POO-553：花费闸已撤——本出口只剩回合级状态复位（turnInvalidated/
    *  批次图景），保留签名与调用点不变。 */
   resetTurnBudget(getMainTokensDelta?: () => number): void;
@@ -211,12 +225,19 @@ interface PendingRun {
   upgrade: boolean;
   /** POO-534：内部记录的种类（模型发起 = 'delegate'；编排派发的核对脑子 = 'pre_deliver_check'）。 */
   logKind: 'delegate' | 'pre_deliver_check';
-  /** POO-553 第二裁定：工具面档位（核对脑子强制 'read'——裁判无笔）。 */
+  /** POO-553 第二裁定：工具面档位（核对脑子强制 'read'——裁判无笔）。
+   *  POO-609（C2）：由生效清单派生（不再独立决定工具面）。 */
   capability: DelegateCapability;
+  /** POO-609（C2）：本 run 的生效内建清单（逐次复判与运行请求共用）。 */
+  tools: BrainToolKind[];
   /** POO-556 卡 B：请求的具名引用（原值，未 trim/未解析）；不引用缺省。 */
   agent?: string;
-  /** POO-556 卡 B：解析到的层（内置 / 项目层 / 个人层）；不引用缺省。 */
+  /** POO-556 卡 B：解析到的层（内置 / 项目层 / 个人层 / 自建）；不引用缺省。 */
   agentLayer?: SubAgentDefinition['layer'];
+  /** POO-609（C2）：解析到的条目来源（builtin/delivered/user/deposit）；不引用缺省。 */
+  agentSource?: SubAgentDefinition['source'];
+  /** POO-609（C2）：解析到的条目 id（只进日志做关联键，不进模型上下文）。 */
+  agentId?: string;
   title?: string;
   taskSummary: string;
   modelRequested?: string;
@@ -226,6 +247,10 @@ interface PendingRun {
   total: number;
   startedAt: number;
   controller: AbortController;
+  /** POO-609（审查 R1）：主进程本地按尝试计的调用次数（handleToolRequest
+   *  复判放行后计数）——worker 计数到不了先取消/超时结算的 run，取消落行
+   *  时把本地能拿到的部分如实带上（拿不到＝空桶，不强造）。 */
+  localToolCalls: DelegateToolCallCounts;
   returnSummary: string;
   settled: boolean;
   resolve: (result: DelegateToolResult) => void;
@@ -243,15 +268,35 @@ interface BatchTracking {
 // ============================================================
 
 /**
+ * POO-609（C2）：工具面形状校验——显式二选一：`{mode:'all'}` 或
+ * `{mode:'custom', names:[1–7 个七种内建名]}`（空 names 与未知名不合法；
+ * fail-closed：协议外名字绝不因出现在清单里就变成脑子工具）。
+ */
+function isShapedSubAgentToolSelection(tools: unknown): tools is SubAgentToolSelection {
+  if (tools === null || typeof tools !== 'object' || Array.isArray(tools)) return false;
+  const rec = tools as Record<string, unknown>;
+  if (rec.mode === 'all') return true;
+  if (rec.mode !== 'custom') return false;
+  const names = rec.names;
+  if (!Array.isArray(names) || names.length === 0) return false;
+  return names.every(name => typeof name === 'string' && SUB_AGENT_TOOL_NAME_SET.has(name));
+}
+
+/** POO-609（审查 R4）：条目来源的运行时词表（与 library/types 的
+ * SubAgentSource 同形——resolver 是注入依赖，返回值不信任）。 */
+const SUB_AGENT_SOURCE_SET: ReadonlySet<string> = new Set(['builtin', 'delivered', 'user', 'deposit']);
+
+/**
  * POO-556 卡 B 审查收尾（P2-2）：resolver 返回条目的逐条形状校验。
- * resolver 是注入依赖（卡 E 起是 brain-library-service 对两层库文件的
- * 活读闭包，磁盘 IO 产物），返回值不可信：只有完整定义形状
+ * resolver 是注入依赖（卡 E 起是 brain-library-service 对库文件的活读闭
+ * 包，磁盘 IO 产物），返回值不可信：只有完整定义形状
  * （id/name/capability/tier/brief 为 string、capability ∈ read/write/bash、
- * layer ∈ 三层）的条目才可进解析与可用名清单，坏条目一律丢弃——宁可少一
+ * layer ∈ 词表、source ∈ 词表——审查 R4、**tools 为合法清单形状**——
+ * POO-609 C2）的条目才可进解析与可用名清单，坏条目一律丢弃——宁可少一
  * 条，不可让坏形状进 dispatch（reviewer 实测：[null] 在取名处抛错、
- * capability:'exec' 照常起跑、brief undefined 字面量进提示词，都必须在
- * 这里挡住）。capability 仍过一遍 normalizeDelegateCapability（定义路径
- * 缺失的归一化在装配处补上）。
+ * capability:'exec' 照常起跑、brief undefined 字面量进提示词，都必须在这
+ * 里挡住）。capability 仍过一遍 normalizeDelegateCapability（定义路径缺
+ * 失的归一化在装配处补上）。
  */
 function isShapedLibraryAgent(def: unknown): def is SubAgentDefinition {
   if (def === null || typeof def !== 'object' || Array.isArray(def)) return false;
@@ -262,7 +307,10 @@ function isShapedLibraryAgent(def: unknown): def is SubAgentDefinition {
     && (DELEGATE_CAPABILITIES as readonly string[]).includes(rec.capability)
     && typeof rec.tier === 'string'
     && typeof rec.brief === 'string'
-    && (rec.layer === 'builtin' || rec.layer === 'project' || rec.layer === 'personal');
+    && (rec.layer === 'builtin' || rec.layer === 'project' || rec.layer === 'personal' || rec.layer === 'user')
+    && typeof rec.source === 'string'
+    && SUB_AGENT_SOURCE_SET.has(rec.source)
+    && isShapedSubAgentToolSelection(rec.tools);
 }
 
 /**
@@ -322,9 +370,19 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     const parentToolUseId = run?.parentToolUseId ?? ctx.parentToolUseId;
     const turnId = run?.turnId ?? ctx.turnId;
     // 防御纵深：按同一白名单复判一次（FR-19 的结构保证之外的第二道门）。
-    // POO-553 第二裁定：复判按本 run 的档位——edit/write/bash 只对相应
-    // 档位放行（read 档的写/命令请求一律拒）。
-    const judged = judgeDelegateToolRequest(req.toolName, run.capability);
+    // POO-609（C2）：复判按**本 run 的生效清单**（PendingRun.tools）——
+    // 清单外的裸内建名一律拒，理由带工具名（SA-C2-05）。judge 的缺省第
+    // 二参（只读四件）只在不带清单的旧 PendingRun 形状下兜底。
+    const judged = judgeDelegateToolRequest(req.toolName, run.tools ?? capabilityBuiltinTools(run.capability));
+    // POO-609（审查 R1）：主进程本地按尝试计数（复判放行后、执行前加一，
+    // 与 worker 计数口径一致）——代理工具归 'proxy' 聚合桶，裸内建名归该
+    // 工具桶（放行者必是本 run 清单内的内建名）。取消结算落行时带上。
+    if (judged.allowed) {
+      const bucket: keyof DelegateToolCallCounts = delegateLogicalToolName(req.toolName) !== undefined
+        ? 'proxy'
+        : (judged.logicalName as BrainToolKind);
+      run.localToolCalls[bucket] = (run.localToolCalls[bucket] ?? 0) + 1;
+    }
     const toolUseId = normalizeToolUseId(parentToolUseId, req.delegateId, req.requestId);
     if (!judged.allowed) {
       const blocked = `Delegate tool request denied: ${judged.reason}`;
@@ -526,6 +584,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
   function settleRun(run: PendingRun, result: DelegateToolResult, extra: {
     usage?: DelegateUsage;
     modelActual?: string;
+    /** POO-609（C2）：worker 按尝试计的工具调用次数（无尝试缺省）。 */
+    toolCalls?: DelegateToolCallCounts;
     failure?: { code: string; message: string };
     returnSummary?: string;
     progress?: { done: number; total: number; lastItem?: string };
@@ -547,6 +607,9 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       cost = applied.cost;
     }
     const statusForLog = (result.ok ? result.result.status : 'failed') as string;
+    // POO-609（审查 R4）：计数过键词表再落日志——wire 来的载荷不因出现协
+    // 议外键就进内部记录（无合法键＝缺省，不产生空键）。
+    const toolCallsForLog = sanitizeToolCallCounts(extra.toolCalls);
     const entry: DelegateLogEntry = {
       v: 1,
       delegateId: run.runId,
@@ -564,9 +627,15 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       upgrade: run.upgrade,
       capability: run.capability,
       ...(run.agentLayer !== undefined ? { agentLayer: run.agentLayer } : {}),
+      // POO-609（C2）：来源、条目 id、生效清单与工具调用次数进派活记录
+      // （agentId 只做日志关联键；toolCalls 无尝试缺省——可选字段）。
+      ...(run.agentSource !== undefined ? { agentSource: run.agentSource } : {}),
+      ...(run.agentId !== undefined ? { agentId: run.agentId } : {}),
+      ...(run.tools !== undefined ? { tools: [...run.tools] } : {}),
       ...(run.batchId !== undefined ? { batchId: run.batchId } : {}),
       ...(run.item !== undefined ? { item: run.item } : {}),
       ...(extra.usage ? { usage: extra.usage } : {}),
+      ...(toolCallsForLog !== undefined ? { toolCalls: toolCallsForLog } : {}),
       ...(cost ? { cost } : {}),
       ...(pricingEstimated !== undefined ? { pricingEstimated } : {}),
       status: statusForLog,
@@ -606,6 +675,15 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     run.resolve(result);
   }
 
+  /**
+   * POO-609（审查 R1 回炉）：主进程本地部分计数进结算载荷——取消/超时、
+   * 通道抛错、worker 崩溃三条本地结算路径共用（这几条拿不到 worker 计数，
+   * 被杀的脑子恰最需要留痕；本地一次也没见过＝空桶省键，不强造）。
+   */
+  function withLocalToolCalls(run: PendingRun): { toolCalls?: DelegateToolCallCounts } {
+    return Object.keys(run.localToolCalls).length > 0 ? { toolCalls: { ...run.localToolCalls } } : {};
+  }
+
   function settleCancelled(run: PendingRun, reason: string, code: 'cancelled_by_user' | 'run_timeout' = 'cancelled_by_user'): void {
     if (run.settled) return;
     try { run.controller.abort(); } catch { /* already aborted */ }
@@ -623,7 +701,14 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         failure: { code, message: code === 'run_timeout' ? `Delegate run exceeded its deadline: ${reason}` : `Delegate cancelled: ${reason}` },
       },
     };
-    settleRun(run, result, { failure: { code, message: reason } });
+    // POO-609（审查 R1）：取消/超时先结算的 run 拿不到 worker 计数，但主
+    // 进程本地已代执行过的尝试如实带上（SA-C2-08：被杀的脑子恰是最需要留
+    // 痕的；本地一次也没见过＝空桶，settleRun 按缺省省键，不强造）。键词
+    // 表过滤归 settleRun（两处入口岸同一把尺）。
+    settleRun(run, result, {
+      failure: { code, message: reason },
+      ...withLocalToolCalls(run),
+    });
   }
 
   return {
@@ -650,11 +735,14 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       const logKind = ctx.logKind ?? 'delegate';
 
       // POO-556 卡 B：agent 具名引用的解析与装配（Plan §3.1 的 dispatch
-      // 顺序）。解析顺序 = 内置（BUILTIN_SUB_AGENTS，恒可引用）→ 项目层
-      // → 个人层（后两层经注入的 resolver；POO-560 卡 E 起 SessionManager
-      // 注入活的读真库，缺省不注入仍只有内置）。名字按 trim 后的值匹配
-      // （contract 侧判空用 trim、存原值）；
-      // 内置名是中文标识符「探查」「通用」，精确匹配不建别名。
+      // 顺序）。POO-609（C2）：解析以注入 resolver 返回的清单为权威（同名
+      // 取首个命中）。POO-610（C3）：生产接线（brain-library-service 的
+      // createBrainLibraryAgentsResolver，无参）返回「生效官方在前＋未被遮
+      // 蔽的启用自建在后」，官方条目 layer 恒 'builtin'——POO-609 审查 R2
+      // 的过渡护栏（不含内置层条目时缀兜底两条）随本卡删除，注入清单直接
+      // 权威。resolver 未注入、抛错或返回非数组时照旧整体回落兜底两条。
+      // 名字按 trim 后的值匹配（contract 侧判空用 trim、存原值）；「探查」
+      // 「通用」是中文标识符，精确匹配不建别名。
       let agentDefinition: SubAgentDefinition | undefined;
       if (input.agent !== undefined) {
         const agentRef = input.agent; // 块内恒 string（原值，未 trim）
@@ -666,46 +754,60 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             error: { code: 'invalid_request', message: 'A verification brain cannot reference a named sub-agent.' },
           };
         }
-        // P3-1（审查）：内置名先查（恒可引用），未命中才调 resolver——
-        // 内置命中省一次目录调用。
         const trimmedRef = agentRef.trim();
-        agentDefinition = BUILTIN_SUB_AGENTS.find(def => def.name === trimmedRef);
-        if (!agentDefinition) {
-          // P2-2（审查）：try 罩整个解析块——resolver 是边界，返回值不可
-          // 信：抛错、非数组、坏形状条目一律按「无目录/坏条目丢弃」处理
-          // （卡 C 的「损坏当不存在」同侧闭合），绝不让 dispatch 抛错或让
-          // 坏形状起跑。合法条目的 capability 过 normalizeDelegateCapability
-          // （定义路径缺失的归一化在装配处补上）。
-          let catalog: readonly SubAgentDefinition[] = BUILTIN_SUB_AGENTS;
+        // P2-2（审查）：try 罩整个解析块——resolver 是边界，返回值不可
+        // 信：抛错、非数组、坏形状条目一律按「无目录/坏条目丢弃」处理
+        // （卡 C 的「损坏当不存在」同侧闭合），绝不让 dispatch 抛错或让
+        // 坏形状起跑。合法条目的 capability 过 normalizeDelegateCapability
+        // （定义路径缺失的归一化在装配处补上）。
+        let catalog: readonly SubAgentDefinition[] = BUILTIN_SUB_AGENTS;
+        if (deps.listLibraryAgents) {
           try {
-            const returned = deps.listLibraryAgents?.() ?? [];
-            const libraryAgents = Array.isArray(returned)
-              ? returned
-                .filter(def => isShapedLibraryAgent(def))
-                .map(def => ({ ...def, capability: normalizeDelegateCapability(def.capability) }))
-              : [];
-            // 数组只拼一次（find 与可用名清单共用，P3-1）。
-            catalog = [...BUILTIN_SUB_AGENTS, ...libraryAgents];
+            const returned = deps.listLibraryAgents();
+            if (Array.isArray(returned)) {
+              const shaped: SubAgentDefinition[] = [];
+              for (const def of returned) {
+                if (!isShapedLibraryAgent(def)) {
+                  // POO-609（审查 R4）：source 出词表的条目是「形状差一点」
+                  // 的坏条目——丢弃前记一眼（其余坏形状维持静默丢弃口径）。
+                  // 磁盘来的 source/name 原样写宿主日志有注入面：JSON 编码
+                  // （控制字符转义）＋按码点截断（回炉复查项 3）。
+                  if (def !== null && typeof def === 'object' && !Array.isArray(def)) {
+                    const rec = def as Record<string, unknown>;
+                    if (typeof rec.source === 'string' && !SUB_AGENT_SOURCE_SET.has(rec.source)) {
+                      const safeSource = JSON.stringify(rec.source).slice(0, 80);
+                      const safeName = JSON.stringify(typeof rec.name === 'string' ? rec.name : String(rec.name)).slice(0, 120);
+                      deps.debug?.(`[delegate-coordinator] dropped library agent entry with unknown source ${safeSource} (name ${safeName})`);
+                    }
+                  }
+                  continue;
+                }
+                shaped.push({ ...def, capability: normalizeDelegateCapability(def.capability) });
+              }
+              // POO-610（C3）：注入清单直接权威（resolver 保证「生效官方在
+              // 前＋未被遮蔽的启用自建在后」——见上方解析注释）。
+              catalog = shaped;
+            }
           } catch {
-            // resolver 失败 = 无目录：走未知名拒绝路径，绝不打断派发。
+            // resolver 失败 = 无目录：回落兜底两条，绝不打断派发。
           }
-          agentDefinition = catalog.find(def => def.name === trimmedRef);
-          if (!agentDefinition) {
-            // P3-2（审查）：可用名清单按 libraryCatalogMaxBytes 预算截断
-            // （展示预算非能力上限）。
-            const available = availableNamesWithinBudget(
-              catalog.map(def => def.name),
-              params.libraryCatalogMaxBytes,
-            );
-            deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
-            return {
-              ok: false,
-              error: {
-                code: 'invalid_request',
-                message: `Unknown agent "${agentRef}". Available named sub-agents: ${available}.`,
-              },
-            };
-          }
+        }
+        agentDefinition = catalog.find(def => def.name === trimmedRef);
+        if (!agentDefinition) {
+          // P3-2（审查）：可用名清单按 libraryCatalogMaxBytes 预算截断
+          // （展示预算非能力上限）。
+          const available = availableNamesWithinBudget(
+            catalog.map(def => def.name),
+            params.libraryCatalogMaxBytes,
+          );
+          deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
+          return {
+            ok: false,
+            error: {
+              code: 'invalid_request',
+              message: `Unknown agent "${agentRef}". Available named sub-agents: ${available}.`,
+            },
+          };
         }
         // 显式 tier/capability 与定义不一致 → 拒（Plan §2.3：不静默替换）。
         // capability 读原始输入值——contract 把缺省归一成 'read'，省略时由
@@ -735,27 +837,35 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         }
       }
 
-      // POO-553 第二裁定：工具面档位随输入归一（contract 层已缺省 'read'）；
-      // 核对脑子（出场②）强制 'read'——裁判无笔，不接受调用方覆盖。
-      // POO-553 审查修复（owner 裁决）：受限权限模式钉档——safe/ask 一律
-      // 钉 'read'，allow-all 照请求（只紧不松）。POO-556 卡 B：具名引用时
-      // 装配定义的 capability——定义路径的归一化在解析边界补齐（P2-2 形状
-      // 校验后过 normalizeDelegateCapability），钉档只紧不松对引用照常
-      // 叠加。delegate 注册面的 readOnly:true / safeMode:'allow' 旗标
-      // 保持不动：受限模式的写/命令面语义由这里承担。
-      const effectiveCapability: DelegateCapability = logKind === 'pre_deliver_check'
-        ? 'read'
-        : pinDelegateCapabilityToMode(
-            agentDefinition ? agentDefinition.capability : normalizeDelegateCapability(input.capability),
-            // POO-565: full gate — planMode on pins the brain to 'read'.
-            // POO-565 review P2-3: contract 文档语义——缺省照请求。ctx 未带
-            // 权限态（permissionMode 与 planMode 都缺）时传 undefined，由
-            // pinDelegateCapabilityToMode 照请求放行；只在任一存在时构造
-            // gate（permissionMode 缺而 planMode 真仍钉 read）。
-            ctx.permissionMode === undefined && ctx.planMode !== true
-              ? undefined
-              : { permissionMode: ctx.permissionMode ?? 'ask', planMode: ctx.planMode === true },
-          );
+      // POO-553 第二裁定 → POO-609（C2）：工具面**按清单装配**。生效清单
+      // = 定义清单（具名）/ 钉档后档位展开（匿名）／恒四读（核对脑子）；
+      // 只读门（计划模式开或 ask）为真时剥除改写与命令（stripDelegateWrite
+      // ShellTools——结果可以为空，只紧不松：只勾命令的条目在受限模式下
+      // 不应自动获得读工具）。effectiveCapability 改为**由生效清单派生**
+      // （C1 的 deriveDelegateCapabilityFromTools——不再存两份真相）；显式
+      // 传 capability 与定义不符照旧拒（上面的比对不动）。delegate 注册面
+      // 的 readOnly:true / safeMode:'allow' 旗标保持不动：受限模式的写/
+      // 命令面语义由清单剥除承担。
+      const modeGate = ctx.permissionMode === undefined && ctx.planMode !== true
+        ? undefined
+        : { permissionMode: ctx.permissionMode ?? 'ask', planMode: ctx.planMode === true };
+      // 匿名路径仍走钉档（capabilityBuiltinTools(pinnedCapability) ＝ 旧三
+      // 档集合，逐字节不变——SA-C2-03/09）；具名路径按清单剥除。
+      const pinnedAnonymousCapability = pinDelegateCapabilityToMode(
+        normalizeDelegateCapability(input.capability),
+        modeGate,
+      );
+      const definitionKinds: readonly BrainToolKind[] | undefined = agentDefinition
+        ? resolveSubAgentToolKinds(agentDefinition.tools)
+        : undefined;
+      const effectiveKinds: BrainToolKind[] = logKind === 'pre_deliver_check'
+        ? [...DELEGATE_BUILTIN_READ_TOOLS] // 核对脑子恒四读——裁判无笔，不受清单影响
+        : agentDefinition
+          ? (isDelegateReadOnlyGate(modeGate)
+            ? stripDelegateWriteShellTools(agentDefinition.tools)
+            : [...definitionKinds!])
+          : [...capabilityBuiltinTools(pinnedAnonymousCapability)];
+      const effectiveCapability: DelegateCapability = deriveDelegateCapabilityFromTools({ mode: 'custom', names: effectiveKinds });
       // POO-556 卡 B：生效 tier——具名引用取定义的 tier（显式不一致已在
       // 上面拒绝），否则取输入的 tier。档位解析收到的恒是生效 tier。
       const effectiveTier: DelegateTier = agentDefinition ? agentDefinition.tier : (input.tier as DelegateTier);
@@ -808,6 +918,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           upgrade: resolution.upgrade,
           capability: effectiveCapability,
           ...(agentDefinition ? { agentLayer: agentDefinition.layer } : {}),
+          ...(agentDefinition ? { agentSource: agentDefinition.source, agentId: agentDefinition.id } : {}),
+          tools: [...effectiveKinds],
           ...(input.item?.batchId !== undefined ? { batchId: input.item.batchId } : {}),
           ...(input.item ? { item: { index: input.item.index, total: input.item.total, ...(input.item.label !== undefined ? { label: input.item.label } : {}) } } : {}),
           status: 'cancelled',
@@ -843,8 +955,10 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         upgrade: resolution.upgrade,
         logKind,
         capability: effectiveCapability,
+        tools: [...effectiveKinds],
         ...(input.agent !== undefined ? { agent: input.agent } : {}),
         ...(agentDefinition ? { agentLayer: agentDefinition.layer } : {}),
+        ...(agentDefinition ? { agentSource: agentDefinition.source, agentId: agentDefinition.id } : {}),
         ...(input.title !== undefined ? { title: input.title } : {}),
         taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
         ...(input.model !== undefined ? { modelRequested: input.model } : {}),
@@ -854,6 +968,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         total,
         startedAt,
         controller: new AbortController(),
+        localToolCalls: {},
         returnSummary: '',
         settled: false,
         resolve: () => {},
@@ -877,22 +992,26 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       // POO-556 卡 B：具名引用时定义的 brief 追加在系统提示词**末尾**（单
       // 个换行衔接）——worker 侧降级改写只动声明句，brief 必须留在末尾才
       // 不被挤进改写段。不引用时与既有字节完全相同。
-      // P2-1（审查）：钉档把定义 capability 收窄（生效 ≠ 定义，safe/ask 引
-      // 用 bash/write 条目）时，brief 会宣称它实际没有的工具面（brain-
-      // prompt.ts 头注释口径：脑子提示词不得宣称它实际没有的工具）——在
-      // brief 之后追加一行收窄说明；位置仍在尾部（worker 侧降级改写只动
-      // 声明句附近，尾部追加不受影响）。未收窄时不追加（字节与定义装配
-      // 一致；钉档只紧不松，生效只可能等于定义或收窄为 read）。
+      // P2-1（审查）→ POO-609（C2）：收窄判定改按**清单**——定义清单与生
+      // 效清单不一致（只读门剥除了改写/命令，或剥空）时，brief 会宣称它实
+      // 际没有的工具面（brain-prompt.ts 头注释口径：脑子提示词不得宣称它
+      // 实际没有的工具）——在 brief 之后追加一行收窄说明；未收窄不追加
+      // （字节与定义装配一致）。
+      const narrowedToolSurface = agentDefinition !== undefined
+        && definitionKinds!.join(',') !== effectiveKinds.join(',');
       const systemPrompt = agentDefinition
-        ? agentDefinition.capability !== effectiveCapability
-          ? `${buildBrainSystemPrompt(effectiveCapability)}\n${agentDefinition.brief}\n${NARROWED_TOOL_SURFACE_NOTE}`
-          : `${buildBrainSystemPrompt(effectiveCapability)}\n${agentDefinition.brief}`
-        : buildBrainSystemPrompt(effectiveCapability);
+        ? narrowedToolSurface
+          ? `${buildBrainSystemPrompt(effectiveKinds)}\n${agentDefinition.brief}\n${NARROWED_TOOL_SURFACE_NOTE}`
+          : `${buildBrainSystemPrompt(effectiveKinds)}\n${agentDefinition.brief}`
+        : buildBrainSystemPrompt(effectiveKinds);
       const request: DelegateRunRequest = {
         prompt: buildBrainPrompt(input),
         systemPrompt,
         tier: resolution.tier,
         capability: effectiveCapability,
+        // POO-609（C2）：生效清单随请求下发——两通道按清单装配（匿名派发
+        // 恒等于 capabilityBuiltinTools(capability)，SA-C2-03/09）。
+        tools: [...effectiveKinds],
         modelId: resolution.modelId,
         ...(input.outputSchema !== undefined ? { outputSchema: input.outputSchema } : {}),
         // 审查高 10：回合级批次标识（SessionManager 注入；X-Polo-Delegate-
@@ -917,7 +1036,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           });
         } catch (error) {
           // 通道抛错（worker 崩溃等）→ 按失败结算（FR-14、H7：绝不经通用
-          // error 通道上报）。
+          // error 通道上报）。审查 R1 回炉：本地已代执行的部分计数同带上。
           if (run.settled) return;
           const message = error instanceof Error ? error.message : String(error);
           const failure: { code: import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode; message: string } = { code: 'model_error', message };
@@ -931,7 +1050,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
               uncertain: [],
               failure,
             },
-          }, { failure });
+          }, { failure, ...withLocalToolCalls(run) });
           return;
         }
         if (run.settled) return; // 已被取消结算（cancelled）——迟到交回由 recordLateResult 补记账
@@ -972,6 +1091,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         settleRun(run, finalResult, {
           ...(outcome.usage ? { usage: outcome.usage } : {}),
           ...(outcome.model !== undefined ? { modelActual: outcome.model } : {}),
+          // POO-609（C2）：worker 的按尝试计数落进日志（SA-C2-08）。
+          ...(outcome.toolCalls !== undefined && Object.keys(outcome.toolCalls).length > 0 ? { toolCalls: outcome.toolCalls } : {}),
           progress: runResult.progress,
           evidenceCount: structured.evidence.length,
           uncertainCount: structured.uncertain.length,
@@ -999,7 +1120,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
     },
 
-    /** worker 崩溃：全部在途脑子按失败结算（FR-14）。 */
+    /** worker 崩溃：全部在途脑子按失败结算（FR-14）。审查 R1 回炉：本地
+     *  已代执行的部分计数同带上（崩溃时恰最需要留痕）。 */
     failAllQueuedAndRunning(reason: string): void {
       turnInvalidated = true;
       for (const run of [...inFlight.values()]) {
@@ -1015,31 +1137,50 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             uncertain: [],
             failure,
           },
-        }, { failure });
+        }, { failure, ...withLocalToolCalls(run) });
       }
     },
 
     /**
      * 阻塞 8：迟到的 delegate_result（run 已取消/结算）补记账——用量与
-     * 实际型号仍进内部记录，不丢计量。
+     * 实际型号仍进内部记录，不丢计量。POO-609（审查 R1，回炉改口径）：迟到
+     * 的 toolCalls 同样不丢——usage 或 toolCalls 任一存在就写关联修正行，
+     * 迟到计数与原行计数**逐桶取较大值**合并；两个都没有就不写（空记账是
+     * 噪音）。
      */
-    recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string }): void {
+    recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string; toolCalls?: DelegateToolCallCounts }): void {
       const settled = settledRuns.get(runId);
       if (!settled) return;
       const { entry } = settled;
-      if (result.usage) {
-        const applied = applyUsageToBudget(result.usage, result.model);
+      const lateToolCalls = sanitizeToolCallCounts(result.toolCalls);
+      if (result.usage || lateToolCalls !== undefined) {
+        // 逐桶取较大值（不再相加）：同一次代理尝试会在 worker/通道入口计一
+        // 次、协调器复判放行后再计一次，相加会翻倍；worker 计数是累计的，
+        // 取 max 对所有真实形状都精确。合并基准取**最新一行**（首迟到＝原
+        // 行，再迟到＝上一条修正行）——消费方按 delegateId 取末条即得完整
+        // 计量。
+        const merged: DelegateToolCallCounts = { ...(entry.toolCalls ?? {}) };
+        if (lateToolCalls !== undefined) {
+          for (const [kind, count] of Object.entries(lateToolCalls)) {
+            const prev = merged[kind as keyof DelegateToolCallCounts] ?? 0;
+            merged[kind as keyof DelegateToolCallCounts] = Math.max(prev, count as number);
+          }
+        }
+        const applied = result.usage ? applyUsageToBudget(result.usage, result.model) : undefined;
         // 终审 4：迟到用量回写日志——文件 append-only，按仓内惯例补一条
         // 同 delegateId 的关联修正记录（correction: true），消费方按
         // delegateId 取末条即得完整计量。
-        deps.appendLog({
+        const correction: DelegateLogEntry = {
           ...entry,
-          usage: result.usage,
-          cost: applied.cost,
-          pricingEstimated: applied.pricingEstimated,
+          ...(result.usage
+            ? { usage: result.usage, cost: applied!.cost, pricingEstimated: applied!.pricingEstimated }
+            : {}),
+          ...(Object.keys(merged).length > 0 ? { toolCalls: merged } : {}),
           ...(result.model !== undefined ? { modelActual: result.model } : {}),
           correction: true,
-        });
+        };
+        deps.appendLog(correction);
+        settled.entry = correction;
       }
       deps.emitDiagEvent?.({ status: 'settled', tier: entry.tierResolved, code: 'late_usage_recorded' });
     },
@@ -1066,15 +1207,18 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 // ============================================================
 
 /**
- * 脑子的系统提示词（按档位装配）：不能建会话、不能再找脑子、不直接问
- * 用户；工具面纪律随 capability——read（缺省）只读，write 可改工作区内
- * 文件，bash 再加命令（POO-553 第二裁定）。声明句的单一来源是 shared 的
- * brainToolDisclosureLine（worker 侧 app-sandbox 降级时按实际授予面改写
- * 同一句——POO-553 审查修复：降级不静默）。BRAIN_SYSTEM_PROMPT 保留为
- * read 档的形状（导出供测试断言纪律条目在位，F2）。
+ * 脑子的系统提示词（**按生效清单装配**——POO-609 C2 起 输入是七种内建工
+ * 具的子集）：不能建会话、不能再找脑子、不直接问用户；工具面纪律随清单
+ * ——声明句如实描述实际授予面（清单被剥空 → 「无文件工具」句）。声明句
+ * 的单一来源是 shared 的 brainToolDisclosureLine（worker 侧策略门降级时
+ * 按实际授予清单改写同一句——POO-553 审查修复：降级不静默；C1 过渡桥已
+ * 随 C2 删除，worker 直接传生效清单）。匿名三档传 capabilityBuiltinTools
+ * (capability) 时与旧的三档提示词逐字节相同（金样钉住）。BRAIN_SYSTEM_
+ * PROMPT 保留为四读清单的形状（导出供测试断言纪律条目在位，F2）。
  */
-export function buildBrainSystemPrompt(capability: DelegateCapability): string {
-  const toolLine = brainToolDisclosureLine(grantedSurfaceForCapability(capability));
+export function buildBrainSystemPrompt(kinds: readonly BrainToolKind[]): string {
+  // 声明句收清单（C1）；未知名不进声明句（brainToolDisclosureLine 归一）。
+  const toolLine = brainToolDisclosureLine({ kinds });
   return [
     'You are a one-shot research sub-brain working on a single delegated item.',
     toolLine,
@@ -1093,16 +1237,17 @@ export function buildBrainSystemPrompt(capability: DelegateCapability): string {
   ].join('\n');
 }
 
-/** read 档的系统提示词（历史导出形状；测试钉纪律条目在位）。 */
-export const BRAIN_SYSTEM_PROMPT = buildBrainSystemPrompt('read');
+/** 四读清单的系统提示词（历史导出形状；测试钉纪律条目在位）。 */
+export const BRAIN_SYSTEM_PROMPT = buildBrainSystemPrompt([...DELEGATE_BUILTIN_READ_TOOLS]);
 
 /**
- * P2-1（POO-556 卡 B 审查收尾）：钉档把具名引用的定义 capability 收窄
- * （safe/ask 下 bash/write → read）时，追加在 brief 之后的收窄说明（模型
- * 可见）——brief 不删不改，靠尾注声明实际面，消除「brief 宣称写/命令面、
- * 实际只有读」的自相矛盾。
+ * P2-1（POO-556 卡 B 审查收尾）→ POO-609（C2）：只读门把具名引用的**定义
+ * 清单**剥除 edit/write/bash（可剥空——「无内建工具」也是合法生效面）时，
+ * 追加在 brief 之后的收窄说明（模型可见）——brief 不删不改，靠尾注声明实
+ * 际面以**清单**为准（POO-609 审查 R7：不再写死「收窄成只读」，被剥空的
+ * 清单同样如实），消除「brief 宣称写/命令面、实际面更窄」的自相矛盾。
  */
-export const NARROWED_TOOL_SURFACE_NOTE = 'Note: in the current permission mode this sub-agent\'s tool surface is narrowed to read-only; ignore any broader capability described above.';
+export const NARROWED_TOOL_SURFACE_NOTE = 'Note: in the current permission mode this sub-agent\'s tool surface is narrowed to the granted list at the top — some built-in tools may have been removed entirely (possibly no built-in tools remain); ignore any broader capability described above.';
 
 /** 脑子的任务提示词（自足：脑子只拿到这一段）。 */
 function buildBrainPrompt(input: DelegateToolInput): string {

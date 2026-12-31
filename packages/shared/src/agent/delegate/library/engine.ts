@@ -4,8 +4,8 @@
  * 纯函数、零 I/O（Plan §2.2/§3.2）。SessionManager 的 appendLog 钩子（卡 E
  * 已接线）把每次 delegate 运行的那条终态记录投影成
  * {@link DelegateRunObservation} 喂进来；引擎按分桶键
- * （normalizeTitleKey(title)+capability+tier，与卡 B 的
- * BUILTIN_SUB_AGENT_NAME_KEYS 名字归一键是两个空间，勿混用）累计证据，
+ * （normalizeTitleKey(title)+capability+tier，与内置名的名字归一保留键是
+ * 两个空间，勿混用）累计证据，
  * 命中触发器时产出 {@link BrainLibraryDepositCandidate}——是否真正落盘
  * 由 store.saveDeposit 决定（去重 / 墓碑 / 保留键 / 同层重名的最终裁决
  * 在锁内重查，{@link evaluateDepositEligibility} 只是同一判定的纯函数
@@ -39,8 +39,8 @@ import {
   type DelegateTier,
 } from '../contract.ts';
 import { DELEGATE_RUNTIME_DEFAULTS } from '../runtime-params.ts';
-import { isReservedSubAgentName } from './builtin-agents.ts';
-import { normalizeTitleKey, sanitizeDepositName } from './normalize.ts';
+import { BUILTIN_SUB_AGENT_NAMES } from './builtin-agents.ts';
+import { isReservedSubAgentName, normalizeTitleKey, sanitizeDepositName } from './normalize.ts';
 import {
   SUB_AGENT_EVIDENCE_SAMPLE_DELEGATE_IDS_MAX,
   SUB_AGENT_EVIDENCE_SAMPLE_TITLES_MAX,
@@ -168,8 +168,8 @@ export function isCountableDelegateRun(run: DelegateRunObservation): boolean {
 
 /**
  * 分桶键 = normalizeTitleKey(title) + '|' + capability + '|' + tier。
- * 归一后为空的标题不可分桶，返回 null（调用方跳过）。注意：本键与卡 B
- * BUILTIN_SUB_AGENT_NAME_KEYS 的名字归一键是两个空间，勿混用。
+ * 归一后为空的标题不可分桶，返回 null（调用方跳过）。注意：本键与内置名
+ * 的名字归一保留键是两个空间，勿混用。
  */
 export function makeLibraryBucketKey(
   title: string,
@@ -348,15 +348,20 @@ export type DepositEligibility =
  * 沉淀资格的纯判定（去重 / 墓碑 / 保留键 / 同层重名）。store.saveDeposit
  * 在锁内用文件现值重跑同一判定作为最终裁决；这里集中规则供调用方预判
  * 与测试。判定顺序即优先级：墓碑最强（删过的永不复活），其次同键去重、
- * 内置保留名、同层重名。
+ * 保留名、同层重名。
+ *
+ * POO-608：保留名的比对面经 `options.officialNames` 传入（生效官方清单，
+ * C4 接线后由调用方现查；缺省回落兜底两条——BUILTIN_SUB_AGENT_NAMES 经
+ * fallbackNames 传入，R3 解环后比较单源在 normalize.ts）。
  */
 export function evaluateDepositEligibility(
   candidate: { key: string; name: string; layer: 'personal' | 'project' },
   library: LibraryEntriesView,
+  options?: { officialNames?: readonly string[] },
 ): DepositEligibility {
   if (library.dismissed.includes(candidate.key)) return { eligible: false, reason: 'dismissed' };
   if (library.agents.some(agent => agent.key === candidate.key)) return { eligible: false, reason: 'duplicate-key' };
-  if (isReservedSubAgentName(candidate.name)) return { eligible: false, reason: 'reserved-name' };
+  if (isReservedSubAgentName(candidate.name, options?.officialNames, BUILTIN_SUB_AGENT_NAMES)) return { eligible: false, reason: 'reserved-name' };
   if (library.agents.some(agent => agent.layer === candidate.layer && agent.name === candidate.name)) {
     return { eligible: false, reason: 'duplicate-name' };
   }
