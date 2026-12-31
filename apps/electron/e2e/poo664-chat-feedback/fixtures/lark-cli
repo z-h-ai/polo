@@ -1,0 +1,114 @@
+#!/bin/sh
+# POO-664 chat-feedback journey fixture — the FAKE lark-cli. Poo578's message
+# channel contract (identity stages, dry-run, spool consumer, readiness line)
+# PLUS the POO-664 reaction surface:
+#
+#   im reactions create --message-id <om> --data '{"reaction_type":{…}}'
+#     --as bot --json → {"ok":true,"data":{"reaction_id":"rid-<n>"}}
+#   im reactions delete --message-id <om> --reaction-id <rid> …  → ok
+#   im reactions list   --message-id <om> --reaction-type Typing …
+#                                            → one app-owned record
+#
+# Every invocation appends `lark-cli args: $*` to POO664_CLI_LOG (the
+# create-before-delete / zero-reactions assertions read this log). The
+# consume loop honors POO664_CONSUME_MODE=transient (a NETWORK-shaped exit —
+# the row must go 'reconnecting', the recovery must speak ONCE).
+
+STATE_FILE="${POO664_LARK_STATE:-}"
+SPOOL_FILE="${POO664_LARK_SPOOL:-}"
+CONSUME_MODE_FILE="${POO664_CONSUME_MODE:-}"
+INIT_MARKER="${HOME}/poo664-cli-init-done"
+if [ -n "${POO664_CLI_LOG:-}" ]; then
+  echo "lark-cli args: $* home=${HOME}" >> "$POO664_CLI_LOG" 2>/dev/null
+fi
+
+case "$1 $2 $3" in
+  "config init --new")
+    touch "$INIT_MARKER" 2>/dev/null
+    echo '{"verification_url":"https://example.invalid/authorize?token=poo664-fixture"}'
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$INIT_MARKER" ]; then
+      echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+    else
+      echo '{"ok":true,"appId":"cli_poo664fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"open_id":"ou_owner_test","user_id":"uid_owner_test"}},"identity":"user"}'
+    fi
+    exit 0
+    ;;
+esac
+
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then
+    echo '{"ok":true}'
+    exit 0
+  fi
+  if [ -n "${POO664_CLI_LOG:-}" ]; then
+    echo "lark-cli consume-start home=${HOME}" >> "$POO664_CLI_LOG" 2>/dev/null
+  fi
+  # The documented readiness line (N2 seam — the row's honest 'ready').
+  echo "[event] ready event_key=poo664-fixture" >&2
+  cursor_file="${HOME}/poo664-spool-cursor"
+  if [ ! -f "$cursor_file" ]; then
+    echo 0 > "$cursor_file" 2>/dev/null
+  fi
+  while :; do
+    if [ -n "$CONSUME_MODE_FILE" ] && [ -f "$CONSUME_MODE_FILE" ]; then
+      cmode=$(cat "$CONSUME_MODE_FILE" 2>/dev/null)
+      if [ "$cmode" = "transient" ]; then
+        # Network-shaped tail — the transient family, never revoked/permanent.
+        echo 'consume: read ECONNRESET' >&2
+        exit 1
+      fi
+    fi
+    if [ -n "$SPOOL_FILE" ] && [ -f "$SPOOL_FILE" ]; then
+      total=$(wc -l < "$SPOOL_FILE" 2>/dev/null | tr -d ' ')
+      [ -z "$total" ] && total=0
+      emitted=$(cat "$cursor_file" 2>/dev/null)
+      [ -z "$emitted" ] && emitted=0
+      while [ "$emitted" -lt "$total" ]; do
+        emitted=$((emitted + 1))
+        sed -n "${emitted}p" "$SPOOL_FILE"
+      done
+      echo "$emitted" > "$cursor_file" 2>/dev/null
+    fi
+    sleep 0.3
+  done
+fi
+
+if [ "$1 $2" = "event stop" ]; then
+  if [ -n "${POO664_CLI_LOG:-}" ]; then
+    echo "lark-cli event-stop: $*" >> "$POO664_CLI_LOG" 2>/dev/null
+  fi
+  exit 0
+fi
+
+if [ "$1" = "im" ]; then
+  if [ "$2 $3" = "reactions create" ] || [ "$2 $3" = "reactions delete" ] || [ "$2 $3" = "reactions list" ]; then
+    if [ -n "${POO664_CLI_LOG:-}" ]; then
+      echo "lark-cli reactions: $*" >> "$POO664_CLI_LOG" 2>/dev/null
+    fi
+    if [ "$2 $3" = "reactions create" ]; then
+      n=$(cat "${HOME}/poo664-react-cnt" 2>/dev/null || echo 0)
+      n=$((n+1))
+      echo "$n" > "${HOME}/poo664-react-cnt" 2>/dev/null
+      echo "{\"ok\":true,\"data\":{\"reaction_id\":\"rid-$n\"}}"
+      exit 0
+    fi
+    if [ "$2 $3" = "reactions list" ]; then
+      echo '{"ok":true,"data":{"items":[{"reaction_id":"rid-listed","operator_type":"app"}]}}'
+      exit 0
+    fi
+    echo '{"ok":true}'
+    exit 0
+  fi
+  body=$(cat)
+  if [ -n "${POO664_CLI_LOG:-}" ]; then
+    echo "lark-cli im-send: $* body=${body}" >> "$POO664_CLI_LOG" 2>/dev/null
+  fi
+  echo '{"ok":true,"data":{"message_id":"om-fixture-1"}}'
+  exit 0
+fi
+
+echo "poo664 fake lark-cli: unknown args: $*" >&2
+exit 1

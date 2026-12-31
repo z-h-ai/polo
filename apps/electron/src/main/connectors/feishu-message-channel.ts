@@ -299,6 +299,14 @@ export class FeishuMessageConsumer {
   private restartRound = 0
   /** POO-576 review: monotonic exit counter — lets a watcher tell WHICH exit it already handled. */
   private exitSeqCounter = 0
+  /**
+   * POO-664 U5: the per-process readiness signal — fired at most once by
+   * {@link markReady} so the orchestrator can flip the row's 'reconnecting'
+   * back to 'ready' (the consumer never spoke 'ready' before this; the
+   * feishu-connector-driver.test.ts pins :461's 'unavailable' contract,
+   * which stays untouched).
+   */
+  private readyReported = false
 
   constructor(options: FeishuMessageConsumerOptions) {
     this.opts = options
@@ -348,6 +356,26 @@ export class FeishuMessageConsumer {
   }
 
   /**
+   * POO-664 U5: report readiness AT MOST ONCE PER PROCESS — from the CLI's
+   * stderr ready line AND from the first successfully dispatched inbound
+   * event (a restart whose stderr line was missed still proves liveness by
+   * delivering an event). The orchestrator's handleChannelState('ready')
+   * uses it to flip 'reconnecting' → 'ready' and send the one-shot recovery
+   * notice. A backoff RESTART spawns a fresh process — start() resets the
+   * flag so the restarted consumer can report ready again (the reconnecting
+   * row must come back).
+   */
+  private markReady(): void {
+    if (this.readyReported) return
+    this.readyReported = true
+    try {
+      this.opts.onState?.('ready')
+    } catch {
+      // A broken state callback must not kill the consumer.
+    }
+  }
+
+  /**
    * POO-576 review: the spawn env for THIS spawn — ensureEnv (rebuild a
    * cleaned entry) wins over the construction-time snapshot.
    */
@@ -381,6 +409,9 @@ export class FeishuMessageConsumer {
     // tail — a tail carried over from a previous run would classify this
     // run's exit by the LAST run's output.
     this.outputTail = ''
+    // POO-664 U5: a fresh PROCESS may report ready again (the restart after
+    // a transient exit is what flips 'reconnecting' back to 'ready').
+    this.readyReported = false
     this.log.info('feishu message consumer started', { event: 'feishu_consumer_started' })
 
     const admitTail = (chunk: Buffer | string): void => {
@@ -396,6 +427,9 @@ export class FeishuMessageConsumer {
       if (readySignaled) return
       if (/\[event\]\s+ready\b/.test(chunk)) {
         readySignaled = true
+        // POO-664 U5: the stderr readiness line is also the row's honest
+        // 'ready' signal (reconnecting → ready recovery rides it).
+        this.markReady()
         try {
           this.opts.onReady?.()
         } catch {
@@ -582,6 +616,10 @@ export class FeishuMessageConsumer {
       channelId: event.channelId,
       messageId: event.messageId,
     })
+    // POO-664 U5: a delivered event proves the channel is serving even when
+    // the stderr readiness line was missed (restart edge) — same once-per-
+    // process 'ready' report.
+    this.markReady()
     try {
       this.opts.onEvent(event)
     } catch (err) {

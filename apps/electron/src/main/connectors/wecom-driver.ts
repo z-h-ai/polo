@@ -90,6 +90,15 @@ export interface WecomConnectHooks {
   /** Fired when a previously-authenticated connection drops for good. */
   onDisconnected?: (reason: string) => void
   /**
+   * POO-664 U5b: fired when a LIVE connection dropped and a bounded
+   * reconnect attempt was scheduled (the reconnect window OPENS — 3 tries ×
+   * 5s). The orchestrator flips the row to 'reconnecting' on this; a
+   * successful reconnect re-fires {@link onAuthenticated} (→ 'ready'), a
+   * budget exhaustion re-fires {@link onDisconnected} (→ the existing row
+   * removal, 不变). NOT fired for the first connect's pre-auth failures.
+   */
+  onReconnecting?: () => void
+  /**
    * POO-516 V10: every deduped inbound callback (single-chat text/image/
    * voice). The orchestrator wires the front desk here (V11); hook errors
    * never kill the consumer loop.
@@ -956,6 +965,14 @@ class WecomConnectSessionImpl {
       return
     }
     this.reconnectAttempts += 1
+    // POO-664 U5b: the reconnect window opened — the row must stop pretending
+    // online for its duration (reconnect success → onAuthenticated again;
+    // exhaustion → onDisconnected, the existing row-removal path, 不变).
+    try {
+      this.hooks.onReconnecting?.()
+    } catch {
+      // A broken hook must not fail the reconnect schedule.
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       if (this._finished) return
