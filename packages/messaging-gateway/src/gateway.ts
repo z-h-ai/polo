@@ -8,6 +8,7 @@
 import type { ISessionManager } from '@polo-ai/server-core/handlers'
 import type { PushTarget } from '@polo-ai/shared/protocol'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { FEATURE_FLAGS } from '@polo-ai/shared/feature-flags'
 import { CONNECTOR_PACKAGES } from '@polo-ai/shared/connectors'
 import {
   evaluateBindingAccess,
@@ -20,6 +21,7 @@ import {
 } from './attachment-pipeline'
 import { cleanupInboundTmpFiles, sweepStaleInboundTmp } from './attachment-tmp'
 import { BindingStore } from './binding-store'
+import { ProcessingFeedbackCoordinator, isChatRetryText, type FeedbackToken } from './processing-feedback'
 import { normalizeBindingConfig } from './types'
 import { Router } from './router'
 import { Commands, type AccessControlDeps, type PairingCodeConsumer } from './commands'
@@ -247,6 +249,12 @@ export class MessagingGateway {
   /** POO-512/513 U4: the connector-channel seam (§1.3), settable at runtime. */
   private connectorChannel: ConnectorChannelDeps | undefined
   private readonly onInbound: GatewayOptions['onInbound']
+  /**
+   * POO-664 U2: the chat processing-feedback coordinator (表情/typing、还在
+   * 办、办砸人话＋回「重试」). One instance per gateway; the channel surfaces
+   * live on the adapters (`processingFeedback`), the lifecycle lives here.
+   */
+  private readonly feedback: ProcessingFeedbackCoordinator
 
   constructor(opts: GatewayOptions) {
     this.sessionManager = opts.sessionManager
@@ -257,6 +265,49 @@ export class MessagingGateway {
     })
     this.connectorChannel = opts.connectorChannel
     this.onInbound = opts.onInbound
+    // POO-664 U2: the feedback coordinator reads the RUNTIME-SWAPPABLE
+    // connectorChannel seam through a closure (setConnectorChannelDeps
+    // swaps are honored per message), and its direct feedback lines ride
+    // the same outbound log the reply path records (引用续聊 on a 还在办 /
+    // 失败说明 keeps routing back to the session).
+    this.feedback = new ProcessingFeedbackCoordinator({
+      send: async (adapter, target, sessionId, text) => {
+        try {
+          const sent = await adapter.sendText(
+            target.channelId,
+            text,
+            target.threadId !== undefined ? { threadId: target.threadId } : {},
+          )
+          this.outboundLog.record({
+            platform: sent.platform,
+            messageId: sent.messageId,
+            sessionId,
+            at: Date.now(),
+            ...(text.trim().length > 0
+              ? { textPrefix: text.trim().slice(0, OUTBOUND_TEXT_PREFIX_CHARS) }
+              : {}),
+          })
+        } catch (err) {
+          this.log.warn('feedback line send failed (non-fatal)', {
+            event: 'feedback_line_send_failed',
+            platform: adapter.platform,
+            channelId: target.channelId,
+            sessionId,
+            error: err,
+          })
+        }
+      },
+      isManaged: (platform) => {
+        const deps = this.connectorChannel
+        if (!deps) return false
+        try {
+          return deps.isManaged(this.workspaceId, platform)
+        } catch {
+          return false
+        }
+      },
+      log: { warn: (message, meta) => this.log.warn(message, meta) },
+    })
     this.bindingStore = new BindingStore(
       opts.storageDir,
       opts.legacyStorageDir,
@@ -316,6 +367,11 @@ export class MessagingGateway {
     this.planTokens = new PlanTokenRegistry()
     this.renderer = new Renderer({
       planTokens: this.planTokens,
+      // POO-664 U2: managed platforms get the plain-language failure line
+      // (分类人话 + 视类别附「回『重试』」); unmanaged platforms keep the
+      // legacy `❌ ${原文}` (renderer.test.ts:517 pins the old chain).
+      errorPresenter: async (event, binding, adapter) =>
+        this.feedback.presentFailure(adapter, binding, event),
       // POO-514 V7: the 来源行 ({项目名} › {会话标题}) prepended to session
       // replies on managed platforms (问句/固定回复不带 — they are not
       // session replies). linkUrl rides only when the adapter declares
@@ -419,6 +475,10 @@ export class MessagingGateway {
     const adapter = this.adapters.get(platform)
     if (!adapter) return
     this.adapters.delete(platform)
+    // POO-664 触发点 8: the platform's feedback tokens settle (cancelled)
+    // and its retry records die with the adapter slot — no 还在办 after the
+    // channel is gone.
+    this.feedback.dropPlatform(platform)
     try {
       await adapter.destroy()
       this.log.info('adapter unregistered', {
@@ -463,6 +523,8 @@ export class MessagingGateway {
   async stop(): Promise<void> {
     if (!this.started) return
     this.started = false
+    // POO-664 触发点 8: clear every feedback timer + in-memory state.
+    this.feedback.stop()
 
     for (const [platform, adapter] of this.adapters) {
       try {
@@ -641,6 +703,58 @@ export class MessagingGateway {
     const platform = adapter.platform
     const replyOpts = msg.threadId !== undefined ? { threadId: msg.threadId } : {}
 
+    // POO-664 触发点 2 — the chat retry word, intercepted BEFORE the slash
+    // layer (commands.ts' regex only knows ASCII slash commands, so 回「重试」
+    // can never ride that channel). Armed ONLY while a RetryRecord exists —
+    // otherwise the text falls through as an ordinary message. When the
+    // channel still has an IN-FLIGHT token (回合进行中), the word routes
+    // normally: swallowing it would silently drop a user message (裁决定案
+    // 2026-12-31 — 落进会话无害且可见).
+    if (isChatRetryText(msg.text)) {
+      const inFlight = this.feedback.hasInFlight(platform, msg.channelId, msg.threadId)
+      const record = inFlight ? undefined : this.feedback.consumeRetry(platform, msg.channelId, msg.threadId)
+      if (record) {
+        // 路由是内存态，重启即失 — the retry must RE-register the delivery
+        // route before the turn's reply events fan out, or the reply has
+        // nowhere to go.
+        this.registerDeliveryRoute(record.sessionId, platform, msg.channelId, msg.threadId)
+        // Re-arm the feedback marks on the ORIGINAL messages (触发点 1's
+        // semantics for a synthetic replay), then bind EXPLICITLY — the
+        // synthetic message id (`${orig}#retry:${n}`) can never hit the
+        // messageId lookup in sendToSession, so without this bind the retry
+        // turn would never settle.
+        const token = this.feedback.begin(
+          adapter,
+          record.originalTargets.length > 0
+            ? record.originalTargets
+            : [{ channelId: msg.channelId, ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}), messageId: msg.messageId }],
+          { text: record.text },
+        )
+        this.feedback.bindToSession(token, record.sessionId)
+        const retryMessageId = `${record.originalTargets[0]?.messageId ?? msg.messageId}#retry:${this.feedback.nextRetrySeq()}`
+        this.log.info('chat retry accepted — resending the original text', {
+          event: 'chat_retry_accepted',
+          platform,
+          channelId: msg.channelId,
+          sessionId: record.sessionId,
+        })
+        await this.sendToSession(
+          adapter,
+          {
+            ...msg,
+            messageId: retryMessageId,
+            // 重试语义＝重发该消息原文进同一会话 — the synthetic carries the
+            // ORIGINAL text, never the literal retry word.
+            ...(record.text ? { text: record.text } : {}),
+          },
+          record.sessionId,
+        )
+        return
+      }
+      // No record (or in-flight turn): fall through — the word routes as an
+      // ordinary message (front desk / binding / session).
+    }
+
     // P2-5（审查修复轮）+ N5（修复轮 2）: slash commands escape FIRST —
     // before any quote or binding consult — via handleCommand, whose
     // boolean verdict lets UNKNOWN slash-prefixed text fall through to the
@@ -652,6 +766,13 @@ export class MessagingGateway {
       if (handled) return
     }
 
+    // POO-664 触发点 1 — inbound ACCEPTED (past strangers :559, claim :599,
+    // slash :652): arm the processing feedback on this message. Managed is
+    // a given here (handleManagedInbound); the flag + the adapter's optional
+    // surface decide whether anything actually shows. 665's merge layer
+    // later replays this call with the whole batch (one begin per batch).
+    const feedbackToken = this.beginFeedback(adapter, msg)
+
     // POO-514 V7 — the FRONT DESK branch. ONLY when the host supplies
     // routeWithFrontDesk; absent → the legacy chain below runs
     // byte-identical (gateway-connector-channel.test.ts pins that).
@@ -662,8 +783,13 @@ export class MessagingGateway {
       // fast turn's reply can outrun the decision-time registration. Sync
       // pre-registration here; the pin-release / unpin-ack side effects stay
       // with writeFrontDeskDeliveryBinding on the returned decision.
+      // POO-664 触发点 3: the CLOSURE captures THIS message's token (连发
+      // 时三次路由并发 — a "current channel token" read would cross-bind).
       ctx.onLanded = (landedSessionId) => {
         this.registerDeliveryRoute(landedSessionId, platform, msg.channelId, msg.threadId)
+        if (feedbackToken && !feedbackToken.settled) {
+          this.feedback.bindToSession(feedbackToken, landedSessionId)
+        }
       }
 
       // ② 引用命中（出站留档 message id 或 quotedText 前缀反查）→
@@ -737,9 +863,25 @@ export class MessagingGateway {
           if (decision.landedSessionId) {
             this.writeFrontDeskDeliveryBinding(adapter, platform, msg, decision.landedSessionId, copy)
           }
+          // POO-664 触发点 4 (r2 dispatched 真值表): dispatched=true keeps
+          // the token bound (replySent=true additionally clears the marks —
+          // 问句即回应, FEED-10); dispatched=false / 老形状缺省 → settle now
+          // (永远等不到会话事件的决策不能卡死表情).
+          if (feedbackToken && !feedbackToken.settled) {
+            this.feedback.settleFrontDeskReply(feedbackToken, {
+              ...(decision.landedSessionId !== undefined ? { landedSessionId: decision.landedSessionId } : {}),
+              ...(decision.dispatched !== undefined ? { dispatched: decision.dispatched } : {}),
+              ...(decision.replySent !== undefined ? { replySent: decision.replySent } : {}),
+            })
+          }
           return
         }
         if (decision.kind === 'unavailable') {
+          // POO-664 触发点 4: no session, no turn — the honest reply IS the
+          // response; settle the token (缺省形状 → 全量结算).
+          if (feedbackToken && !feedbackToken.settled) {
+            this.feedback.settleFrontDeskReply(feedbackToken, {})
+          }
           await adapter.sendText(msg.channelId, copy.targetUnavailable, replyOpts)
           return
         }
@@ -818,6 +960,11 @@ export class MessagingGateway {
     // 3. Free text → the host's transitional session resolver (过渡落会话).
     const target = await deps.resolveUnboundTarget(this.workspaceId, platform, msg)
     if (!target) {
+      // POO-664 触发点 4: the honest targetUnavailable reply IS the
+      // response — settle the token (no session, nothing to wait for).
+      if (feedbackToken && !feedbackToken.settled) {
+        this.feedback.settleFrontDeskReply(feedbackToken, {})
+      }
       await adapter.sendText(msg.channelId, copy.targetUnavailable, replyOpts)
       return
     }
@@ -1085,6 +1232,28 @@ export class MessagingGateway {
   }
 
   /**
+   * POO-664 触发点 1 的入口辅助: arm the feedback token for an accepted
+   * owner message. Returns undefined when the platform has no surface or
+   * the operator switch is off (no token, no state, nothing to clean up).
+   */
+  private beginFeedback(adapter: PlatformAdapter, msg: IncomingMessage): FeedbackToken | undefined {
+    if (!FEATURE_FLAGS.chatFeedback) return undefined
+    if (!adapter.processingFeedback) return undefined
+    return this.feedback.begin(
+      adapter,
+      [{
+        channelId: msg.channelId,
+        messageId: msg.messageId,
+        ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
+      }],
+      {
+        text: msg.text,
+        hasAttachments: (msg.attachments?.length ?? 0) > 0,
+      },
+    )
+  }
+
+  /**
    * Send one inbound message's text/attachments into a session (router
    * parity, no access re-check).
    *
@@ -1098,6 +1267,13 @@ export class MessagingGateway {
     msg: IncomingMessage,
     sessionId: string,
   ): Promise<void> {
+    // POO-664 触发点 3: bind the message's token to the session it actually
+    // landed in (quote / binding / unbound-resolve paths — the front-desk
+    // landing bound its own closure token in ctx.onLanded; this lookup is
+    // idempotent for that path and covers everything else). The synthetic
+    // retry message (`${orig}#retry:${n}`) never matches — its token was
+    // bound explicitly at the interception.
+    this.feedback.bindByMessageId(msg.messageId, sessionId)
     try {
       const sendLine = async (text: string) => {
         await this.sendRecordedNotice(adapter, msg, sessionId, text)
@@ -1152,11 +1328,41 @@ export class MessagingGateway {
         sessionId,
         error: err,
       })
-      await adapter.sendText(
-        msg.channelId,
-        `Failed to send message to session: ${errorMsg}`,
-        { threadId: msg.threadId },
+      // POO-664 触发点 5: the raw English string becomes the plain-language
+      // failure line (presentFailure classifies — a route failure is usually
+      // network/generic), and the tokens settle IMMEDIATELY afterwards so
+      // no Typing lingers and no 还在办 fires for a turn that never was.
+      // The synthetic event carries the raw message as the error text; the
+      // classification regexes read it (network shapes → retry hint).
+      const synthetic: SessionEvent = {
+        type: 'error',
+        sessionId,
+        error: `Failed to send message to session: ${errorMsg}`,
+      }
+      const presented = await this.feedback.presentFailure(
+        adapter,
+        {
+          platform: msg.platform,
+          channelId: msg.channelId,
+          sessionId,
+          ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
+        },
+        synthetic,
       )
+      if (!presented) {
+        // 开关关 / 非托管 → the legacy raw-English reply, byte-identical.
+        await adapter.sendText(
+          msg.channelId,
+          `Failed to send message to session: ${errorMsg}`,
+          { threadId: msg.threadId },
+        )
+        // The tokens still settle (只撤不加叉 inside the coordinator).
+        this.feedback.onEventDelivered(adapter, {
+          platform: msg.platform,
+          channelId: msg.channelId,
+          sessionId,
+        }, synthetic)
+      }
     } finally {
       await cleanupInboundTmpFiles(msg, this.log)
     }
@@ -1286,6 +1492,15 @@ export class MessagingGateway {
           channelId: binding.channelId,
           error: err,
         })
+      }).then(() => {
+        // POO-664 触发点 6: the feedback settles ONLY after the event was
+        // delivered — 撤表情严格在回复发送之后 (FEED-01: the Typing mark
+        // outlives the send, never the reverse). Runs after a renderer
+        // failure too (the turn still settled somewhere — the marks must
+        // not linger either way). A not-connected adapter skipped above
+        // never settles here (its channel is down; the next inbound or the
+        // adapter drop cleans up).
+        this.feedback.onEventDelivered(adapter, binding, event)
       })
     }
 

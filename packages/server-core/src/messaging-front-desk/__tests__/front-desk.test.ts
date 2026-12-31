@@ -489,3 +489,161 @@ describe('front desk orchestration (POO-514 V6, 假会话管理器+假 admin)', 
     expect(h.calls.sent).toEqual([{ sessionId: 's-a1', message: '运费那个算好了吗' }])
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-664 r2 — the `dispatched` field on every replied decision (P1-1):
+// true ⇔ the user's text REALLY went through sendMessage; false ⇔ landing /
+// focus move / pure reply only. INVARIANT: every replied decision satisfies
+// `dispatched === true || reply !== undefined`.
+// ---------------------------------------------------------------------------
+describe('front desk dispatched field (POO-664 r2)', () => {
+  const inv = (decision: FrontDeskDecision): void => {
+    if (decision.kind !== 'replied') return
+    // r2 消费者真值表不依赖 reply 的存在（dispatched=false → 立即全量结算）；
+    // 完整不卡死形状 = 派发过 / 有回复 / 有落点 三者其一。
+    expect(decision.dispatched === true || decision.reply !== undefined || decision.landedSessionId !== undefined).toBe(true)
+  }
+
+  test(':204 纠正（switch-project 短语）→ dispatched=true（前情+原文非空）', async () => {
+    const h = makeHarness({
+      projects: PROJECTS,
+      sessions: SESSIONS.map(s => ({ ...s })),
+    })
+    h.state.lastRoute.set('ch-1', { sessionId: 's-a1', projectId: 'proj-a', at: Date.now() })
+    const d = await h.route('这是数据看板项目的')
+    expect(d.kind).toBe('replied')
+    if (d.kind === 'replied') {
+      inv(d)
+      expect(d.landedSessionId).toBe('new-1')
+      expect(d.dispatched).toBe(true)
+      expect(d.reply).toBeDefined()
+    }
+  })
+
+  test(':270 数字续（deferred text）→ true；:275 列表选编号（纯回执）→ false', async () => {
+    const h = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    h.state.pendingAsk.set('ch-1', {
+      options: [{ kind: 'continue', projectId: 'proj-a', sessionId: 's-a1', title: '部署清单核对' }],
+      originalText: '帮我核对部署清单',
+      expiresAt: Date.now() + 60_000,
+    })
+    const d1 = await h.route('1')
+    expect(d1.kind).toBe('replied')
+    if (d1.kind === 'replied') { inv(d1); expect(d1.dispatched).toBe(true); expect(d1.reply).toBeUndefined() }
+
+    // Second pick with NO deferred text → the pure continuePickAck (false).
+    const h2 = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    h2.state.pendingAsk.set('ch-1', {
+      options: [{ kind: 'continue', projectId: 'proj-a', sessionId: 's-a1', title: '部署清单核对' }],
+      originalText: '',
+      expiresAt: Date.now() + 60_000,
+    })
+    const d2 = await h2.route('1')
+    expect(d2.kind).toBe('replied')
+    if (d2.kind === 'replied') { inv(d2); expect(d2.dispatched).toBe(false); expect(d2.reply).toBeDefined() }
+  })
+
+  test(':282 数字新开（ask 带原文）→ created.dispatched=true', async () => {
+    const h = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    h.state.pendingAsk.set('ch-1', {
+      options: [{ kind: 'new', projectId: 'proj-b' }],
+      originalText: '做个新看板',
+      expiresAt: Date.now() + 60_000,
+    })
+    const d = await h.route('1')
+    expect(d.kind).toBe('replied')
+    if (d.kind === 'replied') { inv(d); expect(d.dispatched).toBe(true) }
+  })
+
+  test(':303 空列表 → false；:325 最近列表 → false（纯回复）', async () => {
+    const hEmpty = makeHarness({ projects: PROJECTS, sessions: [], judgeAnswers: [judgeJson()] })
+    const dEmpty = await hEmpty.route('最近的会话')
+    expect(dEmpty.kind).toBe('replied')
+    if (dEmpty.kind === 'replied') { inv(dEmpty); expect(dEmpty.dispatched).toBe(false) }
+
+    const hList = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })), judgeAnswers: [judgeJson()] })
+    const dList = await hList.route('最近的会话')
+    expect(dList.kind).toBe('replied')
+    if (dList.kind === 'replied') { inv(dList); expect(dList.dispatched).toBe(false) }
+  })
+
+  test(':342 新开一个 → dispatched=false（P1 根因：空首条永不派发）；:360 换个话题 → false', async () => {
+    const hNew = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    const dNew = await hNew.route('新开一个')
+    expect(dNew.kind).toBe('replied')
+    if (dNew.kind === 'replied') { inv(dNew); expect(dNew.dispatched).toBe(false); expect(dNew.reply).toBeUndefined() }
+    // The invariant holds because the landing is real — the gateway settles
+    // the feedback immediately (nothing was dispatched).
+    expect(hNew.calls.sent.find(s => s.message === '新开一个')).toBeUndefined()
+
+    const hTopic = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    hTopic.state.focus = { sessionId: 's-a1', projectId: 'proj-a', at: Date.now() }
+    const dTopic = await hTopic.route('换个话题')
+    expect(dTopic.kind).toBe('replied')
+    if (dTopic.kind === 'replied') { inv(dTopic); expect(dTopic.dispatched).toBe(false) }
+  })
+
+  test(':377 继续刚才 → true；:392 继续「X」→ true（原文派发）', async () => {
+    const hLast = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    hLast.state.focus = { sessionId: 's-a1', projectId: 'proj-a', at: Date.now() }
+    const dLast = await hLast.route('继续刚才那个')
+    expect(dLast.kind).toBe('replied')
+    if (dLast.kind === 'replied') { inv(dLast); expect(dLast.dispatched).toBe(true) }
+
+    const hNamed = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })), judgeAnswers: [judgeJson()] })
+    const dNamed = await hNamed.route('继续「部署清单核对」')
+    expect(dNamed.kind).toBe('replied')
+    if (dNamed.kind === 'replied') { inv(dNamed); expect(dNamed.dispatched).toBe(true) }
+  })
+
+  test(':439 引用续聊 → true；:446 钉住 → true 且 onLanded 先于 sendMessage', async () => {
+    const hQuote = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    const landedQuote: string[] = []
+    const dQuote = await hQuote.coordinator.routeMessage({
+      sourceTag: 'feishu', channelKey: 'ch-1', text: '接着这个说',
+      ctx: { quotedSessionId: 's-b1', onLanded: (id) => { landedQuote.push(id) } },
+    })
+    expect(dQuote.kind).toBe('replied')
+    if (dQuote.kind === 'replied') { inv(dQuote); expect(dQuote.dispatched).toBe(true) }
+
+    const hPin = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })) })
+    const landedPin: string[] = []
+    const sentAt = (): number => hPin.calls.sent.length
+    let landedBeforeSend = false
+    const dPin = await hPin.coordinator.routeMessage({
+      sourceTag: 'feishu', channelKey: 'ch-1', text: '钉住这条聊',
+      ctx: {
+        pinnedSessionId: 's-a1',
+        onLanded: (id) => {
+          landedPin.push(id)
+          if (sentAt() === 0) landedBeforeSend = true
+        },
+      },
+    })
+    expect(dPin.kind).toBe('replied')
+    if (dPin.kind === 'replied') { inv(dPin); expect(dPin.dispatched).toBe(true) }
+    expect(landedPin).toEqual(['s-a1'])
+    // POO-664 r2 (:446): the route registration precedes the dispatch.
+    expect(landedBeforeSend).toBe(true)
+  })
+
+  test(':479 判定续 → true；:488 判定新开（带原文）→ true', async () => {
+    const hCont = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })), judgeAnswers: [judgeJson({ gesture: 'none', mode: 'continue', sessionId: 's-a1', confidence: 0.9 })] })
+    const dCont = await hCont.route('接着部署的事说两句')
+    expect(dCont.kind).toBe('replied')
+    if (dCont.kind === 'replied') { inv(dCont); expect(dCont.dispatched).toBe(true) }
+
+    const hNew = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })), judgeAnswers: [judgeJson({ gesture: 'none', mode: 'new', projectId: 'proj-b', confidence: 0.9 })] })
+    const dNew = await hNew.route('帮数据看板加个图')
+    expect(dNew.kind).toBe('replied')
+    if (dNew.kind === 'replied') { inv(dNew); expect(dNew.dispatched).toBe(true) }
+
+  })
+
+  test(':519 选项问句 → false（deferred 文本等 pick 才派发）', async () => {
+    const h = makeHarness({ projects: PROJECTS, sessions: SESSIONS.map(s => ({ ...s })), judgeAnswers: [judgeJson({ gesture: 'none', confidence: 0.2 })] })
+    const d = await h.route('帮我处理一下这个')
+    expect(d.kind).toBe('replied')
+    if (d.kind === 'replied') { inv(d); expect(d.dispatched).toBe(false); expect(d.reply).toBeDefined() }
+  })
+})

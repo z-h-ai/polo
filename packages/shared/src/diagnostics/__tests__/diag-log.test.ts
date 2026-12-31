@@ -2392,3 +2392,66 @@ describe('POO-479 unit 4 — turn_outcome / turn_no_motion_resend diag events an
     expect(JSON.stringify(record)).not.toContain('annual report');
   });
 });
+
+// ---------------------------------------------------------------------------
+// POO-664: the nine new chat-feedback / channel-honesty event names accept
+// ONLY their whitelisted fields — message text and ids never land.
+// ---------------------------------------------------------------------------
+describe('POO-664 diag events (whitelist only)', () => {
+  it('chat_feedback_* carry counts/categories/durations only', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({ event: 'chat_feedback_started', platform: 'lark', batchSize: 3 });
+    writeDiagEvent({
+      event: 'chat_feedback_settled',
+      platform: 'lark',
+      outcome: 'failed',
+      category: 'network',
+      batchSize: 1,
+      durationMs: 4321,
+    });
+    writeDiagEvent({ event: 'chat_feedback_nudge', platform: 'lark', nudge: 2, durationMs: 1_200_000 });
+    writeDiagEvent({ event: 'chat_feedback_retry_offered', platform: 'wecom', category: 'network' });
+    writeDiagEvent({ event: 'chat_feedback_retry_accepted', platform: 'wecom', category: 'network' });
+    // Not whitelisted: message ids and text must never ride.
+    writeDiagEvent({
+      event: 'chat_feedback_settled',
+      platform: 'lark',
+      outcome: 'succeeded',
+      messageId: 'om-secret',
+      text: '原始消息内容',
+    } as never);
+
+    const records = readAllLines(filePath);
+    const started = records.find(r => r.event === 'chat_feedback_started')!;
+    expect(started).toMatchObject({ platform: 'lark', batchSize: 3 });
+    const settled = records.filter(r => r.event === 'chat_feedback_settled');
+    expect(settled).toHaveLength(2);
+    expect(settled[0]).toMatchObject({ outcome: 'failed', category: 'network' });
+    expect(Object.keys(settled[1]!).sort()).not.toContain('messageId');
+    expect(JSON.stringify(records)).not.toContain('原始消息内容');
+    expect(JSON.stringify(records)).not.toContain('om-secret');
+    const nudge = records.find(r => r.event === 'chat_feedback_nudge')!;
+    expect(nudge).toMatchObject({ nudge: 2 });
+    disableDiagLog();
+  });
+
+  it('chat_reaction_failed / connector_channel_* accept only machine codes', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({ event: 'chat_reaction_failed', platform: 'lark', op: 'create', errorCode: 'nonzero_exit' });
+    writeDiagEvent({ event: 'connector_channel_reconnecting', connector: 'feishu', reason: 'consumer_transient_exit' });
+    writeDiagEvent({ event: 'connector_channel_recovered', connector: 'feishu', durationMs: 42_000, noticeSent: true });
+    writeDiagEvent({ event: 'connector_worker_respawn', connector: 'wechat', ok: true, attempt: 1, reason: 'worker_exit' });
+    writeDiagEvent({ event: 'connector_worker_respawn', connector: 'wechat', ok: false, attempt: 5, reason: 'crash_loop' });
+
+    const records = readAllLines(filePath);
+    expect(records.find(r => r.event === 'chat_reaction_failed')).toMatchObject({ op: 'create', errorCode: 'nonzero_exit' });
+    expect(records.find(r => r.event === 'connector_channel_reconnecting')).toMatchObject({ reason: 'consumer_transient_exit' });
+    expect(records.find(r => r.event === 'connector_channel_recovered')).toMatchObject({ noticeSent: true });
+    const respawns = records.filter(r => r.event === 'connector_worker_respawn');
+    expect(respawns).toHaveLength(2);
+    expect(respawns[1]).toMatchObject({ ok: false, reason: 'crash_loop' });
+    disableDiagLog();
+  });
+});

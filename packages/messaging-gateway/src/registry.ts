@@ -30,6 +30,7 @@ import type {
   ChatFileSendResult,
 } from '@polo-ai/session-tools-core'
 import { getPlatformAttachmentLimits } from '@polo-ai/shared/utils'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 
 import { MessagingGateway } from './gateway'
 import { ConfigStore } from './config-store'
@@ -95,6 +96,13 @@ export interface MessagingGatewayRegistryOptions {
     workerEntry: string
     /** Node binary override (defaults to process.execPath with ELECTRON_RUN_AS_NODE). */
     nodeBin?: string
+    /**
+     * POO-664 U6: the respawn-ladder delays (default 1s/5s/15s/30s/30s — the
+     * first respawn must land inside the 60-second honesty window). Injectable
+     * so the ladder verdicts are testable in milliseconds; not exposed
+     * through any UI.
+     */
+    respawnDelaysMs?: number[]
   }
   /**
    * POO-512/513 U4 (§1.3): the connector-channel seam. Applied to every
@@ -1258,11 +1266,18 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     const state = this.workspaces.get(workspaceId)
     if (!state) return
 
-    this.opts.publishEvent?.(
-      RPC_CHANNELS.messaging.WECHAT_UI_EVENT,
-      { to: 'workspace', workspaceId },
-      { workspaceId, event: toWechatUiEvent(event) },
-    )
+    // POO-664 U6: `worker_exited` is a respawn trigger, NOT a UI event —
+    // broadcasting it would pop the connect modal's network error during a
+    // background respawn. toWechatUiEvent's exhaustive switch never sees it;
+    // the SUBSCRIBERS (the connector handler's row reconciliation) still get
+    // it (the row must say 'reconnecting' honestly).
+    if (event.type !== 'worker_exited') {
+      this.opts.publishEvent?.(
+        RPC_CHANNELS.messaging.WECHAT_UI_EVENT,
+        { to: 'workspace', workspaceId },
+        { workspaceId, event: toWechatUiEvent(event) },
+      )
+    }
     for (const subscriber of this.wechatSubscribers) {
       try {
         subscriber(workspaceId, event)
@@ -1272,6 +1287,13 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     }
 
     switch (event.type) {
+      case 'worker_exited':
+        // POO-664 U6 (POO-644 WR-01/02/03): the auto-respawn ladder. Runs
+        // BEFORE the follow-up `{type:'error'}` (fixed adapter emit order) —
+        // the runtime lands 'disconnected' (an honest transient), not
+        // 'error'.
+        this.handleWechatWorkerExited(workspaceId, state, event)
+        return
       case 'qr':
         // First connect in flight — keep 'connecting' while the user scans.
         this.setPlatformRuntime(workspaceId, state, 'wechat', {
@@ -1284,6 +1306,9 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       case 'qr_status':
         return
       case 'connected':
+        // POO-664 U6: a live connection resets the crash-loop counter (the
+        // ladder counts CONSECUTIVE failed respawns).
+        this.clearWechatRespawn(workspaceId)
         // Persist the (possibly refreshed) pairing grant — idempotent on
         // resume. Best-effort: a failed write only loses the silent-resume
         // shortcut; the session itself keeps running.
@@ -1332,6 +1357,11 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         })
         return
       case 'error':
+        // POO-664 U6: a worker exit's trailing `{type:'error'}` must not
+        // flip the runtime to 'error' while a respawn is armed — the runtime
+        // stays 'disconnected' for the respawn window (the ladder's give-up
+        // writes 'error' itself).
+        if (this.wechatRespawn.get(workspaceId)?.timer) return
         if (!state.runtime.wechat.connected) {
           this.setPlatformRuntime(workspaceId, state, 'wechat', {
             configured: true,
@@ -1341,6 +1371,168 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
           })
         }
         return
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POO-664 U6 — the WeChat worker auto-respawn ladder (POO-644 WR-01/02/03)
+  // -------------------------------------------------------------------------
+
+  /** Respawn delays: first 1s (「≤60 秒」), then 5s/15s/30s/30s. */
+  static readonly WECHAT_RESPAWN_DELAYS_MS = [1_000, 5_000, 15_000, 30_000, 30_000] as const
+  /** 连续 5 次未收到 connected 即放弃 (crash loop). */
+  static readonly WECHAT_RESPAWN_MAX_ATTEMPTS = 5
+
+  private readonly wechatRespawn = new Map<string, { attempt: number; timer: ReturnType<typeof setTimeout> | null }>()
+
+  private clearWechatRespawn(workspaceId: string): void {
+    const entry = this.wechatRespawn.get(workspaceId)
+    if (entry?.timer) clearTimeout(entry.timer)
+    this.wechatRespawn.delete(workspaceId)
+  }
+
+  /**
+   * One worker death. Ladder semantics (定案): attempt N schedules a respawn
+   * after delays[N-1]; the respawn reuses the SAVED credentials (resume=true,
+   * 免扫码 — PAIR-09 semantics kept, 绝不触发扫码); a death with NO saved
+   * credentials never respawns (no QR popup). Before each execution the
+   * triggering adapter instance is RE-CHECKED against the live slot — a user
+   * disconnect / adapter replacement inside the window gives up quietly.
+   * After 5 consecutive failures: runtime 'error' + crash-loop diag + the
+   * subscribers told `respawnExhausted` so the handler flips the row's
+   * messaging.state to 'unavailable' (不置则卡片永远「正在重连」).
+   */
+  private handleWechatWorkerExited(
+    workspaceId: string,
+    state: WorkspaceState,
+    event: Extract<WeChatEvent, { type: 'worker_exited' }>,
+  ): void {
+    // The exhaustion marker is a SYNTHETIC event the ladder itself emitted —
+    // never re-enter the ladder for it.
+    if (event.respawnExhausted) return
+    // One ladder per workspace, PERSISTING across deaths — the counter walks
+    // up on every death that follows a respawn without an intervening
+    // `connected` (the reset lives on the connected case only).
+    let entry = this.wechatRespawn.get(workspaceId)
+    if (!entry) {
+      entry = { attempt: 0, timer: null as ReturnType<typeof setTimeout> | null }
+      this.wechatRespawn.set(workspaceId, entry)
+    }
+    if (entry.timer) {
+      // A death while a respawn was already pending — replace the schedule.
+      clearTimeout(entry.timer)
+      entry.timer = null
+    }
+    const triggeringAdapter = state.wechat
+
+    const giveUp = (): void => {
+      this.clearWechatRespawn(workspaceId)
+      this.setPlatformRuntime(workspaceId, state, 'wechat', {
+        configured: true,
+        connected: false,
+        state: 'error',
+        lastError: 'WeChat worker crash loop — respawn gave up',
+      })
+      try {
+        writeDiagEvent({ event: 'connector_worker_respawn', connector: 'wechat', ok: false, attempt: entry.attempt, reason: 'crash_loop' })
+      } catch {
+        // Diagnostics are best-effort.
+      }
+      this.log.error('WeChat worker respawn gave up (crash loop)', {
+        event: 'wechat_worker_respawn_exhausted',
+        workspaceId,
+      })
+      // Subscribers only (never the UI broadcast): the handler flips the
+      // row's messaging.state to 'unavailable' — the card stops pretending
+      // to reconnect.
+      for (const subscriber of this.wechatSubscribers) {
+        try {
+          subscriber(workspaceId, {
+            type: 'worker_exited',
+            code: event.code,
+            signal: event.signal,
+            respawnExhausted: true,
+          })
+        } catch {
+          // isolate subscriber errors
+        }
+      }
+    }
+
+    const schedule = (): void => {
+      if (entry.attempt >= MessagingGatewayRegistry.WECHAT_RESPAWN_MAX_ATTEMPTS) {
+        giveUp()
+        return
+      }
+      const attempt = entry.attempt + 1
+      entry.attempt = attempt
+      const delays = this.opts.wechat?.respawnDelaysMs?.length
+        ? this.opts.wechat.respawnDelaysMs
+        : MessagingGatewayRegistry.WECHAT_RESPAWN_DELAYS_MS
+      const delay = delays[attempt - 1] ?? delays[delays.length - 1] ?? 30_000
+      try {
+        writeDiagEvent({ event: 'connector_worker_respawn', connector: 'wechat', ok: true, attempt, reason: 'worker_exit' })
+      } catch {
+        // Diagnostics are best-effort.
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = null
+        void this.executeWechatRespawn(workspaceId, state, triggeringAdapter, attempt, giveUp, schedule)
+      }, delay)
+      entry.timer.unref?.()
+    }
+    schedule()
+  }
+
+  private async executeWechatRespawn(
+    workspaceId: string,
+    state: WorkspaceState,
+    triggeringAdapter: WeChatAdapter | null,
+    attempt: number,
+    giveUp: () => void,
+    scheduleNext: () => void,
+  ): Promise<void> {
+    // 复核: the user disconnected / replaced the adapter inside the window —
+    // the ladder must not fight the teardown (易错 ⑤).
+    if (this.workspaces.get(workspaceId) !== state || state.wechat !== triggeringAdapter) {
+      this.clearWechatRespawn(workspaceId)
+      this.log.info('WeChat worker respawn abandoned — the adapter slot moved on', {
+        event: 'wechat_worker_respawn_abandoned',
+        workspaceId,
+        attempt,
+      })
+      return
+    }
+    // 只用既有凭据，不进扫码 — no saved grant → the worker cannot resume
+    // silently; honest give-up instead of a QR popup (PAIR-09).
+    const cred = await this.loadWechatCredentials(workspaceId)
+    if (!cred) {
+      giveUp()
+      return
+    }
+    try {
+      this.setPlatformRuntime(workspaceId, state, 'wechat', {
+        configured: true,
+        connected: false,
+        state: 'disconnected',
+        lastError: undefined,
+      })
+      // persistConfig:false — the credentials are already saved; this is a
+      // RESPAWN, not a connect flow (the config row stays untouched).
+      await this.startWechatAdapter(workspaceId, state, { credentials: cred, persistConfig: false })
+      this.log.info('WeChat worker respawned', {
+        event: 'wechat_worker_respawned',
+        workspaceId,
+        attempt,
+      })
+    } catch (err) {
+      this.log.warn('WeChat worker respawn failed — ladder continues', {
+        event: 'wechat_worker_respawn_failed',
+        workspaceId,
+        attempt,
+        error: err,
+      })
+      scheduleNext()
     }
   }
 
@@ -2191,6 +2383,12 @@ function toWechatUiEvent(event: WeChatEvent): WechatUiBroadcastEvent {
       return { type: 'unavailable', reason: event.reason, message: event.message }
     case 'error':
       return { type: 'error', message: event.message }
+    // POO-664 U6: unreachable by contract — onWechatEvent filters
+    // `worker_exited` out BEFORE the broadcast (a background respawn must
+    // never pop the connect modal's network error). Kept exhaustive here so
+    // a future event type cannot silently leak to the UI.
+    case 'worker_exited':
+      throw new Error('worker_exited must never reach toWechatUiEvent (filtered in onWechatEvent)')
   }
 }
 

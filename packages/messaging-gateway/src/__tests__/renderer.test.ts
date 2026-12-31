@@ -592,3 +592,50 @@ describe('Renderer — WhatsApp desktop-only approvals', () => {
     expect(adapter.calls.some((c) => c.kind === 'sendButtons')).toBe(false)
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-664 U2: the errorPresenter seam — true → presenter owns the failure
+// (renderer only resets); false/absent → the legacy `❌ ${原文}` chain.
+// ---------------------------------------------------------------------------
+describe('errorPresenter (POO-664)', () => {
+  const errorEvent: SessionEvent = { type: 'error', sessionId: 's', error: 'fetch failed' }
+
+  it('presenter true → the legacy ❌ send is skipped, run state resets', async () => {
+    const adapter = makeAdapter()
+    const presented: string[] = []
+    const renderer = new Renderer({
+      errorPresenter: async (event) => {
+        presented.push(String((event as { error?: unknown }).error))
+        return true
+      },
+    })
+    const binding = makeBinding()
+    await renderer.handle(errorEvent, binding, adapter)
+    expect(presented).toEqual(['fetch failed'])
+    expect(adapter.calls.filter(c => c.kind === 'sendText')).toHaveLength(0)
+  })
+
+  it('presenter false → the legacy ❌ ${原文} send runs byte-identical', async () => {
+    const adapter = makeAdapter()
+    const renderer = new Renderer({
+      errorPresenter: async () => false,
+    })
+    const binding = makeBinding()
+    await renderer.handle(errorEvent, binding, adapter)
+    const sends = adapter.calls.filter(c => c.kind === 'sendText')
+    expect(sends).toHaveLength(1)
+    expect(sends[0]!.text).toBe('❌ fetch failed')
+  })
+
+  it('presenter throw → the legacy ❌ chain still runs', async () => {
+    const adapter = makeAdapter()
+    const renderer = new Renderer({
+      errorPresenter: async () => { throw new Error('presenter blew up') },
+    })
+    const binding = makeBinding()
+    await renderer.handle(errorEvent, binding, adapter)
+    const sends = adapter.calls.filter(c => c.kind === 'sendText')
+    expect(sends).toHaveLength(1)
+    expect(sends[0]!.text).toBe('❌ fetch failed')
+  })
+})
