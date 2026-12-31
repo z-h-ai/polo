@@ -768,6 +768,18 @@ function makeWechatEventSubscriber(server: RpcServer): (workspaceId: string, eve
 
 export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHandlerDeps = {}): void {
   activeHandlerDeps = deps
+  // POO-639 card D2: the session wiring's expiry push lives in the MAIN
+  // process (shared/server-core cannot push or import the app layer) —
+  // inject card B's notifyToolConnectorExpired into the session manager so
+  // the pools' connector seats can fire auth_expired on a failed read-time
+  // refresh. Both `server` and `sessionManager` are in scope exactly here;
+  // re-registration overwrites the closure with an equivalent one. The
+  // onExpired discipline (定盘) holds: this notifier ONLY deletes the row +
+  // credential and pushes — no source reload (the consuming pool sync
+  // re-registers the shrunken tool set itself).
+  deps.sessionManager?.setConnectorExpiryNotifier?.((event) => {
+    notifyToolConnectorExpired(server, event.accountId, event.productSpaceId, event.connectorId)
+  })
   // POO-486 U4: the workspace messaging gateway owns the WeChat channel.
   // This subscription translates its workspace-scoped adapter events back
   // onto the space-scoped market cards: `connected` flips the card green,

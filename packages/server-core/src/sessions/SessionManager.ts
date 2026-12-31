@@ -289,6 +289,9 @@ import { isParentTaskTool } from '@polo-ai/shared/utils/toolNames'
 import { restoreFiles } from '@polo-ai/shared/utils/bundle-files'
 import { getCredentialManager, type CredentialId } from '@polo-ai/shared/credentials'
 import { PoloMcpClient, McpClientPool, McpPoolServer } from '@polo-ai/shared/mcp'
+// POO-639 D2: connector seats ride the pool's extraServers hook — the
+// node-only tool-sources module (never the renderer-safe connectors barrel).
+import { buildConnectorMcpServers, invalidateConnectorMcpServersCache, type ConnectorExpiredEvent } from '@polo-ai/shared/connectors/tool-sources'
 import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, type QuestionRequest, type QuestionResolution, type QuestionResolutionResult, type InvocationSource, type NotificationCenterItem, type NotificationCenterSnapshot, type NotificationCenterItemKind, type MarkNotificationsSeenResult, RPC_CHANNELS, generateMessageId, GENUI_MODEL_CONTEXT_MAX_QUEUE, CodedError, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
 import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta, type SkillMentionResolution } from '@polo-ai/core/types'
 import { perf, encodeIconToDataUrlAsync, getEmojiIcon, resetSummarizationClient, resolveToolIcon, readFileAttachment, selectSpreadMessages, normalizePath } from '@polo-ai/shared/utils'
@@ -6793,6 +6796,10 @@ export class SessionManager implements ISessionManager {
    * (reloadSessionSources returns early).
    */
   async reloadSourcesForScope(scope: { accountId: string; productSpaceId: string }): Promise<void> {
+    // POO-639 D2: the connector seat map is cached (评审修订 4) — a
+    // connect/disconnect/expiry flow reaching this seam must be visible to
+    // the scope's sessions on their NEXT build, not after the TTL lapses.
+    invalidateConnectorMcpServersCache(scope)
     for (const [_, managed] of this.sessions) {
       if (managed.accountId === scope.accountId && managed.productSpaceId === scope.productSpaceId) {
         if (managed.isProcessing) {
@@ -6802,6 +6809,50 @@ export class SessionManager implements ISessionManager {
         await this.reloadSessionSources(managed)
       }
     }
+  }
+
+  /**
+   * POO-639 D2: the connector-seat expiry notifier — card B's
+   * notifyToolConnectorExpired (apps/electron), injected by the host at
+   * handler-registration time (server-core cannot import the app layer;
+   * same deps-injection discipline as setConnectorToolsDataPlane).
+   * The pools' extraServers closures read THIS field at call time, so a
+   * notifier wired after session creation still reaches every pool.
+   */
+  private connectorExpiryNotifier?: (event: ConnectorExpiredEvent) => void
+
+  setConnectorExpiryNotifier(notify: ((event: ConnectorExpiredEvent) => void) | undefined): void {
+    this.connectorExpiryNotifier = notify
+  }
+
+  /**
+   * POO-639 D2 (刀①): the extraServers provider for the session's MCP pool —
+   * connector seats merged into every sync. GIVEN ONLY for a session bound
+   * to a trusted scope (accountId × ProductSpace); desktopManaged hosts get
+   * no pool at all (and would not get a provider either). The closure reads
+   * the expiry notifier lazily (late injection works) and resolves the
+   * scope's http seats through the shared tool-sources module — which never
+   * throws; an expired seat arrives already removed AND omitted from the
+   * same build's return value.
+   */
+  private connectorExtraServersFor(managed: ManagedSession): (() => Promise<Record<string, import('@polo-ai/shared/agent/backend/types').SdkMcpServerConfig>>) | undefined {
+    if (this.cliAuthority?.desktopManaged) return undefined
+    if (!managed.accountId || !managed.productSpaceId) return undefined
+    const scope = { accountId: managed.accountId, productSpaceId: managed.productSpaceId }
+    return () => buildConnectorMcpServers(scope, {
+      onExpired: (event: ConnectorExpiredEvent) => {
+        // 定盘纪律: onExpired only deletes row + credential and pushes —
+        // NEVER a reloadSourcesForScope (the consuming setSourceServers /
+        // pool sync re-registers the shrunken set immediately afterwards;
+        // during creation-time sync there is no agent yet and the
+        // subprocess picks the fresh set up on ready).
+        try {
+          this.connectorExpiryNotifier?.(event)
+        } catch (error) {
+          sessionLog.warn(`Connector expiry notifier failed for ${event.connectorId}:`, error)
+        }
+      },
+    })
   }
 
   private broadcastSourcesChanged(workspaceId: string, sources: LoadedSource[]): void {
@@ -11142,12 +11193,16 @@ export class SessionManager implements ISessionManager {
       const { mcpServers, apiServers } = this.cliAuthority?.desktopManaged ? { mcpServers: {}, apiServers: {} } : await buildServersFromSources(enabledSources, sessionPath, managed.tokenRefreshManager)
 
       // Create centralized MCP client pool (all backends use it)
+      // POO-639 D2 (刀①): sessions bound to a trusted scope also merge their
+      // connector seats (connector-<id>) into every pool sync through the
+      // extraServers hook — see connectorExtraServersFor.
       if (!this.cliAuthority?.desktopManaged) managed.mcpPool = new McpClientPool({
         debug: (msg) => sessionLog.debug(msg),
         workspaceRootPath: managed.workspace.rootPath,
         sessionPath,
         environmentPolicy:
           this.runtimeProfile === 'cli-one-shot' ? 'cli-one-shot' : 'desktop',
+        extraServers: this.connectorExtraServersFor(managed),
       })
 
       // Backends that run as external subprocesses need an HTTP pool server
@@ -11156,6 +11211,19 @@ export class SessionManager implements ISessionManager {
         managed.poolServer = new McpPoolServer(managed.mcpPool, { debug: (msg) => sessionLog.debug(msg) })
         managed.mcpPool.onToolsChanged = () => managed.poolServer?.notifyToolsChanged()
         poolServerUrl = await managed.poolServer.start()
+      }
+      // POO-639 D2 (刀②): the creation-time pool sync is UNCONDITIONAL — it
+      // used to live inside the needsHttpPoolServer branch above, which is
+      // constant-false for BOTH shipped backends, so a zero-source session's
+      // pool (and its connector seats) never synced before the first send and
+      // the subprocess-ready registration went out with an empty pool. Syncing
+      // here means the ready-path registerPoolToolsWithSubprocess already sees
+      // the session's seats (TCD-04 turn-1 tool surface). Non-send paths cannot
+      // be pulled into this: only constructAgentUnlocked runs it, and the
+      // temporary title agents (generateTitle/refreshTitle) are built via
+      // createBackendFromConnection WITHOUT a pool — no stdio is spawned for
+      // them (评审修订 3).
+      if (managed.mcpPool) {
         await managed.mcpPool.sync(mcpServers) // Ensure pool has tools before SDK connects
       }
 
