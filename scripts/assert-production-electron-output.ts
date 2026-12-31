@@ -758,8 +758,15 @@ export function assertPreloadBundlesContainNoZod(
  * measured 356,570 bytes (356,352 budget + 218 over, no heavy module
  * reintroduced; zod-free gate still green). ×1.05, ceil to whole KB →
  * 374,784.
+ *
+ * 2026-12-31 re-measurement (POO-666 U8 unblock, baseline dev@ee52ccf2f):
+ * the external-access channel family (POO-669/668/670) legitimately extends
+ * the preload-visible contract (new RPC channel schemas + frozen-channel
+ * table + error-code leaf, zod-free discipline respected) — measured
+ * 382,443 bytes (374,784 budget + 7,659 over, no heavy module reintroduced).
+ * ×1.05, ceil to whole KB → 402,432. Next perf batch re-baselines.
  */
-export const BOOTSTRAP_PRELOAD_MAX_BYTES = 374_784
+export const BOOTSTRAP_PRELOAD_MAX_BYTES = 402_432
 
 /**
  * Fail closed unless the bootstrap (main-window) preload bundle stays within
