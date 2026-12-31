@@ -19,9 +19,12 @@ import {
   materializeIncomingAttachments,
   startBackgroundArchive,
 } from './attachment-pipeline'
+import { attachmentCopy } from './attachment-copy'
 import { cleanupInboundTmpFiles, sweepStaleInboundTmp } from './attachment-tmp'
 import { BindingStore } from './binding-store'
 import { ProcessingFeedbackCoordinator, isChatRetryText, type FeedbackToken } from './processing-feedback'
+import { InboundMergeLayer, type MergeConfig, type MergeScheduler } from './inbound-merge'
+import { enrichInboundBatch, landingTextOf } from './inbound-enrich'
 import { normalizeBindingConfig } from './types'
 import { Router } from './router'
 import { Commands, type AccessControlDeps, type PairingCodeConsumer } from './commands'
@@ -106,6 +109,13 @@ export interface GatewayOptions {
    * this or the deps member.
    */
   onInbound?: (workspaceId: string, platform: PlatformType, msg: IncomingMessage) => void
+  /**
+   * POO-665 U1: the inbound merge layer's seams. `scheduler` is the test
+   * clock injection (bun test does not pump real timers); `config` shrinks
+   * the windows (the e2e harness). Absent → defaults (1s silence / 10s pair
+   * / 5 msgs / 4000 chars). The production registry passes NOTHING.
+   */
+  merge?: { scheduler?: MergeScheduler; config?: Partial<MergeConfig> }
   /** Optional logger — defaults to console. Pass a structured host logger in Electron. */
   logger?: MessagingLogger
 }
@@ -156,6 +166,29 @@ interface PendingCompactAccept {
 }
 
 const COMPACT_ACCEPT_TTL_MS = 10 * 60 * 1000
+
+/**
+ * POO-665 U2: the copy key for the FIRST unsupported attachment of a batch
+ * (one honest sentence per batch; `audio` answers as 语音). null = the batch
+ * has no unsupported media.
+ */
+function firstUnsupportedCopyKey(msg: IncomingMessage): string | null {
+  for (const attachment of msg.attachments ?? []) {
+    if (attachment.error !== 'unsupported') continue
+    switch (attachment.type) {
+      case 'voice':
+      case 'audio':
+        return 'messagingMedia.unsupportedVoice'
+      case 'video':
+        return 'messagingMedia.unsupportedVideo'
+      case 'sticker':
+        return 'messagingMedia.unsupportedSticker'
+      default:
+        return 'messagingMedia.unsupportedOther'
+    }
+  }
+  return null
+}
 
 /**
  * POO-516 修复轮（P1-8）: the recorded quote-prefix length. Short enough to
@@ -255,6 +288,20 @@ export class MessagingGateway {
    * live on the adapters (`processingFeedback`), the lifecycle lives here.
    */
   private readonly feedback: ProcessingFeedbackCoordinator
+  /**
+   * POO-665 U1: the inbound merge layer — accepted owner messages wait in a
+   * short same-sender window and dispatch as ONE batch. Built in the
+   * constructor; the dispatch closure reads the RUNTIME-SWAPPABLE
+   * connectorChannel seam per batch (setConnectorChannelDeps honored).
+   */
+  private readonly inboundMerge: InboundMergeLayer
+  /**
+   * POO-665: the feedback tokens armed BEFORE push (原始消息到达即贴表情),
+   * keyed by messageId until their batch dispatches. The dispatch collects
+   * the whole batch's tokens (664 r2 契约: 批次全量绑定 — binding only the
+   * last message's token would strand the other messages' marks forever).
+   */
+  private readonly feedbackTokensInFlight = new Map<string, FeedbackToken>()
 
   constructor(opts: GatewayOptions) {
     this.sessionManager = opts.sessionManager
@@ -307,6 +354,23 @@ export class MessagingGateway {
         }
       },
       log: { warn: (message, meta) => this.log.warn(message, meta) },
+    })
+    // POO-665 U1: the merge layer sits between the owner gate and the route.
+    // Its exempt predicate ORs in the host's runtime-swappable one (gesture
+    // bypass must follow a setConnectorChannelDeps swap); the dispatch goes
+    // through this.dispatchMergedBatch (enrich → route → tmp cleanup).
+    this.inboundMerge = new InboundMergeLayer({
+      ...(opts.merge?.scheduler ? { scheduler: opts.merge.scheduler } : {}),
+      ...(opts.merge?.config ? { config: opts.merge.config } : {}),
+      isMergeExempt: (text) => {
+        try {
+          return this.connectorChannel?.isMergeExempt?.(text) ?? false
+        } catch {
+          return false
+        }
+      },
+      log: this.log,
+      dispatch: (msg) => this.dispatchMergedBatch(msg),
     })
     this.bindingStore = new BindingStore(
       opts.storageDir,
@@ -525,6 +589,9 @@ export class MessagingGateway {
     this.started = false
     // POO-664 触发点 8: clear every feedback timer + in-memory state.
     this.feedback.stop()
+    // POO-665: abandon every open merge window (no dispatch after stop).
+    this.inboundMerge.abandonAll()
+    this.feedbackTokensInFlight.clear()
 
     for (const [platform, adapter] of this.adapters) {
       try {
@@ -682,7 +749,80 @@ export class MessagingGateway {
       })
     }
 
-    await this.routeOwnerMessage(adapter, msg, deps, copy)
+    // POO-664 触发点 1 — moved BEFORE the merge layer (POO-665): 原始消息到
+    // 达即贴表情, not at batch dispatch (a merge window would delay the mark
+    // past the event). Slash messages NEVER begin (P1-3②: the old position
+    // sat behind the slash short-circuit; that structural guarantee must
+    // survive the move), and neither do retry words — `begin` voids the
+    // channel's pending RetryRecord, which would eat the interception that
+    // runs one step later in routeOwnerMessage (the retry re-arms its own
+    // marks there; an in-flight retry word re-arms on its fall-through).
+    // Tokens ride feedbackTokensInFlight until the batch dispatch collects
+    // them (批次全量绑定).
+    if (!msg.text.trim().startsWith('/') && !isChatRetryText(msg.text)) {
+      const feedbackToken = this.beginFeedback(adapter, msg)
+      if (feedbackToken) this.feedbackTokensInFlight.set(msg.messageId, feedbackToken)
+    }
+
+    // POO-665 U1 — the merge layer owns the dispatch from here: push admits
+    // the message (a command dispatches immediately, ordinary text waits its
+    // same-sender window) and resolves AT ADMISSION.
+    await this.inboundMerge.push(msg)
+  }
+
+  /**
+   * POO-665 U1: one merge batch leaves the window — enrich (media downloads
+   * + quote fetch + forward-line rendering), then route, then clean the tmp
+   * files on EVERY exit. The tokens of EVERY original message in the batch
+   * ride along (664 r2 契约: dispatched 透传 / 批次全量绑定 / drain 无等待).
+   */
+  private async dispatchMergedBatch(msg: IncomingMessage): Promise<void> {
+    const adapter = this.adapters.get(msg.platform)
+    const deps = this.connectorChannel
+    if (!adapter || !deps) {
+      // The adapter slot vanished mid-window — drop honestly (logged).
+      this.log.warn('merge batch dropped — adapter or channel seam gone', {
+        event: 'merge_dispatch_failed',
+        platform: msg.platform,
+        channelId: msg.channelId,
+      })
+      this.releaseFeedbackTokens(msg)
+      return
+    }
+    const copy = this.messagingCopy(deps, adapter.platform)
+    const tokens = this.takeFeedbackTokens(msg)
+    try {
+      const mediaPort = deps.getInboundMediaPort?.(this.workspaceId, adapter.platform) ?? null
+      const enriched = await enrichInboundBatch(msg, { mediaPort, log: this.log })
+      await this.routeOwnerMessage(adapter, enriched, deps, copy, tokens)
+    } finally {
+      await cleanupInboundTmpFiles(msg, this.log)
+    }
+  }
+
+  /** Collect the batch's in-flight tokens (arrival order) and unbook them. */
+  private takeFeedbackTokens(msg: IncomingMessage): FeedbackToken[] {
+    const ids = msg.merged?.messageIds ?? [msg.messageId]
+    const tokens: FeedbackToken[] = []
+    for (const id of ids) {
+      const token = this.feedbackTokensInFlight.get(id)
+      if (token) {
+        tokens.push(token)
+        this.feedbackTokensInFlight.delete(id)
+      }
+    }
+    return tokens
+  }
+
+  /** Abandon the batch's booked tokens (adapter gone mid-window). */
+  private releaseFeedbackTokens(msg: IncomingMessage): void {
+    const ids = msg.merged?.messageIds ?? [msg.messageId]
+    for (const id of ids) this.feedbackTokensInFlight.delete(id)
+  }
+
+  /** TEST/diagnostic wait face over the merge layer (生产路径不等待). */
+  drainInboundMerge(): Promise<void> {
+    return this.inboundMerge.drain()
   }
 
   /**
@@ -699,9 +839,26 @@ export class MessagingGateway {
     msg: IncomingMessage,
     deps: ConnectorChannelDeps,
     copy: ConnectorMessagingCopy,
+    tokens: FeedbackToken[] = [],
   ): Promise<void> {
     const platform = adapter.platform
     const replyOpts = msg.threadId !== undefined ? { threadId: msg.threadId } : {}
+
+    // POO-664 触发点 3 (r2 契约): bind EVERY original message's token to the
+    // session it lands in (composeBatchMessage tops only the LAST id onto
+    // `messageId` — binding just that one would strand the others' marks).
+    const bindTokens = (sessionId: string): void => {
+      for (const token of tokens) {
+        if (!token.settled) this.feedback.bindToSession(token, sessionId)
+      }
+    }
+    // POO-664 触发点 4: settle every token of the batch (a decision that
+    // will never see session events must not strand marks).
+    const settleTokens = (input: Parameters<ProcessingFeedbackCoordinator['settleFrontDeskReply']>[1]): void => {
+      for (const token of tokens) {
+        if (!token.settled) this.feedback.settleFrontDeskReply(token, input)
+      }
+    }
 
     // POO-664 触发点 2 — the chat retry word, intercepted BEFORE the slash
     // layer (commands.ts' regex only knows ASCII slash commands, so 回「重试」
@@ -748,11 +905,20 @@ export class MessagingGateway {
             ...(record.text ? { text: record.text } : {}),
           },
           record.sessionId,
+          undefined,
+          tokens,
         )
         return
       }
       // No record (or in-flight turn): fall through — the word routes as an
-      // ordinary message (front desk / binding / session).
+      // ordinary message (front desk / binding / session). POO-665: its
+      // processing mark arms HERE (the general begin moved before the merge
+      // layer but skips retry words — see handleManagedInbound — so an
+      // in-flight retry word keeps its baseline mark).
+      if (tokens.length === 0) {
+        const feedbackToken = this.beginFeedback(adapter, msg)
+        if (feedbackToken) tokens = [...tokens, feedbackToken]
+      }
     }
 
     // P2-5（审查修复轮）+ N5（修复轮 2）: slash commands escape FIRST —
@@ -766,12 +932,29 @@ export class MessagingGateway {
       if (handled) return
     }
 
-    // POO-664 触发点 1 — inbound ACCEPTED (past strangers :559, claim :599,
-    // slash :652): arm the processing feedback on this message. Managed is
-    // a given here (handleManagedInbound); the flag + the adapter's optional
-    // surface decide whether anything actually shows. 665's merge layer
-    // later replays this call with the whole batch (one begin per batch).
-    const feedbackToken = this.beginFeedback(adapter, msg)
+    // POO-665 U2 — the unsupported-kind sentence (语音/视频/表情包如实回,
+    // 不静默吞): ONE per batch (取第一个不支持类型; audio 归语音). A batch
+    // with NEITHER text NOR a usable (downloaded) attachment has nothing to
+    // route — log + diag, settle the marks (the sentence IS the response),
+    // stop. Otherwise the batch continues (the model gets the notes).
+    const unsupportedKey = firstUnsupportedCopyKey(msg)
+    if (unsupportedKey) {
+      await adapter.sendText(msg.channelId, attachmentCopy(unsupportedKey), replyOpts)
+    }
+    if (!msg.text.trim() && !(msg.attachments ?? []).some((attachment) => attachment.localPath)) {
+      this.log.info('merge batch has nothing routable (unsupported media only)', {
+        event: 'connector_inbound_media_failed',
+        platform,
+        channelId: msg.channelId,
+        ok: false,
+        reason: 'unsupported',
+      })
+      settleTokens({})
+      return
+    }
+
+    // (POO-664 触发点 1 moved to handleManagedInbound, BEFORE the merge
+    // layer — 原始消息到达即贴表情; the batch's tokens arrive as `tokens`.)
 
     // POO-514 V7 — the FRONT DESK branch. ONLY when the host supplies
     // routeWithFrontDesk; absent → the legacy chain below runs
@@ -785,11 +968,10 @@ export class MessagingGateway {
       // with writeFrontDeskDeliveryBinding on the returned decision.
       // POO-664 触发点 3: the CLOSURE captures THIS message's token (连发
       // 时三次路由并发 — a "current channel token" read would cross-bind).
+      // POO-665: the closure binds EVERY token of the batch (批次全量绑定).
       ctx.onLanded = (landedSessionId) => {
         this.registerDeliveryRoute(landedSessionId, platform, msg.channelId, msg.threadId)
-        if (feedbackToken && !feedbackToken.settled) {
-          this.feedback.bindToSession(feedbackToken, landedSessionId)
-        }
+        bindTokens(landedSessionId)
       }
 
       // ② 引用命中（出站留档 message id 或 quotedText 前缀反查）→
@@ -830,9 +1012,16 @@ export class MessagingGateway {
       try {
         const decision = await deps.routeWithFrontDesk(this.workspaceId, platform, msg, ctx)
         if (decision.kind === 'session') {
-          await this.sendToSession(adapter, msg, decision.sessionId)
+          // POO-665 U2: `decision.text` present ⇒ the attachment-bearing
+          // landing — the gateway's sendToSession pipeline delivers it
+          // (ingest → archive → tmp cleanup; the port path would DROP the
+          // media). Absent ⇒ pure text, byte-identical to the baseline.
+          await this.sendToSession(adapter, msg, decision.sessionId, decision.text, tokens)
           // 易错 #1: the front desk owns routing — NO binding write unless
-          // the decision explicitly pins (否则第二条绕过前台).
+          // the decision explicitly pins (否则第二条绕过前台). POO-665: the
+          // NON-pin branch still registers the reply-delivery route (and
+          // releases a stale pin — ROUTE-14 semantics must cover the
+          // attachment-bearing landing too).
           if (decision.pin === true) {
             this.bindingStore.bind(
               this.workspaceId,
@@ -851,6 +1040,8 @@ export class MessagingGateway {
               channelId: msg.channelId,
               sessionId: decision.sessionId,
             })
+          } else {
+            await this.writeFrontDeskDeliveryBinding(adapter, platform, msg, decision.sessionId, copy)
           }
           return
         }
@@ -866,22 +1057,19 @@ export class MessagingGateway {
           // POO-664 触发点 4 (r2 dispatched 真值表): dispatched=true keeps
           // the token bound (replySent=true additionally clears the marks —
           // 问句即回应, FEED-10); dispatched=false / 老形状缺省 → settle now
-          // (永远等不到会话事件的决策不能卡死表情).
-          if (feedbackToken && !feedbackToken.settled) {
-            this.feedback.settleFrontDeskReply(feedbackToken, {
-              ...(decision.landedSessionId !== undefined ? { landedSessionId: decision.landedSessionId } : {}),
-              ...(decision.dispatched !== undefined ? { dispatched: decision.dispatched } : {}),
-              ...(decision.replySent !== undefined ? { replySent: decision.replySent } : {}),
-            })
-          }
+          // (永远等不到会话事件的决策不能卡死表情). POO-665: EVERY token of
+          // the batch rides the same truth table.
+          settleTokens({
+            ...(decision.landedSessionId !== undefined ? { landedSessionId: decision.landedSessionId } : {}),
+            ...(decision.dispatched !== undefined ? { dispatched: decision.dispatched } : {}),
+            ...(decision.replySent !== undefined ? { replySent: decision.replySent } : {}),
+          })
           return
         }
         if (decision.kind === 'unavailable') {
           // POO-664 触发点 4: no session, no turn — the honest reply IS the
           // response; settle the token (缺省形状 → 全量结算).
-          if (feedbackToken && !feedbackToken.settled) {
-            this.feedback.settleFrontDeskReply(feedbackToken, {})
-          }
+          settleTokens({})
           await adapter.sendText(msg.channelId, copy.targetUnavailable, replyOpts)
           return
         }
@@ -925,7 +1113,7 @@ export class MessagingGateway {
             previousSessionId: existing?.sessionId,
           })
         }
-        await this.sendToSession(adapter, msg, hit.sessionId)
+        await this.sendToSession(adapter, msg, hit.sessionId, undefined, tokens)
         return
       }
     }
@@ -952,7 +1140,7 @@ export class MessagingGateway {
           sessionId: binding.sessionId,
         })
       } else {
-        await this.sendToSession(adapter, msg, binding.sessionId)
+        await this.sendToSession(adapter, msg, binding.sessionId, undefined, tokens)
         return
       }
     }
@@ -962,9 +1150,7 @@ export class MessagingGateway {
     if (!target) {
       // POO-664 触发点 4: the honest targetUnavailable reply IS the
       // response — settle the token (no session, nothing to wait for).
-      if (feedbackToken && !feedbackToken.settled) {
-        this.feedback.settleFrontDeskReply(feedbackToken, {})
-      }
+      settleTokens({})
       await adapter.sendText(msg.channelId, copy.targetUnavailable, replyOpts)
       return
     }
@@ -987,7 +1173,7 @@ export class MessagingGateway {
       channelId: msg.channelId,
       sessionId: target,
     })
-    await this.sendToSession(adapter, msg, target)
+    await this.sendToSession(adapter, msg, target, undefined, tokens)
   }
 
   /**
@@ -1156,29 +1342,45 @@ export class MessagingGateway {
       targets.push({ binding, adapter })
     }
     this.sweepDeliveryRoutes()
-    for (const route of this.deliveryRoutes.values()) {
-      if (route.sessionId !== event.sessionId) continue
-      const channelKey = `${route.platform}|${route.channelId}|${route.threadId ?? ''}`
+    for (const binding of this.deliveryRouteBindings(event.sessionId)) {
+      const channelKey = `${binding.platform}|${binding.channelId}|${binding.threadId ?? ''}`
       if (seenChannels.has(channelKey)) continue
-      const adapter = this.adapters.get(route.platform)
+      const adapter = this.adapters.get(binding.platform)
       if (!adapter) continue
       seenChannels.add(channelKey)
-      targets.push({
-        binding: {
-          id: `delivery|${route.sessionId}|${route.platform}|${route.channelId}|${route.threadId ?? ''}`,
-          workspaceId: this.workspaceId,
-          sessionId: route.sessionId,
-          platform: route.platform,
-          channelId: route.channelId,
-          ...(route.threadId !== undefined ? { threadId: route.threadId } : {}),
-          enabled: true,
-          createdAt: route.at,
-          config: normalizeBindingConfig(route.platform, { responseMode: 'final_only' }),
-        },
-        adapter,
-      })
+      targets.push({ binding, adapter })
     }
     return targets
+  }
+
+  /**
+   * POO-665 U2: the EPHEMERAL delivery routes as synthesized bindings (the
+   * same shape `fanOutTargets` fans out): `enabled:true`, final_only, no
+   * chatType. The `accessMode` is EXPLICITLY `'inherit'` — a partial config
+   * through normalizeBindingConfig would fall back to `'open'`, and the
+   * registry's send_chat_file refuses open channels (the tool would be
+   * visible but every send rejected). A delivery route exists only behind
+   * the owner gate (主人消息才落地), so 'inherit' (platform owners) states
+   * exactly the truth — it is NOT the 公开频道拒发 ruling's public channel.
+   */
+  deliveryRouteBindings(sessionId: string): ChannelBinding[] {
+    this.sweepDeliveryRoutes()
+    const out: ChannelBinding[] = []
+    for (const route of this.deliveryRoutes.values()) {
+      if (route.sessionId !== sessionId) continue
+      out.push({
+        id: `delivery|${route.sessionId}|${route.platform}|${route.channelId}|${route.threadId ?? ''}`,
+        workspaceId: this.workspaceId,
+        sessionId: route.sessionId,
+        platform: route.platform,
+        channelId: route.channelId,
+        ...(route.threadId !== undefined ? { threadId: route.threadId } : {}),
+        enabled: true,
+        createdAt: route.at,
+        config: normalizeBindingConfig(route.platform, { responseMode: 'final_only', accessMode: 'inherit' }),
+      })
+    }
+    return out
   }
 
   /**
@@ -1266,6 +1468,10 @@ export class MessagingGateway {
     adapter: PlatformAdapter,
     msg: IncomingMessage,
     sessionId: string,
+    /** POO-665: the front desk's composed landing text (absent = the msg's own). */
+    textOverride?: string,
+    /** POO-665: the whole batch's feedback tokens (批次全量绑定). */
+    tokens: FeedbackToken[] = [],
   ): Promise<void> {
     // POO-664 触发点 3: bind the message's token to the session it actually
     // landed in (quote / binding / unbound-resolve paths — the front-desk
@@ -1274,6 +1480,11 @@ export class MessagingGateway {
     // retry message (`${orig}#retry:${n}`) never matches — its token was
     // bound explicitly at the interception.
     this.feedback.bindByMessageId(msg.messageId, sessionId)
+    // POO-665: the batch's OTHER messages bind too (P1-3① — only the last
+    // id rides msg.messageId; bindToSession is idempotent for the first).
+    for (const token of tokens) {
+      if (!token.settled) this.feedback.bindToSession(token, sessionId)
+    }
     try {
       const sendLine = async (text: string) => {
         await this.sendRecordedNotice(adapter, msg, sessionId, text)
@@ -1288,6 +1499,10 @@ export class MessagingGateway {
         log: this.log,
         sendLine,
       })
+      // POO-665 U2: the landing text = the front desk's composed override,
+      // else the enriched message's own composition (quote line first, user
+      // words, model notes). No enrichment ⇒ byte-identical to msg.text.
+      const landingText = textOverride ?? landingTextOf(msg)
       this.log.info('routing managed-platform owner message to session', {
         event: 'message_routed_managed',
         platform: msg.platform,
@@ -1298,7 +1513,7 @@ export class MessagingGateway {
       })
       await this.sessionManager.sendMessage(
         sessionId,
-        msg.text,
+        landingText,
         materialized.fileAttachments,
         materialized.storedAttachments,
         {
@@ -1309,12 +1524,15 @@ export class MessagingGateway {
           planReviewCapable: msg.platform === 'telegram' || msg.platform === 'lark',
         },
       )
-      if (materialized.storedAttachments?.length) {
+      // POO-665: quoted attachments ingest but NEVER re-archive (首次到达
+      // 已归档 — a second pass would fire the 同名改名 receipt).
+      const archiveTargets = materialized.archiveStoredAttachments ?? materialized.storedAttachments
+      if (archiveTargets?.length) {
         startBackgroundArchive({
           sessionManager: this.sessionManager,
           sessionId,
           platform: msg.platform,
-          storedAttachments: materialized.storedAttachments,
+          storedAttachments: archiveTargets,
           log: this.log,
           sendLine,
         })

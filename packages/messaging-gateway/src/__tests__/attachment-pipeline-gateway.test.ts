@@ -114,7 +114,15 @@ async function makeGateway(sessionManager: unknown) {
   gateway.registerAdapter(adapter)
   await gateway.start()
   expect(adapter.handlers).toHaveLength(1)
-  return { adapter, handle: adapter.handlers[0]! }
+  // POO-665: the merge layer's test-side drain (route-completed semantics).
+  const rawHandle = adapter.handlers[0]!
+  return {
+    adapter,
+    handle: async (m: Parameters<typeof rawHandle>[0]) => {
+      await rawHandle(m)
+      await gateway.drainInboundMerge()
+    },
+  }
 }
 
 function makeMsg(overrides: Partial<IncomingMessage> = {}): IncomingMessage {

@@ -164,7 +164,14 @@ async function makeGateway(
   gateway.registerAdapter(adapter)
   await gateway.start()
   expect(adapter.handlers).toHaveLength(1)
-  const handle = adapter.handlers[0]!
+  // POO-665: owner messages now pass the merge layer — the test face drains
+  // it so `await handle()` keeps the route-completed semantics (生产路径不
+  // 等待；strangers never enter the layer, so their drain is a no-op).
+  const rawHandle = adapter.handlers[0]!
+  const handle = async (m: IncomingMessage): Promise<void> => {
+    await rawHandle(m)
+    await gateway.drainInboundMerge()
+  }
   return { gateway, sessionManager, adapter, deps, onInbound, handle }
 }
 

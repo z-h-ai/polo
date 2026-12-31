@@ -40,6 +40,13 @@ export interface MaterializedInboundAttachments {
   fileAttachments?: FileAttachment[]
   /** sendMessage arg 4 — set only for ingest successes. */
   storedAttachments?: StoredAttachment[]
+  /**
+   * POO-665: the archive-queue subset of `storedAttachments` — quoted
+   * attachments (`role === 'quote'`) ingest but NEVER re-archive (their
+   * first arrival already archived them; a second pass would fire a
+   * 同名改名 receipt). Undefined when it equals `storedAttachments`.
+   */
+  archiveStoredAttachments?: StoredAttachment[]
 }
 
 export interface MaterializeInboundInput {
@@ -66,6 +73,9 @@ export async function materializeIncomingAttachments(
 
   const fileAttachments: FileAttachment[] = []
   const storedAttachments: StoredAttachment[] = []
+  // POO-665: parallel quote-role flags — a quoted attachment's stored row
+  // lands in the session but stays OUT of the archive queue.
+  const quoteRoles: boolean[] = []
 
   for (const entry of entries) {
     const localPath = entry.localPath as string
@@ -96,6 +106,7 @@ export async function materializeIncomingAttachments(
       if (ingested?.ok) {
         fileAttachments.push(ingested.fileAttachment)
         storedAttachments.push(ingested.storedAttachment)
+        quoteRoles.push(entry.role === 'quote')
         continue
       }
       if (ingested && !ingested.ok) {
@@ -131,6 +142,9 @@ export async function materializeIncomingAttachments(
   return {
     ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
     ...(storedAttachments.length > 0 ? { storedAttachments } : {}),
+    ...(storedAttachments.length > 0 && quoteRoles.some((quote) => quote)
+      ? { archiveStoredAttachments: storedAttachments.filter((_, index) => !quoteRoles[index]) }
+      : {}),
   }
 }
 

@@ -57,6 +57,30 @@ export {
   type RetryRecord,
 } from './processing-feedback'
 
+// POO-665 U1/U2: the inbound merge + enrichment surface (constants, the
+// manual-clock scheduler seam, the landing-text composer).
+export {
+  InboundMergeLayer,
+  composeBatchMessage,
+  defaultMergeScheduler,
+  isMergeExemptBuiltIn,
+  DEFAULT_MERGE_CONFIG,
+  MERGE_SILENCE_MS,
+  MERGE_IMAGE_PAIR_WAIT_MS,
+  MERGE_MAX_MESSAGES,
+  MERGE_MAX_CHARS,
+  MERGE_MEDIA_PREPARE_TIMEOUT_MS,
+  type MergeConfig,
+  type MergeFlushMode,
+  type MergeScheduler,
+} from './inbound-merge'
+export {
+  composeLandingText,
+  enrichInboundBatch,
+  landingTextOf,
+  QUOTE_TEXT_MAX_CHARS,
+} from './inbound-enrich'
+
 export type {
   PlatformType,
   PlatformAdapter,
@@ -76,8 +100,12 @@ export type {
   MessagingPlatformRuntimeState,
   ConnectorChannelDeps,
   ConnectorMessagingCopy,
+  ConnectorInboundMediaPort,
   FrontDeskRouteContext,
   FrontDeskRouteDecision,
+  IncomingAttachment,
+  MergedBatchMeta,
+  QuotedOriginal,
 } from './types'
 
 export {

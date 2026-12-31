@@ -83,6 +83,9 @@ export function collectInboundTmpPaths(msg: IncomingMessage): string[] {
  * read-only in effect: a file that fails the candidate check, is not a
  * regular file (directory, symlink, fifo — lstat never follows), or was
  * already removed, is skipped; unlink failures are logged, never thrown.
+ * POO-665: a MISSING file (ENOENT) is silently skipped — with the merge
+ * layer one batch may be cleaned twice (the sendToSession exit AND a
+ * flushed duplicate path), and the second pass must not warn.
  */
 export async function cleanupInboundTmpFiles(
   msg: IncomingMessage,
@@ -100,6 +103,7 @@ export async function cleanupInboundTmpFiles(
         tmpName: basename(path),
       })
     } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') continue
       log?.warn('failed to remove inbound chat tmp file', {
         event: 'inbound_tmp_remove_failed',
         tmpName: basename(path),

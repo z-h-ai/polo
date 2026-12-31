@@ -159,12 +159,21 @@ async function makeGateway(
     gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, event as never)
   }
   const wait = async (): Promise<void> => { await new Promise(resolve => setTimeout(resolve, 30)) }
+  // POO-665: the merge layer's test-side drain (route-completed semantics —
+  // the feedback trace ordering below depends on the route having run).
+  // `rawHandle` admits WITHOUT draining — the merged-batch tests push a
+  // burst of messages first and drain once.
+  const rawHandle = adapter.handlers[0]!
   return {
     gateway,
     trace,
     sendMessage,
     adapter,
-    handle: adapter.handlers[0]!,
+    rawHandle,
+    handle: async (m: IncomingMessage) => {
+      await rawHandle(m)
+      await gateway.drainInboundMerge()
+    },
     dispatch,
     wait,
     frontDeskCalls: [] as FrontDeskCall[],
@@ -448,5 +457,52 @@ describe('gateway feedback — failures + retry', () => {
     await harness.wait()
     expect(sends(harness.trace).some(s => s.text.startsWith('❌') && s.text.includes('fetch failed'))).toBe(true)
     expect(startCalls(harness.trace)).toHaveLength(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-665 — the merge layer's feedback contract (P1-3): every original
+// message of a batch carries its own mark, ALL of them settle at the batch
+// turn's first terminal event; slash messages never begin (零表情), even
+// though the merge layer now sees them as exempt single batches.
+// ---------------------------------------------------------------------------
+
+describe('gateway feedback — merged batches (POO-665 P1-3)', () => {
+  test('批次三条 → 三个 token 随首个 complete 一起结算', async () => {
+    const fdCalls: FrontDeskCall[] = []
+    const harness = await makeGateway(makeDeps({
+      frontDesk: landingDesk(fdCalls, async () => ({ kind: 'replied', landedSessionId: 's1', dispatched: true })),
+    }))
+    // Same sender, quick succession → ONE merged batch (1s silence window).
+    // The burst rides rawHandle (no drain between messages), then ONE drain.
+    await harness.rawHandle(makeMsg({ messageId: 'om-b1', text: '第一条' }))
+    await harness.rawHandle(makeMsg({ messageId: 'om-b2', text: '第二条' }))
+    await harness.rawHandle(makeMsg({ messageId: 'om-b3', text: '第三条' }))
+    await harness.gateway.drainInboundMerge()
+    await harness.wait()
+    // One batch reached the front desk (text joined); THREE marks armed
+    // (原始消息到达即贴表情, one per raw message).
+    expect(fdCalls).toHaveLength(1)
+    expect(fdCalls[0]!.text).toBe('第一条\n第二条\n第三条')
+    const starts = startCalls(harness.trace)
+    expect(starts).toHaveLength(3)
+    // The landing bound ALL three tokens (dispatched:true → onLanded) —
+    // the batch turn's complete settles every one of them at once.
+    harness.dispatch({ type: 'complete', sessionId: 's1' })
+    await harness.wait()
+    const finishes = finishCalls(harness.trace)
+    expect(finishes).toHaveLength(3)
+    expect(finishes.flatMap(f => f.messageIds).sort()).toEqual(['om-b1', 'om-b2', 'om-b3'])
+    for (const finish of finishes) {
+      expect(finish.outcome).toEqual({ kind: 'succeeded' })
+    }
+  })
+
+  test('斜杠消息零 begin（直通派发也不贴表情）', async () => {
+    const harness = await makeGateway(makeDeps({ resolveTarget: 's-cmd' }))
+    await harness.handle(makeMsg({ messageId: 'om-cmd', text: '/help' }))
+    await harness.wait()
+    expect(startCalls(harness.trace)).toHaveLength(0)
+    expect(finishCalls(harness.trace)).toHaveLength(0)
   })
 })

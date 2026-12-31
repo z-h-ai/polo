@@ -126,7 +126,17 @@ async function makeGateway(deps: ConnectorChannelDeps, opts: { seedOutbound?: Ar
   gateway.registerAdapter(adapter)
   await gateway.start()
   expect(adapter.handlers).toHaveLength(1)
-  return { gateway, sessionManager, adapter, handle: adapter.handlers[0]! }
+  // POO-665: the merge layer's test-side drain (route-completed semantics).
+  const rawHandle = adapter.handlers[0]!
+  return {
+    gateway,
+    sessionManager,
+    adapter,
+    handle: async (m: IncomingMessage) => {
+      await rawHandle(m)
+      await gateway.drainInboundMerge()
+    },
+  }
 }
 
 describe('wecom platform (POO-516 V11)', () => {
