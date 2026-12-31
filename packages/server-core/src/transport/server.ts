@@ -935,6 +935,23 @@ export class WsRpcServer implements RpcServer {
     }
   }
 
+  /**
+   * POO-668 C1 (patch 17): terminate every active connection authenticated
+   * by the given pair — the revoke path closes online connections
+   * immediately (a later reconnect fails AUTH: the identity resolver no
+   * longer answers for a revoked pair). Returns the closed count.
+   */
+  disconnectPairClients(pairId: string): number {
+    let closed = 0
+    for (const client of this.clients.values()) {
+      if (client.caller.kind === 'paired' && client.caller.pairId === pairId) {
+        client.ws.terminate()
+        closed++
+      }
+    }
+    return closed
+  }
+
   private findClientByWs(ws: WebSocket): ClientConnection | undefined {
     for (const client of this.clients.values()) {
       if (client.ws === ws) return client

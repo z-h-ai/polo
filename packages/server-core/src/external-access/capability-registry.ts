@@ -12,13 +12,18 @@
  * - Electron main（域 C：连接器）→ 同一注册表，由 main/external-access
  *   装配点注册（C5）。
  *
- * 骨架提交（补丁 11）：本文件先落签名与注册表；未注册执行器一律
- * CAPABILITY_UNAVAILABLE（fail closed）。总闸完整链在本卡后续提交落。
+ * 宿主事实经 configureCapabilityGate 注入（配对存储、审计、应用级确认
+ * 服务、运行时围栏 scope）——模块级配置，先例 SessionManager 的
+ * setProjectContextFacadeDeps（duck-typed 注入，独立 server 不注入即
+ * cli 出口 fail closed）。测试可注入假件。
  */
 
 import { CAPABILITY_BY_ID } from '@polo-ai/shared/capabilities'
-import type { CapabilityExecutor, CapabilityInvokeInput } from './types'
+import type { CapabilityExecutor, CapabilityInvokeInput, CapabilityConfirmRequestCore } from './types'
 import type { CapabilityInvokeResult } from './types'
+import type { PairStore } from './pair-store'
+import type { AuditLog, AuditAppendInput } from './audit'
+import type { AppLevelConfirmationService } from './confirmation'
 
 // ---------------------------------------------------------------------------
 // Registry
@@ -53,20 +58,246 @@ export function registeredCapabilityExecutorIds(): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Read-only table（计划模式拒写的对表——manifest 不携带 safeMode，
+// 第一批读能力在此枚举；新增读能力时随 manifest 一行同改。）
+// ---------------------------------------------------------------------------
+
+/** 只读能力集合（计划模式放行；其余一律拒写）。 */
+export const READ_ONLY_CAPABILITY_IDS: ReadonlySet<string> = new Set([
+  'project.list',
+  'project.memberList',
+  'project.colleagueSearch',
+  'connector.feishu.status',
+  'library.search',
+  'library.read',
+  'library.list',
+])
+
+// ---------------------------------------------------------------------------
+// Gate deps（宿主注入；缺省 = cli 出口 fail closed，chat 出口降级仍可审）
+// ---------------------------------------------------------------------------
+
+export interface CapabilityGateDeps {
+  /** 配对存储（cli caller 在途复核 + app-level assertCurrent）。 */
+  pairStore?: PairStore
+  /** 审计（两出口都落；缺省不落——仅测试内联调用）。 */
+  audit?: AuditLog
+  /** 应用级确认服务（Electron 注入呈现器；缺省 = confirm_unavailable）。 */
+  confirmations?: AppLevelConfirmationService
+  /** 运行时围栏 scope（invokeCapability 从可信账号与活动空间算出）。 */
+  resolveScope?: () => { accountId: string; productSpaceId: string; workspaceId: string } | null
+  /** chat caller 的会话项目绑定（CapabilityExecutorContext.projectId）。 */
+  resolveChatProjectId?: (sessionId: string) => string | null
+}
+
+const gateDeps: CapabilityGateDeps = {}
+
+/** 宿主装配点（Electron main 调一次；独立 server 不调 → cli 出口 fail closed）。 */
+export function configureCapabilityGate(deps: CapabilityGateDeps): void {
+  Object.assign(gateDeps, deps)
+}
+
+/** 测试复位。 */
+export function resetCapabilityGate(): void {
+  for (const key of Object.keys(gateDeps) as (keyof CapabilityGateDeps)[]) {
+    delete gateDeps[key]
+  }
+}
+
+// ---------------------------------------------------------------------------
 // invokeCapability — the ONE choke point
 // ---------------------------------------------------------------------------
 
+/** 失败侧的窄化形状（审计读 error 码时不再收窄联合）。 */
+type CapabilityFailure = { ok: false; error: string; message: string; data?: unknown }
+
+const failResult = (error: string, message: string, data?: unknown): CapabilityFailure =>
+  ({ ok: false, error, message, ...(data !== undefined ? { data } : {}) })
+
 /**
- * 执行总闸（补丁 06 签名）。骨架版：一律 CAPABILITY_UNAVAILABLE——在总闸
- * 完整链（调用方与空间校验 → 计划模式拒写 → 高危确认 → 执行 → 审计）落
- * 之前，任何能力都不可执行（fail closed；骨架提交先于一切执行器落地，
- * C4/C5 换基到本提交之上只追加注册行）。完整链在本卡后续提交落在同一
- * 函数内——两个出口的调用面不再变。
+ * 执行总闸（补丁 06 签名）：调用方与空间校验 → 计划模式拒写 → 高危确认
+ * → 执行 → 审计。两个出口（facade / extAccess:invoke）的调用面到此为止。
  */
 export async function invokeCapability(input: CapabilityInvokeInput): Promise<CapabilityInvokeResult> {
+  const startedAt = Date.now()
+
+  const auditRow = (
+    outcome: AuditAppendInput['outcome'],
+    extra?: { errorCode?: string },
+  ): void => {
+    gateDeps.audit?.append({
+      source: input.caller.kind === 'chat' ? 'chat' : 'cli-direct',
+      capability: input.id,
+      args: input.args,
+      outcome,
+      ...(input.caller.kind === 'chat'
+        ? { sessionId: input.caller.sessionId }
+        : { pairId: input.caller.pairId, ...(gateDeps.pairStore?.findPair(input.caller.pairId)?.name ? { pairName: gateDeps.pairStore!.findPair(input.caller.pairId)!.name } : {}) }),
+      ...(extra?.errorCode ? { errorCode: extra.errorCode } : {}),
+      durationMs: Date.now() - startedAt,
+    })
+  }
+
+  // ---- 1. 清单与出口校验 -----------------------------------------------------
   const definition = CAPABILITY_BY_ID.get(input.id)
   if (!definition) {
-    return { ok: false, error: 'EXT_ACCESS_CAPABILITY_UNKNOWN', message: `未登记的能力：${input.id}` }
+    const refusal = failResult('EXT_ACCESS_CAPABILITY_UNKNOWN', `未登记的能力：${input.id}（可用清单见 cap list）`)
+    auditRow('denied', { errorCode: refusal.error })
+    return refusal
   }
-  return { ok: false, error: 'EXT_ACCESS_CAPABILITY_UNAVAILABLE', message: `能力 ${input.id} 的执行门未装配` }
+  if (definition.status !== 'exposed') {
+    const refusal = failResult('EXT_ACCESS_CAPABILITY_UNAVAILABLE', `能力 ${input.id} 未开放（${definition.blockedReason ?? 'not exposed'}）`)
+    auditRow('denied', { errorCode: refusal.error })
+    return refusal
+  }
+  const executor = executors.get(input.id)
+  if (!executor) {
+    const refusal = failResult('EXT_ACCESS_CAPABILITY_UNAVAILABLE', `能力 ${input.id} 的执行器未装配`)
+    auditRow('denied', { errorCode: refusal.error })
+    return refusal
+  }
+
+  // ---- 2. 调用方校验（配对在途复核）-----------------------------------------
+  let pairId: string | null = null
+  if (input.caller.kind === 'cli') {
+    pairId = input.caller.pairId
+    const pair = gateDeps.pairStore?.findPair(pairId)
+    // 在途调用执行前复核（放行前由 authorizeRequest/handler 复核过一次）。
+    if (!gateDeps.pairStore || !gateDeps.pairStore.isEnabled()) {
+      const refusal = failResult('EXT_ACCESS_DISABLED', '外部访问总开关已关闭，配对调用暂停')
+      auditRow('denied', { errorCode: refusal.error })
+      return refusal
+    }
+    if (!pair || pair.status === 'pending') {
+      const refusal = failResult('EXT_ACCESS_PAIR_REQUIRED', '配对不存在或仍在待确认（先运行 polo pair）')
+      auditRow('denied', { errorCode: refusal.error })
+      return refusal
+    }
+    if (pair.status === 'revoked') {
+      const refusal = failResult('EXT_ACCESS_PAIR_REVOKED', '该配对已被撤销（在 Polo 设置 › 外部访问 可查看）')
+      auditRow('denied', { errorCode: refusal.error })
+      return refusal
+    }
+    if (pair.status === 'expired' || pair.status === 'denied') {
+      const refusal = failResult('EXT_ACCESS_PAIR_EXPIRED', '该配对已过期或被拒，请重新 polo pair')
+      auditRow('denied', { errorCode: refusal.error })
+      return refusal
+    }
+  }
+
+  // ---- 3. 计划模式拒写（chat only；facade 之前已拒一次，这里是总闸兜底）----
+  if (input.caller.kind === 'chat' && input.caller.planMode && !READ_ONLY_CAPABILITY_IDS.has(input.id)) {
+    const refusal = failResult(
+      'plan_mode_read_only',
+      `计划模式下能力工具只读：${input.id} 是写操作，已被拒绝。请先退出计划模式，或改用只读能力（${[...READ_ONLY_CAPABILITY_IDS].join(', ')}）。`,
+    )
+    auditRow('denied', { errorCode: refusal.error })
+    return refusal
+  }
+
+  // ---- 4. 可信 scope（执行器上下文）-----------------------------------------
+  const scope = gateDeps.resolveScope?.() ?? null
+  if (!scope || !scope.accountId || !scope.productSpaceId) {
+    const refusal = failResult('EXT_ACCESS_SCOPE_REQUIRED', '可信账号/活动空间事实缺失，能力调用被拒绝（先登录并进入空间）')
+    auditRow('denied', { errorCode: refusal.error })
+    return refusal
+  }
+  const projectId = input.caller.kind === 'chat'
+    ? (gateDeps.resolveChatProjectId?.(input.caller.sessionId) ?? null)
+    : null
+
+  // ---- 5. 高危确认 -----------------------------------------------------------
+  if (definition.risk === 'high') {
+    const confirmCore: CapabilityConfirmRequestCore = {
+      capabilityId: input.id,
+      titleKey: definition.titleKey,
+      summary: definition.summarizeArgs(input.args),
+    }
+    if (input.confirm.kind === 'desktop-turn') {
+      let approved: boolean
+      try {
+        approved = await input.confirm.request(confirmCore)
+      } catch {
+        // 呈现不可用（宿主抛 PublishConfirmationUnavailableError 同款）。
+        auditRow('confirm_unavailable', { errorCode: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
+        return failResult('EXT_ACCESS_CONFIRM_UNAVAILABLE', '高危确认无法呈现（没有可用确认界面），操作未执行')
+      }
+      if (!approved) {
+        auditRow('confirm_denied', { errorCode: 'EXT_ACCESS_CONFIRM_DENIED' })
+        return failResult('EXT_ACCESS_CONFIRM_DENIED', '高危操作被用户拒绝，未执行')
+      }
+    } else {
+      // app-level：CLI 直调 / 配对 headless 回合（补丁 18）。
+      const service = gateDeps.confirmations
+      const pairRow = pairId ? gateDeps.pairStore?.findPair(pairId) : null
+      if (!service || !pairId || !pairRow) {
+        auditRow('confirm_unavailable', { errorCode: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
+        return failResult('EXT_ACCESS_CONFIRM_UNAVAILABLE', '高危确认服务未装配，操作未执行')
+      }
+      const workspaceId = scope.workspaceId || pairRow.approvedByWorkspaceId || ''
+      let settlement: Awaited<ReturnType<AppLevelConfirmationService['request']>['promise']>
+      try {
+        const { promise } = service.request({
+          capabilityId: input.id,
+          titleKey: definition.titleKey,
+          summary: confirmCore.summary,
+          source: input.caller.kind === 'chat' ? 'cli-turn' : 'cli-direct',
+          pairId,
+          pairName: pairRow.name,
+          sessionId: input.caller.kind === 'chat' ? input.caller.sessionId : undefined,
+          workspaceId,
+          callerClientId: input.confirm.callerClientId,
+          signal: input.confirm.signal,
+          // assertCurrent：配对活跃 + scope 与请求时一致（批准时复核）。
+          assertCurrent: () => {
+            const current = gateDeps.pairStore?.findPair(pairId!)
+            if (!gateDeps.pairStore?.isEnabled()) throw new Error('pair disabled')
+            if (!current || current.status !== 'approved') throw new Error('pair no longer active')
+            const currentScope = gateDeps.resolveScope?.() ?? null
+            if (!currentScope || currentScope.accountId !== scope.accountId || currentScope.productSpaceId !== scope.productSpaceId) {
+              throw new Error('scope changed during confirm wait')
+            }
+          },
+        })
+        settlement = await promise
+      } catch {
+        // 呈现失败 / 请求方断连（ConfirmUnavailableError）。
+        auditRow('confirm_unavailable', { errorCode: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
+        return failResult('EXT_ACCESS_CONFIRM_UNAVAILABLE', '高危确认无法呈现或请求方已断开，操作未执行')
+      }
+      if (!settlement.approved) {
+        if (settlement.outcome === 'timeout') {
+          auditRow('confirm_timeout', { errorCode: 'EXT_ACCESS_CONFIRM_TIMEOUT' })
+          return failResult('EXT_ACCESS_CONFIRM_TIMEOUT', '高危确认等待超时（120 秒无回应按拒绝处理），操作未执行')
+        }
+        auditRow('confirm_denied', { errorCode: 'EXT_ACCESS_CONFIRM_DENIED' })
+        return failResult('EXT_ACCESS_CONFIRM_DENIED', '高危操作被用户拒绝，未执行')
+      }
+    }
+  }
+
+  // ---- 6. 执行 ---------------------------------------------------------------
+  let result: CapabilityInvokeResult
+  try {
+    result = await executor(input.args, {
+      scope,
+      projectId,
+      signal: input.confirm.kind === 'app-level' ? input.confirm.signal : undefined,
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    auditRow('failed', { errorCode: 'EXECUTOR_ERROR' })
+    return failResult('EXT_ACCESS_CAPABILITY_UNAVAILABLE', `能力 ${input.id} 执行失败：${message}`)
+  }
+
+  // ---- 7. 审计 ---------------------------------------------------------------
+  if (definition.risk === 'high') {
+    auditRow(result.ok ? 'confirm_approved' : 'failed', result.ok ? undefined : { errorCode: result.error })
+  } else {
+    auditRow(result.ok ? 'allowed' : 'failed', result.ok ? undefined : { errorCode: result.error })
+  }
+  return result
 }
+
+export type { CapabilityFailure }
+export { failResult }
