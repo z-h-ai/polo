@@ -6,6 +6,7 @@ import {
   invalidateConnectorMcpServersCache,
   setToolConnectorEndpointOverrideForTests,
   setToolConnectorTokenRefresherForTests,
+  _resetConnectorRefreshCooldownsForTests,
   type ConnectorExpiredEvent,
 } from '../tool-sources'
 
@@ -19,12 +20,19 @@ import {
  * The oauth refresh rides the module's token-refresher seam (same isolated
  * discipline as tool-connector-flow's probe seam): NO network in tests.
  *
- * 定盘 contract under test:
+ * 定盘 contract under test (D2 评审修复后的口径):
  * - 读时刷新: a token inside its final five minutes refreshes BEFORE the
- *   seat is served, and the result is written back to the connector slot;
- * - 失败已过期: an already-expired token whose refresh fails removes the row
- *   AND the credential, fires onExpired, and OMITS the seat from the SAME
- *   call's return value (the consuming pool sync disconnects it at once);
+ *   seat is served, and the result is CASed back to the connector slot;
+ * - 失败已过期 + 端点明确拒绝 (4xx / invalid_grant): the row AND credential
+ *   go (the credential burn is the ownership-checked CAS delete), onExpired
+ *   fires, and the seat is OMITTED from the SAME call's return value;
+ * - 失败已过期 + 网络类失败 (断网/5xx/超时): the seat is omitted but the row
+ *   AND credential SURVIVE (P2-1 保守口径 — auth/state.ts:158-160), the
+ *   refresh lands in the same five-minute cool-down;
+ * - CAS 失败不误摘: a concurrent rotation winning the swap between this
+ *   build's read and its CAS keeps the row and serves the newer credential;
+ * - 并发去重 (P1): two same-scope builds on a cold cache share ONE build —
+ *   exactly one refresh HTTP;
  * - 失败未过期: a still-valid token keeps serving (old token) and arms a
  *   per-instance five-minute cool-down — the doomed refresh is not retried;
  * - 短 TTL 缓存 (评审修订 4): a fresh cache serves the previous map without
@@ -53,14 +61,16 @@ async function storedGithubCredential(): Promise<{ value: string; refreshToken?:
   return getCredentialManager().get({ type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' })
 }
 
-/** One scripted refresh outcome per call, with a call counter. */
-function scriptRefresher(outcomes: Array<'ok' | 'fail'>, tokens?: string[]): { refreshes: () => number } {
+/** One scripted refresh outcome per call, with a call counter. An Error
+ *  outcome is THROWN as-is — a 4xx/invalid_grant error classifies as an
+ *  explicit refusal, a plain error as a network-ish failure (P2-1). */
+function scriptRefresher(outcomes: Array<'ok' | Error>, tokens?: string[]): { refreshes: () => number } {
   let calls = 0
   setToolConnectorTokenRefresherForTests({
     refresh: async ({ refreshToken }) => {
       const outcome = outcomes[Math.min(calls, outcomes.length - 1)]
       calls++
-      if (outcome === 'fail') throw new Error('refresh endpoint refused')
+      if (outcome !== 'ok') throw outcome
       return {
         accessToken: tokens?.[calls - 1] ?? `fresh-token-${calls}`,
         refreshToken: refreshToken,
@@ -72,9 +82,22 @@ function scriptRefresher(outcomes: Array<'ok' | 'fail'>, tokens?: string[]): { r
   return { refreshes: () => calls }
 }
 
+/** The typed refusal the real PoloOAuth throws on a 4xx from the endpoint. */
+function refreshRefused(): Error {
+  return Object.assign(new Error('Failed to refresh token: {"error":"invalid_grant"}'), { status: 400 })
+}
+
+/** A network-shaped failure: NOT a refusal — the conservative branch (P2-1). */
+function refreshUnreachable(): Error {
+  return new Error('fetch failed: refresh endpoint unreachable')
+}
+
 describe('buildConnectorMcpServers (POO-639 D2 / TCD-02)', () => {
   beforeEach(() => {
     invalidateConnectorMcpServersCache()
+    // Cooldowns survive cache invalidations on purpose — the suite shares one
+    // scope+instance across cases, so each case starts with a clean slate.
+    _resetConnectorRefreshCooldownsForTests()
     setToolConnectorEndpointOverrideForTests(null)
     setToolConnectorTokenRefresherForTests(null)
   })
@@ -83,6 +106,7 @@ describe('buildConnectorMcpServers (POO-639 D2 / TCD-02)', () => {
     setToolConnectorTokenRefresherForTests(null)
     setToolConnectorEndpointOverrideForTests(null)
     invalidateConnectorMcpServersCache()
+    _resetConnectorRefreshCooldownsForTests()
     await getCredentialManager().delete({ type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' })
     await getCredentialManager().delete({ type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'tianyancha' })
     // The instance store is shared across the test unit's isolated dir —
@@ -123,9 +147,9 @@ describe('buildConnectorMcpServers (POO-639 D2 / TCD-02)', () => {
     expect((stored?.expiresAt ?? 0)).toBeGreaterThan(Date.now() + 50 * 60 * 1000)
   })
 
-  it('失败已过期: expired token + failed refresh → row AND credential go, onExpired fires, seat omitted from THIS build', async () => {
+  it('失败已过期 + 端点明确拒绝: expired token + REFUSED refresh → row AND credential go (CAS delete), onExpired fires, seat omitted from THIS build', async () => {
     await seedGithubOAuth(Date.now() - 1000) // already expired
-    const { refreshes } = scriptRefresher(['fail'])
+    const { refreshes } = scriptRefresher([refreshRefused()])
     const expired: ConnectorExpiredEvent[] = []
 
     const servers = await buildConnectorMcpServers(
@@ -138,8 +162,8 @@ describe('buildConnectorMcpServers (POO-639 D2 / TCD-02)', () => {
     expect(refreshes()).toBe(1)
     expect(expired).toEqual([{ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'github' }])
 
-    // The row is gone; the credential delete is fire-and-forget — drain it.
-    await new Promise(resolve => setTimeout(resolve, 30))
+    // The row is gone and the credential CAS-delete is AWAITED inside the
+    // build — both assertions are deterministic, no drain needed.
     expect(readConnectorInstances(ACCOUNT, SPACE)).toEqual([])
     expect(await storedGithubCredential()).toBeNull()
 
@@ -148,9 +172,90 @@ describe('buildConnectorMcpServers (POO-639 D2 / TCD-02)', () => {
     expect((await buildConnectorMcpServers({ accountId: ACCOUNT, productSpaceId: SPACE }))['connector-github']).toBeUndefined()
   })
 
+  it('失败已过期 + 网络类失败（P2-1 保守口径）: expired token + unreachable refresh → seat omitted but row AND credential SURVIVE, cool-down armed, onExpired NOT fired', async () => {
+    await seedGithubOAuth(Date.now() - 1000) // already expired
+    const { refreshes } = scriptRefresher([refreshUnreachable(), refreshUnreachable()])
+    const expired: ConnectorExpiredEvent[] = []
+
+    const servers = await buildConnectorMcpServers(
+      { accountId: ACCOUNT, productSpaceId: SPACE },
+      { onExpired: (event) => expired.push(event) },
+    )
+
+    // Omitted from THIS build (an expired token cannot serve)…
+    expect(servers['connector-github']).toBeUndefined()
+    expect(refreshes()).toBe(1)
+    // …but NOT proven dead: the row and credential stay, no push went out.
+    expect(expired).toEqual([])
+    expect(readConnectorInstances(ACCOUNT, SPACE)).toHaveLength(1)
+    expect((await storedGithubCredential())?.value).toBe('stale-token')
+
+    // The cool-down arms: the next build (cache dropped) omits again WITHOUT
+    // retrying the doomed refresh.
+    invalidateConnectorMcpServersCache()
+    const servers2 = await buildConnectorMcpServers(
+      { accountId: ACCOUNT, productSpaceId: SPACE },
+      { onExpired: (event) => expired.push(event) },
+    )
+    expect(servers2['connector-github']).toBeUndefined()
+    expect(refreshes()).toBe(1)
+    expect(expired).toEqual([])
+    expect(readConnectorInstances(ACCOUNT, SPACE)).toHaveLength(1)
+  })
+
+  it('CAS 失败不误摘（P1）: a concurrent rotation winning the swap keeps the row and the build serves the NEWER credential', async () => {
+    await seedGithubOAuth(Date.now() - 1000) // expired, refreshable
+    const expired: ConnectorExpiredEvent[] = []
+    // The scripted refresher simulates the concurrent winner: it rotates the
+    // credential FIRST, then its own HTTP fails with an explicit refusal —
+    // this build's CAS therefore compares against a stale generation.
+    setToolConnectorTokenRefresherForTests({
+      refresh: async () => {
+        await getCredentialManager().set(
+          { type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' },
+          { value: 'newer-token', refreshToken: 'refresh-token', expiresAt: Date.now() + HOUR, clientId: 'github-client', tokenType: 'Bearer' },
+        )
+        throw refreshRefused()
+      },
+    })
+
+    const servers = await buildConnectorMcpServers(
+      { accountId: ACCOUNT, productSpaceId: SPACE },
+      { onExpired: (event) => expired.push(event) },
+    )
+
+    // The lost CAS means the seat is NOT dead: no removal side effects, and
+    // the newer credential is served.
+    expect(expired).toEqual([])
+    expect(readConnectorInstances(ACCOUNT, SPACE)).toHaveLength(1)
+    expect((await storedGithubCredential())?.value).toBe('newer-token')
+    expect(servers['connector-github']?.type === 'http' && servers['connector-github'].headers?.['Authorization']).toBe('Bearer newer-token')
+  })
+
+  it('P1 并发去重: two same-scope builds on a cold cache share ONE build — one refresh, one write-back, both served', async () => {
+    await seedGithubOAuth(Date.now() + 4 * 60 * 1000) // inside the window
+    const { refreshes } = scriptRefresher(['ok'], ['fresh-token-1'])
+
+    // The pendingBuilds entry is registered synchronously before the first
+    // await of build #1, so caller #2 deterministically latches onto it.
+    const [first, second] = await Promise.all([
+      buildConnectorMcpServers({ accountId: ACCOUNT, productSpaceId: SPACE }),
+      buildConnectorMcpServers({ accountId: ACCOUNT, productSpaceId: SPACE }),
+    ])
+
+    expect(refreshes()).toBe(1)
+    expect(first).toBe(second) // the SAME built map shared between callers
+    const seat = first['connector-github']
+    expect(seat?.type === 'http' && seat.headers?.['Authorization']).toBe('Bearer fresh-token-1')
+
+    // The seat is still very much there: row + CASed credential.
+    expect(readConnectorInstances(ACCOUNT, SPACE)).toHaveLength(1)
+    expect((await storedGithubCredential())?.value).toBe('fresh-token-1')
+  })
+
   it('失败未过期: failed refresh on a valid token keeps the OLD token and arms the 5-minute cool-down', async () => {
     await seedGithubOAuth(Date.now() + 4 * 60 * 1000) // inside the window, NOT expired
-    const { refreshes } = scriptRefresher(['fail', 'fail'])
+    const { refreshes } = scriptRefresher([refreshUnreachable(), refreshUnreachable()])
 
     const servers = await buildConnectorMcpServers({ accountId: ACCOUNT, productSpaceId: SPACE })
     expect(servers['connector-github']?.type === 'http' && servers['connector-github'].headers?.['Authorization']).toBe('Bearer stale-token')
@@ -218,13 +323,17 @@ describe('buildConnectorMcpServers (POO-639 D2 / TCD-02)', () => {
     })
   })
 
-  it('rows that are not connected http tool seats never surface: connecting rows, messaging rows, broken apikey payloads', async () => {
+  it('rows that are not connected http tool seats never surface: connecting rows, messaging rows, stdio seats', async () => {
     upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'github', status: 'connecting' })
     // feishu is a MESSAGING bundle row — not a session tool source.
     upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'feishu', status: 'connected' })
-    // mysql is a multi-field apikey seat: its payload is a JSON string keyed
-    // by field id — a corrupt payload yields no values → the seat is omitted
-    // (fail closed) rather than armed with an empty credential.
+    // mysql is a multi-field apikey seat — and a STDIO seat: 一期会话接线只取
+    // http 席，so it is filtered at the TRANSPORT check before any credential
+    // read. (P3-2's corrupt-payload → values-empty → omit branch is NOT
+    // exercisable through the builder: every declared multi-field apikey seat
+    // is stdio, and every http apikey seat is single-field — whose bare write
+    // shape always resolves non-empty. The honest reason this case pins the
+    // transport filter is recorded here on purpose.)
     upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'mysql', status: 'connected' })
     await getCredentialManager().set(
       { type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'mysql' },

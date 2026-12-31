@@ -101,6 +101,7 @@ describe('connector seat over the HTTP mock (POO-639 D2 / TCD-04)', () => {
 
   const cleanup = async () => {
     invalidateConnectorMcpServersCache()
+    setToolConnectorTokenRefresherForTests(null)
     await getCredentialManager().delete({ type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' })
     removeConnectorInstance(ACCOUNT, SPACE, 'github')
   }
@@ -172,33 +173,45 @@ describe('connector seat over the HTTP mock (POO-639 D2 / TCD-04)', () => {
     expect(fixture.requests.length).toBe(requestsBeforeTurn2)
   })
 
-  it('过期摘除: an expired token whose refresh fails drops out of the SAME build — the next turn clears the seat', async () => {
-    await seedGithub('stale-token', Date.now() - 1000, 'refresh-token') // expired, refreshable
-    setToolConnectorTokenRefresherForTests({
-      refresh: async () => {
-        throw new Error('refresh endpoint refused')
-      },
-    })
-    const expired: Array<{ connectorId: string }> = []
-
-    // The build itself omits the seat (provider must omit in the SAME call).
+  it('过期摘除: a LIVE seat drops out at the NEXT turn boundary once its token expired and the refresh was REFUSED', async () => {
+    // Turn 1: the seat is valid and really connects at the creation sync.
+    await seedGithub('seat-token', Date.now() + HOUR, 'refresh-token')
     const pool = realPoolFor(scope)
-    const seats = await buildConnectorMcpServers(scope, {
-      onExpired: event => expired.push({ connectorId: event.connectorId }),
-    })
-    expect(seats['connector-github']).toBeUndefined()
-    expect(expired.map(event => event.connectorId)).toEqual(['github'])
-    // The removal already ran: credential burned; the fire-and-forget delete
-    // is drained before asserting. (The row removal is sync.)
-    await new Promise(resolve => setTimeout(resolve, 30))
-    expect((await getCredentialManager().get({ type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' }))).toBeNull()
-    expect(readConnectorInstances(ACCOUNT, SPACE)).toEqual([])
-
-    // The consuming pool sync then has no seat to keep and the next
-    // registration carries the empty pool set.
     const { agent, sent } = realAgentWith(pool)
     await agent.setSourceServers({}, {}, [])
-    expect(sent).toEqual([{ type: 'register_tools', scope: 'pool', tools: [] }])
+    expect(pool.getConnectedSlugs()).toEqual(['connector-github'])
+    expect(sent.at(-1)?.scope).toBe('pool')
+    expect(sent.at(-1)?.tools.map(tool => tool.name)).toEqual(['mcp__connector-github__echo'])
+
+    // Mid-session the token expires, and the token endpoint REFUSES the
+    // refresh (4xx invalid_grant — the explicit refusal is what removes a
+    // seat; a network outage would keep it, P2-1 保守口径). The expiry flow
+    // reaches reloadSourcesForScope → the seat cache drops.
+    setToolConnectorTokenRefresherForTests({
+      refresh: async () => {
+        throw Object.assign(new Error('Failed to refresh token: {"error":"invalid_grant"}'), { status: 400 })
+      },
+    })
+    await getCredentialManager().set(
+      { type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' },
+      { value: 'seat-token', refreshToken: 'refresh-token', expiresAt: Date.now() - 1000, clientId: 'polo-ai', tokenType: 'Bearer' },
+    )
+    invalidateConnectorMcpServersCache()
+
+    // Turn 2 (the message boundary): the zero-source setSourceServers →
+    // pool sync → the provider build refuses-and-removes the seat → the
+    // consuming sync disconnects it and the registration carries the EMPTY
+    // pool set.
+    await agent.setSourceServers({}, {}, [])
+    expect(pool.getConnectedSlugs()).toEqual([])
+    expect(sent.at(-1)?.scope).toBe('pool')
+    expect(sent.at(-1)?.tools).toEqual([])
+
+    // The removal ran during turn 2's build: the credential CAS-delete is
+    // awaited inside the build and the row removal is sync — both
+    // deterministic here.
+    expect((await getCredentialManager().get({ type: 'connector', accountId: ACCOUNT, spaceId: SPACE, connectorId: 'github' }))).toBeNull()
+    expect(readConnectorInstances(ACCOUNT, SPACE)).toEqual([])
   })
 })
 

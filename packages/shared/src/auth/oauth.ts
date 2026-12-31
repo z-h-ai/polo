@@ -29,6 +29,27 @@ export interface OAuthCallbacks {
   onError: (error: string) => void;
 }
 
+/**
+ * POO-639 D2 review (P2-1): a TYPED token-refresh failure carrying the token
+ * endpoint's HTTP status and body — same shape idea as
+ * McpClientRegistrationError below. The session-side removal policy
+ * (connectors/tool-sources.ts) must distinguish an EXPLICIT refusal (4xx /
+ * invalid_grant body) from a network outage or a 5xx and only removes an
+ * expired seat on the former; a plain Error would make every refusal look
+ * like an outage.
+ */
+export class McpTokenRefreshError extends Error {
+  status?: number;
+  body?: string;
+
+  constructor(message: string, status?: number, body?: string) {
+    super(message);
+    this.name = 'McpTokenRefreshError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
 // Port range for OAuth callback server - tries ports sequentially until one is available
 const CALLBACK_PORT_START = 8914;
 const CALLBACK_PORT_END = 8924;
@@ -183,7 +204,11 @@ export class PoloOAuth {
     });
 
     if (!response.ok) {
-      throw new Error('Failed to refresh token');
+      // POO-639 D2 review (P2-1): the status and body ride the error so the
+      // session-side policy can tell an explicit refusal (4xx / invalid_grant)
+      // from an outage (5xx / network) — see McpTokenRefreshError.
+      const body = await response.text();
+      throw new McpTokenRefreshError(`Failed to refresh token: ${body}`, response.status, body);
     }
 
     const data = await response.json() as {

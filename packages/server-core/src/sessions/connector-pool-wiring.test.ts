@@ -36,13 +36,16 @@ import { startMcpHttpFixture, type McpHttpFixture } from '@polo-ai/shared/mcp/fi
  *    zero-user-source sync lands the seats; the moved call itself is the
  *    6-line diff the reviewer reads (易错①: the sync must not stay gated —
  *    verified by reading constructAgentUnlocked).
- * ⑤ 无发送路径不拉起 stdio（评审修订 3）: the unconditional sync runs ONLY
- *    inside constructAgentUnlocked. The temporary title agents
+ * ⑤ 非发送路径的 stdio 口径（评审修订 3，如实版）: the unconditional sync
+ *    runs inside constructAgentUnlocked. The temporary title agents
  *    (generateTitle/refreshTitle) are built via createBackendFromConnection
- *    with NO pool and never touch this path; nothing else calls
- *    McpClientPool.sync at creation. Non-send paths therefore spawn no stdio
- *    source (this suite cannot construct a full title agent without a live
- *    LLM connection — the structural fact is recorded here on purpose).
+ *    with NO pool and never touch this path — they spawn no stdio. The
+ *    sdk-fork BRANCH PREFLIGHT (createSession → getOrCreateAgent) DOES go
+ *    through constructAgentUnlocked and can pull a stdio source up at
+ *    creation; that spawn is covered by the preflight's own failure rollback
+ *    (rollbackFailedBranchCreation) and the session dispose paths. This
+ *    suite cannot construct a full agent without a live LLM connection —
+ *    the structural fact is recorded here on purpose.
  *
  * (易错③: reloadSessionSources' early return for
  * isPersonalContextStrippedSessionRecord sessions is EXPECTED behavior —

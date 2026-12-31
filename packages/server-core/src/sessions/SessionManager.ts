@@ -11218,11 +11218,13 @@ export class SessionManager implements ISessionManager {
       // pool (and its connector seats) never synced before the first send and
       // the subprocess-ready registration went out with an empty pool. Syncing
       // here means the ready-path registerPoolToolsWithSubprocess already sees
-      // the session's seats (TCD-04 turn-1 tool surface). Non-send paths cannot
-      // be pulled into this: only constructAgentUnlocked runs it, and the
-      // temporary title agents (generateTitle/refreshTitle) are built via
-      // createBackendFromConnection WITHOUT a pool — no stdio is spawned for
-      // them (评审修订 3).
+      // the session's seats (TCD-04 turn-1 tool surface). 非发送路径的 stdio
+      // 口径（评审修订 3，如实版）：标题生成/headless 的临时 agent
+      // (generateTitle/refreshTitle) 走 createBackendFromConnection WITHOUT a
+      // pool，不经此路径、不拉起 stdio；但 sdk-fork 的创建期分支预检
+      // (createSession → getOrCreateAgent) 同样走 constructAgentUnlocked，
+      // 会拉起 stdio source——其失败由分支预检自身的回滚
+      // (rollbackFailedBranchCreation) 与会话 dispose 路径覆盖。
       if (managed.mcpPool) {
         await managed.mcpPool.sync(mcpServers) // Ensure pool has tools before SDK connects
       }
