@@ -147,6 +147,7 @@
     "./protocol/channels": "./src/protocol/channels.ts",
     "./protocol/routing": "./src/protocol/routing.ts",
     "./protocol/types": "./src/protocol/types.ts",
+    "./protocol/external-access-codes": "./src/protocol/external-access-codes.ts",
     "./admin/project-context-contract": "./src/admin/project-context-contract.ts",
     "./admin/project-skills-contract": "./src/admin/project-skills-contract.ts",
     "./admin/client-enterprise-contract": "./src/admin/client-enterprise-contract.ts",
