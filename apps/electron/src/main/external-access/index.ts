@@ -30,6 +30,7 @@ import { createCallerPolicyAuthorizer } from './policy'
 import { createExtAccessPresenter } from './presenter'
 import { registeredCapabilityExecutorIds, registerCapabilityExecutor } from '@polo-ai/server-core/external-access/registry'
 import { CONNECTOR_FEISHU_STATUS_CAPABILITY_ID, registerConnectorCapabilityExecutors } from '../connectors/connector-lifecycle-facade'
+import type { ConnectorHandlerDeps } from '../handlers/connectors'
 
 const extAccessLog = createLogger('external-access')
 
@@ -146,11 +147,7 @@ export function installExternalAccess(input: ExternalAccessInstallInput, paths?:
         resolveChatProjectId: sessionId => sessionManager.capabilityChatProjectId(sessionId),
       })
       void deps
-      // C5（POO-672）：连接器生命周期执行器。幂等：registerAllRpcHandlers 在测试里可能被同进程多次调用，
-      // 而 C1 注册表把重复注册当装配冲突抛错；执行器是进程级单例，已注册即跳过。
-      if (!registeredCapabilityExecutorIds().includes(CONNECTOR_FEISHU_STATUS_CAPABILITY_ID)) {
-        registerConnectorCapabilityExecutors(deps, server, { registerCapabilityExecutor })
-      }
+      // C5 appends here: 连接器生命周期执行器经 registerMainCapabilityExecutors（registerAllRpcHandlers 直调，AC-C5-8）
       extAccessLog.info('external-access service attached', {
         pairStorePath,
         auditPath: auditLogPath,
@@ -158,4 +155,16 @@ export function installExternalAccess(input: ExternalAccessInstallInput, paths?:
     },
     __paths: { pairStorePath, auditLogPath },
   }
+}
+
+/**
+ * 能力直通（POO-672 C5）— 连接器生命周期执行器装配。
+ * 由 registerAllRpcHandlers(server, deps, serverCtx) 直调（deps 是同一个对象，
+ * 不新增第二个 deps 来源，AC-C5-8）。幂等：测试里 registerAllRpcHandlers 可能被
+ * 同进程多次调用，而注册表把重复注册当装配冲突抛错；执行器是进程级单例
+ * （闭包绑第一次装配的 deps/server），已注册即跳过——生产每进程恰装配一次。
+ */
+export function registerMainCapabilityExecutors(server: import('@polo-ai/server-core/transport').RpcServer, deps: ConnectorHandlerDeps): void {
+  if (registeredCapabilityExecutorIds().includes(CONNECTOR_FEISHU_STATUS_CAPABILITY_ID)) return
+  registerConnectorCapabilityExecutors(deps, server, { registerCapabilityExecutor })
 }
