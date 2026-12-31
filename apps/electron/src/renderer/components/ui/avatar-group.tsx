@@ -34,7 +34,7 @@ export function AvatarGroup({ children, max = 3, className, overflowCount, badge
   const overflow = overflowCount ?? childArray.length - max
 
   return (
-    <div className={cn("flex -space-x-1.5", className)} {...rest}>
+    <div className={cn("flex -space-x-[6px]", className)} {...rest}>
       {shown.map((child, i) => (
         <div key={i} className="relative rounded-full">
           {child}
