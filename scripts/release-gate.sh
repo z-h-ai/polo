@@ -67,9 +67,11 @@ cd "$ROOT" || exit 1
 # 未设时 lanes 的 mktemp 泄漏桶落 /tmp（红门禁窗口实证），find 扫符号链接根不遍历
 # ＝stale 清理断言红；bun tmpdir() 回落 /tmp 而 colima VM 无 /tmp 视图＝
 # PoloCaddyfile 挂载空红。未设时钉到 confstr 原生目录（/var/folders 形态，
-# POO-535 依赖的非规范形态语义不变）；已设值零变化。
+# POO-535 依赖的非规范形态语义不变）；已设值零变化。getconf 空串输出也回退 /tmp。
 if [ -z "${TMPDIR:-}" ]; then
-  TMPDIR="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || printf '/tmp')"
+  TMPDIR_CANDIDATE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || printf '/tmp')"
+  [ -n "$TMPDIR_CANDIDATE" ] || TMPDIR_CANDIDATE=/tmp
+  TMPDIR="$TMPDIR_CANDIDATE"
   export TMPDIR
 fi
 

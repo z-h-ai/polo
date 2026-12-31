@@ -96,9 +96,10 @@ fi
 if [ "$CACHE_ENABLED" -eq 0 ]; then
   # POO-634：扫描根必须先解析成物理路径。mktemp 落盘跟随符号链接（/tmp→/private/tmp
   # 下照常落盘），而 BSD find 对符号链接根不遍历——2026-12-30 wow2 实证：以 /tmp 为根
-  # `-maxdepth 1` print 为空，`pwd -P` 后同名目录可见，红门禁窗口的 poo494-lanes
-  # 泄漏桶因此永不清扫。mktemp 与 find 两侧必须统一到同一物理路径；cd 失败回退
-  # 原值（清扫本来就有 `|| true` 容错，回退不比现状更差）。
+  # `-maxdepth 1` 只回根自身、不下降到子项（加了 -name 过滤后输出为空），`pwd -P`
+  # 后同名目录可见，红门禁窗口的 poo494-lanes 泄漏桶因此永不清扫。mktemp 与 find
+  # 两侧必须统一到同一物理路径；cd 失败回退原值（清扫本来就有 `|| true` 容错，
+  # 回退不比现状更差）。
   TMP_SCAN="${TMPDIR:-/tmp}"
   if [ -L "$TMP_SCAN" ]; then
     TMP_SCAN="$(cd "$TMP_SCAN" 2>/dev/null && pwd -P)" || TMP_SCAN="${TMPDIR:-/tmp}"

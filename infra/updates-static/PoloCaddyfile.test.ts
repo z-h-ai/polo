@@ -39,14 +39,18 @@ describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
     // expects) on the same machine — /var-form mounts, /private-form does
     // not. No single canonical form is safe across colima generations, so the
     // normalization is REVERTED: the mkdtemp value is used verbatim as the
-    // fixture root and as the `-v ${root}` mount source. Local Docker Desktop
+    // fixture root and as the `-v ${root}` mount source. (superseded by
+    // POO-634: the mount source may now be the realpath physical form — see
+    // the two-form mount canary below.) Local Docker Desktop
     // (dev machines) mounts BOTH forms either way — only colima gate machines
     // are form-sensitive. Known-issue (recorded, not fixed here): POO-535
     // (claude-delegate.test.ts:941) by design NEEDS the RAW /var-form TMPDIR
     // (it asserts non-canonical absolute paths are rewritten to the real
-    // boundary), so the wow2 gate recipe must keep the native TMPDIR, and
-    // POO-535 itself goes latent-red on machines whose TMPDIR is already
-    // canonical — cross-machine candidate card.
+    // boundary), so the wow2 gate recipe must keep the native TMPDIR
+    // (superseded by POO-634: release-gate.sh self-pins TMPDIR and this
+    // test's canary adapts the mount form per machine — no manual recipe
+    // needed), and POO-535 itself goes latent-red on machines whose TMPDIR
+    // is already canonical — cross-machine candidate card.
     //
     // POO-634 根因更新（2026-12-30，wow2 一手探针实证）：上面「哪代 colima 哪种
     // 形态能挂」的真根因＝colima VM 只挂 /private/* 与 ~，而 macOS 侧 tmpdir()
@@ -109,9 +113,11 @@ describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
       // POO-634 双形态挂载 canary（复用 docker() helper）：tmpdir() 原值与 realpath
       // 物理形态各挂一签，探测夹具真实文件 electron/latest/release-contract.json
       // 在容器内哪侧可见。canary 的 docker 调用报错（镜像缺失/daemon 故障/挂载规格
-      // 被拒）与 none 同路径处理——显式红，绝不 fail-open 拿空挂载去满窗 404。
+      // 被拒）与 none 同走显式红路径（throw 文本区分病因），绝不 fail-open 拿空挂载
+      // 去满窗 404。
       const rootPhys = realpathSync(root)
       let mountSource = ''
+      let canaryError = ''
       try {
         const side = await docker([
           'run', '--rm', '--entrypoint', '/bin/sh',
@@ -121,10 +127,20 @@ describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
         ])
         if (side === 'a') mountSource = root
         else if (side === 'b') mountSource = rootPhys
-      } catch {
-        // docker 报错 → mountSource 保持空串，走下方与 none 相同的显式红路径
+      } catch (err) {
+        // docker 报错 → mountSource 保持空串，走下方显式红路径；但保留错误原文
+        // （截断防 stderr 刷屏），与真 none 区分开，泳道日志 grep [MOUNT-FORM]
+        // 直接可判病因。
+        canaryError = err instanceof Error ? err.message : String(err)
       }
       if (!mountSource) {
+        if (canaryError) {
+          throw new Error(
+            `[MOUNT-FORM] canary docker 调用失败：${canaryError.slice(0, 200)}` +
+            '（镜像未拉取/daemon 故障/挂载规格被拒都会走这里；' +
+            'docker info / docker pull caddy:2.10-alpine 先查）',
+          )
+        }
         throw new Error(
           `[MOUNT-FORM] 挂载形态 canary 两侧都不通（none）：tmpdir() 原值 ${root} 与 realpath 物理形态 ${rootPhys} ` +
           '在容器内都看不到 electron/latest/release-contract.json（判据＝caddy:2.10-alpine 探针 [ -f ... ]）。' +
