@@ -11,7 +11,14 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, useState, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import type { AuditLine, ListPairsResponse, PairRecord, PairRequestedEvent } from '@polo-ai/shared/protocol'
+import type { AuditLine, PairRecord, PairRequestedEvent } from '@polo-ai/shared/protocol'
+
+/** The listPairs answer shape (matches the ElectronAPI contract; the protocol
+ * package exports no named alias for it). */
+interface ListPairsResponse {
+  enabled: boolean
+  pairs: PairRecord[]
+}
 
 // AC-C3-1/2/3/4/6/8/9 + the renderer half of AC-C3-13 (AC-C3-13's "online
 // paired connection closed" is the C1 server side — this suite proves the

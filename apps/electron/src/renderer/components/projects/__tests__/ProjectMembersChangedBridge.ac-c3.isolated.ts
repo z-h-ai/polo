@@ -9,7 +9,8 @@ import {
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
 import type { ProjectMembersChangedEvent } from '@polo-ai/shared/protocol'
-import type { ProjectDirectoryEvent, ProjectMembersScope } from '@/components/projects/projects-bus'
+import type { ProjectDirectoryEvent } from '@/components/projects/projects-bus'
+import type { ProjectMembersScope } from '@/components/project-context/project-members-store'
 
 // AC-C3-7 — the bridge seam: a fake projectMembers:changed push drives the
 // REAL bridge component and the REAL projects-bus; the member-roster
@@ -57,7 +58,6 @@ Object.defineProperty(window, 'electronAPI', {
 })
 
 const { cleanup, render, act } = await import('@testing-library/react')
-const { createElement } = await import('react')
 const { ProjectMembersChangedBridge } = await import('../project-members-changed-bridge')
 const { subscribeProjectDirectory } = await import('../projects-bus')
 
