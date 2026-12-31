@@ -57,14 +57,23 @@ export interface ConnectDiagVerdict {
 }
 
 /**
- * diag 成功判定（排 user_cancelled）：started(connector) 之后的首个
+ * diag 成功判定（排 user_cancelled）：**最新一次** started(connector) 之后的首个
  * finished(connector)：ok:true 且无 reason → 成功；ok:true 带 reason → 守卫取消
  * （不是连接成功）；ok:false → 失败（reason 进 detail）；没有 finished → 未结算。
+ * U8 活页校准（run1b 实证）：守卫超时取消写 ok:true+user_cancelled 后驱动会重发
+ * 连接（新 started）——判据必须跟最新 attempt，否则旧取消永久盖住新连接。
  */
 export function connectDiagVerdict(events: readonly DiagEvent[], connector = 'feishu'): ConnectDiagVerdict {
-  const started = events.find((e) => e.event === 'connector_connect_started' && e.connector === connector)
+  let started: DiagEvent | undefined
+  let startIdx = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]!.event === 'connector_connect_started' && events[i]!.connector === connector) {
+      started = events[i]
+      startIdx = i
+      break
+    }
+  }
   if (!started) return { ok: false, detail: `diag 无 ${connector} 的 connector_connect_started`, startedTs: null, finishedTs: null, reason: null }
-  const startIdx = events.indexOf(started)
   const finished = events.slice(startIdx + 1).find((e) => e.event === 'connector_connect_finished' && e.connector === connector)
   if (!finished) {
     return { ok: false, detail: 'diag 有 started 但无 finished（未结算）', startedTs: started.ts, finishedTs: null, reason: null }
