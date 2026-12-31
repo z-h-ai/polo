@@ -32,9 +32,11 @@ function minimalBootstrapOptions(resolveTokenIdentity?: (token: string) => Promi
     useServerLock: false,
     startModelRefresh: false,
     shutdownDrainMs: 0,
-    platformFactory: () => ({
+    // 双源组合只经 logger 打路径——其余 PlatformServices 成员本测试不触达，
+    // 以最小假件 + cast 注入（createHeadlessPlatform 会拉真实资产根，不需要）。
+    platformFactory: (() => ({
       logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
-    }),
+    })) as never,
     createSessionManager: () => ({}),
     createHandlerDeps: () => ({}),
     registerAllRpcHandlers: () => {},
