@@ -1754,7 +1754,9 @@ interface SessionToolDefBase {
    * members; scripts/check-capability-manifest.ts resolves BOTH directions
    * (tool → manifest entry with exits.sessionTool === id's sessionTool, and
    * every exposed manifest sessionTool → a def carrying the id). Every other
-   * tool must be listed in NON_CAPABILITY_SESSION_TOOLS (derived below).
+   * tool must be listed in NON_CAPABILITY_SESSION_TOOLS (frozen literal
+   * whitelist below — the CI guard asserts it still equals the derived
+   * complement of the registry).
    */
   capabilityId?: string;
 }
@@ -2476,17 +2478,85 @@ export const SESSION_SAFE_BLOCKED_TOOL_NAMES = new Set(
 export const SESSION_TOOL_REGISTRY = new Map(SESSION_TOOL_DEFS.map(d => [d.name, d]));
 
 /**
- * 能力直通 (POO-667 C0): every session tool WITHOUT a capabilityId — the
- * closed complement of the 13 CAPABILITY_TOOL_NAMES. CI
- * (scripts/check-capability-manifest.ts) enforces that every
- * SESSION_TOOL_DEFS member either carries a capabilityId resolvable in the
- * manifest or appears here; a NEW tool added without either fails the
- * guard (the AC-C0-6 "未登记的新工具" mutation). Derived from the registry
- * so it cannot drift from it.
+ * 能力直通 (POO-667 C0; 复审 P1-2 修正): every session tool WITHOUT a
+ * capabilityId — the closed complement of the 13 CAPABILITY_TOOL_NAMES.
+ * FROZEN literal whitelist, NOT derived from the registry: a derived list
+ * re-derives itself around any new tool and turns the CI rule into a
+ * tautology (the review's guard-vacuity finding — a rogue tool auto-entered
+ * the derived list and the "未登记的新工具" check passed). The derivation is
+ * re-run independently in scripts/check-capability-manifest.ts (rule 4) and
+ * asserted EQUAL to this literal: adding a tool to SESSION_TOOL_DEFS without
+ * a capabilityId and without whitelisting it here breaks the equality and
+ * goes RED (AC-C0-6). When a tool legitimately stays capability-less, add
+ * its name to this list IN THE SAME CHANGE — that manual step is the
+ * machine-enforced 登记.
  */
-export const NON_CAPABILITY_SESSION_TOOLS: readonly string[] = SESSION_TOOL_DEFS
-  .filter(def => !def.capabilityId)
-  .map(def => def.name);
+export const NON_CAPABILITY_SESSION_TOOLS: readonly string[] = [
+  'SubmitPlan',
+  'request_plan_mode',
+  'config_validate',
+  'skill_validate',
+  'mermaid_validate',
+  'source_test',
+  'source_oauth_trigger',
+  'source_google_oauth_trigger',
+  'source_slack_oauth_trigger',
+  'source_microsoft_oauth_trigger',
+  'source_credential_prompt',
+  'request_user_input',
+  'load_tools',
+  'goal_update',
+  'render_ui',
+  'generate_app',
+  'update_app_data',
+  'update_user_preferences',
+  'transform_data',
+  'script_sandbox',
+  'render_template',
+  'send_developer_feedback',
+  'call_llm',
+  'spawn_session',
+  'browser_tool',
+  'polo_image_generate',
+  'polo_image_batch',
+  'polo_publish_airdrop',
+  'set_session_labels',
+  'set_session_status',
+  'get_session_info',
+  'list_sessions',
+  'automations_create',
+  'automations_update',
+  'automations_set_enabled',
+  'send_agent_message',
+  'subscribe_task',
+  'unsubscribe_task',
+  'list_task_subscriptions',
+  'emit_task_event',
+  'list_messaging_channels',
+  'unbind_messaging_channel',
+  'send_chat_file',
+  'project_context_search',
+  'project_context_read',
+  'edit_file_at',
+  'open_file_in_sidebar',
+  'project_context_grep',
+  'project_context_read_lines',
+  'project_context_suggest',
+  'propose_project_skill',
+  'propose_project_prompt',
+  'inspect_project_skill',
+  'install_project_skill',
+  'upload_project_files',
+  'connector_feishu_search',
+  'connector_feishu_fetch',
+  'connector_put_to_library',
+  'connector_dingtalk_search',
+  'connector_dingtalk_fetch',
+  'connector_wecom_search',
+  'connector_wecom_fetch',
+  'use_tool',
+  'delegate',
+];
 
 // ============================================================
 // JSON Schema Converter (for MCP / Pi consumers)

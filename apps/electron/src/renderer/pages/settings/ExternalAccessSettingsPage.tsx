@@ -168,7 +168,7 @@ function AuditBlock({ lines, filePath }: { lines: AuditLine[]; filePath: string 
   }, [filePath])
 
   return (
-    <SettingsCard divided={lines.length > 0}>
+    <SettingsCard divided>
       <SettingsRow label={t('settings.externalAccess.audit.file')}>
         {filePath === null ? (
           <span className="text-xs text-muted-foreground">—</span>
@@ -192,7 +192,15 @@ function AuditBlock({ lines, filePath }: { lines: AuditLine[]; filePath: string 
           </div>
         )}
       </SettingsRow>
-      {lines.length > 0 && (
+      {lines.length === 0 ? (
+        // POO-670 review (orphan key): the audit.empty copy was defined in all
+        // seven locales but never referenced — an empty tail now says so
+        // instead of rendering nothing below the path row (same posture as the
+        // pending/authorized empty states).
+        <div className="px-4 py-3" data-testid="ext-access-audit-empty">
+          <p className="text-sm text-muted-foreground">{t('settings.externalAccess.audit.empty')}</p>
+        </div>
+      ) : (
         <div className="px-4 py-3" data-testid="ext-access-audit-table">
           <table className="w-full text-left text-xs">
             <thead>

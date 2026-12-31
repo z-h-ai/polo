@@ -47,6 +47,8 @@ export interface FakePoloOptions {
   rejectHandshake?: boolean
   /** 旧版本 Polo：extAccess 通道族回 CHANNEL_NOT_FOUND。 */
   legacyExtAccessMissing?: boolean
+  /** 握手 ack 不带 serverVersion（审查 P3：显式 --url 对无版本服务端配对）。 */
+  omitServerVersion?: boolean
 }
 
 export interface FakePoloRecords {
@@ -63,6 +65,8 @@ export interface FakePoloServer {
   pairingState: () => 'none' | 'pending' | 'approved' | 'denied' | 'revoked'
   /** 服务端主动撤销（AC-C2-5：撤销后在线握手 AUTH_FAILED）。 */
   markRevoked: () => void
+  /** 服务端掉线（审查 P2-2：轮询循环感知断连）。 */
+  closeConnections: () => void
   pushPairResolved: (event: { pairId: string; status: 'approved' | 'denied' | 'expired'; workspaceId?: string }) => void
   close: () => void
 }
@@ -125,7 +129,7 @@ export function createFakePoloServer(options: FakePoloOptions): FakePoloServer {
             type: 'handshake_ack',
             clientId: `fake-${callerClass}-${records.handshakes.length}`,
             protocolVersion: '1.0',
-            serverVersion,
+            ...(options.omitServerVersion ? {} : { serverVersion }),
           }
           ws.send(serializeEnvelope(ack))
           return
@@ -308,6 +312,9 @@ export function createFakePoloServer(options: FakePoloOptions): FakePoloServer {
     pairingState: () => pairing,
     markRevoked: () => {
       pairing = 'revoked'
+    },
+    closeConnections: () => {
+      for (const ws of clients) ws.close()
     },
     pushPairResolved: (event) => {
       pushToAll({

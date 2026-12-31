@@ -7,14 +7,15 @@
  * - POLO_NOT_RUNNING：无 discovery 且未拉起（含 --no-launch）
  * - POLO_STARTING：已拉起 45s 未就绪（「仍在启动中」）
  * - LAUNCH_UNAVAILABLE：resolveAppLaunchCommand 抛错（Windows 无
- *   POLO_AI_DESKTOP_EXECUTABLE / Linux 非 AppImage）
+ *   POLO_AI_DESKTOP_EXECUTABLE / Linux 非 AppImage），或 darwin `open`
+ *   同步调用非零退出（审查 P2-3，与代码一致）
  * 版本不兼容沿用 VERSION_INCOMPATIBLE 等，同样退出 4。
  *
  * 进度只写 stderr 纯文本，--quiet 抑制；永不进 stdout。
  * 平台事实照旧：Linux 仅 AppImage、Windows 需 POLO_AI_DESKTOP_EXECUTABLE。
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { i18n } from '@polo-ai/shared/i18n'
 import {
   readElectronRuntimeDiscovery,
@@ -87,15 +88,26 @@ function readDiscovery(expectedVersion: string): DiscoveryRead {
   }
 }
 
-function defaultLaunch(command: string[]): void {
-  // 与 cmdApp 同款：darwin `open` 用同步调用拿退出码；其余后台派生。
+/** 导出仅供测试断言 darwin `open` 失败路径；生产路径走 ensurePoloEndpoint。 */
+export function defaultLaunch(command: string[]): void {
+  // 与 cmdApp 同款：darwin `open` 用同步调用并检查退出码（审查 P2-3）——
+  // 应用未安装等失败立即抛 LAUNCH_UNAVAILABLE，不再空等 45s 就绪窗口后
+  // 误报 POLO_STARTING；其余平台后台派生（不等待）。
   const isDarwinOpen = process.platform === 'darwin' && command[0] === 'open'
   if (isDarwinOpen) {
-    const result = spawn(command[0]!, command.slice(1), {
-      stdio: ['ignore', 'ignore', 'ignore'],
+    const result = spawnSync(command[0]!, command.slice(1), {
+      stdio: ['ignore', 'ignore', 'pipe'],
     })
+    if (result.error || result.status !== 0) {
+      const detail = result.error?.message
+        ?? `open exited with status ${result.status}`
+          + (result.stderr.length > 0 ? `: ${result.stderr.toString().trim()}` : '')
+      throw new PoloUnavailableError(
+        'LAUNCH_UNAVAILABLE',
+        `${i18n.t('cli.externalAccess.launchUnavailable')} ${detail}`,
+      )
+    }
     // open 返回即已提交给 launchd；不等待应用真正起来（轮询 discovery 负责）。
-    void result
     return
   }
   const child = spawn(command[0]!, command.slice(1), {

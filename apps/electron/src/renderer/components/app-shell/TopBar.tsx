@@ -40,6 +40,7 @@ import { useOptionalAppShellContext } from "@/context/AppShellContext"
 import { useOptionalClientPage } from "@/context/ClientPageContext"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
 import { useAdminPaymentHandoff } from "@/hooks/useAdminPaymentHandoff"
+import { useBellProjectDirectory } from "@/hooks/use-bell-project-directory"
 import { useTabShell } from "@/context/TabShellContext"
 import { navigate, routes } from "@/lib/navigate"
 import { cn } from "@/lib/utils"
@@ -49,7 +50,7 @@ import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenter
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
 import { i18n } from "@polo-ai/shared/i18n"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { publishProjectUpdated, subscribeProjectDirectory } from "@/components/projects/projects-bus"
+import { publishProjectUpdated } from "@/components/projects/projects-bus"
 import { projectArchiveRoleCanManage, requestProjectUnarchive, unarchiveFailureCopy } from "@/lib/project-archive"
 import { reconcileOpenProjectTabs } from "@/components/projects/reconcile"
 import { ChevronRight } from "lucide-react"
@@ -383,9 +384,6 @@ export function TopBar() {
   // per space (the same pmListProjects read the home grid uses), fetched on
   // first unresolved row and applied on arrival (the panel re-renders with
   // the names when the read lands).
-  const [bellProjectNames, setBellProjectNames] = useState<Map<string, string>>(() => new Map())
-  const bellDirectorySpaceRef = useRef<string | null>(null)
-  const bellDirectoryLoadingRef = useRef(false)
   // POO-586 (恢复双入口, review P0-1 修订): the 「已归档」 tab badge is a
   // POPOVER trigger — the only restore entry that works from EVERY surface
   // (the badge renders wherever the tab strip does, including inside another
@@ -412,29 +410,11 @@ export function TopBar() {
   const homeTabButtonRef = useRef<HTMLButtonElement | null>(null)
   const unarchiveInFlightRef = useRef(false)
   const jotaiStore = useStore()
-  const ensureBellProjectDirectory = () => {
-    const live = visibleProductSpaceRef.current
-    const active = live?.activeProductSpace
-    if (!live || !active) return
-    const spaceKey = `${live.accountId}:${live.activeProductSpaceId}`
-    if (bellDirectoryLoadingRef.current || bellDirectorySpaceRef.current === spaceKey) return
-    bellDirectoryLoadingRef.current = true
-    const scope = active.kind === "enterprise"
-      ? { accountId: live.accountId, productSpaceId: live.activeProductSpaceId, organizationEnterpriseId: active.enterpriseId }
-      : { accountId: live.accountId, productSpaceId: live.activeProductSpaceId }
-    window.electronAPI.pmListProjects(scope)
-      .then((response) => {
-        const names = new Map<string, string>()
-        for (const project of response.projects) names.set(project.id, project.name)
-        bellDirectorySpaceRef.current = spaceKey
-        setBellProjectNames(names)
-      })
-      .catch(() => {
-        // A failed directory read stays retryable (no spaceKey commit) — the
-        // next unresolved row fires another read; rows keep the session name.
-      })
-      .finally(() => { bellDirectoryLoadingRef.current = false })
-  }
+  // POO-670 review P3: the bell's lazily-fetched per-space directory (state +
+  // ensure + the directory_changed subscription) moved to
+  // useBellProjectDirectory — the extraction is verbatim except the in-flight
+  // invalidation race fix (the「待重取」dirty marker) documented there.
+  const { bellProjectNames, ensureBellProjectDirectory } = useBellProjectDirectory(visibleProductSpaceRef)
   const resolveProjectNameForBell = (projectId?: string): string | null | undefined => {
     if (!projectId) return null
     const tab = openTabs.find((candidate) => candidate.type === "project" && candidate.project?.projectId === projectId)
@@ -444,22 +424,6 @@ export function TopBar() {
     ensureBellProjectDirectory()
     return null
   }
-
-  // POO-670 C3 (patch 34 + r2.1): a server-side directory mutation must also
-  // reach the bell's lazily-fetched per-space directory — drop the spaceKey
-  // cache and refetch. This is a NEW bus subscription for the bar (it only
-  // imported publishProjectUpdated before); ensureBellProjectDirectory is
-  // rebuilt every render, so the effect reads it through a ref (the
-  // subscription itself stays stable for the bar's lifetime).
-  const ensureBellProjectDirectoryRef = useRef(ensureBellProjectDirectory)
-  useInsertionEffect(() => {
-    ensureBellProjectDirectoryRef.current = ensureBellProjectDirectory
-  })
-  useEffect(() => subscribeProjectDirectory((event) => {
-    if (event.type !== "directory_changed") return
-    bellDirectorySpaceRef.current = null
-    ensureBellProjectDirectoryRef.current()
-  }), [])
 
   // POO-467: the bell row click — same project-tab focus contract as the old
   // notification list (POO-205 C4 R4/F), plus the event deep link: a fresh

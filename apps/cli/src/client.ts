@@ -191,7 +191,11 @@ export class CliRpcClient {
       const id = crypto.randomUUID()
       const timeout = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Request timeout: ${channel} (${timeoutMs}ms)`))
+        // 审查 P2-2：超时错误带稳定码（REQUEST_TIMEOUT 在协议 KNOWN_ERROR_CODES
+        // 内），extAccess 的补丁 24 映射据此退 5，不再无码落 INTERNAL_ERROR。
+        const err = new Error(`Request timeout: ${channel} (${timeoutMs}ms)`)
+        ;(err as Error & { code?: string }).code = 'REQUEST_TIMEOUT'
+        reject(err)
       }, timeoutMs)
 
       this.pending.set(id, { resolve, reject, timeout })

@@ -1,9 +1,10 @@
 /**
  * 能力直通（POO-669 C2）— 错误码 → 退出码映射与 stderr 错误输出。
  *
- * 映射表 = 补丁 24 + r2.1 修正 3（收窄后）：
+ * 映射表 = 补丁 24 + r2.1 修正 3（收窄后）+ 审查 P2-2：
  * - 0 成功；1 非表内传输或内部错误；2 用法；3 需配对；4 Polo 不可用；
- *   5 拒绝或策略类；6 业务失败（CONFLICT 与 pm_*、prj_*、pc_* 透传）。
+ *   5 拒绝或策略类（含客户端 REQUEST_TIMEOUT）；6 业务失败（CONFLICT 与
+ *   pm_*、prj_*、pc_* 透传）。
  * - 握手 AUTH_FAILED 的逐命令差异（r2.1 修正 3）不进本表：
  *   cap<id>（pair token）→ 3 且删本地 pair 文件；unpair → 删本地 + 注明 +
  *   退 0；send → 删本地 pair 文件 + 回退 discovery 按结果退出；cap list
@@ -66,6 +67,9 @@ const DENIED_CODES = new Set([
   'EXT_ACCESS_CONFIRM_UNAVAILABLE',
   'EXT_ACCESS_RATE_LIMITED',
   'EXT_ACCESS_CAPABILITY_UNAVAILABLE',
+  // 客户端单次请求超时（审查 P2-2）：与补丁 24 的超时族同退 5，不再
+  // 无码落 INTERNAL_ERROR 退 1。
+  'REQUEST_TIMEOUT',
 ])
 
 /** 错误码 → 退出码（补丁 24 + r2.1 修正 3；AUTH_FAILED 由命令层决定，

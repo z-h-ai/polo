@@ -88,7 +88,7 @@ const listPairsMock = mock(async (): Promise<ListPairsResponse> => ({ enabled: t
 const pairRespondMock = mock(async (_pairId: string, _allow: boolean): Promise<{ ok: true }> => ({ ok: true }))
 const revokePairMock = mock(async (_pairId: string): Promise<{ ok: true }> => ({ ok: true }))
 const setEnabledMock = mock(async (_enabled: boolean): Promise<{ ok: true; enabled: boolean }> => ({ ok: true, enabled: _enabled }))
-const auditTailMock = mock(async (_limit?: number): Promise<{ lines: AuditLine[] }> => ({ lines: [] }))
+const auditTailMock = mock(async (_limit?: number): Promise<{ lines: AuditLine[]; filePath?: string }> => ({ lines: [] }))
 const homeDirMock = mock(async (): Promise<string> => '/home/tester')
 
 type Listener = (event: never) => void
@@ -226,9 +226,10 @@ describe('ExternalAccessSettingsPage — AC-C3-1 five sections render', () => {
     expect(screen.getByTestId('ext-access-enabled-toggle')).toBeTruthy()
     expect(screen.getByTestId('ext-access-pending-empty')).toBeTruthy()
     expect(screen.getByTestId('ext-access-authorized-empty')).toBeTruthy()
-    // Audit block: the file-path row (empty tail renders no table yet).
+    // Audit block: the file-path row (empty tail renders the empty state, no table).
     expect(screen.getByTestId('ext-access-audit-path')).toBeTruthy()
     expect(screen.getByTestId('ext-access-audit-path-copy')).toBeTruthy()
+    expect(screen.getByTestId('ext-access-audit-empty')).toBeTruthy()
     // Hint: the one-line polo pair.
     expect(screen.getByText(/polo pair/)).toBeTruthy()
     // No「打开」bridge anywhere in the audit block (裁决 3): only path + copy.
@@ -367,6 +368,15 @@ describe('ExternalAccessSettingsPage — AC-C3-6 audit rows', () => {
     expect(auditTailMock).toHaveBeenCalledWith(200)
   })
 
+  // POO-670 review (orphan key): settings.externalAccess.audit.empty existed in
+  // all seven locales with no reference — an empty tail now renders the copy.
+  it('an empty audit tail renders the empty state copy (no table)', async () => {
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('ext-access-audit-empty')).toBeTruthy())
+    expect(screen.getByTestId('ext-access-audit-empty').textContent).toContain('No audit entries yet')
+    expect(screen.queryByTestId('ext-access-audit-table')).toBeNull()
+  })
+
   it('a coded EXT_ACCESS_* failure surfaces the per-code copy (error.* family stays C0)', async () => {
     const coded = new Error('polo-rpc-code:EXT_ACCESS_RATE_LIMITED:stub')
     ;(coded as { code?: string }).code = 'EXT_ACCESS_RATE_LIMITED'
@@ -396,5 +406,31 @@ describe('ExternalAccessSettingsPage — AC-C3-8/9 audit path copy + authorized 
     expect(row.textContent).toContain('acc-1001')
     expect(row.textContent).toContain('Last used')
     expect(row.textContent).toContain('Active')
+  })
+
+  // POO-670 review P2-4: the server is the path authority (CONFIG_DIR may move
+  // via POLO_AI_CONFIG_DIR) — when the auditTail response carries `filePath`
+  // the page shows AND copies it, not the home-dir inference.
+  it('prefers the server-provided audit filePath over the home-dir inference (display + copy same value)', async () => {
+    const serverPath = '/custom/polo-config/external-access/audit.jsonl'
+    auditTailMock.mockImplementation(async (limit) => {
+      expect(limit).toBe(200)
+      return { lines: [], filePath: serverPath }
+    })
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('ext-access-audit-path')).toBeTruthy())
+    expect(screen.getByTestId('ext-access-audit-path').textContent).toBe(serverPath)
+    fireEvent.click(screen.getByTestId('ext-access-audit-path-copy'))
+    await waitFor(() => expect(clipboardWrites).toEqual([serverPath]))
+  })
+
+  it('keeps the home-dir inference when a re-read answers without filePath (no clobber)', async () => {
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('ext-access-audit-path')).toBeTruthy())
+    expect(screen.getByTestId('ext-access-audit-path').textContent).toBe('/home/tester/.polo-ai/external-access/audit.jsonl')
+    // A later push-driven re-read without the optional field must not blank the path.
+    firePush('changed', undefined)
+    await act(async () => {})
+    expect(screen.getByTestId('ext-access-audit-path').textContent).toBe('/home/tester/.polo-ai/external-access/audit.jsonl')
   })
 })
