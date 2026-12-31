@@ -904,7 +904,8 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       ctx,
       sessionId: string,
       command: import('@polo-ai/shared/protocol').SessionCommand
-    ) => {      // [leak fix] P1-3: clearActiveViewing is allowed through BEFORE the
+    ) => {
+      // [leak fix] P1-3: clearActiveViewing is allowed through BEFORE the
       // session-scope assertion — the token CAS is safe by construction
       // (scoped to the token's own binding, no session lookup needed) and the
       // session may legitimately have been deleted while its view stayed

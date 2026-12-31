@@ -4467,8 +4467,11 @@ export class SessionManager implements ISessionManager {
    * pipeline with a `capability_confirm` marker. respondToPermission's
    * capability_confirm branch settles it and rejects alwaysAllow /
    * remember / persistent outright. NOT a module-level singleton gate
-   * (patch 38 ⑮). Paired headless turns never get here — the eligibility
-   * matrix refuses and CLI-direct calls use the app-level service.
+   * (patch 38 ⑮). Paired headless turns DO get capability tools (the
+   * eligibility matrix arms them) but never get HERE — the facade routes
+   * their high-risk confirms to the app-level card (二轮审查 P1-2b /
+   * AC-C1-18); CLI-direct calls use the app-level service too. The guard
+   * below is the fail-closed backstop for non-desktop/hidden turns.
    */
   private presentCapabilityConfirmOnDesktopTurn(
     managed: ManagedSession,
