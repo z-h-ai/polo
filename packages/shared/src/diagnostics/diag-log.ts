@@ -137,6 +137,16 @@ const EVENT_FIELDS = {
   // `connector_worker_respawn` = the wechat worker auto-respawn ladder
   // (`attempt` = 1-based; ok:false + reason:'crash_loop' = ladder exhausted).
   connector_worker_respawn: ['connector', 'ok', 'attempt', 'reason'],
+  // POO-665: the inbound merge layer + chat media + quote fetch + outbound
+  // chat-file sends. Counts and machine codes ONLY — never message ids,
+  // message text or file keys. `mode` ∈ silence|pair|limit|single;
+  // media `reason` ∈ download_failed|too_large|timeout|unsupported;
+  // quote `reason` ∈ not_found|error|timeout; chat-file `reason` ∈
+  // sent|too_large|unsupported_type|platform_rejected|stage_failed.
+  messaging_inbound_merged: ['platform', 'count', 'mode'],
+  connector_inbound_media_failed: ['connector', 'ok', 'reason'],
+  connector_quote_unavailable: ['connector', 'ok', 'reason'],
+  connector_chat_file_send: ['connector', 'ok', 'reason'],
   config_recovered: ['source', 'reason'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.

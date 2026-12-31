@@ -290,6 +290,8 @@ export interface SessionScopedToolsCacheKeyParts {
   allowChatFileSend: boolean;
   /** POO-566 D4: the request_plan_mode per-turn gate (a flip must rebuild). */
   allowPlanModeRequest: boolean;
+  /** POO-667 C0: the 13 capability tools' per-turn gate (a flip must rebuild). */
+  allowPoloCapabilities: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
   /**
@@ -302,7 +304,7 @@ export interface SessionScopedToolsCacheKeyParts {
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cat-${parts.renderUiCatalogKey}::sa-${parts.officialSubAgentsKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cap-${parts.allowPoloCapabilities ? '1' : '0'}::cat-${parts.renderUiCatalogKey}::sa-${parts.officialSubAgentsKey}`;
 }
 
 // ============================================================
@@ -523,6 +525,17 @@ export interface SessionScopedToolsOptions {
    */
   allowPlanModeRequest?: boolean;
   /**
+   * POO-667 C0: register the 13 Polo capability tools (project lifecycle +
+   * members + Feishu connector lifecycle). Fail-closed — the session layer
+   * arms it per turn ONLY from the eligibility matrix (desktop main-session
+   * turns bound to the CURRENT space; headless turns only when the caller is
+   * a PAIRED CLI-driven turn). C0 passes the flag through; the stamping
+   * (computeCapabilityToolsEligibility) arrives with C1, so every consumer
+   * that omits it keeps its exact previous tool set. Participates in the
+   * cache key so an armed turn and a bare turn never share a toolset.
+   */
+  allowPoloCapabilities?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -585,6 +598,9 @@ export function getSessionScopedTools(
   // POO-566 D4: the request_plan_mode per-turn gate (cache key part; fail
   // closed — desktop attended turns on a plan-capable backend only).
   const allowPlanModeRequest = options?.allowPlanModeRequest ?? false;
+  // POO-667 C0: the 13 capability tools' per-turn gate (cache key part;
+  // fail closed — the stamping arrives with C1, C0 passes the flag only).
+  const allowPoloCapabilities = options?.allowPoloCapabilities ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -619,6 +635,7 @@ export function getSessionScopedTools(
     allowDelegate,
     allowChatFileSend,
     allowPlanModeRequest,
+    allowPoloCapabilities,
     renderUiCatalogKey,
     officialSubAgentsKey,
   });
@@ -690,6 +707,9 @@ export function getSessionScopedTools(
       // POO-566 D4: the plan-mode request rides its own per-turn gate —
       // fail closed, and the cache-key part makes a flip rebuild the toolset.
       allowPlanModeRequest,
+      // POO-667 C0: the 13 capability tools ride their own per-turn gate —
+      // fail closed, and the cache-key part makes a flip rebuild the toolset.
+      allowPoloCapabilities,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));

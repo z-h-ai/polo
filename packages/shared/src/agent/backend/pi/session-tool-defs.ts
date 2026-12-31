@@ -73,6 +73,11 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // false, fail closed — the Claude backend and every unattended entry
     // never see the tool).
     allowPlanModeRequest: options?.allowPlanModeRequest,
+    // POO-667 C0: the 13 capability tools (project_* / connector_feishu_*)
+    // ride their own per-turn gate (default false, fail closed — desktop
+    // main-session turns bound to the current space, or PAIRED headless
+    // turns, only). Pass-through only; the canonical filter owns the gate.
+    allowPoloCapabilities: options?.allowPoloCapabilities,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.

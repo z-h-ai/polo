@@ -1991,6 +1991,37 @@ export interface ElectronAPI {
   // Negotiated R3 space list (POO-196 D6, retained) — account-scoped.
   pmListProductSpacesR3(input: import('@polo-ai/shared/protocol').PmListProductSpacesR3Input): Promise<import('@polo-ai/shared/protocol').PmProductSpacesListR3Response>
 
+  // 能力直通 (POO-667 C0): the external-access (extAccess) renderer surface.
+  // Six methods + six listeners, all LOCAL_ONLY; the CLI-only channels
+  // (pairRequest/pairStatus/capabilities/invoke) deliberately have no
+  // renderer entry — they are addressed by the paired CLI. Payload types are
+  // the patch-36 contract in @polo-ai/shared/protocol; handlers arrive with
+  // C1 (the C0 card lands the contract rows only).
+  /** Approve/deny ONE pending pairing request (renderer authority). */
+  extAccessPairRespond(pairId: string, allow: boolean): Promise<{ ok: true }>
+  /** The pair store read: global enabled flag + records — never secrets. */
+  extAccessListPairs(): Promise<{ enabled: boolean; pairs: import('@polo-ai/shared/protocol').PairRecord[] }>
+  /** Revoke one pairing. Renderers may revoke ANY pair; a paired CLI only itself (handler-checked). */
+  extAccessRevokePair(pairId: string): Promise<{ ok: true }>
+  /** The global external-access kill switch (off = refuse new pairs, pause all pairs). */
+  extAccessSetEnabled(enabled: boolean): Promise<{ ok: true; enabled: boolean }>
+  /** Answer ONE pending high-risk confirmation. `accepted:false` = already settled or unknown id. */
+  extAccessConfirmRespond(requestId: string, allow: boolean): Promise<{ ok: true; accepted: boolean }>
+  /** The audit tail (≤200 lines) for the settings page; `filePath` is the server-resolved real audit path (review P2-4 — never guessed renderer-side). */
+  extAccessAuditTail(limit?: number): Promise<import('@polo-ai/shared/protocol').AuditTailResponse>
+  /** Push (all): a CLI asked to pair — everything but pairId/timestamps is caller self-reported. */
+  onExtAccessPairRequested(callback: (event: import('@polo-ai/shared/protocol').PairRequestedEvent) => void): () => void
+  /** Push (all; 裁决 5): one pairing request settled — every overlay self-closes on its id, first answer wins. */
+  onExtAccessPairResolved(callback: (event: import('@polo-ai/shared/protocol').PairResolvedEvent) => void): () => void
+  /** Push (all): ONE pending high-risk confirmation (titleKey + ≤200-char summary, no raw args). */
+  onExtAccessConfirmRequested(callback: (event: import('@polo-ai/shared/protocol').CapabilityConfirmRequest) => void): () => void
+  /** Push (all; 裁决 5): one confirmation settled — overlays self-close on the requestId. */
+  onExtAccessConfirmResolved(callback: (event: import('@polo-ai/shared/protocol').CapabilityConfirmResolvedEvent) => void): () => void
+  /** Push (all, no payload): any pair-store mutation — the page re-reads extAccessListPairs. */
+  onExtAccessChanged(callback: () => void): () => void
+  /** Push (all): the project directory changed (C4 change executors); the bridge filters on the payload scope. */
+  onProjectMembersChanged(callback: (event: import('@polo-ai/shared/protocol').ProjectMembersChangedEvent) => void): () => void
+
   // Member apps (POO-205, Q7/Q11): each space's "我的应用". The bundle bytes
   // never transit the renderer — create hands over a Main-packaged zip path;
   // publish/withdraw act on the committed space only.

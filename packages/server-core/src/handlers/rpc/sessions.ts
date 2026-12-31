@@ -618,9 +618,28 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     // stale renderer may still send — kbCollectionIds/kbReferences/
     // kbModelContext — are simply no longer read anywhere downstream; the
     // plain spread carries them as inert extra keys.)
-    const { projectAssetRefs: _clientProjectAssetRefs, projectModelContext: _clientProjectModelContext, ...trustedOptions } = options ?? {}
+    //
+    // POO-668 C1 (patch 13): the client-supplied `pairedCaller` is dropped
+    // the same way — the pairing fact is HOST-STAMPED from the transport
+    // identity (ctx.caller), never accepted from the wire. CLI-class callers
+    // (legacy-cli / paired) are additionally clamped: their turn source is
+    // ALWAYS 'headless' regardless of what the client self-reported (r2
+    // patch 02(a) widened the r1 desktop-clamp to any reported value), and
+    // pairedCaller distinguishes the two. renderer/browser/remote/missing
+    // callers are not stamped (今日行为不钳制; WebUI forms unaffected —
+    // AC-C1-7). 二轮审查 P1-2：配对身份 pairedPairId 同一纪律——线上自带
+    // 的一律剥离，`paired` 调用方由服务端从 ctx.caller.pairId 盖章（总闸
+    // 逐次复核配对状态与总开关的事实来源）。
+    const { projectAssetRefs: _clientProjectAssetRefs, projectModelContext: _clientProjectModelContext, pairedCaller: _clientPairedCaller, pairedPairId: _clientPairedPairId, ...trustedOptions } = options ?? {}
+    const callerStamp: Pick<SendMessageOptions, 'invocationSource' | 'pairedCaller' | 'pairedPairId'> | {} =
+      ctx.caller?.kind === 'paired'
+        ? { invocationSource: 'headless' as const, pairedCaller: true, pairedPairId: ctx.caller.pairId }
+        : ctx.caller?.kind === 'legacy-cli'
+          ? { invocationSource: 'headless' as const, pairedCaller: false }
+          : {}
     const sendOptions: SendMessageOptions = {
       ...trustedOptions,
+      ...callerStamp,
       ...(projectAssetRefs && projectAssetRefs.length > 0 ? { projectAssetRefs } : {}),
       ...(resolvedProject?.modelContext ? { projectModelContext: resolvedProject.modelContext } : {}),
     }
@@ -821,6 +840,24 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
   // Consolidated Command Handlers
   // ==========================================================================
 
+  // POO-668 C1 (r2.1 修正 1): the two plan-continuation commands start agent
+  // work whose continuation turn is hardcoded 'desktop' (plan-controller
+  // requires a desktop source to emit the plan directive — :17194/:16684/
+  // :19750). Only renderer-class callers may trigger them: legacy-cli and
+  // paired callers are refused with EXT_ACCESS_CHANNEL_NOT_ALLOWED (an
+  // intentional narrowing — CLI never issued these two commands today, 不变
+  // 项 3 edge (c)); renderer/browser/remote/missing-caller keeps today's
+  // behavior (AC-C1-11/12).
+  const assertPlanContinuationCallerAllowed = (ctx: RequestContext): void => {
+    const kind = ctx.caller?.kind
+    if (kind === 'legacy-cli' || kind === 'paired') {
+      throw Object.assign(
+        new Error('计划续跑与计划模式裁决仅渲染方可触发（CLI 请在 Polo 界面操作）'),
+        { code: 'EXT_ACCESS_CHANNEL_NOT_ALLOWED' },
+      )
+    }
+  }
+
   // Commands that mutate session data or can trigger agent work are refused
   // in the offline read-only view; only the local history-reading and
   // navigation commands below stay available.
@@ -999,6 +1036,10 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
             : { action: command.action, planPath: command.planPath },
         )
       case 'resolvePlanModeRequest':
+        // POO-668 C1 (r2.1 修正 1): the action-level caller check — the
+        // transport's authorizeRequest passes sessions:command (frozen
+        // channel), so THIS is where the CLI-class refusal lives.
+        assertPlanContinuationCallerAllowed(ctx)
         // POO-565 U8 (Q22): the capsule click — window-open settles in place,
         // window-closed (restart recovery) starts the continuation turn.
         // Review P2-6: the action is validated, not defaulted — an unknown
@@ -1078,7 +1119,9 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.goalEnd(sessionId)
       // POO-481 U4: explicit plan (task list) resume — server-authoritative
       // like the goal lifecycle; fails closed on missing/terminal plans.
+      // POO-668 C1 (r2.1 修正 1): action-level caller check (see the helper).
       case 'planResume':
+        assertPlanContinuationCallerAllowed(ctx)
         return sessionManager.planResume(sessionId)
       // POO-467 (A5): `clearActiveViewing` never reaches this switch — the
       // token-CAS early intercept above handles it BEFORE the session-scope

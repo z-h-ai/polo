@@ -3232,3 +3232,90 @@ exit 1
     }
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-665 U5 — media parsing: image/file keys from the three content shapes,
+// unsupported kinds (voice/video/sticker/unknown), and the quote-field
+// fallbacks (parent_id / upper_message_id).
+// ---------------------------------------------------------------------------
+
+describe('mapConsumeLine media (POO-665 U5)', () => {
+  const seen = new Set<string>()
+
+  test('JSON content shape: image_key → photo attachment, empty text', () => {
+    const event = mapConsumeLine(JSON.stringify({
+      message_id: 'om-img-1', sender_id: 'ou_owner', chat_type: 'p2p',
+      message_type: 'image',
+      content: JSON.stringify({ image_key: 'img_v2_abc' }),
+    }), seen)
+    expect(event?.text).toBe('')
+    expect(event?.attachments).toEqual([{ type: 'photo', fileId: 'img_v2_abc' }])
+    expect(event?.unsupported).toBeUndefined()
+  })
+
+  test('JSON content shape: file_key + file_name → document attachment', () => {
+    const event = mapConsumeLine(JSON.stringify({
+      message_id: 'om-file-1', sender_id: 'ou_owner', chat_type: 'p2p',
+      message_type: 'file',
+      content: JSON.stringify({ file_key: 'file_v2_xyz', file_name: '报告.xlsx' }),
+    }), seen)
+    expect(event?.text).toBe('')
+    expect(event?.attachments).toEqual([{ type: 'document', fileId: 'file_v2_xyz', fileName: '报告.xlsx' }])
+  })
+
+  test('rendered marker shape: <image key="…"/> / <file key="…" name="…"/>', () => {
+    const img = mapConsumeLine(JSON.stringify({
+      message_id: 'om-img-2', sender_id: 'ou_owner', chat_type: 'p2p',
+      message_type: 'image', content: '<image key=\"img_v2_mark\"/>',
+    }), seen)
+    expect(img?.attachments).toEqual([{ type: 'photo', fileId: 'img_v2_mark' }])
+
+    const file = mapConsumeLine(JSON.stringify({
+      message_id: 'om-file-2', sender_id: 'ou_owner', chat_type: 'p2p',
+      message_type: 'file', content: '<file key=\"file_v2_mark\" name=\"清单.xlsx\"/>',
+    }), seen)
+    expect(file?.attachments).toEqual([{ type: 'document', fileId: 'file_v2_mark', fileName: '清单.xlsx' }])
+  })
+
+  test('bare key shape (message_type missing → inferred from content)', () => {
+    const event = mapConsumeLine(JSON.stringify({
+      message_id: 'om-img-3', sender_id: 'ou_owner', chat_type: 'p2p',
+      content: 'img_v2_bare',
+    }), seen)
+    expect(event?.text).toBe('')
+    expect(event?.attachments).toEqual([{ type: 'photo', fileId: 'img_v2_bare' }])
+    // A text message WITHOUT any key keeps today's text behavior.
+    const text = mapConsumeLine(JSON.stringify({
+      message_id: 'om-text-3', sender_id: 'ou_owner', chat_type: 'p2p',
+      content: JSON.stringify({ text: '普通的一句话' }),
+    }), seen)
+    expect(text?.text).toBe('普通的一句话')
+    expect(text?.attachments).toBeUndefined()
+  })
+
+  test('voice / video / sticker map to their unsupported kinds; an unknown declared type → other', () => {
+    expect(mapConsumeLine(JSON.stringify({
+      message_id: 'om-au', sender_id: 'u', chat_type: 'p2p', message_type: 'audio', content: '{}',
+    }), seen)?.unsupported).toEqual(['voice'])
+    expect(mapConsumeLine(JSON.stringify({
+      message_id: 'om-me', sender_id: 'u', chat_type: 'p2p', message_type: 'media', content: '{}',
+    }), seen)?.unsupported).toEqual(['video'])
+    expect(mapConsumeLine(JSON.stringify({
+      message_id: 'om-st', sender_id: 'u', chat_type: 'p2p', message_type: 'sticker', content: '{}',
+    }), seen)?.unsupported).toEqual(['sticker'])
+    expect(mapConsumeLine(JSON.stringify({
+      message_id: 'om-unk', sender_id: 'u', chat_type: 'p2p', message_type: 'share_chat', content: '{}',
+    }), seen)?.unsupported).toEqual(['other'])
+    // text/post/interactive never count as unsupported.
+    expect(mapConsumeLine(JSON.stringify({
+      message_id: 'om-po', sender_id: 'u', chat_type: 'p2p', message_type: 'post', content: '{}',
+    }), seen)?.unsupported).toBeUndefined()
+  })
+
+  test('quote fields: reply_to > root_id > parent_id > upper_message_id', () => {
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'q1', sender_id: 'u', chat_type: 'p2p', reply_to: 'om-r', root_id: 'om-root', parent_id: 'om-p', upper_message_id: 'om-u' }), new Set())?.replyToMessageId).toBe('om-r')
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'q2', sender_id: 'u', chat_type: 'p2p', root_id: 'om-root', parent_id: 'om-p' }), new Set())?.replyToMessageId).toBe('om-root')
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'q3', sender_id: 'u', chat_type: 'p2p', parent_id: 'om-p', upper_message_id: 'om-u' }), new Set())?.replyToMessageId).toBe('om-p')
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'q4', sender_id: 'u', chat_type: 'p2p', upper_message_id: 'om-u' }), new Set())?.replyToMessageId).toBe('om-u')
+  })
+})

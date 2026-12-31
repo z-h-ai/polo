@@ -1848,7 +1848,13 @@ export function HomePage({ onEnterProject }: {
   // refreshes the mounted home grid — a rename follows without a remount.
   // That is an improvement, recorded in the card.
   useEffect(() => subscribeProjectDirectory(event => {
-    if (event.type !== 'updated') return
+    // POO-670 C3 (patch 34): a server-side directory mutation arrives as a
+    // `directory_changed` bus event (the ProjectMembersChangedBridge fans the
+    // projectMembers:changed push out) — same dual re-read as the settings
+    // save's `updated` event. The open-tab reconciliation still belongs to
+    // the directory reads themselves (reconcileOpenProjectTabs on reload);
+    // a projectIds filter is pointless here: the grid IS the directory.
+    if (event.type !== 'updated' && event.type !== 'directory_changed') return
     reloadProjects()
     reloadArchived()
   }), [reloadArchived, reloadProjects])

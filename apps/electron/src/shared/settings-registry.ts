@@ -73,6 +73,10 @@ export const SETTINGS_PAGES = [
   // mounts), so enterprise-space users — who cannot reach the assistant
   // permissions page — can revoke persisted grants from the account menu.
   { id: 'permission-grants' as const, labelKey: 'settings.permissionGrants.title', descriptionKey: 'settings.permissionGrants.description', scope: 'polo' },
+  // POO-670 C3: 「外部访问」sits right after「权限授予」(patch 30 order) —
+  // pairing CLIs, the kill switch, pending/authorized lists and the audit
+  // trail are account-level client-shell concerns, so Polo scope.
+  { id: 'external-access' as const, labelKey: 'settings.externalAccess.title', descriptionKey: 'settings.externalAccess.description', scope: 'polo' },
   { id: 'app' as const, labelKey: 'settings.app.title', descriptionKey: 'settings.app.description', scope: 'polo' },
   { id: 'shortcuts' as const, labelKey: 'settings.shortcuts.title', descriptionKey: 'settings.shortcuts.description', scope: 'polo' },
   // server stays feature-flag gated and belongs to the Polo scope when enabled.

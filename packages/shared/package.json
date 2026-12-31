@@ -45,6 +45,7 @@
     "./auth": "./src/auth/index.ts",
     "./auth/callback-page": "./src/auth/callback-page.ts",
     "./auth/types": "./src/auth/types.ts",
+    "./capabilities": "./src/capabilities/manifest.ts",
     "./config": "./src/config/index.ts",
     "./config/home-quick-access": "./src/config/home-quick-access.ts",
     "./config/home-recent": "./src/config/home-recent.ts",
