@@ -38,6 +38,15 @@ import { PM_LOCAL_ERROR_CODES, type PmLocalErrorCode } from './project-members-c
 import { SESSION_PROJECT_ERROR_CODES, type SessionProjectErrorCode } from './session-project'
 import { MYAPPS_LOCAL_ERROR_CODES, type MyAppsLocalErrorCode } from './my-apps-codes'
 import { SUB_AGENTS_ERROR_CODES, type SubAgentErrorCode } from './sub-agent-codes'
+// 能力直通 (POO-667 C0): the extAccess coded-error leaf (zero zod, same
+// discipline as sub-agent-codes) + the push payload shapes of the extAccess
+// family and projectMembers:changed (patch 36). The CapabilityInvokeResult
+// here is the wire MIRROR of the canonical shape in
+// @polo-ai/session-tools-core (capability-types.ts) — session-tools-core
+// never imports @polo-ai/shared (leaf discipline), so the mirror travels
+// this direction only; equality is type-pinned in
+// __tests__/external-access-codes.test.ts.
+import { EXT_ACCESS_ERROR_CODES, type ExtAccessErrorCode } from './external-access-codes'
 
 // ---------------------------------------------------------------------------
 // Message envelope
@@ -147,6 +156,7 @@ export type ErrorCode =
   | SessionProjectErrorCode
   | MyAppsLocalErrorCode
   | SubAgentErrorCode
+  | ExtAccessErrorCode
 
 /**
  * Every code the transport preserves across the wire. This set MUST stay in
@@ -244,6 +254,15 @@ export const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   // transport — field-level draft failures ride the ok:false issues[] result,
   // never these codes.
   ...SUB_AGENTS_ERROR_CODES,
+  // ExtAccessErrorCode (POO-667 C0): the extAccess family's own boundary
+  // codes (pairing lifecycle, caller-class policy, high-risk confirmation
+  // outcomes, library.upload conflict). C1's handlers raise them and the
+  // CLI/renderer per-code recovery copy (C2/C3) branches on them — without
+  // this spread the transport rewrites every one to HANDLER_ERROR and the
+  // code → exit-code / i18n mappings collapse. Bad secrets keep riding the
+  // existing AUTH_FAILED; field-level argument failures ride validation_error
+  // / service-layer codes (patch 05), never these.
+  ...EXT_ACCESS_ERROR_CODES,
 ])
 
 export function isErrorCode(value: unknown): value is ErrorCode {
@@ -264,6 +283,161 @@ export class CodedError extends Error {
     this.code = code
     this.name = 'CodedError'
   }
+}
+
+// ---------------------------------------------------------------------------
+// 能力直通 (POO-667 C0) — extAccess / projectMembers:changed payloads
+//
+// Contract-only card: these shapes are the patch-36 payload table. No
+// handler exists yet (C1). The CapabilityInvokeResult is the wire MIRROR of
+// the canonical type in @polo-ai/session-tools-core/capability-types.ts
+// (that package never imports @polo-ai/shared — leaf discipline); the
+// mirror's equality is type-pinned in __tests__/external-access-codes.test.ts.
+// ---------------------------------------------------------------------------
+
+/** Where one capability invocation came from (audit `source` / confirm source). */
+export type CapabilitySource = 'cli-direct' | 'cli-turn' | 'chat'
+
+/** One line of `~/.polo-ai/external-access/audit.jsonl` (plan「CLI 安全门机制」). */
+export interface AuditLine {
+  v: 1
+  seq: number
+  ts: string
+  source: CapabilitySource
+  pairId?: string
+  pairName?: string
+  sessionId?: string
+  /** Capability id from the manifest. */
+  capability: string
+  risk: 'standard' | 'high'
+  /** summarizeArgs-generated one-liner, ≤200 chars, never raw args/secrets. */
+  summary: string
+  outcome:
+    | 'allowed'
+    | 'denied'
+    | 'confirm_approved'
+    | 'confirm_denied'
+    | 'confirm_timeout'
+    | 'confirm_unavailable'
+    | 'failed'
+  errorCode?: string
+  durationMs: number
+}
+
+/**
+ * Main → renderer push `extAccess:pairRequested` (all): a CLI asked to pair.
+ * Everything except pairId and the timestamps is caller self-reported — the
+ * overlay labels it as such (C3).
+ */
+export interface PairRequestedEvent {
+  pairId: string
+  name: string
+  pid: number
+  cliVersion: string
+  workspaceId: string
+  requestedAt: string
+  /** 5-minute TTL from requestedAt. */
+  expiresAt: string
+}
+
+/** Terminal status of one pairing request (push `extAccess:pairResolved`). */
+export interface PairResolvedEvent {
+  pairId: string
+  status: 'approved' | 'denied' | 'expired'
+  workspaceId?: string
+}
+
+/**
+ * One pairing record for the settings page (response of
+ * `extAccess:listPairs`). NEVER carries the secret or its hash — those stay
+ * in the pair store (C1).
+ */
+export interface PairRecord {
+  pairId: string
+  name: string
+  status: 'pending' | 'approved' | 'denied' | 'revoked' | 'expired'
+  createdAt: string
+  expiresAt?: string
+  approvedAt?: string
+  approvedByAccountId?: string
+  approvedByWorkspaceId?: string
+  revokedAt?: string
+  lastSeenAt?: string
+}
+
+/** How a pending high-risk confirmation settled (push `extAccess:confirmResolved`). */
+export type CapabilityConfirmOutcome = 'approved' | 'denied' | 'timeout' | 'unavailable'
+
+/**
+ * Main → renderer push `extAccess:confirmRequested` (all): ONE pending
+ * high-risk confirmation. `summary` is the manifest's summarizeArgs
+ * one-liner (≤200 chars, no raw args); `titleKey` resolves per locale.
+ */
+export interface CapabilityConfirmRequest {
+  requestId: string
+  /** Capability id from the manifest. */
+  capabilityId: string
+  titleKey: string
+  summary: string
+  source: CapabilitySource
+  pairId: string
+  pairName?: string
+  sessionId?: string
+  workspaceId: string
+  createdAt: string
+  /** 120-second confirm window from createdAt. */
+  expiresAt: string
+}
+
+/** Terminal state of ONE pending confirmation (push `extAccess:confirmResolved`). */
+export interface CapabilityConfirmResolvedEvent {
+  requestId: string
+  outcome: CapabilityConfirmOutcome
+}
+
+/**
+ * One row of the `extAccess:capabilities` catalog (CLI `polo cap list`).
+ * `summaryKey` = `capability.<id>.summary`; `supportsWait` ⇔ the manifest
+ * entry carries a `wait` probe.
+ */
+export interface CapabilityListEntry {
+  id: string
+  domain: 'project' | 'library' | 'connector' | 'system'
+  risk: 'standard' | 'high'
+  /** Usable from conversation session tools (13 first-batch entries). */
+  chat: boolean
+  /** Usable via `polo cap` (all 17 first-batch entries). */
+  cli: boolean
+  status: 'exposed' | 'not_exposed' | 'ui_action'
+  supportsWait: boolean
+  summaryKey: string
+}
+
+/**
+ * Wire MIRROR of @polo-ai/session-tools-core `CapabilityInvokeResult`
+ * (patch 05). Business failures answer `ok:false` and never throw; `error`
+ * is EXT_ACCESS_* (16 codes) | 'validation_error' | the service-layer code
+ * verbatim (pm_* / prj_* / pc_* …); `message` is the service text verbatim
+ * with field paths and allowed values (POO-361); `data` carries structured
+ * supplements — conflict rows only today (patch 27).
+ */
+export type CapabilityInvokeResult =
+  | { ok: true; data: unknown; message: string }
+  | { ok: false; error: string; message: string; data?: unknown }
+
+/**
+ * Main → renderer push `projectMembers:changed` (all; patch 32). Sent by
+ * C4's change executors after EVERY successful project/member mutation so
+ * the renderer directory/roster stores reload; `scope` lets windows of other
+ * account+space combinations ignore it.
+ */
+export interface ProjectMembersChangedEvent {
+  v: 1
+  scope: { accountId: string; productSpaceId: string }
+  kind: 'project' | 'member'
+  reason: 'create' | 'update' | 'archive' | 'restore' | 'member_add' | 'member_update_role' | 'member_remove'
+  projectIds: string[]
+  source: CapabilitySource
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +496,17 @@ export const PROJECT_FILE_UPLOAD_RPC_TIMEOUT_MS = 10 * 60 * 1000
 export const TOOL_CONNECTOR_RPC_TIMEOUT_MS = 10 * 60 * 1000
 
 /**
+ * 能力直通 (POO-667 C0): `extAccess:invoke` — the ONE audited capability
+ * execution entry. The CLI's worst legitimate await stacks a high-risk
+ * confirmation (server 120s card, CLI --confirm-timeout up to 600s) on top
+ * of long-running executors, and `library.upload` alone owns a 10-minute
+ * budget (patch 23: CLI request timeout for that capability = 600_000, the
+ * same value). 10 minutes mirrors the attachment-store / tool-connector
+ * ceilings above.
+ */
+export const EXT_ACCESS_INVOKE_RPC_TIMEOUT_MS = 10 * 60 * 1000
+
+/**
  * Per-channel MINIMUM RPC timeouts. Only channels whose work is unboundedly
  * long (local installs, large local file copies, user-driven OAuth flows)
  * appear here; every other channel keeps the caller's default.
@@ -337,6 +522,9 @@ const LONG_RPC_CHANNELS: Record<string, number> = {
   // real-connect probe — see TOOL_CONNECTOR_RPC_TIMEOUT_MS above.
   'connectors:startToolOAuth': TOOL_CONNECTOR_RPC_TIMEOUT_MS,
   'connectors:connectTool': TOOL_CONNECTOR_RPC_TIMEOUT_MS,
+  // 能力直通 (POO-667 C0): the audited capability invoke entry — see
+  // EXT_ACCESS_INVOKE_RPC_TIMEOUT_MS above.
+  'extAccess:invoke': EXT_ACCESS_INVOKE_RPC_TIMEOUT_MS,
 }
 
 export function getRpcRequestTimeoutMs(channel: string, defaultTimeoutMs: number): number {

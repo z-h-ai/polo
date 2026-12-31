@@ -748,6 +748,37 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // Space skill catalog reads run on the local trusted Admin session fence,
   // same boundary as the rest of productSpace.*.
   RPC_CHANNELS.productSpace.LIST_SKILLS,
+
+  // 能力直通 (POO-667 C0): the extAccess family — CLI pairing, capability
+  // catalog, the ONE audited invoke entry, the renderer management channels
+  // and the pushes. Pairing secrets, the pair store and the audit log live
+  // in THIS device's ~/.polo-ai/external-access/ (C1) and the caller-class
+  // policy (renderer / paired / legacy-cli / remote) is enforced Electron
+  // main-side; a remote workspace server has no pair store, so the whole
+  // family must never proxy (plan 调用方策略表, patch 19 — 配对方调 pm:* 、
+  // pc:* 原始通道一律被拒，外部写操作必须走 cap).
+  RPC_CHANNELS.extAccess.PAIR_REQUEST,
+  RPC_CHANNELS.extAccess.PAIR_STATUS,
+  RPC_CHANNELS.extAccess.CAPABILITIES,
+  RPC_CHANNELS.extAccess.INVOKE,
+  RPC_CHANNELS.extAccess.PAIR_RESPOND,
+  RPC_CHANNELS.extAccess.LIST_PAIRS,
+  RPC_CHANNELS.extAccess.REVOKE_PAIR,
+  RPC_CHANNELS.extAccess.SET_ENABLED,
+  RPC_CHANNELS.extAccess.CONFIRM_RESPOND,
+  RPC_CHANNELS.extAccess.AUDIT_TAIL,
+  // Pushes (Main → renderer): same boundary as the channels they mirror.
+  RPC_CHANNELS.extAccess.PAIR_REQUESTED,
+  RPC_CHANNELS.extAccess.PAIR_RESOLVED,
+  RPC_CHANNELS.extAccess.CONFIRM_REQUESTED,
+  RPC_CHANNELS.extAccess.CONFIRM_RESOLVED,
+  RPC_CHANNELS.extAccess.CHANGED,
+
+  // 能力直通 (POO-667 C0): the project-directory refresh push. Fired by C4's
+  // change executors on the LOCAL server that owns the trusted space scope;
+  // like the rest of the pm namespace it re-proves the committed fence
+  // server-side and has no remote consumer.
+  RPC_CHANNELS.projectMembers.CHANGED,
 ])
 
 // ---------------------------------------------------------------------------
