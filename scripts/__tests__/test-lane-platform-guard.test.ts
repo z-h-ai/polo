@@ -45,7 +45,7 @@ describe('test-lane-platform-guard.sh filter（纯函数面，平台＝参数注
     expect(result.stderr).toContain('清单 blob ）')
   })
 
-  it('Darwin 注入＝零变化：不读清单、stdout 原样、stderr 零输出', () => {
+  it('Darwin 注入＝零变化：不读清单、stdout 仅 ./ 归一、stderr 零输出', () => {
     const manifest = makeManifest('apps/a.test.ts # darwin 夹具\n')
     const stdin = 'apps/a.test.ts\nkept/c.test.ts\n'
     const result = runFilter('Darwin', manifest, stdin)
@@ -56,17 +56,23 @@ describe('test-lane-platform-guard.sh filter（纯函数面，平台＝参数注
     const missing = runFilter('darwin', join(tmpdir(), 'poo628-no-such-list.txt'), stdin)
     expect(missing.stdout).toBe(stdin)
     expect(missing.stderr).toBe('')
+    // 直通出口同样 ./ 归一（评审 P3 回归钉）：darwin 直通若不剥前缀，调用方
+    // spawn 再补 ./ 会出 ././path 双前缀。三种直通出口（darwin／清单不可读／
+    // 零条目）与过滤路径同形。
+    const dotted = runFilter('Darwin', manifest, './apps/a.test.ts\nkept/c.test.ts\n')
+    expect(dotted.stdout).toBe('apps/a.test.ts\nkept/c.test.ts\n')
+    expect(dotted.stderr).toBe('')
   })
 
-  it('空清单不炸：清单缺失、清单零条目、stdin 为空都安全通过', () => {
-    const missing = runFilter('Linux', join(tmpdir(), 'poo628-no-such-list.txt'), 'x.test.ts\n')
+  it('空清单不炸：清单缺失、清单零条目、stdin 为空都安全通过；两个直通出口同样 ./ 归一', () => {
+    const missing = runFilter('Linux', join(tmpdir(), 'poo628-no-such-list.txt'), './x.test.ts\n')
     expect(missing.status).toBe(0)
-    expect(missing.stdout).toBe('x.test.ts\n')
+    expect(missing.stdout).toBe('x.test.ts\n') // 清单不可读直通出口也归一 ./（回归钉）
     expect(missing.stderr).toContain('清单不可读')
 
-    const empty = runFilter('Linux', makeManifest('# 只有注释\n\n'), 'x.test.ts\n')
+    const empty = runFilter('Linux', makeManifest('# 只有注释\n\n'), './x.test.ts\n')
     expect(empty.status).toBe(0)
-    expect(empty.stdout).toBe('x.test.ts\n')
+    expect(empty.stdout).toBe('x.test.ts\n') // 零条目直通出口也归一 ./（回归钉）
     expect(empty.stderr).toBe('')
 
     const noStdin = runFilter('Linux', makeManifest('apps/a.test.ts\n'), '')
@@ -90,7 +96,7 @@ describe('test-lane-platform-guard.sh filter（纯函数面，平台＝参数注
     // 验证解析路径（blob 在 darwin 注入下不产生，故只钉条目解析）。
     const entries = spawnSync('bash', [guard, 'entries', realManifest], { encoding: 'utf8', cwd: repoRoot })
     expect(entries.status).toBe(0)
-    expect(entries.stdout.split('\n').filter((l) => l !== '').length).toBe(7)
+    expect(entries.stdout.split('\n').filter((l) => l !== '').length).toBe(16)
   })
 })
 
@@ -100,8 +106,8 @@ describe('清单定稿钉（scripts/test-lane-darwin-only.txt）', () => {
     .split('\n')
     .filter((line) => line !== '' && !line.startsWith('#'))
 
-  it('清单行数钉：确凿 mac 语义 7 条，一条不多', () => {
-    expect(entryLines.length).toBe(7)
+  it('清单行数钉：确凿 mac 语义 7 条＋CNB 实跑归因新增 9 条，一条不多（dmg 撤出＝用例级 skipIf；shell-env.cache 入清单＝产品 darwin 门，POO-628 fix4）', () => {
+    expect(entryLines.length).toBe(16)
   })
 
   it('逐行格式钉：每行＝「仓库相对路径 # 归因注释」，路径存在、含 run 出处', () => {
@@ -115,7 +121,7 @@ describe('清单定稿钉（scripts/test-lane-darwin-only.txt）', () => {
       // 归因注释给出证据出处（run 号／内容实证／缺陷定性），不接受无归因条目
       // （「测试缺陷…暂列守卫」也是定性：评审修7，写明缺陷与去留口径）。
       expect(note.length).toBeGreaterThan(10)
-      expect(/run \d{9,}|内容实证|测试注释自证|测试缺陷/.test(note)).toBe(true)
+      expect(/run \d{9,}|内容实证|测试注释自证|测试缺陷|需 docker 环境|run cnb-/.test(note)).toBe(true)
     }
   })
 

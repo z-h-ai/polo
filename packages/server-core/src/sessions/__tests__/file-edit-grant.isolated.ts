@@ -11,7 +11,7 @@
  * Run: bun test ./packages/server-core/src/sessions/__tests__/file-edit-grant.isolated.ts
  */
 
-import { mkdtempSync, readFileSync, existsSync, writeFileSync, realpathSync, rmSync } from 'fs'
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, writeFileSync, realpathSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -363,7 +363,11 @@ describe('edit_file_at facade full chain (POO-450 U6)', () => {
     // ~/Documents classifies as a personal_folder → writeScope `external`
     // (same verdict shape project-copy-scope.isolated pins). The OLD
     // preflight judged by a hardcoded `user` origin and mis-blocked here.
+    // POO-628（run cnb-g71 实录，与 project-copy-scope 同族修法）：runner 容器
+    // home 下 Documents 不存在，mkdtemp 不建父链直接 ENOENT——先递归建父目录
+    // （夹具语义＝~/Documents 下的个人夹，保持不变）。
     const { homedir: home } = await import('os')
+    mkdirSync(join(home(), 'Documents'), { recursive: true })
     const dir = mkdtempSync(join(home(), 'Documents', '.polo450-forkext-'))
     const externalFile = join(dir, 'note.md')
     writeFileSync(externalFile, '# 笔记\n2026\n', 'utf-8')
@@ -395,6 +399,7 @@ describe('edit_file_at facade full chain (POO-450 U6)', () => {
     resetFileEditTurnGrantsForTests()
     dispatchCalls.length = 0
     const { homedir: home } = await import('os')
+    mkdirSync(join(home(), 'Documents'), { recursive: true })
     const dir = mkdtempSync(join(home(), 'Documents', '.polo450-forkext-ask-'))
     const externalFile = join(dir, 'note.md')
     writeFileSync(externalFile, '# 笔记\n', 'utf-8')

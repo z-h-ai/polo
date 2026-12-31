@@ -37,14 +37,17 @@ case "$command" in
     [ -n "$platform" ] || { echo "用法: $0 filter <平台> <清单路径>（文件清单走 stdin）" >&2; exit 2; }
     [ -n "$manifest" ] || { echo "用法: $0 filter <平台> <清单路径>" >&2; exit 2; }
     platform_lc="$(printf '%s' "$platform" | tr '[:upper:]' '[:lower:]')"
+    # 直通路径也归一 ./ 前缀（评审 P3：find 喂 ./path、spawn 再补 ./ 会出
+    # ././path 双前缀——三种直通出口统一归一，与过滤路径同形）。
+    passthrough() { awk '{ sub(/^\.\//, ""); print }'; }
     if [ "$platform_lc" = "darwin" ]; then
-      # darwin 零变化：不读清单、不打印任何标记，stdin 原样过。
-      cat
+      # darwin 零变化：不读清单、不打印任何标记；仅 ./ 前缀归一（原样语义）。
+      passthrough
       exit 0
     fi
     if [ ! -f "$manifest" ]; then
       echo "── 平台守卫: 清单不可读（${manifest}），未剔除任何文件" >&2
-      cat
+      passthrough
       exit 0
     fi
     patterns="$(mktemp "${TMPDIR:-/tmp}/poo628-guard.XXXXXX")"
@@ -56,14 +59,16 @@ case "$command" in
     if [ ! -s "$patterns" ]; then
       # 清单在但零条目：剔除零条也是正确结果，passthrough、无标记行。
       # （先判空再读 stdin——stdin 原样透传，不被消费。）
-      cat
+      passthrough
       exit 0
     fi
     cat > "$tmp_in"
     # stdin 规范化（评审 P1）：find 原样输出带 ./ 前缀而清单是仓库相对裸路径——
     # 整行精确匹配此前一条不滤，隔离段守卫静默空转；git ls-files 无前缀，
     # 去掉行首 ./ 对它零影响。写回另一临时文件再换名（不能重定向进读入文件）；
-    # 过滤后的输出统一为归一化裸路径（对 bun test 等价，sweep 面本就是裸路径）。
+    # 过滤后的输出统一为归一化裸路径（sweep 面本就是裸路径；注意裸相对路径
+    # 对 .isolated.ts 这类非 .test 文件名是 bun 1.3.x 的过滤器而非路径——
+    # 1.3.14 darwin 同样复现，故 spawn 侧必须带 ./，见 run-isolated-tests.sh）。
     awk '{ sub(/^\.\//, ""); print }' "$tmp_in" > "$tmp_norm"
     tmp_in="$tmp_norm"
     # -F 固定串＋-x 整行精确匹配：清单条目就是仓库相对路径，不做通配语义

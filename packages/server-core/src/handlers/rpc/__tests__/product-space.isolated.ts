@@ -2127,7 +2127,8 @@ it('R5A commits the kind from the trusted list, and a revoke clears it', async (
   expect(getRuntimeActiveProductSpaceKind()).toBeNull()
 })
 
-it('R8 cleanup keeps disk provenance after a failure, retries exactly, and preserves 19 native installations and unknown/user files', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+it.skipIf(process.getuid?.() === 0)('R8 cleanup keeps disk provenance after a failure, retries exactly, and preserves 19 native installations and unknown/user files', async () => {
   const { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')

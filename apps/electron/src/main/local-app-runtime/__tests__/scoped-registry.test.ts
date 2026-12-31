@@ -1211,7 +1211,8 @@ describe('POO-54 R2 scoped exact-version namespaces and fences', () => {
   })
 })
 
-it('R8 a partial legacy filesystem failure retains exact metadata and retries across registry restart', async () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：0o555 只读目录对 root 仍可删，本用例的「部分失败→保留元数据→重试」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+it.skipIf(process.getuid?.() === 0)('R8 a partial legacy filesystem failure retains exact metadata and retries across registry restart', async () => {
   const legacy = scope('account-r8')
   const runtimeId = createCatalogRuntimeAppId(legacy)
   const base = join(rootDir, 'catalog-scopes', createCatalogLocalAppScopeKey(legacy))

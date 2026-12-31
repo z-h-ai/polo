@@ -559,7 +559,10 @@ describe('startup credential restore → webview attach gate (integration)', () 
     expect(preventScoped).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the gate unknown when the credential directory denies access', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 0o000 对 root 不生效，
+  // 「目录拒访→gate unknown」语义在 root 下不可构造——显式跳过（darwin/GHA
+  // 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('keeps the gate unknown when the credential directory denies access', async () => {
     // A real, valid store exists — but the directory denies traversal
     // (EACCES). existsSync() would report false; the inspect path must
     // classify this as unreadable instead of absent.

@@ -1170,7 +1170,8 @@ describe('POO-253 v2 review fixes: projection durability, discard safety, and lo
     expect(before.localError).toBeNull()
   })
 
-  it('an unreadable file surfaces as hash null plus a localError, never as a thrown error', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('an unreadable file surfaces as hash null plus a localError, never as a thrown error', async () => {
     const dir = join(workspaceRoot, 'unreadable-target')
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'SKILL.md'), makeSkillMd('Locked', 'Locked', 'body'), 'utf-8')
@@ -1238,7 +1239,8 @@ describe('POO-253 v2 review fixes: projection durability, discard safety, and lo
     expect(states[0]!.dirty).toBe(true)
   })
 
-  it('evaluate on an unreadable projected directory reports the localError and counts as dirty', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('evaluate on an unreadable projected directory reports the localError and counts as dirty', async () => {
     const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'unreadable-skill', filesMap: {} })
     const skillDir = join(skillsRoot(), 'unreadable-skill')
     mkdirSync(skillDir, { recursive: true })

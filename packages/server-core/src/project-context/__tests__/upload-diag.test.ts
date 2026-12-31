@@ -210,7 +210,12 @@ describe('pcUploadFile diag events (POO-255)', () => {
       stage: 'read_file',
       errorCode: 'enoent',
     })
-    expect(tail[0]!.errorSummary).toBe('[omitted errno=ENOENT syscall=stat]')
+    // 实测（CNB run cnb-2bo-1kb41jlt4；评审 r3.1 §3）：Linux 上 ENOENT 的
+    // syscall 名是 statx（glibc/N-GNU 在 stat 系列走 statx 系统调用），darwin
+    // 是 stat——错误摘要的语义（errno+syscall 原样、路径已省略）不变，syscall
+    // 名按平台分支断言。
+    const expectedSyscall = process.platform === 'darwin' ? 'stat' : 'statx'
+    expect(tail[0]!.errorSummary).toBe(`[omitted errno=ENOENT syscall=${expectedSyscall}]`)
 
     // The ENOENT message carries the absolute path — omitted before the write.
     const raw = readFileSync(diagPath, 'utf8')
