@@ -350,11 +350,14 @@ describe('CLI capability id table (CI probe)', () => {
     const expected = new Set(
       CAPABILITY_MANIFEST.filter((entry) => entry.status === 'exposed' && entry.exits.cli).map((entry) => entry.id),
     )
-    expect(CLI_CAPABILITY_IDS.size).toBe(expected.size)
-    for (const id of expected) expect(CLI_CAPABILITY_IDS.has(id)).toBe(true)
-    expect(CLI_CAPABILITY_IDS.has('project.create')).toBe(true)
-    expect(CLI_CAPABILITY_IDS.has('library.search')).toBe(true)
-    expect(CLI_CAPABILITY_IDS.has('project.delete')).toBe(false)
+    // capability-ids.ts 现导出字面量数组（POO-667 审查 P3：冻结白名单），
+    // 断言语义不变：集合相等比较走 Set 视图。
+    const probe = new Set<string>(CLI_CAPABILITY_IDS)
+    expect(probe.size).toBe(expected.size)
+    for (const id of expected) expect(probe.has(id)).toBe(true)
+    expect(probe.has('project.create')).toBe(true)
+    expect(probe.has('library.search')).toBe(true)
+    expect(probe.has('project.delete')).toBe(false)
   })
 })
 
