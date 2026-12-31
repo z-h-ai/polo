@@ -16830,6 +16830,7 @@ export class SessionManager implements ISessionManager {
         // disappear at this message boundary. A bare mcpPool.sync would NOT
         // reach the subprocess (no register_tools) and would leave ghosts.
         await agent.setSourceServers({}, {}, [])
+        sendSpan.mark('servers.applied')
       }
     } catch (prepError) {
       sendSpan.mark('prep.failed')

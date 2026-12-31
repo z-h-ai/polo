@@ -22,9 +22,11 @@ import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } fro
  *   source set nor the subprocess, so a tool whose source vanished between
  *   turns survived as a ghost on the Pi path.
  *
- * The fake PiAgent mimics the real PiAgent.setSourceServers contract:
- * pool sync (no-op stub) followed by registerPoolToolsWithSubprocess →
- * one register_tools wire message whose tools mirror the desired MCP set.
+ * The fake PiAgent records setSourceServers calls only — it deliberately does
+ * NOT mimic the wire: the register_tools message that the real
+ * PiAgent.setSourceServers emits (pool sync + re-registration) is produced by
+ * production code and pinned against the REAL chain by
+ * pi-pool-replace-registration.test.ts:69-85.
  *
  * (The connector-domain sub-items of anchor ⑤ — connect/disconnect/唯一席
  * tools:[]/onExpired — belong to D2 and are intentionally absent here.)
@@ -49,9 +51,8 @@ describe('POO-639 D1: the zero-source send path re-registers an empty pool set',
   let workspace: { id: string; name: string; rootPath: string; createdAt: number }
   const seededSessionIds = new Set<string>()
   const sourceServerCalls: SourceServerCall[] = []
-  const sentWire: Array<{ type: string; scope?: string; tools: Array<{ name: string }> }> = []
 
-  /** Fake PiAgent: captures setSourceServers + the resulting wire message. */
+  /** Fake PiAgent: captures setSourceServers calls only (no wire mimicry). */
   function makeFakePiAgent(): unknown {
     return new Proxy({}, {
       get: (_target, prop) => {
@@ -64,14 +65,6 @@ describe('POO-639 D1: the zero-source send path re-registers an empty pool set',
               mcpKeys: Object.keys(mcpServers ?? {}),
               apiKeys: Object.keys(apiServers ?? {}),
               intendedSlugs: intendedSlugs ?? [],
-            })
-            // PiAgent.setSourceServers → super (pool sync) →
-            // registerPoolToolsWithSubprocess: the pool's proxy defs mirror
-            // the desired MCP set, so an EMPTY desired set registers [].
-            sentWire.push({
-              type: 'register_tools',
-              scope: 'pool',
-              tools: Object.keys(mcpServers ?? {}).map(slug => ({ name: `mcp__${slug}__probe`, description: 'probe', inputSchema: {} })),
             })
           }
         }
@@ -92,7 +85,6 @@ describe('POO-639 D1: the zero-source send path re-registers an empty pool set',
     ;(sm as unknown as { initGate: { markReady(): void } }).initGate.markReady()
     sm.setEventSink((() => {}) as never)
     sourceServerCalls.length = 0
-    sentWire.length = 0
     ;(sm as unknown as { getOrCreateAgent: (m: unknown) => Promise<unknown> }).getOrCreateAgent =
       async () => makeFakePiAgent()
   })
@@ -158,11 +150,10 @@ describe('POO-639 D1: the zero-source send path re-registers an empty pool set',
       .catch(() => { /* the fake agent's empty turn ends the send normally */ })
 
     // The new else branch ran — exactly once, with the full-clear arguments
-    // (NOT a bare pool sync, NOT a no-op).
+    // (NOT a bare pool sync, NOT a no-op). The resulting WIRE message
+    // (register_tools scope:'pool' tools:[]) is production behavior — pinned
+    // by pi-pool-replace-registration.test.ts:69-85, not re-faked here.
     expect(sourceServerCalls).toEqual([{ mcpKeys: [], apiKeys: [], intendedSlugs: [] }])
-    // The fake PiAgent's answer to that call on the wire: empty pool set →
-    // the subprocess's replace registry clears every source tool.
-    expect(sentWire).toEqual([{ type: 'register_tools', scope: 'pool', tools: [] }])
   })
 
   it('two consecutive zero-source turns keep the clear idempotent (same empty registration each turn)', async () => {
@@ -174,9 +165,7 @@ describe('POO-639 D1: the zero-source send path re-registers an empty pool set',
 
     expect(sourceServerCalls).toHaveLength(2)
     expect(sourceServerCalls.every(c => c.mcpKeys.length === 0 && c.intendedSlugs.length === 0)).toBe(true)
-    expect(sentWire).toEqual([
-      { type: 'register_tools', scope: 'pool', tools: [] },
-      { type: 'register_tools', scope: 'pool', tools: [] },
-    ])
+    // Per-turn wire idempotence (empty register_tools each turn) is production
+    // behavior — pinned by pi-pool-replace-registration.test.ts:69-85.
   })
 })

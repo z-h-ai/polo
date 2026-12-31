@@ -2825,8 +2825,11 @@ function handleRegisterTools(msg: Extract<InboundMessage, { type: 'register_tool
 
   // If session exists, mark for recreation on next prompt.
   // Don't dispose mid-generation — the flag is checked in handlePrompt().
-  if (piSession) {
-    // registry marks changed internally on any effective-set mutation
+  // POO-639 D1: the zero-source send path now re-registers the (unchanged)
+  // empty pool set on EVERY message — log only when the effective set
+  // actually mutated (registry marks changed internally), otherwise this
+  // line claims a recreation that will not happen.
+  if (piSession && proxyToolRegistry.toolsChanged) {
     debugLog('Proxy tools changed — session will be recreated on next prompt');
   }
 }
