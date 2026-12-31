@@ -230,7 +230,9 @@ function enrichQuoteOnly(msg: IncomingMessage, outcome: QuoteOutcome | null): In
   }
 
   // The forward line. With a port: fetched text wins, then its media shape,
-  // then unavailable. Without a port: the platform's own quotedText.
+  // then unavailable. Without a port: the platform's own quotedText. A
+  // quoteLine already riding the message (adapter-rendered, or a re-entry)
+  // is preserved when this pass computes nothing.
   let quoteLine: string | undefined
   if (outcome) {
     const text = outcome.quote?.text?.trim()
@@ -256,6 +258,7 @@ function enrichQuoteOnly(msg: IncomingMessage, outcome: QuoteOutcome | null): In
     const clipped = text.length > QUOTE_TEXT_MAX_CHARS ? text.slice(0, QUOTE_TEXT_MAX_CHARS) : text
     quoteLine = attachmentCopy('messagingMedia.quoteLine', { text: clipped })
   }
+  if (!quoteLine && msg.quoteLine) quoteLine = msg.quoteLine
 
   return {
     ...msg,

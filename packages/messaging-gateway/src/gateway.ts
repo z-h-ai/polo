@@ -1501,8 +1501,10 @@ export class MessagingGateway {
       })
       // POO-665 U2: the landing text = the front desk's composed override,
       // else the enriched message's own composition (quote line first, user
-      // words, model notes). No enrichment ⇒ byte-identical to msg.text.
-      const landingText = textOverride ?? landingTextOf(msg)
+      // words, model notes). No enrichment ⇒ byte-identical to msg.text. A
+      // media-only landing carries text:'' — the composition from the msg
+      // itself (quoteLine/notes) must win over an empty override.
+      const landingText = textOverride !== undefined && textOverride.length > 0 ? textOverride : landingTextOf(msg)
       this.log.info('routing managed-platform owner message to session', {
         event: 'message_routed_managed',
         platform: msg.platform,

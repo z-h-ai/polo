@@ -471,7 +471,7 @@ describe('gateway feedback — merged batches (POO-665 P1-3)', () => {
   test('批次三条 → 三个 token 随首个 complete 一起结算', async () => {
     const fdCalls: FrontDeskCall[] = []
     const harness = await makeGateway(makeDeps({
-      frontDesk: landingDesk(fdCalls, async () => ({ kind: 'replied', landedSessionId: 's1', dispatched: true })),
+      frontDesk: landingDesk(fdCalls, { kind: 'replied', landedSessionId: 's1', dispatched: true }),
     }))
     // Same sender, quick succession → ONE merged batch (1s silence window).
     // The burst rides rawHandle (no drain between messages), then ONE drain.

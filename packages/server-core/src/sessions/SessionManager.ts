@@ -17122,6 +17122,14 @@ export class SessionManager implements ISessionManager {
       if (modelInputAttachments.omittedImages.length > 0) {
         const omittedNames = modelInputAttachments.omittedImages.map(a => a.name).join(', ')
         sessionLog.info(`Omitting ${modelInputAttachments.omittedImages.length} image attachment(s) from model input for ${messageBackendContext.resolvedModel}: ${omittedNames}`)
+        // POO-665: a MESSAGING turn whose model cannot see images gets a
+        // Chinese note INSIDE the model input — the chat-side model must say
+        // honestly that it cannot look at the picture (模型看不了图时如实说,
+        // 卡面 CHAT-05), not silently answer as if the image were read.
+        if (options?.invocationSource === 'messaging') {
+          const omittedCount = modelInputAttachments.omittedImages.length
+          effectiveMessage = `${effectiveMessage}\n（用户发了 ${omittedCount} 张图片，但你当前的模型看不了图，请如实告诉用户）`
+        }
         this.sendEvent({
           type: 'info',
           sessionId,

@@ -241,6 +241,10 @@ inbound('om-feed1', '帮我查一下运费')
   const created = await eventually(() => creates().length === 1, 'feed01_create')
   const createLine = creates()[0] ?? ''
   check('FEED-01: 入站后一条 create（Typing）', created && createLine.includes('Typing') && createLine.includes('om-feed1'), createLine.slice(0, 120))
+  // POO-665: the create fires at ADMISSION (原始消息到达即贴表情) — the merge
+  // window dispatches the route ~1s later. Wait for the landing BEFORE
+  // feeding the reply event, or it fans out to zero targets.
+  await eventually(() => gateway.deliveryRoutesFor('s-main').length === 1, 'feed01_routed')
   dispatch({ type: 'text_complete', sessionId: 's-main', text: '运费九折。', isIntermediate: false })
   dispatch({ type: 'complete', sessionId: 's-main' })
   const delivered = await eventually(() => sends().length >= 1, 'feed01_reply')
@@ -262,6 +266,9 @@ inbound('om-b3', '第三条')
 await eventually(() => creates().length >= 3, 'feed02_c3')
 {
   const threeBefore = creates().length === 3
+  // POO-665: wait for the merged batch's landing (all three tokens bound)
+  // before the settling complete — see FEED-01's note.
+  await eventually(() => gateway.deliveryRoutesFor('s-main').length === 1, 'feed02_routed')
   dispatch({ type: 'complete', sessionId: 's-main' })
   const allGone = await eventually(() => deletes().length >= 3, 'feed02_deletes')
   // Each target's Typing removal uses its CACHED rid; the CrossMark sweep

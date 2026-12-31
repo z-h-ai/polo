@@ -104,12 +104,19 @@ export function composeBatchMessage(messages: IncomingMessage[]): IncomingMessag
     .map((message) => message.text)
     .filter((text) => text.trim().length > 0)
   const attachments = messages.flatMap((message) => message.attachments ?? [])
-  // The quote rides the LAST message that carried one (a later quote wins).
+  // The quote rides the LAST message that carried one (a later quote wins);
+  // enrichment surfaces a message may already carry (adapter-rendered
+  // forward line / notes) survive the compose the same way — the enrichment
+  // stage runs on the COMPOSED object and would otherwise never see them.
   let replyToMessageId: string | undefined
   let quotedText: string | undefined
+  let quoteLine: string | undefined
+  let attachmentNotes: string[] | undefined
   for (const message of messages) {
     if (message.replyToMessageId !== undefined) replyToMessageId = message.replyToMessageId
     if (message.quotedText !== undefined) quotedText = message.quotedText
+    if (message.quoteLine !== undefined) quoteLine = message.quoteLine
+    if (message.attachmentNotes !== undefined) attachmentNotes = message.attachmentNotes
   }
   return {
     platform: last.platform,
@@ -125,6 +132,8 @@ export function composeBatchMessage(messages: IncomingMessage[]): IncomingMessag
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
     ...(quotedText !== undefined ? { quotedText } : {}),
+    ...(quoteLine !== undefined ? { quoteLine } : {}),
+    ...(attachmentNotes !== undefined ? { attachmentNotes } : {}),
     timestamp: last.timestamp,
     raw: last.raw,
     merged: {

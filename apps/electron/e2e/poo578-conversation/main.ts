@@ -1210,15 +1210,16 @@ async function journeyMain() {
     check('C2', 'C2: pendingAsk seeded (originalText 帮我把这段话翻译成英文)',
       pendingAskFromFile()?.originalText === '帮我把这段话翻译成英文', null)
 
-    // An ordinary sentence (not a number, not a project name) invalidates the
-    // ask (B2 semantics) and routes normally — scripted continue verdict.
+    // POO-665 CHAT-10: an ordinary sentence SUPPLEMENTS the seeded ask — the
+    // deferred original + the new sentence land as ONE merged message
+    // (不问第二遍、前一条不丢) — scripted continue verdict.
     harnessState.judgeScript.push({ gesture: 'none', mode: 'continue', sessionId: s4Local, projectId: 'proj-default', confidence: 0.9 })
     const createdBefore = harnessState.createdSessions.length
     const replyCountBefore = harnessState.sessions.get(s4Local)?.replies.length ?? 0
     injectInbound('om-c2-weather', '顺便看看今天的天气')
     await until(() => (harnessState.sessions.get(s4Local)?.replies.length ?? 0) > replyCountBefore, 20000)
-    check('C2', 'C2: the ordinary sentence routed INTO the continue session (新消息正常路由)',
-      sessionUserMessages(s4Local).includes('顺便看看今天的天气'), { messages: sessionUserMessages(s4Local) })
+    check('C2', 'C2: the ordinary sentence MERGED with the deferred original and routed INTO the continue session (CHAT-10 合并文本)',
+      sessionUserMessages(s4Local).includes('帮我把这段话翻译成英文\n顺便看看今天的天气'), { messages: sessionUserMessages(s4Local) })
     check('C2', 'C2: NO stray session was created by the invalidated-ask message',
       harnessState.createdSessions.length === createdBefore, { created: harnessState.createdSessions.length })
     await until(() => pendingAskFromFile() === null, 10000)

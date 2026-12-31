@@ -6,6 +6,9 @@
 
 export { MessagingGateway, type GatewayOptions } from './gateway'
 export { TelegramAdapter } from './adapters/telegram/index'
+// POO-665 U6: the feishu host media module renames downloaded images with
+// the SAME magic-byte rule as the lark adapter (一处事实一个识别器).
+export { sniffImageExtension } from './adapters/lark/index'
 export {
   WhatsAppAdapter,
   type WhatsAppConfig,
@@ -115,6 +118,9 @@ export {
   normalizeBindingConfig,
 } from './types'
 
+// POO-665 U6: the copy resolver for the host-side media receipts (下载失败/
+// 超限回执走同一张文案表 — one fact, one table).
+export { attachmentCopy, setAttachmentCopyResolver, type AttachmentCopyParams } from './attachment-copy'
 export { createFanOutSink, type EventSinkFn } from './event-fanout'
 export {
   MessagingGatewayRegistry,
