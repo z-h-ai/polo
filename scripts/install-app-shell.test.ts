@@ -656,7 +656,7 @@ cp "$POLO_TEST_SOURCE_ROOT/apps/electron/resources/scripts/linux-terminal-integr
 cp "$POLO_TEST_SOURCE_ROOT/apps/electron/resources/scripts/atomic-rename-no-replace.ts" "$root/app/resources/scripts/atomic-rename-no-replace.ts"
 chmod +x "$root/app/resources/bin/polo" "$root/app/resources/bin/polo-ai" "$root/app/resources/scripts/linux-terminal-integration.sh"
 printf '{\\n  "version": "0.10.0"\\n}\\n' > "$root/app/package.json"
-printf '#!/bin/sh\\nif [ "\${1:-}" = run ] && [[ "\${2:-}" == */atomic-rename-no-replace.ts ]]; then exec "$POLO_TEST_REAL_BUN" "$@"; fi\\nprintf "bundled=%%s\\\\n" "$*"\\nexit 19\\n' > "$root/vendor/bun/bun"
+printf '#!/bin/sh\\nif [ "\${1:-}" = run ]; then\\n  case "\${2:-}" in\\n    */atomic-rename-no-replace.ts) exec "$POLO_TEST_REAL_BUN" "$@" ;;\\n  esac\\nfi\\nprintf "bundled=%%s\\\\n" "$*"\\nexit 19\\n' > "$root/vendor/bun/bun"
 chmod +x "$root/vendor/bun/bun"
 printf 'cli\\n' > "$root/app/dist/cli/polo-cli.js"
 printf 'server\\n' > "$root/app/dist/server/polo-server.js"

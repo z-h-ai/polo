@@ -7,6 +7,7 @@
 
 import {
   Bell,
+  Bot,
   Building2,
   Info,
   Keyboard,
@@ -29,6 +30,8 @@ type IconProps = { className?: string }
 export const ProfileIcon = ({ className }: IconProps) => <UserRound className={className} />
 export const NotificationsSettingsIcon = ({ className }: IconProps) => <Bell className={className} />
 export const ConversationSettingsIcon = ({ className }: IconProps) => <MessageSquare className={className} />
+// POO-613: the bot reads as「子智能体」— a helper the main agent can hand work to.
+export const SubAgentsSettingsIcon = ({ className }: IconProps) => <Bot className={className} />
 export const AboutIcon = ({ className }: IconProps) => <Info className={className} />
 export const AppSettingsIcon = ({ className }: IconProps) => <Settings className={className} />
 export const AccountSecurityIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
@@ -55,6 +58,7 @@ export const SETTINGS_ICONS: Record<SettingsSubpage, React.ComponentType<IconPro
   'account-security': AccountSecurityIcon,
   notifications: NotificationsSettingsIcon,
   conversation: ConversationSettingsIcon,
+  'sub-agents': SubAgentsSettingsIcon,
   about: AboutIcon,
   'permission-grants': PermissionGrantsIcon,
   appearance: AppearanceIcon,

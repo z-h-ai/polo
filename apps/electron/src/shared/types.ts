@@ -439,22 +439,28 @@ export type {
 } from '@polo-ai/shared/admin/types'
 import type { AppDefinition } from './tab-browser-types'
 export type { AdminConsoleTabKind } from './tab-browser-types'
-// POO-561: brain library management RPC wire types (type-only leaf — no zod
+// POO-612 (C5a): sub-agents settings RPC wire types (type-only leaf — no zod
 // chain reaches the preload through this file).
 import type {
-  BrainLibraryDeleteRequest,
-  BrainLibraryListRequest,
-  BrainLibraryListResult,
-} from './brain-library-types'
+  SubAgentDeleteRequest,
+  SubAgentDeleteResult,
+  SubAgentListResult,
+  SubAgentSaveRequest,
+  SubAgentSaveResult,
+  SubAgentSetEnabledRequest,
+  SubAgentSummary,
+} from './sub-agent-types'
 export type {
-  BrainLibraryAgentSummary,
-  BrainLibraryBuiltinSummary,
-  BrainLibraryDeleteRequest,
-  BrainLibraryDepositSummary,
-  BrainLibraryLayer,
-  BrainLibraryListRequest,
-  BrainLibraryListResult,
-} from './brain-library-types'
+  SubAgentDeleteRequest,
+  SubAgentDeleteResult,
+  SubAgentIssue,
+  SubAgentListResult,
+  SubAgentSaveRequest,
+  SubAgentSaveResult,
+  SubAgentSetEnabledRequest,
+  SubAgentStoreState,
+  SubAgentSummary,
+} from './sub-agent-types'
 
 /**
  * Audit record for pinning a generate_app canvas app into the tab browser
@@ -1035,12 +1041,16 @@ export interface ElectronAPI {
   getTabBrowserApps(): Promise<AppDefinition[]>
   saveTabBrowserApps(apps: AppDefinition[]): Promise<void>
 
-  // Brain library management (POO-561): the scope is derived Main-side from
-  // the calling window's trusted triple (the renderer never names it); the
-  // summaries carry NO tier/model fields (Plan §3 management-plane rule).
-  // Coded errors: see BrainLibraryDeleteRequest's doc in brain-library-types.
-  brainLibraryList(request?: BrainLibraryListRequest): Promise<BrainLibraryListResult>
-  brainLibraryDelete(request: BrainLibraryDeleteRequest): Promise<void>
+  // Sub-agents settings (POO-612 C5a): the device-level user store
+  // (~/.polo-ai/user-sub-agents.json) and the effective official roster —
+  // readable in logged-out windows, no scope derivation Main-side. Draft
+  // failures ride the ok:false issues[] result; coded errors: see the
+  // module comment at the top of sub-agent-types (member docs in
+  // @polo-ai/shared/protocol/sub-agent-codes).
+  subAgentsList(): Promise<SubAgentListResult>
+  subAgentsSave(request: SubAgentSaveRequest): Promise<SubAgentSaveResult>
+  subAgentsSetEnabled(request: SubAgentSetEnabledRequest): Promise<SubAgentSaveResult>
+  subAgentsDelete(request: SubAgentDeleteRequest): Promise<SubAgentDeleteResult>
 
   // Payment center embedded tab (POO-259): Main resolves the entry from the
   // account+space-scoped payment partition's session cookie (see

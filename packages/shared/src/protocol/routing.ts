@@ -348,12 +348,14 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.tabBrowser.GET_APPS,
   RPC_CHANNELS.tabBrowser.SAVE_APPS,
 
-  // brain library — POO-561 管理面 RPC：两层沉淀条目存在本机文件（个人层
-  // ~/.polo-ai、项目层工作区的 project-sessions），scope 由 Main 从调用窗
-  // 口的信任三元组现推（渲染进程永不指名 scope）——没有远程消费者，永不
+  // sub-agents — POO-612 (C5a) 设置页自建子智能体 RPC：设备级文件
+  // （~/.polo-ai/user-sub-agents.json）与生效官方清单都在本机，登出窗口照
+  // 读、handler 不做 scope 推导（POO-583 Q21＝A）——没有远程消费者，永不
   // 代理到工作区服务器。
-  RPC_CHANNELS.brainLibrary.LIST,
-  RPC_CHANNELS.brainLibrary.DELETE,
+  RPC_CHANNELS.subAgents.LIST,
+  RPC_CHANNELS.subAgents.SAVE,
+  RPC_CHANNELS.subAgents.SET_ENABLED,
+  RPC_CHANNELS.subAgents.DELETE,
 
   // payment center — POO-259 「积分与用量」embedded tab: entry resolution reads
   // the payment partition's `organization_session` cookie and the theme switch

@@ -1,6 +1,5 @@
 import type { TFunction } from 'i18next'
 import {
-  BRAIN_LIBRARY_APP_ID,
   CONNECTOR_APP_ID,
   POLO_APP_ID,
   type AdminConsoleTabKind,
@@ -45,9 +44,6 @@ export function localizedTabTitle(
   if (tab.appId === POLO_APP_ID || tab.type === 'polo') return t('tabName.poloAssistant')
   // POO-486 U0: the connector market builtin resolves at render time too.
   if (tab.appId === CONNECTOR_APP_ID || tab.id === CONNECTOR_APP_ID) return t('connector.tabTitle')
-  // POO-562 (脑库卡 G): the brain library builtin resolves at render time —
-  // a restored tab (or its strip item) displays in the CURRENT language.
-  if (tab.appId === BRAIN_LIBRARY_APP_ID || tab.id === BRAIN_LIBRARY_APP_ID) return t('brainLibrary.tabTitle')
   return tab.title
 }
 
@@ -59,7 +55,5 @@ export function localizedAppName(
   if (app.id === POLO_APP_ID) return t('tabName.poloAssistant')
   // POO-486 U0: the connector market builtin keeps the same render-time rule.
   if (app.id === CONNECTOR_APP_ID) return t('connector.tabTitle')
-  // POO-562 (脑库卡 G): the brain library builtin keeps the same rule.
-  if (app.id === BRAIN_LIBRARY_APP_ID) return t('brainLibrary.tabTitle')
   return app.name
 }

@@ -55,6 +55,13 @@ import { createBrowserTools, type BrowserPaneFns } from './browser-tools.ts';
 import { executeAssistantHostTool, assistantHostToolsAvailable } from './assistant-host-tools.ts';
 import { FEATURE_FLAGS } from '../feature-flags.ts';
 import { getBrowserToolEnabled } from '../config/storage.ts';
+// POO-614: the delegate description carries the effective official sub-agent
+// roster; the roster signature rides the cache key (same generated text as
+// the Pi channel — both assembly points call buildDelegateToolDescription on
+// the canonical registry base text).
+import { buildDelegateToolDescription } from './delegate/delegate-tool-description.ts';
+import { listEffectiveOfficialSubAgents, officialSubAgentsSignature } from './delegate/library/official.ts';
+import type { SubAgentDefinition } from './delegate/library/types.ts';
 
 // Re-export types for backward compatibility
 export type {
@@ -285,11 +292,17 @@ export interface SessionScopedToolsCacheKeyParts {
   allowPlanModeRequest: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
+  /**
+   * POO-614: the official sub-agent roster signature baked into the delegate
+   * description. `''` when the delegate tool is not armed — a roster change
+   * must NOT rebuild an unarmed toolset.
+   */
+  officialSubAgentsKey: string;
 }
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cat-${parts.renderUiCatalogKey}::sa-${parts.officialSubAgentsKey}`;
 }
 
 // ============================================================
@@ -518,6 +531,15 @@ export interface SessionScopedToolsOptions {
    * key: the toolset is keyed by the real session path.
    */
   sessionDir?: string;
+  /**
+   * POO-614: the effective official sub-agent roster the delegate tool
+   * description renders. Absent → the live read
+   * ({@link listEffectiveOfficialSubAgents}): a roster change takes effect on
+   * the next build (the cache key rides the roster signature). Production
+   * callers omit this — it exists so tests can pin a roster without touching
+   * the device-level admin cache file.
+   */
+  officialSubAgents?: readonly SubAgentDefinition[];
 }
 
 /**
@@ -572,6 +594,13 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
+  // POO-614: ONE live read per build — the SAME roster feeds the cache key and
+  // the delegate description, so a cached toolset always matches its key. Not
+  // armed → no read at all and an EMPTY key part: a roster change must never
+  // rebuild a toolset that has no delegate tool.
+  const officialSubAgents = options?.officialSubAgents
+    ?? (allowDelegate ? listEffectiveOfficialSubAgents() : []);
+  const officialSubAgentsKey = allowDelegate ? officialSubAgentsSignature(officialSubAgents) : '';
   const cacheKey = sessionScopedToolsCacheKey({
     sessionId,
     sessionPath,
@@ -591,6 +620,7 @@ export function getSessionScopedTools(
     allowChatFileSend,
     allowPlanModeRequest,
     renderUiCatalogKey,
+    officialSubAgentsKey,
   });
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
@@ -690,10 +720,16 @@ export function getSessionScopedTools(
         // as registryTool above (the rule doesn't flag `.shape as any`, so
         // unlike registryTool this needs no directive).
         const delegateSchema = delegateDef.inputSchema.shape as any;
+        // POO-614: the description carries the effective official sub-agent
+        // roster (section appended by the C1 generator on the canonical base
+        // text). The roster was captured once above and its signature is the
+        // cache key's ::sa- part, so the cached toolset and its key can never
+        // disagree. Same generator call the Pi assembly point makes.
+        const delegateDescription = buildDelegateToolDescription(delegateDef.description, officialSubAgents);
         tools.push(
           tool(
             DELEGATE_TOOL_NAME,
-            delegateDef.description,
+            delegateDescription,
             delegateSchema,
             async (args: Record<string, unknown>) => {
               const delegateFn = getSessionScopedToolCallbacks(sessionId)?.delegateFn;

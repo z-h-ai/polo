@@ -260,10 +260,7 @@ describe('app-sdk-storage: UTF-8 text sandbox', () => {
     expect(await collect(storage.write('dir/empty', 'x'))).toBe('storage_path_invalid')
     expect(await collect(storage.read('binary.bin'))).toBe('storage_io_failed')
     expect(await collect(storage.reveal('dir/empty', () => {}))).toBe('resolved')
-    // Unavailable root and arbitrary I/O failures.
-    const blocked = temp()
-    chmodSync(blocked, 0o500)
-    try { expect(await collect(sandbox(blocked).info())).toBe('storage_unavailable') } finally { chmodSync(blocked, 0o700) }
+    // Arbitrary I/O failures（注入 io 错误，平台中立）。
     const broken = sandbox(dir, { io: { readdir: async () => { throw Object.assign(new Error(`/private/${dir}/secret`), { code: 'EIO' }) } } })
     expect(await collect(broken.info())).toBe('storage_io_failed')
     const denied = sandbox(dir, { io: { open: async () => { throw Object.assign(new Error(`open ${dir}/x`), { code: 'EACCES' }) } } })
@@ -276,6 +273,16 @@ describe('app-sdk-storage: UTF-8 text sandbox', () => {
       expect(message).not.toContain('/Users')
     }
     expect(messages[0]).toBe('storage_not_found: ENOENT [missing.txt]')
+  })
+
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 0o500 对 root 不生效，「不可写根→storage_unavailable」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  test.skipIf(process.getuid?.() === 0)('unavailable root (chmod 0o500) → storage_unavailable', async () => {
+    const blocked = temp()
+    chmodSync(blocked, 0o500)
+    try {
+      const call = sandbox(blocked).info()
+      try { await call; throw new Error('resolved') } catch (error) { expect((error as AppSdkStorageError).code).toBe('storage_unavailable') }
+    } finally { chmodSync(blocked, 0o700) }
   })
 
   test('reveal hands the verified physical path to the file manager', async () => {

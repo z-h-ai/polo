@@ -49,18 +49,21 @@ import { resolveDelegateRuntimeParams } from './delegate/runtime-params.ts';
 import { classifyBrainFailure, decideBrainRunOutcomeStatus } from './delegate/brain-status.ts';
 import {
   createDelegateBrainProxyServer,
-  delegateBrainDisallowedToolsFor,
+  DELEGATE_BRAIN_SDK_TOOL_BY_KIND,
+  delegateBrainDisallowedToolsForGranted,
   guardDelegateBrainReadPath,
-  sdkBrainToolsForCapability,
+  sdkBrainToolsForKinds,
   visibleDelegateBrainDataSourceNames,
 } from './claude-delegate-brain.ts';
-import type {
-  DelegateRunRequest,
-  DelegateResultMessage,
-  DelegateSubactivityEvent,
-  DelegateToolResult,
+import {
+  normalizeDelegateCapability,
+  type DelegateRunRequest,
+  type DelegateResultMessage,
+  type DelegateSubactivityEvent,
+  type DelegateToolCallCounts,
+  type DelegateToolResult,
 } from './delegate/contract.ts';
-import { delegateProxyToolName } from './delegate/toolset.ts';
+import { builtinToolKinds, delegateProxyToolName } from './delegate/toolset.ts';
 import { guardBrainBashCommand } from './delegate/brain-bash-guard.ts';
 import { SESSION_TOOL_REGISTRY, type SessionToolContext } from '@polo-ai/session-tools-core';
 import {
@@ -4212,11 +4215,40 @@ This is a branched conversation. All prior messages in this conversation are par
       input.signal.addEventListener('abort', onAbort, { once: true });
     }
     this.activeBrainAbortControllers.set(input.runId, brainAbortController);
+    // POO-609（C2）：本 run 的工具调用计数（按尝试计数——执行或拒绝之前就
+    // 加一，被拒的调用也留痕）。两个 PreToolUse 钩子入口按 SDK 工具名归到
+    // 七种内建桶；proxy 在代执行入口包一层计数；随 delegate_result 带出。
+    const toolCalls: DelegateToolCallCounts = {};
+    // SDK 名 → 内建桶：DELEGATE_BRAIN_SDK_TOOL_BY_KIND 的反向查表（映射
+    // 单源——Read→read、Grep→grep、Glob→find（Glob 的通道常量承担 find/ls
+    // 两个 Pi 工具）、Edit→edit、Write→write、Bash→bash；ls 无对应名）。
+    const sdkToKind = new Map<string, import('./delegate/toolset.ts').BrainToolKind>();
+    for (const [kind, sdk] of Object.entries(DELEGATE_BRAIN_SDK_TOOL_BY_KIND)) {
+      if (sdk) sdkToKind.set(sdk, kind as import('./delegate/toolset.ts').BrainToolKind);
+    }
+    const countSdkToolCall = (sdkName: string): void => {
+      const kind = sdkToKind.get(sdkName);
+      if (kind) toolCalls[kind] = (toolCalls[kind] ?? 0) + 1;
+    };
+
+    // POO-609（C2）：授予面按 **request.tools 清单**装配（缺省按 capability
+    // 展开——SA-C2-09 的通道兜底），再映射成 SDK 名（`ls` 无对应物静默剥
+    // 掉、由 Glob 承担，不出现幻影名 `LS`；`find` 由 Glob 承担）。
+    const grantedKinds = builtinToolKinds({
+      capability: normalizeDelegateCapability(request.capability),
+      tools: request.tools,
+    });
+    const grantedSdkTools = sdkBrainToolsForKinds(grantedKinds);
+    // POO-609（审查 R6）：文件围栏的 matcher 与护栏集合同源——已授予 SDK
+    // 名滤掉 Bash（围栏只约束文件工具——owner 裁决）；空集合不注册围栏钩
+    // 子（空 matcher 会匹配全部工具）。
+    const fenceSdkTools = grantedSdkTools.filter((name) => name !== 'Bash');
 
     // 脑子的数据源代理服务器：只挂当回合可见的白名单数据源工具（fail
     // closed），调用经本 run 的协调器路由（白名单复判＋B1 子活动＋PM-02
     // 都在那一侧发生）。绝不复用主会话的 'session' 服务器（H9/H5）。
     // 审查建议 13b：一个可见的数据源都没有就不建空 MCP 服务器。
+    // POO-609（C2）：代执行入口包一层计数——proxy 聚合桶（不分逻辑名）。
     const dataSources = visibleDelegateBrainDataSourceNames({
       projectContext: this.allowProjectContext,
       feishu: this.allowFeishuConnectorTools,
@@ -4227,7 +4259,10 @@ This is a branched conversation. All prior messages in this conversation are par
       ? createDelegateBrainProxyServer(dataSources, {
           delegateId: input.runId,
           isCancelled: cancelled,
-          onToolRequest: input.onToolRequest,
+          onToolRequest: async (req) => {
+            toolCalls.proxy = (toolCalls.proxy ?? 0) + 1;
+            return await input.onToolRequest(req);
+          },
         })
       : null;
     const proxyToolNames = dataSources.map((logical) => `mcp__delegate_brain__${delegateProxyToolName(logical)}`);
@@ -4264,10 +4299,10 @@ This is a branched conversation. All prior messages in this conversation are par
         systemPrompt: request.systemPrompt,
         // 结构性收窄：显式工具数组（清单外对脑子不存在）＋显式排除名单
         // （Task/Agent、网络面、主会话的会话域工具——M9 防回归）。
-        // POO-553 第二裁定：工具面随 capability 装配（缺省 'read'；
-        // write = +Edit/Write，bash = +Bash；围栏照常生效）。
-        tools: [...sdkBrainToolsForCapability(request.capability ?? 'read'), ...proxyToolNames],
-        disallowedTools: [...delegateBrainDisallowedToolsFor(request.capability ?? 'read')],
+        // POO-609（C2）：工具面随 **request.tools 清单**装配（缺省按
+        // capability 展开）；排除名单按已授予 SDK 名让位。
+        tools: [...grantedSdkTools, ...proxyToolNames],
+        disallowedTools: [...delegateBrainDisallowedToolsForGranted(grantedSdkTools)],
         ...(proxyServer ? { mcpServers: { delegate_brain: proxyServer } as Options['mcpServers'] } : {}),
         // 审查阻塞 2（queryLlm 隔离路径同形）：干净脑子——SDK 不读用户/
         // 文件系统/项目三层 settings 级联（各层 settings hooks 不会进脑子
@@ -4296,66 +4331,82 @@ This is a branched conversation. All prior messages in this conversation are par
         },
         // 内建读工具的路径界（PreToolUse 拒绝式围栏，Pi 的加固围栏对应
         // 物）；放行时把校验后的绝对路径写回参数（审查阻塞 1：SDK 先
-        // trim 再展开 `~`，校验串必须等于执行串）。POO-553 第二裁定：
-        // write/bash 档的 Edit/Write 走同一围栏（matcher 随档位扩）。
-        // POO-553 审查修复（owner 裁决）：Bash 不进文件围栏 matcher（围
-        // 栏只约束文件工具），脑内 bash 有自己的非交互权限面 hook——灾难
-        // 命令判定命中即拒（脑子无 UI，需确认即拒）＋凭据清洗经
-        // updatedInput 注入（与 Pi 通道 guardBrainBashCommand 同一份实现）。
-        hooks: {
-          PreToolUse: [
-            {
-              matcher: [...sdkBrainToolsForCapability(request.capability ?? 'read')]
-                .filter((name) => name !== 'Bash')
-                .join('|'),
-              hooks: [async (hookInput) => {
-                if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
-                const verdict = guardDelegateBrainReadPath(
-                  hookInput.tool_name,
-                  (hookInput.tool_input ?? {}) as Record<string, unknown>,
-                  brainCwd,
-                  request.capability ?? 'read',
-                );
-                if (verdict.deny) return blockWithReason(verdict.deny);
-                if (verdict.updatedInput) {
-                  return {
-                    continue: true,
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      updatedInput: verdict.updatedInput,
-                    },
-                  };
-                }
-                return { continue: true };
-              }],
-            },
-            ...(request.capability === 'bash' ? [{
-              matcher: 'Bash',
-              hooks: [async (hookInput: import('@anthropic-ai/claude-agent-sdk').HookInput) => {
-                if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
-                const toolInput = (hookInput.tool_input ?? {}) as Record<string, unknown>;
-                const command = typeof toolInput.command === 'string' ? toolInput.command : '';
-                const verdict = guardBrainBashCommand(
-                  command,
-                  brainCwd,
-                  // 与主会话 Bash 的清洗开关同源（invocation 作用域的凭据隔离）。
-                  this.sessionStorage?.owner === 'cli',
-                );
-                if (verdict.deny) return blockWithReason(verdict.deny);
-                if (verdict.scrubbedCommand !== undefined) {
-                  return {
-                    continue: true,
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      updatedInput: { ...toolInput, command: verdict.scrubbedCommand },
-                    },
-                  };
-                }
-                return { continue: true };
-              }],
-            }] : []),
-          ],
-        },
+        // trim 再展开 `~`，校验串必须等于执行串）。POO-609（C2）：围栏
+        // matcher 与护栏集合都由**已授予 SDK 名**派生（matcher 滤掉 Bash
+        // ——围栏只约束文件工具——owner 裁决；护栏判定审查 R5 起传授予
+        // 清单，不再看档位）；已授予的文件工具为空（清单只有 [bash] 或
+        // 被剥空）时 matcher 会是空串而空 matcher 在 SDK 里很可能匹配全
+        // 部工具——**不注册该钩子**；两个钩子都不注册时整个省略 `hooks`
+        // （复核修订第 6 条的 `tools: []`/空 hooks 边界；审查 R6：外层
+        // 守卫就是「有授予」——空清单两者皆缺）。脑内 bash 另有自
+        // 己的非交互权限面 hook——灾难命令判定命中即拒（脑子无 UI，需
+        // 确认即拒）＋凭据清洗经 updatedInput 注入（与 Pi 通道
+        // guardBrainBashCommand 同一份实现），仅在 Bash 已授予时注册。
+        ...(grantedSdkTools.length > 0
+          ? {
+              hooks: {
+                PreToolUse: [
+                  // 文件围栏（已授予 SDK 名减 Bash；空集合不注册——空
+                  // matcher 会匹配全部工具）。
+                  ...(fenceSdkTools.length > 0
+                    ? [{
+                        matcher: fenceSdkTools.join('|'),
+                        hooks: [async (hookInput: import('@anthropic-ai/claude-agent-sdk').HookInput) => {
+                          if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
+                          // POO-609（C2）：按尝试计数（拒绝前加一）。
+                          countSdkToolCall(hookInput.tool_name);
+                          const verdict = guardDelegateBrainReadPath(
+                            hookInput.tool_name,
+                            (hookInput.tool_input ?? {}) as Record<string, unknown>,
+                            brainCwd,
+                            grantedSdkTools,
+                          );
+                          if (verdict.deny) return blockWithReason(verdict.deny);
+                          if (verdict.updatedInput) {
+                            return {
+                              continue: true,
+                              hookSpecificOutput: {
+                                hookEventName: 'PreToolUse' as const,
+                                updatedInput: verdict.updatedInput,
+                              },
+                            };
+                          }
+                          return { continue: true };
+                        }],
+                      }]
+                    : []),
+                  // Bash 非交互权限面（仅 Bash 已授予时注册）。
+                  ...(grantedSdkTools.includes('Bash') ? [{
+                    matcher: 'Bash',
+                    hooks: [async (hookInput: import('@anthropic-ai/claude-agent-sdk').HookInput) => {
+                      if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
+                      // POO-609（C2）：按尝试计数（灾难拒绝也留痕）。
+                      countSdkToolCall('Bash');
+                      const toolInput = (hookInput.tool_input ?? {}) as Record<string, unknown>;
+                      const command = typeof toolInput.command === 'string' ? toolInput.command : '';
+                      const verdict = guardBrainBashCommand(
+                        command,
+                        brainCwd,
+                        // 与主会话 Bash 的清洗开关同源（invocation 作用域的凭据隔离）。
+                        this.sessionStorage?.owner === 'cli',
+                      );
+                      if (verdict.deny) return blockWithReason(verdict.deny);
+                      if (verdict.scrubbedCommand !== undefined) {
+                        return {
+                          continue: true,
+                          hookSpecificOutput: {
+                            hookEventName: 'PreToolUse' as const,
+                            updatedInput: { ...toolInput, command: verdict.scrubbedCommand },
+                          },
+                        };
+                      }
+                      return { continue: true };
+                    }],
+                  }] : []),
+                ],
+              },
+            }
+          : {}),
         ...(request.outputSchema ? {
           outputFormat: { type: 'json_schema' as const, schema: request.outputSchema },
         } : {}),
@@ -4418,10 +4469,12 @@ This is a branched conversation. All prior messages in this conversation are par
       // 记账（审查阻塞 6：超时 SIGTERM 无 result 消息的路径用量不丢——与
       // Pi worker 的「cancelled delegate_result 只带用量」同形）。没有可记
       // 的计量就不发空记账（审查建议 12：空 late_usage_recorded 是噪音）。
-      if ((usage || model !== undefined) && this.onDelegateLateResult) {
+      // POO-609（C2 审查 R1）：按尝试计数的 toolCalls 同样带出（非空才带）。
+      if ((usage || model !== undefined || Object.keys(toolCalls).length > 0) && this.onDelegateLateResult) {
         this.onDelegateLateResult(input.runId, {
           ...(usage ? { usage } : {}),
           ...(model !== undefined ? { model } : {}),
+          ...(Object.keys(toolCalls).length > 0 ? { toolCalls: { ...toolCalls } } : {}),
         });
       }
       return {
@@ -4429,6 +4482,8 @@ This is a branched conversation. All prior messages in this conversation are par
         text: '',
         ...(usage ? { usage } : {}),
         ...(model !== undefined ? { model } : {}),
+        // POO-609（C2）：取消前已发生的工具尝试照常带出。
+        ...(Object.keys(toolCalls).length > 0 ? { toolCalls: { ...toolCalls } } : {}),
       };
     }
 
@@ -4448,6 +4503,8 @@ This is a branched conversation. All prior messages in this conversation are par
       text: resultText,
       ...(usage ? { usage } : {}),
       ...(model !== undefined ? { model } : {}),
+      // POO-609（C2）：本 run 的工具调用次数（按尝试计数）随交回带出。
+      ...(Object.keys(toolCalls).length > 0 ? { toolCalls: { ...toolCalls } } : {}),
       ...(decision.failure ? { failure: decision.failure } : {}),
     };
   }

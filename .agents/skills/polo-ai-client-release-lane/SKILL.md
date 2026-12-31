@@ -65,10 +65,10 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
   export PATH=$HOME/.bun/bin:/opt/homebrew/bin:$PATH   # bun 钉 1.3.14（~/.bun；1.4.5 在嵌套 spawn/stdin 场景行为不同会假红）＋homebrew bash 5.3（系统 3.2 被 sweep 断言按设计拒跑）
   export DOCKER_CONFIG=~/project/z-h-ai/polo/.docker-config-for-gate  # 绕开同事残留的 credsStore=desktop（引用不存在的凭据助手）；同事 ~/.docker 原件未动
   export FAST_TEST_PER_TEST_TIMEOUT_MS=90000 FAST_TEST_TIMEOUT_SECS=300  # 慢机余量（POO-629 旋钮，缺省值对本机零变化）
-  # TMPDIR 保持原生不设——PoloCaddyfile 夹具挂载在 /var 形态下通（POO-629 实证），而 POO-535 按设计要求非规范形态；两测试对形态要求已无感化/各归其位
+  # TMPDIR 不用设——release-gate.sh 未设时自钉 confstr 原生目录（POO-634），已设零变化
   bash scripts/release-gate.sh
   ```
-- **docker 类测试前置**（PoloCaddyfile 要起真 caddy 容器）：`colima start`（colima 0.10.3 已装；VM 系统镜像下载必须走同事的系统代理 `export https_proxy=http://127.0.0.1:7897`——直连拉 GitHub 资产会 94 分钟后 EOF）＋`docker pull caddy:2.10-alpine`（VM 内 docker hub 直连可用）。起跑前 colima 没起就先起，用完 `colima stop` 还机器给同事。
+- **docker 类测试前置**（PoloCaddyfile 要起真 caddy 容器）：`colima start`（colima 0.10.3 已装；VM 系统镜像下载必须走同事的系统代理 `export https_proxy=http://127.0.0.1:7897`——直连拉 GitHub 资产会 94 分钟后 EOF）＋`docker pull caddy:2.10-alpine`（VM 内 docker hub 直连可用）。起跑前 colima 没起就先起，用完 `colima stop` 还机器给同事。PoloCaddyfile 起容器前自动双形态挂载 canary 选通侧（POO-634），colima 挂载配置需含 /private/var/folders 与 /private/tmp（现配置已满足，colima.yaml 可核）。
 - 清理按精确 PID；wow2 上不装常驻服务、不建 cron/launchd。
 
 ## 发号器的用法与规则

@@ -12,7 +12,8 @@ import { registerCanvasPaneHandlers } from './canvas'
 import { registerSettingsGuiHandlers } from './settings'
 import { registerTabBrowserHandlers } from './tab-browser'
 import { registerPaymentCenterHandlers } from './payment-center'
-import { registerBrainLibraryHandlers } from './brain-library'
+// POO-612 (C5a): sub-agents settings RPC (LOCAL_ONLY — device-level store).
+import { registerSubAgentsHandlers } from './sub-agents'
 import { registerConnectorHandlers } from './connectors'
 // POO-516 V2: first-run SETUP + 首次认识 handlers (LOCAL_ONLY; insight:start
 // is the V2 placeholder until V13 lands the engine).
@@ -39,8 +40,10 @@ export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): vo
   registerSettingsGuiHandlers(server, deps)
   registerTabBrowserHandlers(server, deps)
   registerPaymentCenterHandlers(server, deps)
-  // POO-561: brain library management RPC (LOCAL_ONLY — device-local store).
-  registerBrainLibraryHandlers(server, deps)
+  // POO-612 (C5a): sub-agents settings RPC (LOCAL_ONLY — device-level store;
+  // logged-out windows read/write freely, the only write gate is offline
+  // read-only).
+  registerSubAgentsHandlers(server)
   // POO-486 U0: connector market instance handlers (LOCAL_ONLY).
   registerConnectorHandlers(server, deps)
   // POO-516 V2: first-run SETUP + 首次认识 handlers (LOCAL_ONLY).

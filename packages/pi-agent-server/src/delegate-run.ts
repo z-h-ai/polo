@@ -48,12 +48,13 @@ import {
   DELEGATE_BUILTIN_READ_TOOLS,
   DELEGATE_PROJECT_CONTEXT_TOOLS,
   DELEGATE_CONNECTOR_TOOLS,
-  capabilityBuiltinTools,
+  builtinToolKinds,
   delegateProxyToolName,
+  type BrainToolKind,
 } from '../../shared/src/agent/delegate/toolset.ts';
-import { amendBrainSystemPromptForGrantedSurface, type BrainGrantedSurface } from '../../shared/src/agent/delegate/brain-prompt.ts';
+import { amendBrainSystemPromptForGrantedSurface } from '../../shared/src/agent/delegate/brain-prompt.ts';
 import { guardBrainBashCommand } from '../../shared/src/agent/delegate/brain-bash-guard.ts';
-import { normalizeDelegateCapability } from '../../shared/src/agent/delegate/contract.ts';
+import type { DelegateToolCallCounts } from '../../shared/src/agent/delegate/contract.ts';
 
 /** 主进程代执行的数据源工具（JSON Schema 由主会话的 proxy defs 同源下发）。 */
 export interface DelegateProxyToolSpec {
@@ -116,6 +117,30 @@ interface ToolResponseResolver {
   signal?: AbortSignal;
 }
 
+/**
+ * POO-609（C2）：实际授予清单 = `request.tools`（缺省按
+ * capabilityBuiltinTools(capability) 展开——旧主进程配新 worker、新主进程
+ * 配旧 worker 都照旧）经两道策略门收敛。两道门语义原样保留：文件工具族
+ * （read/grep/find/ls/edit/write）受文件工具门（includeBuiltins）约束；
+ * bash **同时**受文件工具门与 bash 门约束（既有行为，本卡不顺手改）。
+ * 返回值按 {@link SUB_AGENT_TOOL_NAMES} 规范序、未知名已在
+ * builtinToolKinds 剔除（fail-closed）。
+ */
+function grantedBrainToolKinds(
+  request: DelegateRunMessage['request'],
+  includeBuiltins: boolean,
+  includeBashTools: boolean,
+): BrainToolKind[] {
+  return builtinToolKinds(request).filter((kind) =>
+    kind === 'bash' ? includeBuiltins && includeBashTools : includeBuiltins,
+  );
+}
+
+/** 计数桶是否为空（五个 delegate_result 发送点只在非空时带 toolCalls）。 */
+function hasToolCallCounts(toolCalls: DelegateToolCallCounts): boolean {
+  return Object.keys(toolCalls).length > 0;
+}
+
 export interface DelegateBrainHandle {
   id: string;
   cancel: () => void;
@@ -161,6 +186,13 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
   };
 
   void (async () => {
+    // POO-609（C2）：本 run 的工具调用计数（按尝试计数——执行或拒绝前加一，
+    // 被拒的 `sed -i` 也留痕）。五个 delegate_result 发送点都带出；无任何
+    // 尝试时缺省（协议可选字段）。声明在 try 外——catch 路径同样带出。
+    const toolCalls: DelegateToolCallCounts = {};
+    const countToolCall = (kind: BrainToolKind | 'proxy'): void => {
+      toolCalls[kind] = (toolCalls[kind] ?? 0) + 1;
+    };
     try {
       // 自建工具层（H5/H9）：内建只读工具（带 cwd 范围检查）+ 数据源代理
       // 工具（delegate_proxy_ 前缀，转发主进程）。工具在会话创建时挂上。
@@ -196,18 +228,22 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         includeBashTools: deps.includeBuiltinBashTools?.() ?? false,
         onBrainWriteObservation: deps.onBrainWriteObservation,
         sanitizeBrainBash: deps.sanitizeBrainBash?.() ?? false,
+        countToolCall,
       });
       // POO-553 审查修复（P2-9）：策略门把授予面降掉时，脑子的系统提示词
       // 按实际授予面改写（工具面声明句替换＋降级说明）——降级不再静默，
-      // 脑子提示词不得宣称它实际没有的 shell/文件工具。
-      const grantedSurface: BrainGrantedSurface = {
-        fileRead: deps.includeBuiltinReadTools(),
-        fileWrite: deps.includeBuiltinReadTools() && capabilityBuiltinTools(normalizeDelegateCapability(msg.request.capability)).some(n => n === 'edit' || n === 'write'),
-        shell: deps.includeBuiltinReadTools() && (deps.includeBuiltinBashTools?.() ?? false),
-      };
-      const amendedPrompt = amendBrainSystemPromptForGrantedSurface(msg.request.systemPrompt, grantedSurface);
+      // 脑子提示词不得宣称它实际没有的 shell/文件工具。POO-609（C2）：改
+      // 传**生效清单本身**（request.tools 经两道策略门算出）——C1 的过渡
+      // 桥（三类开关 → 精确清单）已删；只读档请求在非沙箱策略下授予清单
+      // 就是四读，声明句一致、提示词不再被改写（C1 审查移交项）。
+      const grantedKinds = grantedBrainToolKinds(
+        msg.request,
+        deps.includeBuiltinReadTools(),
+        deps.includeBuiltinBashTools?.() ?? false,
+      );
+      const amendedPrompt = amendBrainSystemPromptForGrantedSurface(msg.request.systemPrompt, grantedKinds);
       if (amendedPrompt.degraded) {
-        deps.debug(`[delegate-run] brain ${msg.id} tool surface degraded by policy — system prompt amended (fileRead=${grantedSurface.fileRead} fileWrite=${grantedSurface.fileWrite} shell=${grantedSurface.shell})`);
+        deps.debug(`[delegate-run] brain ${msg.id} tool surface degraded by policy — system prompt amended (granted=[${grantedKinds.join(',')}])`);
       }
       const { session, getModelActual, captureUsage } = await deps.createBrainSession(
         amendedPrompt.degraded ? { ...msg.request, systemPrompt: amendedPrompt.prompt } : msg.request,
@@ -220,7 +256,12 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         deps.send({
           type: 'delegate_result',
           id: msg.id,
-          result: { status: 'cancelled', text: '' },
+          result: {
+            status: 'cancelled',
+            text: '',
+            // POO-609（C2）：取消前已发生的工具尝试照常带出。
+            ...(hasToolCallCounts(toolCalls) ? { toolCalls: { ...toolCalls } } : {}),
+          },
         });
         return;
       }
@@ -309,6 +350,8 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
             status: 'cancelled',
             text: '',
             ...(sawAnyUsage ? { usage: { ...usageTotals } } : {}),
+            // POO-609（C2）：取消前已发生的工具尝试照常带出。
+            ...(hasToolCallCounts(toolCalls) ? { toolCalls: { ...toolCalls } } : {}),
           },
         });
         return;
@@ -338,6 +381,9 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         text: resultText,
         ...(usage ? { usage } : {}),
         ...(model ? { model } : {}),
+        // POO-609（C2）：本 run 的工具调用次数（按尝试计数）随交回带出，
+        // 协调器经 settleRun 落进 delegate-log 的 toolCalls。
+        ...(hasToolCallCounts(toolCalls) ? { toolCalls: { ...toolCalls } } : {}),
         ...(status !== 'completed'
           ? {
               failure: {
@@ -362,7 +408,12 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         deps.send({
           type: 'delegate_result',
           id: msg.id,
-          result: { status: 'cancelled', text: '' },
+          result: {
+            status: 'cancelled',
+            text: '',
+            // POO-609（C2）：异常路径同样带出已计数的工具尝试。
+            ...(hasToolCallCounts(toolCalls) ? { toolCalls: { ...toolCalls } } : {}),
+          },
         });
       } else {
         deps.send({
@@ -371,6 +422,7 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
           result: {
             status: 'failed',
             text: '',
+            ...(hasToolCallCounts(toolCalls) ? { toolCalls: { ...toolCalls } } : {}),
             failure: { code: classifyBrainFailure(message, false) ?? 'model_error', message },
           },
         });
@@ -433,6 +485,12 @@ interface BrainToolWiring {
   sendToolRequest: (requestId: string, toolName: string, args: Record<string, unknown>) => void;
   registerPending: (requestId: string, resolver: ToolResponseResolver) => void;
   isCancelled: () => boolean;
+  /**
+   * POO-609（C2）：工具调用计数（按尝试计数——执行或拒绝前加一）。三个
+   * 计数点：guardBuiltinTool（文件工具族）、guardBrainBashTool（bash）、
+   * buildProxyBrainTool（proxy 聚合桶）。
+   */
+  countToolCall?: (kind: BrainToolKind | 'proxy') => void;
 }
 
 /**
@@ -516,9 +574,12 @@ function assertBrainReadPath(rawPath: unknown, cwd: string): string {
  * wrapAppSandboxFileTool 先例）。
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function guardBuiltinTool(def: ToolDefinition<any>, cwd: string, debug: (m: string) => void): ToolDefinition<any> {
+function guardBuiltinTool(def: ToolDefinition<any>, cwd: string, debug: (m: string) => void, kind: BrainToolKind, countToolCall: ((kind: BrainToolKind | 'proxy') => void) | undefined): ToolDefinition<any> {
   const pathArgKeys = ['path', 'file', 'cwd', 'dir', 'directory'];
   const wrappedExecute = async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown): Promise<AgentToolResult<unknown>> => {
+    // POO-609（C2）：按尝试计数——在围栏校验（可能拒绝）之前加一，被拒的
+    // 调用也留痕。
+    countToolCall?.(kind);
     const record = { ...(params ?? {}) } as Record<string, unknown>;
     for (const key of pathArgKeys) {
       if (record[key] !== undefined && typeof record[key] === 'string' && record[key] !== '') {
@@ -544,6 +605,9 @@ function buildProxyBrainTool(spec: DelegateProxyToolSpec, delegateId: string, wi
     promptSnippet: spec.description.length > 200 ? `${spec.description.slice(0, 197)}...` : spec.description,
     parameters: spec.inputSchema as never,
     execute: async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined): Promise<AgentToolResult<unknown>> => {
+      // POO-609（C2）：按尝试计数——'proxy' 聚合桶（不分逻辑名），在取消
+      // 短路与代执行之前加一。
+      wiring.countToolCall?.('proxy');
       // 中止信号接入（审查低项）：信号已触发或脑子已取消时不再向主进程
       // 发请求；等待中的请求被取消路径清理。
       if (wiring.isCancelled() || signal?.aborted) {
@@ -587,6 +651,9 @@ const BRAIN_BUILTIN_TOOL_FACTORIES: Record<string, (cwd: string) => ToolDefiniti
  */
 function guardBrainBashTool(def: ToolDefinition<any>, wiring: BrainToolWiring & { cwd: string; sanitizeBrainBash: boolean }): ToolDefinition<any> {
   const wrappedExecute = async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown): Promise<AgentToolResult<unknown>> => {
+    // POO-609（C2）：按尝试计数——在灾难命令判定（可能拒绝）之前加一，
+    // 被拒的 `sed -i` 也留痕。
+    wiring.countToolCall?.('bash');
     const command = typeof params?.command === 'string' ? params.command : '';
     const verdict = guardBrainBashCommand(command, wiring.cwd, wiring.sanitizeBrainBash);
     if (verdict.deny) {
@@ -620,31 +687,34 @@ function noteBrainWriteForTurnTracking(
 
 /**
  * 脑子的完整工具层。内建工具在 worker 侧执行，数据源工具转发主进程。
- * POO-553 第二裁定：内建工具面随 `msg.request.capability` 装配——
- * - read（缺省）：read/grep/find/ls（guardBuiltinTool 围栏）；
- * - write：+ edit/write（同一围栏——校验后的绝对路径写回参数再执行，
- *   界外照拒；新建文件的路径段不存在时围栏按 ENOENT 放行）；
- * - bash：+ bash（**不受文件围栏**——owner 裁决：围栏只约束文件工具；
- *   cwd 钉在定义的 cwd＝会话工作目录，命令可联网，与主会话 bash 同一
- *   姿态；复用其超时与树杀实现。非交互权限面：灾难命令判定命中即拒＋
- *   凭据清洗，见 guardBrainBashTool）。
- * `includeBuiltins` 是文件工具族的策略门（app-sandbox 关文件工具时
- * read/edit/write 一并消失）；`includeBashTools` 是 bash 的策略门
- * （app-sandbox 姿态下主会话本就没有 bash，脑子同样不给——fail closed
- * 降级：bash 档退化为 write 工具面；系统提示词按实际授予面改写，
- * 见 startDelegateBrain 的 amendBrainSystemPromptForGrantedSurface）。
+ * POO-609（C2）：内建工具面随 **`msg.request.tools` 清单**装配——
+ * `builtinToolKinds(request)` 给出规范序清单（`tools` 缺省时按
+ * capabilityBuiltinTools(capability) 展开——旧主进程配新 worker 照旧，
+ * SA-C2-09），再经两道策略门收敛（`includeBuiltins` 是文件工具族的门，
+ * app-sandbox 关文件工具时 read/edit/write 一并消失；bash **同时**受
+ * 文件工具门与 `includeBashTools` 门约束——两道门语义原样保留）：
+ * - read/grep/find/ls：guardBuiltinTool 围栏；
+ * - edit/write：同一围栏——校验后的绝对路径写回参数再执行，界外照拒；
+ *   新建文件的路径段不存在时围栏按 ENOENT 放行；
+ * - bash：**不受文件围栏**——owner 裁决：围栏只约束文件工具；cwd 钉在
+ *   定义的 cwd＝会话工作目录，命令可联网，与主会话 bash 同一姿态；复用
+ *   其超时与树杀实现。非交互权限面：灾难命令判定命中即拒＋凭据清洗，
+ *   见 guardBrainBashTool。
+ * app-sandbox 姿态下主会话本就没有 bash，脑子同样不给——fail closed 降
+ * 级：清单被门剥掉后按实际授予面改写系统提示词（见 startDelegateBrain
+ * 的 amendBrainSystemPromptForGrantedSurface）。
  */
 export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string; includeBuiltins: boolean; includeBashTools?: boolean; onBrainWriteObservation?: (toolName: 'Write' | 'Edit', args: Record<string, unknown>) => void; sanitizeBrainBash: boolean }): ToolDefinition<any>[] {
   const builtins: ToolDefinition<any>[] = [];
   const cwd = wiring.cwd;
-  const capability = normalizeDelegateCapability(msg.request.capability);
-  const granted = new Set<string>(wiring.includeBuiltins ? capabilityBuiltinTools(capability) : []);
-  if (!wiring.includeBashTools) granted.delete('bash');
-  for (const name of granted) {
+  // POO-609（C2）：按清单装配（规范序遍历）；bash 同时过两道门。
+  const grantedKinds = grantedBrainToolKinds(msg.request, wiring.includeBuiltins, wiring.includeBashTools ?? false);
+  for (const name of grantedKinds) {
     const factory = BRAIN_BUILTIN_TOOL_FACTORIES[name];
     if (!factory) {
-      // P2-7（审查）：未知名字抛错——绝不静默落 bash。
-      throw new Error(`unknown delegate builtin tool "${name}" (capability "${capability}")`);
+      // P2-7（审查）：未知名字抛错——绝不静默落 bash（防御性不变量：
+      // builtinToolKinds 只产七种内建名，到不了这里就是装配表漂了）。
+      throw new Error(`unknown delegate builtin tool "${name}"`);
     }
     const def = factory(cwd) as ToolDefinition<any>;
     // 文件工具（read/edit/write + grep/find/ls 的路径参数）走同一围栏；
@@ -652,7 +722,7 @@ export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly De
     // 不进文件围栏——owner 裁决）。
     const wrapped = name === 'bash'
       ? guardBrainBashTool(def, wiring)
-      : guardBuiltinTool(def, cwd, wiring.debug);
+      : guardBuiltinTool(def, cwd, wiring.debug, name, wiring.countToolCall);
     if (name === 'edit' || name === 'write') {
       // P2-8：edit/write 的成功产出喂回合观测（围栏照常先跑）。
       builtins.push(withBrainWriteObservation(wrapped, name, wiring.onBrainWriteObservation));

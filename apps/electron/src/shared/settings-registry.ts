@@ -62,6 +62,12 @@ export const SETTINGS_PAGES = [
   { id: 'notifications' as const, labelKey: 'settings.notifications.title', descriptionKey: 'settings.notifications.description', scope: 'polo' },
   { id: 'appearance' as const, labelKey: 'settings.appearance.title', descriptionKey: 'settings.appearance.description', scope: 'polo' },
   { id: 'conversation' as const, labelKey: 'settings.conversation.title', descriptionKey: 'settings.conversation.description', scope: 'polo' },
+  // POO-613: 「子智能体」sits right after「对话」(interface workbench U1-B).
+  // Polo scope: inside committed spaces the assistant-scope settings have no
+  // navigator entry, and this page manages the DEVICE-level user store plus
+  // the official roster — reachable in every window shape (POO-583 Q21＝A).
+  // No admin-login gate, same posture as the POO-425 precedent below.
+  { id: 'sub-agents' as const, labelKey: 'settings.subAgents.title', descriptionKey: 'settings.subAgents.description', scope: 'polo' },
   // POO-425: the Polo-scope view over the「始终允许」remembered grants
   // (the same RememberedGrantsSection the assistant-scope permissions page
   // mounts), so enterprise-space users — who cannot reach the assistant

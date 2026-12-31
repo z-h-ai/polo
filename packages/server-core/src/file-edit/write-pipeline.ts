@@ -129,6 +129,28 @@ function looksBinary(raw: Buffer): boolean {
 
 /** The containment judge compares the file's REAL path against RAW dirs —
  * hand it real-ified territory dirs (macOS `$TMPDIR` → `/private/var/…`). */
+/** realpath 容忍缺失叶路径：解析最深存在祖先并接回余段（POO-628 run cnb-76e：
+ *  新文件写入时 sessionDir/workspaceDir 尚不存在，两侧解析形状错位曾把 own
+ *  误判为 blocked——候选 p 与领地目录必须同源解析）。 */
+function realpathSafeThroughParents(p: string): string {
+  try {
+    return realpathSync.native(p)
+  } catch {
+    /* fall through: walk up to the deepest existing ancestor */
+  }
+  const parts = p.split('/')
+  for (let cut = parts.length - 1; cut > 1; cut -= 1) {
+    const head = parts.slice(0, cut).join('/')
+    try {
+      const realHead = realpathSync.native(head)
+      return realHead + p.slice(head.length)
+    } catch {
+      /* keep walking up */
+    }
+  }
+  return p
+}
+
 function realpathSafe(p: string): string {
   try {
     return realpathSync.native(p)
@@ -167,7 +189,11 @@ async function resolveForRead(
   // real-ified, because the shared containment compares the file's realpath
   // against RAW dirs (POO-304 U2 note: macOS `$TMPDIR` → `/private/var/…`).
   const territoryDirs = [ctx.workspaceDir, ctx.sessionDir, ctx.projectLocalDir, ctx.workingDirectory].filter((d): d is string => typeof d === 'string')
-  const extraDirs = territoryDirs.map(realpathSafe)
+  // 同源解析（POO-628 cnb-76e 归因）：validateFilePath 内部对候选路径做
+  // realpath，若领地目录停在原始串（缺失叶路径时 realpathSafe 直接回退），
+  // macOS 符号链接 TMPDIR（/var→/private/var）两侧形状失配会把合法 own
+  // 路径拒在门外——extraDirs 必须与候选路径同一解析策略。
+  const extraDirs = territoryDirs.map(realpathSafeThroughParents)
   let realPath: string
   try {
     realPath = await validateFilePath(path, [...getWorkspaceAllowedDirs(ctx.workspaceId ?? undefined), ...extraDirs])
@@ -177,10 +203,10 @@ async function resolveForRead(
     return { ok: false, refused: { status: 'refused', reason: 'out-of-scope' } }
   }
   const scope = resolveWriteScope(realPath, {
-    sessionDir: ctx.sessionDir ? realpathSafe(ctx.sessionDir) : undefined,
-    workspaceDir: realpathSafe(ctx.workspaceDir ?? getWorkspaceAllowedDirs(ctx.workspaceId ?? undefined)[0] ?? ''),
-    projectLocalDir: ctx.projectLocalDir ? realpathSafe(ctx.projectLocalDir) : undefined,
-    workingDirectory: ctx.workingDirectory ? realpathSafe(ctx.workingDirectory) : undefined,
+    sessionDir: ctx.sessionDir ? realpathSafeThroughParents(ctx.sessionDir) : undefined,
+    workspaceDir: realpathSafeThroughParents(ctx.workspaceDir ?? getWorkspaceAllowedDirs(ctx.workspaceId ?? undefined)[0] ?? ''),
+    projectLocalDir: ctx.projectLocalDir ? realpathSafeThroughParents(ctx.projectLocalDir) : undefined,
+    workingDirectory: ctx.workingDirectory ? realpathSafeThroughParents(ctx.workingDirectory) : undefined,
   })
   return { ok: true, resolved: { realPath, scope } }
 }
@@ -326,6 +352,14 @@ export async function writeTextFile(input: WriteTextInput, ctx: WritePipelineCon
     if (pattern.test(realPath)) return { status: 'refused', reason: 'sensitive' }
   }
 
+  // POO-628（审查 P1-2 授权修复）：blocked（配置内部等）不得落入下方的
+  // grant 判定——writeTextFile/writeBinaryFile 此前缺 blocked 判定，配置内部
+  // 文件（remembered-grants.json 等）可被写（POO-450 时代既有缺口）。refused
+  // reason 映射为协议枚举的 out-of-scope（blocked 明细不外泄）。
+  if (scope.scope === 'blocked') {
+    return { status: 'refused', reason: 'out-of-scope' }
+  }
+
   const st = statOrMissing(realPath)
   if (st.kind === 'found' && !st.regular) return { status: 'refused', reason: 'not-regular-file' }
 
@@ -386,6 +420,12 @@ export async function writeBinaryFile(input: WriteBinaryInput, ctx: WritePipelin
 
   for (const pattern of SENSITIVE_PATH_PATTERNS) {
     if (pattern.test(realPath)) return { status: 'refused', reason: 'sensitive' }
+  }
+
+  // POO-628（审查 P1-2 授权修复）：同 writeTextFile——blocked 不得进入 grant
+  // 判定；refused reason 映射为协议枚举 out-of-scope（blocked 明细不外泄）。
+  if (scope.scope === 'blocked') {
+    return { status: 'refused', reason: 'out-of-scope' }
   }
 
   const st = statOrMissing(realPath)

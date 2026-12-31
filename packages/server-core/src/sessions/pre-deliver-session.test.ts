@@ -98,6 +98,9 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
       supportsBranching: true,
       setCurrentTurnInvocationSource(_source: unknown) {},
       getModel: () => 'fake-model',
+      // POO-610（C3）：回合 prep 的目录接线读公开访问器（SessionManager 与
+      // 派发处同源；permissionManager 是 protected 不直接用）——夹具补齐。
+      getPermissionMode: () => 'allow-all' as const,
       getSessionId: () => null,
       isProcessing: () => false,
       setAllSources: () => {},

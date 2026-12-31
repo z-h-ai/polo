@@ -319,7 +319,8 @@ describe('Creator Skill workspace RPC boundary', () => {
     workspaceOrder = [workspaceOne, workspaceTwo, workspaceCaseCollision]
   })
 
-  it('reports actual writability and rejects mutations for a read-only workspace', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('reports actual writability and rejects mutations for a read-only workspace', async () => {
     const getTarget = handlers.get(RPC_CHANNELS.creatorSkills.GET_TARGET)!
     const install = handlers.get(RPC_CHANNELS.creatorSkills.INSTALL)!
     const uninstall = handlers.get(RPC_CHANNELS.creatorSkills.UNINSTALL)!

@@ -489,17 +489,18 @@ describe('POO-553 第二裁定: 脑子工具面随 capability 装配', () => {
 
   it('围栏随档位扩展：Edit/Write 的 file_path 走同一界校验（write 档）；read 档不拦（工具不存在）', () => {
     const outside = { file_path: '/etc/passwd' } as Record<string, unknown>;
-    // read 档：Edit 不在护栏范围（该档下工具结构性不存在，guard 直放行——
-    // 真正的拦截由显式 tools 数组承担）。
-    expect(guardDelegateBrainReadPath('Edit', outside, '/tmp', 'read').deny).toBeUndefined();
-    // write 档：Edit/Write 界外照拒；界内写回校验后的绝对路径。
-    const denied = guardDelegateBrainReadPath('Edit', outside, '/tmp', 'write');
+    // POO-609（审查 R5）：护栏范围由**已授予 SDK 名**派生（不再看档位）。
+    // read 授予：Edit 不在护栏范围（该授予下工具结构性不存在，guard 直放
+    // 行——真正的拦截由显式 tools 数组承担）。
+    expect(guardDelegateBrainReadPath('Edit', outside, '/tmp', sdkBrainToolsForCapability('read')).deny).toBeUndefined();
+    // write 授予：Edit/Write 界外照拒；界内写回校验后的绝对路径。
+    const denied = guardDelegateBrainReadPath('Edit', outside, '/tmp', sdkBrainToolsForCapability('write'));
     expect(denied.deny).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
-    const deniedWrite = guardDelegateBrainReadPath('Write', { file_path: '~/x' }, '/tmp', 'write');
+    const deniedWrite = guardDelegateBrainReadPath('Write', { file_path: '~/x' }, '/tmp', sdkBrainToolsForCapability('write'));
     expect(deniedWrite.deny).toContain('DELEGATE_PATH_FORM_FORBIDDEN');
     // Bash 不在护栏（命令不是路径参数；cwd 钉在 query 的 cwd）。
-    expect(guardDelegateBrainReadPath('Bash', { command: 'ls' }, '/tmp', 'bash').deny).toBeUndefined();
-    // 缺省参数 = read（向后兼容）。
+    expect(guardDelegateBrainReadPath('Bash', { command: 'ls' }, '/tmp', sdkBrainToolsForCapability('bash')).deny).toBeUndefined();
+    // 缺省参数 = 只读三件（向后兼容）。
     expect(guardDelegateBrainReadPath('Read', { file_path: 'a.txt' }, '/tmp').deny).toBeUndefined();
   });
 
@@ -962,5 +963,211 @@ describe('POO-535: 内建读工具的路径围栏（trim 形式拒绝＋verified
     expect(noPath.updatedInput).toBeUndefined(); // 无路径参数则不写回
     // Grep 的 pattern 是正则不是路径——绝对样式的正则不触发此规则。
     expect(guardDelegateBrainReadPath('Grep', { pattern: '/abs/regex/', path: '.' }, insideDir).deny).toBeUndefined();
+  });
+});
+
+// ============================================================
+// POO-609（C2）— 工具面按清单装配（request.tools 驱动）
+// ============================================================
+
+/**
+ * 三档匿名派发的整份 systemPrompt 金样（改前录制——与 server-core 的
+ * delegate-coordinator-brain-prompt-golden.test.ts 同源的独立手抄；本通道
+ * 只透传 request.systemPrompt，不替换声明句——派发方裁决：声明句与通道
+ * 无关）。
+ */
+const GOLDEN_READ_PROMPT = [
+  'You are a one-shot research sub-brain working on a single delegated item.',
+  'You may ONLY use the read-only tools you were given (read files, search, list directories, read connected data sources).',
+  'You cannot create sessions, automations, subscriptions, or ask the user questions.',
+].join('\n');
+const GOLDEN_WRITE_PROMPT = [
+  'You are a one-shot research sub-brain working on a single delegated item.',
+  'Use ONLY the tools you were given (read files, search, list directories, read connected data sources, and edit/write files). Write access is fenced to the working directory: paths outside it are denied — report the boundary instead of retrying.',
+  'You cannot create sessions, automations, subscriptions, or ask the user questions.',
+].join('\n');
+const GOLDEN_BASH_PROMPT = [
+  'You are a one-shot research sub-brain working on a single delegated item.',
+  'Use ONLY the tools you were given (read files, search, list directories, read connected data sources, edit/write files, and shell commands). Write access is fenced to the working directory: paths outside it are denied — report the boundary instead of retrying. Shell commands run with the working directory as their cwd; the file fence binds the FILE tools only — commands themselves are not path-fenced and can reach anything the host user can, including the network.',
+  'You cannot create sessions, automations, subscriptions, or ask the user questions.',
+].join('\n');
+
+/** delegate_brain SDK MCP 服务器上的已注册代理工具（接缝：复核修订第 9 条）。 */
+interface DelegateBrainServer {
+  instance?: { _registeredTools?: Record<string, { handler?: (args: unknown, extra: unknown) => Promise<unknown> }> };
+}
+
+/** PreToolUse 钩子注册形状（测试取钩子入口用）。 */
+interface CapturedPreToolUseHooks {
+  PreToolUse: Array<{ matcher: string; hooks: Array<(i: unknown) => Promise<unknown> | unknown> }>;
+}
+
+describe('POO-609 C2: 授予面按 request.tools 清单装配', () => {
+  const runWithTools = async (tools: readonly string[] | undefined, capability?: string): Promise<Record<string, unknown>> => {
+    const agent = makeAgent();
+    let captured: Record<string, unknown> | null = null;
+    agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+      captured = options;
+      return (async function* () {
+        yield { type: 'result', subtype: 'success' };
+      })();
+    };
+    await agent.sendDelegateRun(runRequest({
+      request: {
+        ...(capability !== undefined ? { capability } : {}),
+        ...(tools !== undefined ? { tools } : {}),
+      },
+    }));
+    return captured!;
+  };
+
+  it('SA-C2-04：具名「只读加命令」→ 恰 Read,Grep,Glob,Bash；无幻影名 LS；排除名单让位 Bash、仍拒 Edit/Write；围栏 matcher 恰为已授予减 Bash', async () => {
+    const options = await runWithTools(['read', 'grep', 'find', 'ls', 'bash']);
+    expect(options.tools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
+    expect((options.tools as string[])).not.toContain('LS');
+    const disallowed = options.disallowedTools as string[];
+    expect(disallowed).not.toContain('Bash');
+    expect(disallowed).toContain('Edit');
+    expect(disallowed).toContain('Write');
+    expect(disallowed).toContain('Task');
+    // bash 已授予 → 文件围栏钩子（已授予减 Bash）＋ Bash 权限面钩子两个都在。
+    const hooks = (options.hooks as { PreToolUse: Array<{ matcher: string }> }).PreToolUse;
+    expect(hooks).toHaveLength(2);
+    expect(hooks[0]!.matcher).toBe('Read|Grep|Glob');
+    expect(hooks[1]!.matcher).toBe('Bash');
+  });
+
+  it('SA-C2-02：[bash] → 恰 Bash；无文件围栏钩子（空 matcher 不注册）；Bash 权限面钩子在', async () => {
+    const options = await runWithTools(['bash']);
+    expect(options.tools).toEqual(['Bash']);
+    const hooks = (options.hooks as { PreToolUse: Array<{ matcher: string }> }).PreToolUse;
+    expect(hooks).toHaveLength(1);
+    expect(hooks[0]!.matcher).toBe('Bash');
+    // 排除名单：Edit/Write 与网络面仍拒（读工具本不在排除名单——结构性
+    // 排除靠显式 tools 数组），Bash 让位。
+    const disallowed = options.disallowedTools as string[];
+    expect(disallowed).toContain('Edit');
+    expect(disallowed).toContain('Write');
+    expect(disallowed).not.toContain('Bash');
+    expect(disallowed).toContain('WebFetch');
+  });
+
+  it('SA-C2-02：[edit] → 恰 Edit；围栏 matcher 恰为 Edit；无 Bash 权限面钩子；界外 Edit 照拒（护栏判定按授予清单）', async () => {
+    const agent = makeAgent();
+    agent.currentTurnSpawnCwd = tmpdir(); // 围栏界 = 真实存在的临时目录
+    let captured: Record<string, unknown> | null = null;
+    agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+      captured = options;
+      return (async function* () {
+        const hook = ((options.hooks as CapturedPreToolUseHooks).PreToolUse[0]!.hooks[0]!) as (i: unknown) => Promise<unknown>;
+        // 界外路径：Edit 在授予清单里 → 护栏拒（审查 R5——判定不看档位，
+        // 缺省 capability 归一为 read 也照样拦）。
+        const deny = await hook({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Edit',
+          tool_input: { file_path: '/etc/passwd' },
+        }) as Record<string, unknown>;
+        expect(JSON.stringify(deny)).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
+        // 界内相对路径：放行并写回校验后的绝对路径（校验串＝执行串）。
+        const allow = await hook({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Edit',
+          tool_input: { file_path: 'a.txt' },
+        }) as Record<string, unknown>;
+        const output = allow.hookSpecificOutput as { updatedInput?: { file_path?: string } } | undefined;
+        expect(output?.updatedInput?.file_path).toBe(join(realpathSync(tmpdir()), 'a.txt'));
+        // 未授予的 Read（不在 matcher，也不在护栏集合）：即使伪造调用也放行
+        // （工具结构性不存在）。
+        const notGranted = await hook({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Read',
+          tool_input: { file_path: '/etc/passwd' },
+        }) as Record<string, unknown>;
+        expect(notGranted).toEqual({ continue: true });
+        yield { type: 'result', subtype: 'success' };
+      })();
+    };
+    await agent.sendDelegateRun(runRequest({ request: { tools: ['edit'] } }));
+    expect(captured!.tools).toEqual(['Edit']);
+    const hooks = (captured!.hooks as { PreToolUse: Array<{ matcher: string }> }).PreToolUse;
+    expect(hooks).toHaveLength(1);
+    expect(hooks[0]!.matcher).toBe('Edit');
+  });
+
+  it('SA-C2-06：被剥空的清单（受限模式 [bash]→[]）→ tools 空数组且整个省略 hooks', async () => {
+    const options = await runWithTools([]);
+    expect(options.tools).toEqual([]);
+    expect(options.hooks).toBeUndefined();
+    // 排除名单回到全量基线（无让位）。
+    expect(options.disallowedTools).toEqual([...DELEGATE_BRAIN_DISALLOWED_TOOLS]);
+  });
+
+  it('SA-C2-09：缺省 tools 按档位展开（旧主进程配新通道照旧）', async () => {
+    const readOptions = await runWithTools(undefined, 'read');
+    expect(readOptions.tools).toEqual(['Read', 'Grep', 'Glob']);
+    const bashOptions = await runWithTools(undefined, 'bash');
+    expect((bashOptions.tools as string[]).sort()).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write']);
+  });
+
+  it('SA-C2-08：两个 PreToolUse 钩子入口按尝试计数（Bash 灾难拒绝也计一）', async () => {
+    const agent = makeAgent();
+    // 计数发生在 run 返回之前——钩子必须在 query 生成器内调用（钩子注册
+    // 表随 options 生成，返回后调用不再改变已构造的交回对象）。
+    agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+      return (async function* () {
+        const hook = ((options.hooks as CapturedPreToolUseHooks).PreToolUse[0]!.hooks[0]!) as (i: unknown) => Promise<unknown>;
+        const mkInput = (command: string) => ({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command },
+        });
+        await hook(mkInput(`rm -rf ${homedir()}`)); // 灾难拒绝（计一）
+        await hook(mkInput('echo delegated-ok'));   // 放行（计二）
+        yield { type: 'result', subtype: 'success' };
+      })();
+    };
+    const outcome = await agent.sendDelegateRun(runRequest({ request: { capability: 'bash', tools: ['bash'] } }));
+    expect(outcome.toolCalls).toEqual({ bash: 2 });
+  });
+
+  it('SA-C2-08：proxy 在代执行入口计数（经 delegate_brain 服务器的真实 handler）', async () => {
+    const agent = makeAgent();
+    agent.allowProjectContext = true;
+    agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+      return (async function* () {
+        // 取 delegate_brain 服务器上真实注册的代理工具 handler（复核修订
+        // 第 9 条的接缝：server.instance._registeredTools[name]），在 run
+        // 返回前调用一次——代执行入口的计数包装生效。
+        const servers = options.mcpServers as Record<string, DelegateBrainServer>;
+        const registered = servers.delegate_brain!.instance!._registeredTools!;
+        const proxyEntry = registered[`${DELEGATE_PROXY_TOOL_PREFIX}project_context_search`];
+        expect(proxyEntry).toBeDefined();
+        await proxyEntry!.handler!({ query: 'x' }, {});
+        yield { type: 'result', subtype: 'success' };
+      })();
+    };
+    const outcome = await agent.sendDelegateRun(runRequest({ request: { capability: 'read', tools: ['read', 'grep', 'find', 'ls'] } }));
+    expect(outcome.toolCalls).toEqual({ proxy: 1 });
+  });
+
+  it('SA-C2-03：匿名三档的 systemPrompt 与改前逐字节相等（通道只透传，不替换声明句）', async () => {
+    const runWithPrompt = async (systemPrompt: string, capability: string): Promise<Record<string, unknown>> => {
+      const agent = makeAgent();
+      let captured: Record<string, unknown> | null = null;
+      agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+        captured = options;
+        return (async function* () {
+          yield { type: 'result', subtype: 'success' };
+        })();
+      };
+      await agent.sendDelegateRun(runRequest({ request: { systemPrompt, capability } }));
+      return captured!;
+    };
+    const read = await runWithPrompt(GOLDEN_READ_PROMPT, 'read');
+    expect(read.systemPrompt).toBe(GOLDEN_READ_PROMPT);
+    const write = await runWithPrompt(GOLDEN_WRITE_PROMPT, 'write');
+    expect(write.systemPrompt).toBe(GOLDEN_WRITE_PROMPT);
+    const bash = await runWithPrompt(GOLDEN_BASH_PROMPT, 'bash');
+    expect(bash.systemPrompt).toBe(GOLDEN_BASH_PROMPT);
   });
 });

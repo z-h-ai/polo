@@ -94,15 +94,23 @@ describe('loadProductSpaceSkills managed-enablement filter', () => {
     writeManagedSkillEnablement({ accountId: SCOPE.accountId, workspaceRoot, slug: 'review-skill', source: 'workspace', enabled: false })
     expect(slugs(await loadProductSpaceSkills(workspaceRoot, SCOPE))).not.toContain('review-skill')
     const filePath = managedSkillEnablementFilePath(SCOPE.accountId, workspaceRoot)
+    // 首次读取前把文档 mtime 钉到整秒（POO-628：Linux 整毫秒 FS 的 mtimeMs
+    // 浮点往返约半数截断回前一毫秒，审查容器实录 141/300；run cnb-76e）——
+    // 整秒值无亚秒可截，回拨同一整秒值精确往返；mtime+size 碰撞复现目的不变。
+    const pinnedMs = Math.floor(Date.now() / 1000) * 1000
+    utimesSync(filePath, pinnedMs / 1000, pinnedMs / 1000)
     const staleStats = statSync(filePath)
+    expect(staleStats.mtimeMs).toBe(pinnedMs)
     // Re-enable the 12-char slug, then disable another 12-char slug: same byte
-    // length. Pinning the earlier mtime reproduces the exact mtime+size
-    // collision the memo key must survive.
+    // length. 回拨到同一整秒，复现 mtime+size 碰撞（memo key 必须存活）。
     writeManagedSkillEnablement({ accountId: SCOPE.accountId, workspaceRoot, slug: 'review-skill', source: 'workspace', enabled: true })
     writeManagedSkillEnablement({ accountId: SCOPE.accountId, workspaceRoot, slug: 'rival-skillx', source: 'workspace', enabled: false })
-    utimesSync(filePath, staleStats.mtimeMs / 1000, staleStats.mtimeMs / 1000)
+    utimesSync(filePath, pinnedMs / 1000, pinnedMs / 1000)
     const repeated = statSync(filePath)
-    expect(`${repeated.mtimeMs}:${repeated.size}`).toBe(`${staleStats.mtimeMs}:${staleStats.size}`)
+    expect(repeated.mtimeMs).toBe(pinnedMs)
+    // size 相等是「mtime+size 碰撞」复现的前提——不钉住它，memo key 变化
+    // 可能被归因到 size 差异而非碰撞（审查 P2-5）。
+    expect(repeated.size).toBe(staleStats.size)
     const after = slugs(await loadProductSpaceSkills(workspaceRoot, SCOPE))
     expect(after).toContain('review-skill')
     expect(after).not.toContain('rival-skillx')

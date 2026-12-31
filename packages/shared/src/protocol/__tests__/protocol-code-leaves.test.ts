@@ -21,7 +21,7 @@ import * as projectMembers from '../project-members'
 import * as projectMembersCodes from '../project-members-codes'
 import * as myApps from '../my-apps'
 import * as myAppsCodes from '../my-apps-codes'
-import * as brainLibraryCodes from '../brain-library-codes'
+import * as subAgentCodes from '../sub-agent-codes'
 import * as protocolTypes from '../types'
 
 /**
@@ -57,7 +57,7 @@ const ZOD_FREE_LEAF_SOURCES = [
   'protocol/project-automations-codes.ts',
   'protocol/project-members-codes.ts',
   'protocol/my-apps-codes.ts',
-  'protocol/brain-library-codes.ts',
+  'protocol/sub-agent-codes.ts',
   'admin/contract-codes.ts',
 ]
 
@@ -148,10 +148,10 @@ describe('POO-422 zod-free protocol code leaves', () => {
     // must be importable zod-free — a smoke import with a value assertion.
     expect(contractCodes.PC_ERROR_CODES.length).toBeGreaterThan(0)
     expect(protocolTypes.isErrorCode(contractCodes.PC_ERROR_CODES[0])).toBe(true)
-    // POO-561: the brain-library codes leaf is importable zod-free too (the
-    // preload graph pulls it via shared/types.ts).
-    expect(brainLibraryCodes.BRAIN_LIBRARY_ERROR_CODES.length).toBeGreaterThan(0)
-    expect(protocolTypes.isErrorCode(brainLibraryCodes.BRAIN_LIBRARY_ERROR_CODES[0])).toBe(true)
+    // POO-612: the sub-agent codes leaf rides the same preload path — the
+    // smoke import + whitelist assertion pins it zod-free as well.
+    expect(subAgentCodes.SUB_AGENTS_ERROR_CODES.length).toBeGreaterThan(0)
+    expect(protocolTypes.isErrorCode(subAgentCodes.SUB_AGENTS_ERROR_CODES[0])).toBe(true)
   })
 
   it('esbuild metafile over the REAL preload entry pulls in no zod and no barrel', async () => {

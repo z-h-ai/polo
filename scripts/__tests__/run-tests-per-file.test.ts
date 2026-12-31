@@ -43,8 +43,11 @@ const FAKE_BUN_BODY = [
   '    ;;',
   '  *zz-killparent*)',
   '    # R5 不变量：bun 是执行器 worker 子 shell 的直接子进程；不符 exit 3 显式失败',
-  '    if ! ps -o command= -p "$PPID" | grep -q "run-tests-per-file.sh"; then',
-  '      echo "PFR-06 invariant broken: parent=$(ps -o command= -p "$PPID")" >> "$FAKE_BUN_LOG"',
+  // 父进程核验跨平台：ps（darwin/GHA）缺失时回退 /proc/$PPID/cmdline
+  // （linux；CNB runner 镜像 node:22-bookworm-slim 无 procps，CNB run cnb-2bo-1kb41jlt4）。
+  '    parent_cmd="$(ps -o command= -p "$PPID" 2>/dev/null || tr "\0" " " < "/proc/$PPID/cmdline" 2>/dev/null || echo "")"',
+  '    if ! printf "%s" "$parent_cmd" | grep -q "run-tests-per-file.sh"; then',
+  '      echo "PFR-06 invariant broken: parent=$parent_cmd" >> "$FAKE_BUN_LOG"',
   '      exit 3',
   '    fi',
   '    kill -9 "$PPID"',

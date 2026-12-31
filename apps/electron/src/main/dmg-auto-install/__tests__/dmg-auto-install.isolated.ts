@@ -119,6 +119,11 @@ import {
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
+// POO-628 用例级平台守卫（CNB r3 实录 7 条红 → 用例级 skipIf，替代整文件清单
+// 条目）：root 家族（提权链 chmod 0o555 制造不可写、backup 链 chmod 0o500 制造
+// 删除失败——root 下权限位失效，同仓 skipIf(process.getuid?.()===0) 先例）。
+const isRoot = process.getuid?.() === 0
+
 let root: string
 
 beforeEach(() => {
@@ -1396,7 +1401,12 @@ describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）
     }
   })
 
-  it(`SIGTERM 宽限轮询 = ${SIGTERM_POLL_ROUNDS} 轮（40×200ms = 8s，审查 P1-3）：第 40 轮才退出则不升级 SIGKILL`, async () => {
+  // POO-628 用例级平台守卫（CNB r3 实录，替代整文件清单条目）：SIGTERM 三条
+  // 用 TARGET='/Applications/Polo AI.app' 真实机路径，stopRunningInstances 对
+  // 其做真实 fs 存在性短路（installer.ts:206）——目标不存在（linux 容器／未装
+  // 本体的 darwin）时语义不可构造，按目标存在性跳过而非按平台。
+  const realMachineTargetExists = existsSync('/Applications/Polo AI.app')
+  it.skipIf(!realMachineTargetExists)(`SIGTERM 宽限轮询 = ${SIGTERM_POLL_ROUNDS} 轮（40×200ms = 8s，审查 P1-3）：第 40 轮才退出则不升级 SIGKILL`, async () => {
     const fake = makeFakeRuntime()
     fake.setPsOutput(`  123 ${TARGET}/Contents/MacOS/Polo AI\n`)
     let polls = 0
@@ -1414,7 +1424,7 @@ describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）
     expect(SIGTERM_POLL_ROUNDS).toBe(40)
   })
 
-  it('SIGTERM 后退出 → 不升级 SIGKILL', async () => {
+  it.skipIf(!realMachineTargetExists)('SIGTERM 后退出 → 不升级 SIGKILL', async () => {
     const fake = makeFakeRuntime()
     fake.setPsOutput(`  123 ${TARGET}/Contents/MacOS/Polo AI\n`)
     let killed = false
@@ -1427,7 +1437,7 @@ describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）
     expect(fake.signals).toEqual([{ pid: 123, signal: 'SIGTERM' }])
   })
 
-  it('SIGTERM 打不死 → 升级 SIGKILL', async () => {
+  it.skipIf(!realMachineTargetExists)('SIGTERM 打不死 → 升级 SIGKILL', async () => {
     const fake = makeFakeRuntime()
     fake.setPsOutput(`  123 ${TARGET}/Contents/MacOS/Polo AI\n`)
     let sigkilled = false
@@ -1692,7 +1702,7 @@ describe('installBundle：目标降级链三条路径', () => {
     expect(fake.calls[0].args[2]).toContain('.Polo AI.app.polo-install-')
   })
 
-  it('路径 2：/Applications EACCES → 提权（osascript 语句形态 + 模拟装成，scope=system_privileged）', async () => {
+  it.skipIf(isRoot)('路径 2：/Applications EACCES → 提权（osascript 语句形态 + 模拟装成，scope=system_privileged）', async () => {
     const fake = makeFakeRuntime()
     makeSourceBundle(join(root, 'DMG'))
     mkdirSync(join(root, 'Apps'), { recursive: true })
@@ -1718,7 +1728,7 @@ describe('installBundle：目标降级链三条路径', () => {
     }
   })
 
-  it('路径 3：提权用户取消（-128）→ 静默落 ~/Applications（mkdir -p，scope=user）', async () => {
+  it.skipIf(isRoot)('路径 3：提权用户取消（-128）→ 静默落 ~/Applications（mkdir -p，scope=user）', async () => {
     const fake = makeFakeRuntime()
     makeSourceBundle(join(root, 'DMG'))
     mkdirSync(join(root, 'Apps'), { recursive: true })
@@ -1745,7 +1755,7 @@ describe('installBundle：目标降级链三条路径', () => {
     }
   })
 
-  it('提权脚本失败（非取消）→ 同样降级用户目录（spec Q3：取消/失败都落 ~/Applications）', async () => {
+  it.skipIf(isRoot)('提权脚本失败（非取消）→ 同样降级用户目录（spec Q3：取消/失败都落 ~/Applications）', async () => {
     const fake = makeFakeRuntime()
     makeSourceBundle(join(root, 'DMG'))
     mkdirSync(join(root, 'Apps'), { recursive: true })
@@ -1907,7 +1917,7 @@ describe('installBundle：失败路径清理暂存 / 超时常量 / backup lefto
     expect(fake.calls.find(call => call.file === '/usr/bin/xattr')?.options?.timeout).toBe(XATTR_TIMEOUT_MS)
   })
 
-  it('旧 bundle backup 删除失败（目录不可写）→ 安装成功 + mainLog 告警 + leftoverBackupPath（审查接受项 P2-9）', async () => {
+  it.skipIf(isRoot)('旧 bundle backup 删除失败（目录不可写）→ 安装成功 + mainLog 告警 + leftoverBackupPath（审查接受项 P2-9）', async () => {
     const fake = makeFakeRuntime()
     const logs: Array<{ level: string; message: string; meta?: unknown }> = []
     fake.runtime.log = (level, message, meta) => logs.push({ level, message, meta })

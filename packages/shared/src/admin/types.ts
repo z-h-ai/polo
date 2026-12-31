@@ -246,6 +246,15 @@ export interface AdminLlmConnectionsResponse {
    * absent or malformed field stays off (fail closed, 运营不配即关).
    */
   compactionAutomation?: boolean;
+  /**
+   * POO-611: optional official sub-agents roster delivered alongside the
+   * compute configuration. Leniently parsed by the consumer
+   * (`parseOfficialSubAgents`) — an absent or malformed field counts as "not
+   * configured" (cache written empty, built-in roster applies); wrong-versioned
+   * deliveries land `unsupported_version`; entries are validated one by one
+   * and bad ones are dropped, so one broken entry never takes down the rest.
+   */
+  officialSubAgents?: import('./official-sub-agents').OfficialSubAgentsDelivery;
   /** Server-authorized space owning these dedicated compute credentials. */
   productSpaceId?: string;
   configVersion: string;

@@ -1,7 +1,19 @@
+import { realpathSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+
+// docker CLI 不可用的环境（CNB runner 容器无 docker，POO-628 run cnb-0vb 实录）
+// 显式跳过整个套件（GHA ubuntu 与 darwin 桌面有 docker 照跑）。
+// fail-open 缓解标记（审查 P2-9）：跳过是本套件唯一一条 fail-open 面——Caddyfile
+// 契约在跳过环境零验证，故落机读标记行 [SKIP-REASON]，泳道日志 grep 可见，
+// 与静默跳过区分。
+const dockerAvailable = (() => {
+  try { execFileSync('docker', ['info'], { stdio: 'pipe', timeout: 15_000 }); return true } catch { return false }
+})()
+if (!dockerAvailable) console.error('[SKIP-REASON] docker unavailable — updates-static Caddy cache contract skipped (fail-open mitigated marker)')
 
 async function docker(args: string[]): Promise<string> {
   const process = Bun.spawn(['docker', ...args], { stdout: 'pipe', stderr: 'pipe' })
@@ -14,7 +26,7 @@ async function docker(args: string[]): Promise<string> {
   return stdout.trim()
 }
 
-describe('updates-static Caddy cache contract', () => {
+describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
   it('revalidates every latest resource, caches only published releases, and hides publisher state', async () => {
     // POO-629 final round (wow2 colima evidence REVERSAL, 2026-12-30): colima
     // volume mounts are sensitive to the macOS /var ↔ /private/var TMPDIR
@@ -27,14 +39,28 @@ describe('updates-static Caddy cache contract', () => {
     // expects) on the same machine — /var-form mounts, /private-form does
     // not. No single canonical form is safe across colima generations, so the
     // normalization is REVERTED: the mkdtemp value is used verbatim as the
-    // fixture root and as the `-v ${root}` mount source. Local Docker Desktop
+    // fixture root and as the `-v ${root}` mount source. (superseded by
+    // POO-634: the mount source may now be the realpath physical form — see
+    // the two-form mount canary below.) Local Docker Desktop
     // (dev machines) mounts BOTH forms either way — only colima gate machines
     // are form-sensitive. Known-issue (recorded, not fixed here): POO-535
     // (claude-delegate.test.ts:941) by design NEEDS the RAW /var-form TMPDIR
     // (it asserts non-canonical absolute paths are rewritten to the real
-    // boundary), so the wow2 gate recipe must keep the native TMPDIR, and
-    // POO-535 itself goes latent-red on machines whose TMPDIR is already
-    // canonical — cross-machine candidate card.
+    // boundary), so the wow2 gate recipe must keep the native TMPDIR
+    // (superseded by POO-634: release-gate.sh self-pins TMPDIR and this
+    // test's canary adapts the mount form per machine — no manual recipe
+    // needed), and POO-535 itself goes latent-red on machines whose TMPDIR
+    // is already canonical — cross-machine candidate card.
+    //
+    // POO-634 根因更新（2026-12-30，wow2 一手探针实证）：上面「哪代 colima 哪种
+    // 形态能挂」的真根因＝colima VM 只挂 /private/* 与 ~，而 macOS 侧 tmpdir()
+    // 可能给出符号/非规范路径形态（/tmp、/var/folders），该形态在 VM 内无视图，
+    // 容器内挂载点落空 → 夹具挂载为空目录 → 满窗 404。colima 挂载代际已两次翻转
+    // （/var 通 ↔ /private 通），任何单一静态形态都跨代际不稳，故上面「REVERTED
+    // 归还原值」再进一步：起容器前先跑双形态挂载 canary——tmpdir() 原值挂 /p/a、
+    // realpath 物理形态挂 /p/b，release-contract.json 在哪侧可见就选哪侧作真
+    // 运行的挂载源；两侧都不可见（none）或 docker 报错一律显式红，不 fail-open。
+    // Docker Desktop 两形态都通 → canary 恒选 a（原值），本机行为零变化。
     const root = await mkdtemp(join(tmpdir(), 'polo-updates-caddy-'))
     const latest = join(root, 'electron', 'latest')
     const incoming = join(root, 'electron', '.incoming', '1.0.0')
@@ -84,9 +110,52 @@ describe('updates-static Caddy cache contract', () => {
         writeFile(join(root, 'electron', '.confirmed-1.0.0.json'), 'private confirmation'),
         writeFile(join(releaseJob, 'state.json'), 'private job state'),
       ])
+      // POO-634 双形态挂载 canary（复用 docker() helper）：tmpdir() 原值与 realpath
+      // 物理形态各挂一签，探测夹具真实文件 electron/latest/release-contract.json
+      // 在容器内哪侧可见。canary 的 docker 调用报错（镜像缺失/daemon 故障/挂载规格
+      // 被拒）与 none 同走显式红路径（throw 文本区分病因），绝不 fail-open 拿空挂载
+      // 去满窗 404。
+      const rootPhys = realpathSync(root)
+      let mountSource = ''
+      let canaryError = ''
+      try {
+        const side = await docker([
+          'run', '--rm', '--entrypoint', '/bin/sh',
+          '-v', `${root}:/p/a:ro`, '-v', `${rootPhys}:/p/b:ro`,
+          'caddy:2.10-alpine', '-c',
+          '[ -f /p/a/electron/latest/release-contract.json ] && printf a || { [ -f /p/b/electron/latest/release-contract.json ] && printf b || printf none; }',
+        ])
+        if (side === 'a') mountSource = root
+        else if (side === 'b') mountSource = rootPhys
+      } catch (err) {
+        // docker 报错 → mountSource 保持空串，走下方显式红路径；但保留错误原文
+        // （滤掉镜像平台 WARNING 前置行再截断，防真病因被头部截断吃掉——
+        // 审查 R2 nit：挂载源被拒报错 396 字里 WARNING 行占 141 字前置），
+        // 与真 none 区分开，泳道日志 grep [MOUNT-FORM] 直接可判病因。
+        canaryError = (err instanceof Error ? err.message : String(err))
+          .split('\n')
+          .filter((line) => !line.includes("WARNING: The requested image's platform"))
+          .join('\n')
+      }
+      if (!mountSource) {
+        if (canaryError) {
+          throw new Error(
+            `[MOUNT-FORM] canary docker 调用失败：${canaryError.slice(0, 200)}` +
+            '（镜像未拉取/daemon 故障/挂载规格被拒都会走这里；' +
+            'docker info / docker pull caddy:2.10-alpine 先查）',
+          )
+        }
+        throw new Error(
+          `[MOUNT-FORM] 挂载形态 canary 两侧都不通（none）：tmpdir() 原值 ${root} 与 realpath 物理形态 ${rootPhys} ` +
+          '在容器内都看不到 electron/latest/release-contract.json（判据＝caddy:2.10-alpine 探针 [ -f ... ]）。' +
+          '请检查 Docker 挂载配置：colima 需共享 /private/var/folders 与 /private/tmp（colima.yaml 可核），' +
+          'Docker Desktop 需 File Sharing 覆盖上述路径。',
+        )
+      }
+      console.log(`[MOUNT-FORM] ${mountSource === root ? 'tmpdir() 原值' : 'realpath 物理形态'} → ${mountSource}`)
       containerId = await docker([
         'run', '-d', '--rm', '-p', '127.0.0.1::8080',
-        '-v', `${root}:/data/releases:ro`,
+        '-v', `${mountSource}:/data/releases:ro`,
         '-v', `${caddyfile}:/etc/caddy/Caddyfile:ro`,
         'caddy:2.10-alpine',
       ])

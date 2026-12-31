@@ -84,7 +84,10 @@ kill -KILL "-$3" 2>/dev/null'
 # run_one <file>: 0 = ok, non-zero = failed or timed out (already reported).
 run_one() {
   local test_file="$1"
-  perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "$test_file" &
+  # bun 1.3.10 把不含 .test/.spec 的裸相对路径当「过滤器」（.isolated.ts 零匹配
+# → exit 1 "filters did not match any test files"，CNB run cnb-0vb 实录 561/561；
+# bun 自身提示：加 ./ 前缀按路径处理）。守卫剥掉的 ./ 在 spawn 点补回。
+perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "./$test_file" &
   local pid=$!
   # Publish the pids to the signal handlers immediately: assigning them only
   # after the barrier below leaves a ~ms window in which INT/TERM/HUP takes
@@ -134,7 +137,7 @@ run_one() {
 
 while IFS= read -r test_file; do
   total=$((total + 1))
-  echo "── [$total] bun test --isolate $test_file"
+  echo "── [$total] bun test --isolate ./$test_file"
   run_one "$test_file" || true
 done < <(
   # POO-628 平台守卫：find 结果经守卫脚本按平台过滤（非 darwin 剔除清单内

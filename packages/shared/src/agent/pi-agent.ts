@@ -102,6 +102,13 @@ import { getAdminDelegatePolicy, getAdminCompactionAutomation } from '../config/
 import { hasAnyTierConfigured } from '../admin/delegate-policy.ts';
 import { TURN_RUNTIME_FLAGS } from '../turn-runtime-flags.ts';
 import { resolveDelegateModel } from './delegate/tier-resolution.ts';
+// POO-614: the delegate description carries the effective official sub-agent
+// roster — same generator call as the Claude assembly point (base text from
+// the canonical SESSION_TOOL_REGISTRY via getToolDefsAsJsonSchema), and the
+// roster signature drives register_tools re-registration drift.
+import { buildDelegateToolDescription } from './delegate/delegate-tool-description.ts';
+import { listEffectiveOfficialSubAgents, officialSubAgentsSignature } from './delegate/library/official.ts';
+import type { SubAgentDefinition } from './delegate/library/types.ts';
 import { getPiProviderBaseUrl } from '../config/models-pi.ts';
 
 // BaseAgent provides common functionality
@@ -1003,6 +1010,14 @@ export class PiAgent extends BaseAgent {
   // mid-process must re-register the toolset).
   private _lastRegisteredAllowDelegate: boolean = false;
 
+  // POO-614: the official sub-agent roster signature the subprocess's current
+  // session-tool registration was built from ('' = delegate unarmed — the
+  // same convention as the Claude cache key's ::sa- part). The delegate
+  // description renders the live-read roster, so a mid-session roster change
+  // drifts this key and the next sync re-registers with the new section;
+  // an unchanged roster never re-registers.
+  private _lastRegisteredSubAgentRosterKey: string = '';
+
   // POO-552 (U6): last allowChatFileSend value sent to the subprocess —
   // drift detection for send_chat_file (a messaging binding connecting or
   // dropping mid-process must re-register the toolset).
@@ -1624,7 +1639,7 @@ export class PiAgent extends BaseAgent {
    * - the three POO-286 main-assistant host tools register only when the
    *   desktop executor is installed (process-level static; plan D1/D16).
    */
-  private buildSessionToolDefs(): SessionToolProxyDef[] {
+  private buildSessionToolDefs(officialSubAgents?: readonly SubAgentDefinition[]): SessionToolProxyDef[] {
     if (this.managedFileOnly) return [];
     let sessionToolDefs = getSessionToolProxyDefs({
       allowRequestUserInput: this.allowRequestUserInput,
@@ -1720,7 +1735,40 @@ export class PiAgent extends BaseAgent {
       }
     }
 
+    // POO-614: the delegate description carries the effective official
+    // sub-agent roster — the SAME buildDelegateToolDescription call the
+    // Claude assembly point makes, on the SAME base text (the canonical
+    // SESSION_TOOL_REGISTRY description; nothing above rewrites the delegate
+    // entry). Live read → a roster change lands in the next registration
+    // (the roster-key drift below re-registers); unarmed turns keep the
+    // proxy copy byte-identical to the shared registry text.
+    if (this.allowDelegate) {
+      const delegateDef = sessionToolDefs.find(d => d.name === `mcp__session__${DELEGATE_TOOL_NAME}`);
+      if (delegateDef) {
+        // POO-614 review: a caller-supplied roster (sendSessionToolRegistration's
+        // single read) wins; every other call site omits the argument and keeps
+        // the live read — same shape as getSessionScopedTools' officialSubAgents
+        // option on the Claude side.
+        delegateDef.description = buildDelegateToolDescription(
+          delegateDef.description,
+          officialSubAgents ?? listEffectiveOfficialSubAgents(),
+        );
+      }
+    }
+
     return sessionToolDefs;
+  }
+
+  /**
+   * POO-614: the official sub-agent roster signature the CURRENT toolset is
+   * built from ('' = delegate unarmed — no roster in play). With no argument
+   * this live-reads the roster (drift comparison); sendSessionToolRegistration
+   * passes the SAME array it just baked into the delegate description, so a
+   * registration and its drift snapshot can never straddle a roster rewrite.
+   */
+  private currentSubAgentRosterKey(officialSubAgents?: readonly SubAgentDefinition[]): string {
+    if (!this.allowDelegate) return '';
+    return officialSubAgentsSignature(officialSubAgents ?? listEffectiveOfficialSubAgents());
   }
 
   /**
@@ -1732,7 +1780,13 @@ export class PiAgent extends BaseAgent {
    * desktop registration.
    */
   private sendSessionToolRegistration(): void {
-    const sessionToolDefs = this.buildSessionToolDefs();
+    // POO-614 review: ONE roster read feeds both the registration below (the
+    // delegate description) and its drift snapshot — the same array, so the
+    // snapshot can never record a roster other than the one sent (previously
+    // two live reads that only stayed consistent because this method is fully
+    // synchronous). Unarmed sessions skip the read entirely (no statSync).
+    const officialSubAgents = this.allowDelegate ? listEffectiveOfficialSubAgents() : [];
+    const sessionToolDefs = this.buildSessionToolDefs(officialSubAgents);
     this.send({
       type: 'register_tools',
       tools: sessionToolDefs,
@@ -1752,6 +1806,10 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
     this._lastRegisteredAllowDelegate = this.allowDelegate;
+    // POO-614: snapshot the roster signature the registration above baked
+    // into the delegate description — computed from the SAME array, no
+    // second read.
+    this._lastRegisteredSubAgentRosterKey = this.currentSubAgentRosterKey(officialSubAgents);
     this._lastRegisteredAllowChatFileSend = this.allowChatFileSend;
     this._lastRegisteredAllowPlanModeRequest = this.allowPlanModeRequest;
     this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend}, allowPlanModeRequest=${this.allowPlanModeRequest})`);
@@ -1795,6 +1853,12 @@ export class PiAgent extends BaseAgent {
     // POO-533: the delegate tool's armed flag drifts when a policy lands or a
     // hidden/mini flip happens mid-process — either direction re-registers.
     const delegateDrifted = this._lastRegisteredAllowDelegate !== this.allowDelegate;
+    // POO-614: the official sub-agent roster (live-read device cache) changed
+    // underneath the registration — the delegate description carries the
+    // roster section, so the next re-registration must bake the new one in.
+    // Unarmed ↔ unarmed compares '' to '' and never drifts (the empty key
+    // convention matches the Claude cache key's ::sa- part).
+    const subAgentRosterDrifted = this._lastRegisteredSubAgentRosterKey !== this.currentSubAgentRosterKey();
     // POO-552 (U6): the send_chat_file armed flag drifts when a messaging
     // binding connects or drops mid-process — either direction re-registers.
     const chatFileDrifted = this._lastRegisteredAllowChatFileSend !== this.allowChatFileSend;
@@ -1802,10 +1866,10 @@ export class PiAgent extends BaseAgent {
     // desktop attended turn and an unattended entry — either direction
     // re-registers so the toolset follows.
     const planModeRequestDrifted = this._lastRegisteredAllowPlanModeRequest !== this.allowPlanModeRequest;
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !chatFileDrifted && !planModeRequestDrifted) {
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !subAgentRosterDrifted && !chatFileDrifted && !planModeRequestDrifted) {
       return;
     }
-    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}, chatFileDrifted=${chatFileDrifted}, planModeRequestDrifted=${planModeRequestDrifted}) — re-registering session tools`);
+    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}, subAgentRosterDrifted=${subAgentRosterDrifted}, chatFileDrifted=${chatFileDrifted}, planModeRequestDrifted=${planModeRequestDrifted}) — re-registering session tools`);
     this.sendSessionToolRegistration();
   }
 
@@ -2324,10 +2388,17 @@ export class PiAgent extends BaseAgent {
         } else {
           // 迟到的交回（已被超时/取消结算）：交回本体丢弃，但**用量补记账**
           // （审查阻塞 8——超时结算先落终态并发了 delegate_cancel，上游的
-          // 用量随后才到，预算不丢计量）。
+          // 用量随后才到，预算不丢计量）。POO-609（C2 审查 R1）：按尝试计数
+          // 的 toolCalls 同样带出（非空才带——协议可选字段）。
           this.debug(`[PiAgent] delegate_result for settled id ${runId} — late usage recorded`);
           const late = msg.result as import('./delegate/contract.ts').DelegateResultMessage['result'] | null;
-          if (late) this.onDelegateLateResult?.(runId, { usage: late.usage, model: late.model });
+          if (late) {
+            this.onDelegateLateResult?.(runId, {
+              usage: late.usage,
+              model: late.model,
+              ...(late.toolCalls !== undefined && Object.keys(late.toolCalls).length > 0 ? { toolCalls: late.toolCalls } : {}),
+            });
+          }
         }
         break;
       }

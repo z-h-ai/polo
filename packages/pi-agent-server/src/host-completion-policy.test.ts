@@ -153,7 +153,12 @@ describe('fetch seam reaches the original fetch once for allowed targets', () =>
     const server = http.createServer((_req, res) => respond(res, 200, OK_BODY))
     const requests: string[] = []
     server.on('request', (req) => requests.push(req.url ?? ''))
-    await new Promise<void>((resolve) => server.listen(0, 'localhost', resolve))
+    // 显式绑 127.0.0.1（POO-628 fix4 P3，与上方夹具 :63 一致）：本用例钉的是
+    // hostname 大小写在策略层的同源判定，不是传输层；服务端绑字面量消除主机
+    // 名解析形态依赖（绑 'localhost' 曾在 host 网络 runner 上单栈解析→
+    // ECONNREFUSED，cnb-76e 实录）。fetch(LOCALHOST) 经客户端双栈回退落到
+    // 127.0.0.1（连接失败逐族尝试，属 OS/fetch 语义，与服务端绑名不同类）。
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const port = (server.address() as AddressInfo).port
     const close = async (): Promise<void> => {
       server.closeAllConnections?.()

@@ -761,7 +761,8 @@ describe('R24: denied-recovery transaction (no cross-scope laundering)', () => {
     ])
   }
 
-  it('P1 denied A → P2 fresh-A persist fails → B succeeds: disk A stays denied, cache unpublishable', () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→可读写/可读」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('P1 denied A → P2 fresh-A persist fails → B succeeds: disk A stays denied, cache unpublishable', () => {
     // P1: durable deny A.
     seedScopes()
     revokeProductSpaceCatalogAuthority('account-a', 'space-a')
@@ -818,7 +819,8 @@ describe('R24: denied-recovery transaction (no cross-scope laundering)', () => {
     expect(hasProductSpaceCatalogAuthorityTuple('account-a', 'space-a', ...tuple())).toBe(true)
   })
 
-  it('P1 denied A → P2 fresh-A fails under a REAL 0555 read-only containing directory → P3 fresh process still denies A', () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：0555 只读目录对 root 仍可写，本用例的「persist 失败」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('P1 denied A → P2 fresh-A fails under a REAL 0555 read-only containing directory → P3 fresh process still denies A', () => {
     seedScopes()
     revokeProductSpaceCatalogAuthority('account-a', 'space-a')
 

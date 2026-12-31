@@ -107,16 +107,26 @@ describe('managed skill enablement store', () => {
     const filePath = managedSkillEnablementFilePath(ACCOUNT, WORKSPACE_A)
     // rev 1: one 12-char slug disabled.
     writeManagedSkillEnablement({ accountId: ACCOUNT, workspaceRoot: WORKSPACE_A, slug: 'review-skill', source: 'workspace', enabled: false })
+    // 首次读取前把文档 mtime 钉到整秒：Linux 整毫秒 FS 的 mtimeMs 浮点往返
+    // （mtimeMs→/1000→utimesSync→statSync）约半数截断回前一毫秒（审查容器
+    // 实录 141/300 失配；run cnb-76e-1kb47pr8l）——整秒值无亚秒可截，回拨
+    // 同一整秒值精确往返（容器 1500/1500 实证）。mtime+size 碰撞复现目的不变。
+    const pinnedMs = Math.floor(Date.now() / 1000) * 1000
+    utimesSync(filePath, pinnedMs / 1000, pinnedMs / 1000)
     const stale = managedSkillEnablementFingerprint(ACCOUNT, WORKSPACE_A)
     const staleStats = statSync(filePath)
+    expect(staleStats.mtimeMs).toBe(pinnedMs)
     // rev 2 empties the document, rev 3 disables another 12-char slug: same
-    // byte length as rev 1. Pinning the old mtime reproduces the exact
-    // mtime+size collision an mtime+size-only key would miss.
+    // byte length as rev 1. 回拨到同一整秒，复现 mtime+size 碰撞（mtime+size
+    // -only 键会漏）。
     writeManagedSkillEnablement({ accountId: ACCOUNT, workspaceRoot: WORKSPACE_A, slug: 'review-skill', source: 'workspace', enabled: true })
     writeManagedSkillEnablement({ accountId: ACCOUNT, workspaceRoot: WORKSPACE_A, slug: 'rival-skillx', source: 'workspace', enabled: false })
-    utimesSync(filePath, staleStats.mtimeMs / 1000, staleStats.mtimeMs / 1000)
+    utimesSync(filePath, pinnedMs / 1000, pinnedMs / 1000)
     const repeated = statSync(filePath)
-    expect(`${repeated.mtimeMs}:${repeated.size}`).toBe(`${staleStats.mtimeMs}:${staleStats.size}`)
+    expect(repeated.mtimeMs).toBe(pinnedMs)
+    // size 相等是「mtime+size 碰撞」复现的前提——不钉住它，指纹变化可能被
+    // 归因到 size 差异而非碰撞（审查 P2-5）。
+    expect(repeated.size).toBe(staleStats.size)
     expect(managedSkillEnablementFingerprint(ACCOUNT, WORKSPACE_A)).not.toBe(stale)
     expect(readDisabledManagedSkillSlugs(ACCOUNT, WORKSPACE_A)).toEqual(new Set(['rival-skillx']))
   })

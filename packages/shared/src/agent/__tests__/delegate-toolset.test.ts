@@ -1,15 +1,20 @@
 /**
  * POO-533 — 脑子工具白名单（FR-19、PM-06、PM-07、H9、M9）。
+ * POO-608 — 七种内建工具名单（SUB_AGENT_TOOL_NAMES/BrainToolKind）、
+ * builtinToolKinds 归一；judge 第二参改收允许的内建名集合（档位展开成
+ * 集合传入，放行/拒语义与旧档位判定一致）。
  */
 import { describe, expect, it } from 'bun:test';
 import {
   DELEGATE_EXPLICITLY_EXCLUDED_TOOLS,
   DELEGATE_TOOL_WHITELIST,
   capabilityBuiltinTools,
+  builtinToolKinds,
   delegateLogicalToolName,
   delegateProxyToolName,
   isDelegateToolAllowed,
   judgeDelegateToolRequest,
+  SUB_AGENT_TOOL_NAMES,
 } from '../delegate/toolset.ts';
 
 describe('delegate 工具白名单', () => {
@@ -68,29 +73,64 @@ describe('POO-553 第二裁定 — 档位内建工具集与复判（capability�
     expect(capabilityBuiltinTools('bash')).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash']);
   });
 
-  it('复判按档位：edit/write 对 write/bash 档放行、对 read 档拒；bash 只对 bash 档放行', () => {
-    // read（缺省）：写与命令一律不存在。
-    expect(judgeDelegateToolRequest('edit', 'read').allowed).toBe(false);
-    expect(judgeDelegateToolRequest('write', 'read').allowed).toBe(false);
-    expect(judgeDelegateToolRequest('bash', 'read').allowed).toBe(false);
-    expect(judgeDelegateToolRequest('bash').allowed).toBe(false); // 缺省 = read
+  it('POO-608：judge 第二参 = 允许的内建名集合——档位展开成集合传入，语义与旧档位判定一致', () => {
+    // read（缺省集合 = 只读四件）：写与命令一律不存在。
+    const readSet = capabilityBuiltinTools('read');
+    expect(judgeDelegateToolRequest('edit', readSet).allowed).toBe(false);
+    expect(judgeDelegateToolRequest('write', readSet).allowed).toBe(false);
+    expect(judgeDelegateToolRequest('bash', readSet).allowed).toBe(false);
+    expect(judgeDelegateToolRequest('bash').allowed).toBe(false); // 缺省 = 只读四件
+    expect(judgeDelegateToolRequest('read', readSet)).toEqual({ allowed: true, logicalName: 'read' });
     // write：写放行、命令仍拒。
-    expect(judgeDelegateToolRequest('edit', 'write')).toEqual({ allowed: true, logicalName: 'edit' });
-    expect(judgeDelegateToolRequest('write', 'write')).toEqual({ allowed: true, logicalName: 'write' });
-    expect(judgeDelegateToolRequest('bash', 'write').allowed).toBe(false);
+    const writeSet = capabilityBuiltinTools('write');
+    expect(judgeDelegateToolRequest('edit', writeSet)).toEqual({ allowed: true, logicalName: 'edit' });
+    expect(judgeDelegateToolRequest('write', writeSet)).toEqual({ allowed: true, logicalName: 'write' });
+    expect(judgeDelegateToolRequest('bash', writeSet).allowed).toBe(false);
     // bash：写＋命令都放行。
-    expect(judgeDelegateToolRequest('edit', 'bash').allowed).toBe(true);
-    expect(judgeDelegateToolRequest('write', 'bash').allowed).toBe(true);
-    expect(judgeDelegateToolRequest('bash', 'bash')).toEqual({ allowed: true, logicalName: 'bash' });
+    const bashSet = capabilityBuiltinTools('bash');
+    expect(judgeDelegateToolRequest('edit', bashSet).allowed).toBe(true);
+    expect(judgeDelegateToolRequest('write', bashSet).allowed).toBe(true);
+    expect(judgeDelegateToolRequest('bash', bashSet)).toEqual({ allowed: true, logicalName: 'bash' });
+    // 退化清单：空集合拒绝一切裸名（连 read 都不在）。
+    expect(judgeDelegateToolRequest('read', []).allowed).toBe(false);
+    // 任意子集清单驱动：只给 [read, bash] 时 grep 拒。
+    expect(judgeDelegateToolRequest('grep', ['read', 'bash']).allowed).toBe(false);
+    expect(judgeDelegateToolRequest('bash', ['read', 'bash']).allowed).toBe(true);
   });
 
   it('防嵌套与宿主工具的排除不随档位放开', () => {
     for (const capability of ['read', 'write', 'bash'] as const) {
-      expect(judgeDelegateToolRequest('mcp__session__delegate', capability).allowed).toBe(false);
-      expect(judgeDelegateToolRequest('use_tool', capability).allowed).toBe(false);
-      expect(judgeDelegateToolRequest('spawn_session', capability).allowed).toBe(false);
-      expect(judgeDelegateToolRequest('call_llm', capability).allowed).toBe(false);
+      const allowed = capabilityBuiltinTools(capability);
+      expect(judgeDelegateToolRequest('mcp__session__delegate', allowed).allowed).toBe(false);
+      expect(judgeDelegateToolRequest('use_tool', allowed).allowed).toBe(false);
+      expect(judgeDelegateToolRequest('spawn_session', allowed).allowed).toBe(false);
+      expect(judgeDelegateToolRequest('call_llm', allowed).allowed).toBe(false);
     }
+  });
+});
+
+describe('POO-608 — 七种内建工具名单与 builtinToolKinds', () => {
+  it('SUB_AGENT_TOOL_NAMES：由三个既有数组按规范序拼出（读/写/命令三族，族内既有顺序）', () => {
+    expect(SUB_AGENT_TOOL_NAMES).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash']);
+    // 与档位全集一致：bash 档展开 = 名单本身。
+    expect(capabilityBuiltinTools('bash')).toEqual(SUB_AGENT_TOOL_NAMES);
+  });
+
+  it('builtinToolKinds：缺省按 capabilityBuiltinTools 展开；与三档集合一致', () => {
+    expect(builtinToolKinds({ capability: 'read' })).toEqual(['read', 'grep', 'find', 'ls']);
+    expect(builtinToolKinds({ capability: 'write' })).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write']);
+    expect(builtinToolKinds({ capability: 'bash' })).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash']);
+  });
+
+  it('builtinToolKinds：显式 tools 归一——按规范序排列、去重、未知名剔除（fail-closed）', () => {
+    expect(builtinToolKinds({ capability: 'read', tools: ['bash', 'read', 'bash', 'not_a_tool'] }))
+      .toEqual(['read', 'bash']);
+    // tools 缺成员时只装列出的（清单驱动，不回落档位全集）。
+    expect(builtinToolKinds({ capability: 'bash', tools: ['grep'] })).toEqual(['grep']);
+    expect(builtinToolKinds({ capability: 'bash', tools: [] })).toEqual([]);
+    // 全部七件（乱序输入）与 all 等价。
+    expect(builtinToolKinds({ capability: 'read', tools: [...SUB_AGENT_TOOL_NAMES].reverse() }))
+      .toEqual([...SUB_AGENT_TOOL_NAMES]);
   });
 });
 

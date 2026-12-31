@@ -51,6 +51,29 @@ function realpathSafeSync(p: string): string {
   }
 }
 
+/** realpath 容忍缺失叶路径：解析最深存在祖先并接回余段（POO-628 cnb-76e
+ *  归因收口）。候选路径在「新文件写入」时叶不存在，简单回退会把原始串
+ *  （/var/…）与已解析的领地目录（/private/var/…）比较——macOS 符号链接
+ *  TMPDIR 下 own 误判 blocked。候选与领地必须同一解析策略（与
+ *  write-pipeline.ts 的 realpathSafeThroughParents 同一形状）。 */
+function realpathThroughParents(p: string): string {
+  try {
+    return realpathSync.native(p)
+  } catch {
+    /* fall through: walk up to the deepest existing ancestor */
+  }
+  const parts = p.split('/')
+  for (let cut = parts.length - 1; cut > 1; cut -= 1) {
+    const head = parts.slice(0, cut).join('/')
+    try {
+      return realpathSync.native(head) + p.slice(head.length)
+    } catch {
+      /* keep walking up */
+    }
+  }
+  return p
+}
+
 /** `~/.polo-ai` internals are off limits except the caller's session dir.
  * CONFIG_DIR resolves like every other root — a tempdir-shaped config dir
  * (POLO_AI_CONFIG_DIR under /var) would silently stop matching once the
@@ -68,8 +91,9 @@ export function resolveWriteScope(realPath: string, ctx: WriteScopeContext = {})
   if (!isAbsolute(realPath)) return { scope: 'blocked', reason: 'out-of-scope' }
   // Both sides resolved: an unresolved candidate (e.g. a `/tmp/…` shape on
   // macOS whose real bytes live under `/private/tmp`) must not fall outside
-  // its own territory either.
-  const p = normalize(realpathSafeSync(realPath))
+  // its own territory either. 缺失叶走父链回退（POO-628：新文件写入时候选
+  // 停在原始串，与已解析领地目录形状失配→own 误判 blocked）。
+  const p = normalize(realpathThroughParents(realPath))
   const home = realpathSafeSync(homedir())
   const temp = realpathSafeSync(tmpdir())
 

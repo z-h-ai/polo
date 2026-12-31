@@ -924,6 +924,11 @@ describe('POO-494 e2e-preflight', () => {
   it('PF-12: 新鲜度扫描排除 *.test.ts(x)、计入 vite.config.ts 与 package.json', () => {
     const root = tempRoot('pf12')
     const worktree = makeGreenWorktree(root)
+    // 产物 mtime 显式拨到过去（评审归因：CNB runner 容器 FS 的 mtime 粒度会让
+    // 「同秒先后写」的源文件与产物 mtime 相等，`> artifactMs` 判不出陈旧——
+    // 用显式回拨表达「产物先于源」的语义，不再依赖 FS 时间粒度；CNB run cnb-2bo-1kb41jlt4）。
+    const backdate = new Date(Date.now() - 60_000)
+    utimesSync(join(worktree, 'apps/electron/dist/main.cjs'), backdate, backdate)
     mkdirSync(join(worktree, 'apps', 'electron', 'src'), { recursive: true })
     // 比产物新的测试文件不触发陈旧（改测试不用重构建）
     writeFileSync(join(worktree, 'apps/electron/src/late.test.ts'), 'it("t", () => {})\n')
@@ -936,6 +941,7 @@ describe('POO-494 e2e-preflight', () => {
     expect(withVite.newerSources.join(' ')).toContain('vite.config.ts')
     // package.json 同理
     const worktree2 = makeGreenWorktree(root, 'wt2')
+    utimesSync(join(worktree2, 'apps/electron/dist/main.cjs'), backdate, backdate)
     writeFileSync(join(worktree2, 'apps/electron/package.json'), '{"main":"dist/entry.cjs"}\n')
     expect(inspectBuildFreshness(worktree2).fresh).toBe(false)
     expect(inspectBuildFreshness(worktree2).newerSources.join(' ')).toContain('package.json')
