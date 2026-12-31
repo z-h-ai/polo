@@ -70,6 +70,11 @@ export interface ExtAccessHandlersDeps {
   resolveWindowWorkspace: (webContentsId: number) => string | null
   /** 撤销后关在线连接（宿主：wsServer.disconnectPairClients）。 */
   closePairConnections: (pairId: string) => void
+  /**
+   * pairRequested 呈现（补丁 30/AC-C3-12：与 confirmRequested 同一呈现器
+   * ——零可见窗口先拉主窗口再推）。Electron 注入；测试注入直推。
+   */
+  presentPairRequested: (event: import('@polo-ai/shared/protocol').PairRequestedEvent) => void
 }
 
 /** 自查失败抛 coded error（EXT_ACCESS_* 在 KNOWN_ERROR_CODES 白名单内，
@@ -204,7 +209,9 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
     }
     const pair = deps.pairStore.findPair(args.pairId)
     auditPairEvent(deps.auditLog, 'requested', { pairId: args.pairId, name: args.name })
-    pushTyped(server, CH.PAIR_REQUESTED, { to: 'all' }, {
+    // 补丁 30：pairRequested 与 confirmRequested 走同一呈现器（零可见窗口
+    // 先拉主窗口再推）——推送经宿主注入，不在这里直推。
+    deps.presentPairRequested({
       pairId: args.pairId,
       name: args.name,
       pid: args.pid,
