@@ -888,6 +888,16 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
           | undefined
         return concrete?.getAdapterFor?.(workspaceId, platform) ?? null
       },
+      // POO-665 U6: the feishu channel's inbound media port (download +
+      // quote fetch) — the gateway's merge-layer enrichment routes here.
+      getInboundMediaPort: (workspaceId, platform) => {
+        if (platform !== 'lark') return null
+        try {
+          return getFeishuChannelOrchestrator().mediaPortFor(workspaceId, platform)
+        } catch {
+          return null
+        }
+      },
     }))
   }
 

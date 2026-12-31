@@ -2102,14 +2102,10 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
 
   /**
    * POO-552 (U6/D2): send ONE file to the session's own messaging binding
-   * (the send_chat_file tool's outbound leg). The caller validated the path
-   * and hands the verified realpath + size — every CHANNEL judgment lives
-   * here: target selection (单绑定直发 / 多绑定发最近入站 / 无从判断返回
-   * 列表), the refusals (open 绑定 / 群聊 / 未连接 / 无媒体能力), the
-   * platform outbound size pre-check (a chat_file_too_large answer means
-   * the bytes were never read and the SDK never called), then the adapter
-   * send with SDK error mapping onto the closed chat_file_* vocabulary.
-   * Never throws — every outcome is a ChatFileSendResult.
+   * (the send_chat_file tool's outbound leg). POO-665: the candidate set is
+   * the USER-DECLARED bindings PLUS the ephemeral delivery routes (see
+   * {@link deliverChatFileToSession} — a front-desk-landed session has no
+   * BindingStore row and would otherwise never see the tool). Never throws.
    */
   async sendChatFileToSession(
     workspaceId: string,
@@ -2120,161 +2116,23 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     if (!state) {
       return { ok: false, code: 'chat_file_unavailable', detail: 'messaging not initialised' }
     }
-    const gateway = state.gateway
-    const bindings = gateway.getBindingStore().findBySession(sessionId)
-    if (bindings.length === 0) {
-      return { ok: false, code: 'chat_file_unavailable', detail: 'no bound channel' }
-    }
-
-    const withAdapters = bindings.map((binding) => ({
-      binding,
-      adapter: gateway.getAdapter(binding.platform),
-    }))
-    const connected = withAdapters.filter(
-      (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
-        entry.adapter?.isConnected() === true,
-    )
-    if (connected.length === 0) {
-      return {
-        ok: false,
-        code: 'chat_file_adapter_offline',
-        detail: bindings.map((b) => b.platform).join(', '),
-      }
-    }
-    const media = connected.filter(
-      (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
-        entry.adapter.capabilities.media?.outboundFile === true,
-    )
-    if (media.length === 0) {
-      return { ok: false, code: 'chat_file_unavailable', detail: 'no outbound-file capability' }
-    }
-
-    // 公开频道拒发（裁决 3）: an open binding never carries outbound files.
-    const nonOpen = media.filter((entry) => entry.binding.config?.accessMode !== 'open')
-    if (nonOpen.length === 0) {
-      return { ok: false, code: 'chat_file_refused_open_channel' }
-    }
-    // 群聊拒发: read-tolerant chatType (absent → 'p2p' per Plan §6) — only
-    // an explicit 'group' refuses.
-    const dm = nonOpen.filter((entry) => (entry.binding.chatType ?? 'p2p') !== 'group')
-    if (dm.length === 0) {
-      return { ok: false, code: 'chat_file_refused_group' }
-    }
-
-    // Target selection: single candidate → it; several → the channel this
-    // session last received a message from; undecidable → the candidate
-    // list (the model relays it verbatim).
-    let target: { binding: ChannelBinding; adapter: PlatformAdapter }
-    if (dm.length === 1) {
-      target = dm[0]!
-    } else {
-      const last = gateway.lastInboundTargetFor(sessionId)
-      const matched = last
-        ? dm.find((entry) =>
-            entry.binding.platform === last.platform
-            && entry.binding.channelId === last.channelId
-            && (entry.binding.threadId ?? undefined) === (last.threadId ?? undefined))
-        : undefined
-      if (!matched) {
-        const list = dm
-          .map((entry) => {
-            const label = entry.binding.channelName || entry.binding.channelId
-            const channel = entry.binding.threadId !== undefined
-              ? `${label} › Topic #${entry.binding.threadId}`
-              : label
-            return `${entry.binding.platform}: ${channel}`
-          })
-          .join('; ')
-        return { ok: false, code: 'chat_file_ambiguous_channel', detail: list }
-      }
-      target = matched
-    }
-
-    // Outbound size pre-check (U0 table) — BEFORE reading any bytes.
-    const limits = getPlatformAttachmentLimits(target.binding.platform)
-    if (limits?.outboundFileBytes != null && input.size > limits.outboundFileBytes) {
-      return {
-        ok: false,
-        code: 'chat_file_too_large',
-        detail: `${target.binding.platform} limit ${limits.outboundFileBytes} bytes`,
-      }
-    }
-
-    // Read the VERIFIED realpath (the caller already ran the boundary +
-    // O_NOFOLLOW judgment) and send.
-    let bytes: Buffer
-    try {
-      bytes = await readFile(input.realPath)
-    } catch (err) {
-      this.log.warn('send_chat_file read failed after validation', {
-        event: 'chat_file_read_failed',
-        workspaceId,
-        sessionId,
-        error: err,
-      })
-      return { ok: false, code: 'chat_file_send_failed', detail: 'read failed' }
-    }
-
-    try {
-      const sent = await target.adapter.sendFile(
-        target.binding.channelId,
-        bytes,
-        input.name,
-        input.caption,
-        { ...(target.binding.threadId !== undefined ? { threadId: target.binding.threadId } : {}) },
-      )
-      this.log.info('chat file sent', {
-        event: 'chat_file_sent',
-        workspaceId,
-        sessionId,
-        platform: target.binding.platform,
-        channelId: target.binding.channelId,
-        name: input.name,
-        size: input.size,
-        messageId: sent.messageId,
-      })
-      return { ok: true, platform: target.binding.platform, name: input.name, messageId: sent.messageId }
-    } catch (err) {
-      const mapped = err instanceof PlatformAttachmentError
-        ? err
-        : mapOutboundSendError(err, target.binding.platform)
-      this.log.warn('chat file send rejected', {
-        event: 'chat_file_send_rejected',
-        workspaceId,
-        sessionId,
-        platform: target.binding.platform,
-        code: mapped.code,
-      })
-      const code: ChatFileSendErrorCode = mapped.code === 'too_large'
-        ? 'chat_file_too_large'
-        : mapped.code === 'unsupported_type'
-          ? 'chat_file_unsupported_type'
-          : mapped.code === 'not_connected'
-            ? 'chat_file_adapter_offline'
-            : 'chat_file_platform_rejected'
-      return { ok: false, code, detail: mapped.message }
-    }
+    return deliverChatFileToSession({
+      gateway: state.gateway,
+      workspaceId,
+      sessionId,
+      input,
+      log: this.log,
+    })
   }
 
   /**
-   * POO-552 (U6/D2): the send_chat_file VISIBILITY probe — the workspace's
-   * gateway runs and the session carries an enabled binding whose adapter
-   * is connected with an outbound-file media capability. Drives the
-   * per-turn allowChatFileSend verdict (断开下回合消失).
+   * POO-552 (U6/D2): the send_chat_file VISIBILITY probe. POO-665: delivery
+   * routes count too (see {@link sessionHasMediaCapableBinding}).
    */
   hasMediaCapableBinding(workspaceId: string, sessionId: string): boolean {
     const state = this.workspaces.get(workspaceId)
     if (!state) return false
-    const gateway = state.gateway
-    for (const binding of gateway.getBindingStore().findBySession(sessionId)) {
-      const adapter = gateway.getAdapter(binding.platform)
-      if (!adapter) continue
-      if (!binding.enabled) continue
-      if (!adapter.isConnected()) continue
-      if (adapter.capabilities.media?.outboundFile !== true) continue
-      return true
-    }
-    return false
+    return sessionHasMediaCapableBinding(state.gateway, sessionId)
   }
 
   private emitPlatformStatus(
@@ -2390,6 +2248,220 @@ function toWechatUiEvent(event: WeChatEvent): WechatUiBroadcastEvent {
     case 'worker_exited':
       throw new Error('worker_exited must never reach toWechatUiEvent (filtered in onWechatEvent)')
   }
+}
+
+/**
+ * POO-665 U4 — the send_chat_file candidate set for one session: the
+ * USER-DECLARED bindings (findBySession: pinned, legacy transitional) PLUS
+ * the gateway's EPHEMERAL delivery routes (the front desk lands messages
+ * without writing BindingStore rows — without the routes a whole
+ * front-desk conversation would never see the tool). Deduped by
+ * platform|channelId|threadId; the REAL binding wins (it carries the
+ * user's own config).
+ */
+function chatFileCandidates(gateway: MessagingGateway, sessionId: string): ChannelBinding[] {
+  const out: ChannelBinding[] = []
+  const seen = new Set<string>()
+  for (const binding of gateway.getBindingStore().findBySession(sessionId)) {
+    const key = `${binding.platform}|${binding.channelId}|${binding.threadId ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(binding)
+  }
+  for (const synthesized of gateway.deliveryRouteBindings(sessionId)) {
+    const key = `${synthesized.platform}|${synthesized.channelId}|${synthesized.threadId ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(synthesized)
+  }
+  return out
+}
+
+/**
+ * POO-552 (U6/D2, POO-665 U4): the send_chat_file DELIVERY. The caller
+ * validated the path and hands the verified realpath + size — every CHANNEL
+ * judgment lives here: target selection (单绑定直发 / 多绑定发最近入站 / 无从
+ * 判断返回列表), the refusals (open 绑定 / 群聊 / 未连接 / 无媒体能力), the
+ * platform outbound size pre-check (a chat_file_too_large answer means the
+ * bytes were never read and the SDK never called), then the adapter send
+ * with SDK error mapping onto the closed chat_file_* vocabulary.
+ * Never throws — every outcome is a ChatFileSendResult.
+ */
+export async function deliverChatFileToSession(args: {
+  gateway: MessagingGateway
+  workspaceId: string
+  sessionId: string
+  input: ChatFileSendRequest
+  log: MessagingLogger
+}): Promise<ChatFileSendResult> {
+  const { gateway, workspaceId, sessionId, input, log } = args
+  const bindings = chatFileCandidates(gateway, sessionId)
+  if (bindings.length === 0) {
+    return { ok: false, code: 'chat_file_unavailable', detail: 'no bound channel' }
+  }
+
+  const withAdapters = bindings.map((binding) => ({
+    binding,
+    adapter: gateway.getAdapter(binding.platform),
+  }))
+  const connected = withAdapters.filter(
+    (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
+      entry.adapter?.isConnected() === true,
+  )
+  if (connected.length === 0) {
+    return {
+      ok: false,
+      code: 'chat_file_adapter_offline',
+      detail: bindings.map((b) => b.platform).join(', '),
+    }
+  }
+  const media = connected.filter(
+    (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
+      entry.adapter.capabilities.media?.outboundFile === true,
+  )
+  if (media.length === 0) {
+    return { ok: false, code: 'chat_file_unavailable', detail: 'no outbound-file capability' }
+  }
+
+  // 公开频道拒发（裁决 3）: an open binding never carries outbound files.
+  // POO-665: the synthesized delivery-route configs declare accessMode
+  // 'inherit' EXPLICITLY (normalizeBindingConfig would fall back to 'open'
+  // for a partial config and every send would be refused — tool visible,
+  // send rejected; the delivery route exists only behind the owner gate,
+  // which is NOT the public-channel ruling's subject).
+  const nonOpen = media.filter((entry) => entry.binding.config?.accessMode !== 'open')
+  if (nonOpen.length === 0) {
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: media[0]!.binding.platform, ok: false, reason: 'refused_open' })
+    return { ok: false, code: 'chat_file_refused_open_channel' }
+  }
+  // 群聊拒发: read-tolerant chatType (absent → 'p2p' per Plan §6) — only
+  // an explicit 'group' refuses.
+  const dm = nonOpen.filter((entry) => (entry.binding.chatType ?? 'p2p') !== 'group')
+  if (dm.length === 0) {
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: nonOpen[0]!.binding.platform, ok: false, reason: 'refused_group' })
+    return { ok: false, code: 'chat_file_refused_group' }
+  }
+
+  // Target selection: single candidate → it; several → the channel this
+  // session last received a message from; undecidable → the candidate
+  // list (the model relays it verbatim).
+  let target: { binding: ChannelBinding; adapter: PlatformAdapter }
+  if (dm.length === 1) {
+    target = dm[0]!
+  } else {
+    const last = gateway.lastInboundTargetFor(sessionId)
+    const matched = last
+      ? dm.find((entry) =>
+          entry.binding.platform === last.platform
+          && entry.binding.channelId === last.channelId
+          && (entry.binding.threadId ?? undefined) === (last.threadId ?? undefined))
+      : undefined
+    if (!matched) {
+      const list = dm
+        .map((entry) => {
+          const label = entry.binding.channelName || entry.binding.channelId
+          const channel = entry.binding.threadId !== undefined
+            ? `${label} › Topic #${entry.binding.threadId}`
+            : label
+          return `${entry.binding.platform}: ${channel}`
+        })
+        .join('; ')
+      return { ok: false, code: 'chat_file_ambiguous_channel', detail: list }
+    }
+    target = matched
+  }
+
+  // Outbound size pre-check (U0 table) — BEFORE reading any bytes.
+  const limits = getPlatformAttachmentLimits(target.binding.platform)
+  if (limits?.outboundFileBytes != null && input.size > limits.outboundFileBytes) {
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: false, reason: 'too_large' })
+    return {
+      ok: false,
+      code: 'chat_file_too_large',
+      detail: `${target.binding.platform} limit ${limits.outboundFileBytes} bytes`,
+    }
+  }
+
+  // Read the VERIFIED realpath (the caller already ran the boundary +
+  // O_NOFOLLOW judgment) and send.
+  let bytes: Buffer
+  try {
+    bytes = await readFile(input.realPath)
+  } catch (err) {
+    log.warn('send_chat_file read failed after validation', {
+      event: 'chat_file_read_failed',
+      workspaceId,
+      sessionId,
+      error: err,
+    })
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: false, reason: 'stage_failed' })
+    return { ok: false, code: 'chat_file_send_failed', detail: 'read failed' }
+  }
+
+  try {
+    const sent = await target.adapter.sendFile(
+      target.binding.channelId,
+      bytes,
+      input.name,
+      input.caption,
+      { ...(target.binding.threadId !== undefined ? { threadId: target.binding.threadId } : {}) },
+    )
+    log.info('chat file sent', {
+      event: 'chat_file_sent',
+      workspaceId,
+      sessionId,
+      platform: target.binding.platform,
+      channelId: target.binding.channelId,
+      name: input.name,
+      size: input.size,
+      messageId: sent.messageId,
+    })
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: true, reason: 'sent' })
+    return { ok: true, platform: target.binding.platform, name: input.name, messageId: sent.messageId }
+  } catch (err) {
+    const mapped = err instanceof PlatformAttachmentError
+      ? err
+      : mapOutboundSendError(err, target.binding.platform)
+    log.warn('chat file send rejected', {
+      event: 'chat_file_send_rejected',
+      workspaceId,
+      sessionId,
+      platform: target.binding.platform,
+      code: mapped.code,
+    })
+    const code: ChatFileSendErrorCode = mapped.code === 'too_large'
+      ? 'chat_file_too_large'
+      : mapped.code === 'unsupported_type'
+        ? 'chat_file_unsupported_type'
+        : mapped.code === 'not_connected'
+          ? 'chat_file_adapter_offline'
+          : 'chat_file_platform_rejected'
+    const reason: string = mapped.code === 'too_large'
+      ? 'too_large'
+      : mapped.code === 'unsupported_type'
+        ? 'unsupported_type'
+        : 'platform_rejected'
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: false, reason })
+    return { ok: false, code, detail: mapped.message }
+  }
+}
+
+/**
+ * POO-552 (U6/D2) + POO-665 U4: the send_chat_file VISIBILITY probe — the
+ * session carries an enabled messaging candidate (real binding OR delivery
+ * route) whose adapter is connected with an outbound-file media capability.
+ * Drives the per-turn allowChatFileSend verdict (断开下回合消失).
+ */
+export function sessionHasMediaCapableBinding(gateway: MessagingGateway, sessionId: string): boolean {
+  for (const binding of chatFileCandidates(gateway, sessionId)) {
+    const adapter = gateway.getAdapter(binding.platform)
+    if (!adapter) continue
+    if (!binding.enabled) continue
+    if (!adapter.isConnected()) continue
+    if (adapter.capabilities.media?.outboundFile !== true) continue
+    return true
+  }
+  return false
 }
 
 /** POO-516 V11: exported — the wecom platform's knownness is pinned by tests

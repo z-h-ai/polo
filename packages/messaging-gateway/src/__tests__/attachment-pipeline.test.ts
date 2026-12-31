@@ -331,3 +331,64 @@ describe('startBackgroundArchive', () => {
     expect(events).toEqual(['done-1', 'done-2'])
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-665 — quote-role attachments ingest into the session but the archive
+// subset EXCLUDES them (首次到达已归档; a second pass would fire 同名改名).
+// ---------------------------------------------------------------------------
+
+describe('materializeIncomingAttachments quote role (POO-665)', () => {
+  it('role:"quote" ingests but archiveStoredAttachments excludes it; mixed batch keeps both sides', async () => {
+    const pngPath = writePng('quoted.png')
+    let n = 0
+    const ingest = mock(async (..._args: unknown[]) => {
+      n += 1
+      return {
+        ok: true as const,
+        fileAttachment: {
+          type: 'image', path: `/store/${n}.png`, name: `pic${n}.png`,
+          mimeType: 'image/png', size: 70, storedPath: `/store/${n}.png`,
+        },
+        storedAttachment: stored(`pic${n}.png`, `/store/${n}.png`),
+      }
+    })
+    const sessionManager = { ingestInboundChatAttachment: ingest } as unknown as ISessionManager
+    const result = await materializeIncomingAttachments({
+      sessionManager,
+      sessionId: 's1',
+      msg: msgWith([
+        { type: 'photo', fileId: 'own', fileName: 'own.png', mimeType: 'image/png', localPath: pngPath },
+        { type: 'photo', fileId: 'quoted', fileName: 'quoted.png', mimeType: 'image/png', localPath: pngPath, role: 'quote' },
+      ]),
+      log: noopLogger,
+      sendLine,
+    })
+    expect(result.storedAttachments).toHaveLength(2)
+    // Both ride sendMessage (the model sees the quoted image too)...
+    expect(result.fileAttachments).toHaveLength(2)
+    // ...but only the non-quote one is queued for the archive.
+    expect(result.archiveStoredAttachments).toHaveLength(1)
+    // The fake ingest names stored rows pic1/pic2 in order — the kept row is
+    // the FIRST (own) entry; the quote one is excluded.
+    expect(result.archiveStoredAttachments![0]!.name).toBe('pic1.png')
+  })
+
+  it('all-own batch: archiveStoredAttachments stays undefined (identical to storedAttachments)', async () => {
+    const pngPath = writePng('plain.png')
+    const sessionManager = {
+      ingestInboundChatAttachment: async () => ({
+        ok: true as const,
+        fileAttachment: { type: 'image', path: '/store/p.png', name: 'plain.png', mimeType: 'image/png', size: 70, storedPath: '/store/p.png' },
+        storedAttachment: stored('plain.png', '/store/p.png'),
+      }),
+    } as unknown as ISessionManager
+    const result = await materializeIncomingAttachments({
+      sessionManager,
+      sessionId: 's1',
+      msg: msgWith([{ type: 'photo', fileId: '1', fileName: 'plain.png', mimeType: 'image/png', localPath: pngPath }]),
+      log: noopLogger,
+    })
+    expect(result.storedAttachments).toHaveLength(1)
+    expect(result.archiveStoredAttachments).toBeUndefined()
+  })
+})

@@ -60,6 +60,21 @@ export function isSlashCommand(text: string): boolean {
   return /^\s*\/\S+/.test(text)
 }
 
+/**
+ * POO-665 U1: the host's merge-exempt predicate — the text carries a FRONT
+ * DESK GESTURE (「新开一个」+「帮我写个周报」 in one merge batch would lose
+ * the gesture, so gestures must bypass the window). Matches the gesture
+ * patterns or the correction phrase WITHOUT needing project cards (a
+ * project-name-only match needs the card list and is NOT exempt — an
+ * ordinary message that happens to name a project waits like any text).
+ */
+export function isFrontDeskGesturePhrase(text: string): boolean {
+  for (const { pattern } of GESTURE_PATTERNS) {
+    if (pattern.test(text)) return true
+  }
+  return SWITCH_PROJECT_PATTERN.test(text)
+}
+
 function normalize(value: string): string {
   return value.trim().toLowerCase()
 }

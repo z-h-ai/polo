@@ -197,6 +197,28 @@ if [ "$1 $2 $3" = "auth status --json" ]; then
   exit 0
 fi
 if [ "$1" = "im" ]; then
+  # POO-665 U6: the media verbs. +messages-resources-download writes a PNG
+  # to the CWD-relative --output; +messages-mget answers the envelope in
+  # $U7_MGET_JSON (absent = a miss); a --file/--image send answers om-file.
+  if [ "$2" = "+messages-resources-download" ]; then
+    prev=""
+    out=""
+    for a in "$@"; do
+      if [ "$prev" = "--output" ]; then out="$a"; fi
+      prev="$a"
+    done
+    printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' | base64 -d > "$out"
+    echo "{\"ok\":true,\"data\":{\"saved_path\":\"$(pwd)/$out\",\"size_bytes\":70}}"
+    exit 0
+  fi
+  if [ "$2" = "+messages-mget" ]; then
+    if [ -n "$U7_MGET_JSON" ] && [ -f "$U7_MGET_JSON" ]; then
+      cat "$U7_MGET_JSON"
+    else
+      echo '{"ok":true,"data":{"items":[]}}'
+    fi
+    exit 0
+  fi
   if [ "$2 $3" = "reactions create" ]; then
     # POO-664 U3: the reaction surface — a unique reaction_id per create.
     n=$(cat "$U7_REACT_CNT" 2>/dev/null || echo 0)
@@ -208,7 +230,14 @@ if [ "$1" = "im" ]; then
   fi
   echo "im-send: $*" >> "$U7_CALL_LOG"
   cat > /dev/null
-  echo '{"ok":true,"data":{"message_id":"om-welcome"}}'
+  case "$*" in
+    *--file*|*--image*)
+      echo '{"ok":true,"data":{"message_id":"om-file"}}'
+      ;;
+    *)
+      echo '{"ok":true,"data":{"message_id":"om-welcome"}}'
+      ;;
+  esac
   exit 0
 fi
 if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
@@ -1108,4 +1137,109 @@ describe('feishu channel honesty (POO-664 U5)', () => {
     expect(diagRecords.filter(r => r.event === 'connector_channel_recovered')).toHaveLength(0)
     await orchestrator.stopAllChannels()
   }, 30_000)
+})
+
+// ---------------------------------------------------------------------------
+// POO-665 U6 — the channel's media face: toIncoming mapping (keys only +
+// unsupported stubs), the media port's CLI verbs, and the adapter's sendFile
+// delegation.
+// ---------------------------------------------------------------------------
+
+describe('feishu channel media (POO-665 U6)', () => {
+  const PNG_DATA = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64',
+  )
+
+  test('toIncoming 映射: 附件只带键 + sourceMessageId；unsupported 变 error 桩', () => {
+    const orchestrator = getFeishuChannelOrchestrator()
+    const toIncoming = (orchestrator as unknown as {
+      toIncoming: (event: unknown) => { attachments?: Array<Record<string, unknown>>; text: string }
+    }).toIncoming.bind(orchestrator)
+
+    const withMedia = toIncoming({
+      channelId: 'ou_owner', messageId: 'om_img', senderId: 'ou_owner',
+      text: '', timestamp: 1,
+      attachments: [{ type: 'photo', fileId: 'img_k1' }, { type: 'document', fileId: 'file_k1', fileName: '表.xlsx' }],
+    }) as { attachments?: Array<Record<string, unknown>>, unsupported?: unknown }
+    expect(withMedia.attachments).toEqual([
+      { type: 'photo', fileId: 'img_k1', sourceMessageId: 'om_img' },
+      { type: 'document', fileId: 'file_k1', fileName: '表.xlsx', sourceMessageId: 'om_img' },
+    ])
+
+    const withUnsupported = toIncoming({
+      channelId: 'ou_owner', messageId: 'om_voice', senderId: 'ou_owner',
+      text: '', timestamp: 1,
+      unsupported: ['voice', 'sticker'],
+    }) as { attachments?: Array<Record<string, unknown>> }
+    expect(withUnsupported.attachments).toEqual([
+      { type: 'voice', fileId: 'om_voice', sourceMessageId: 'om_voice', error: 'unsupported' },
+      { type: 'sticker', fileId: 'om_voice', sourceMessageId: 'om_voice', error: 'unsupported' },
+    ])
+
+    const plain = toIncoming({
+      channelId: 'ou_owner', messageId: 'om_txt', senderId: 'ou_owner',
+      text: '普通话', timestamp: 1,
+    }) as { attachments?: unknown }
+    expect('attachments' in plain).toBe(false)
+  })
+
+  test('media port: downloadAttachment 走 CLI 回 localPath；fetchQuotedOriginal 走 mget；非 lark/无通道 → null', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    mkdirSync(join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu'))), { recursive: true })
+    process.env.U7_MGET_JSON = join(TEMP_CONFIG_DIR, 'mget.json')
+    writeFileSync(process.env.U7_MGET_JSON, JSON.stringify({
+      ok: true,
+      data: { items: [{ message_id: 'om_q', msg_type: 'text', content: JSON.stringify({ text: '被引用的原话' }) }] },
+    }))
+    try {
+      await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+      await eventuallyU7(() => orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE }) !== undefined)
+      const port = orchestrator.mediaPortFor(WORKSPACE_ID, 'lark')
+      expect(port).not.toBeNull()
+      expect(orchestrator.mediaPortFor(WORKSPACE_ID, 'wechat')).toBeNull()
+
+      const downloaded = await port!.downloadAttachment({ messageId: 'om_dl', attachment: { type: 'photo', fileId: 'img_t1' } })
+      expect(downloaded.localPath).toBeDefined()
+      expect((downloaded as { localPath?: string }).localPath!.includes('lark-')).toBe(true)
+      rmSync((downloaded as { localPath: string }).localPath, { force: true })
+
+      expect(await port!.fetchQuotedOriginal!('om_q')).toEqual({ text: '被引用的原话' })
+    } finally {
+      delete process.env.U7_MGET_JSON
+      await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    }
+  }, 30_000)
+
+  test('adapter sendFile 委托 → im +messages-send --file ./名 → om-file', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    mkdirSync(join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu'))), { recursive: true })
+    try {
+      await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+      await eventuallyU7(() => registryDouble.slots.get(WORKSPACE_ID) !== undefined)
+      const adapter = registryDouble.slots.get(WORKSPACE_ID) as unknown as {
+        sendFile: (channelId: string, file: Buffer, filename: string, caption?: string) => Promise<{ messageId: string }>
+        capabilities: { media?: { inbound: string[]; outboundImage: boolean; outboundFile: boolean } }
+      }
+      // The capability face is declared on the bridged adapter.
+      expect(adapter.capabilities.media).toEqual({ inbound: ['photo', 'document'], outboundImage: true, outboundFile: true })
+      const sent = await adapter.sendFile('ou_peer', PNG_DATA, '报告.xlsx', '给你')
+      expect(sent.messageId).toBe('om-file')
+      await eventuallyU7(() => readLog().includes('--file ./报告.xlsx'))
+    } finally {
+      await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    }
+  }, 30_000)
+
+  test('mediaPortFor: 未连接通道的 workspace → null（enrichment 原样放行）', () => {
+    configure()
+    const orchestrator = getFeishuChannelOrchestrator()
+    expect(orchestrator.mediaPortFor('ws-none', 'lark')).toBeNull()
+  })
 })

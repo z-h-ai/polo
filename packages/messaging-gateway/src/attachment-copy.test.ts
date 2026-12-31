@@ -28,6 +28,15 @@ const MEDIA_KEYS = [
   'messagingMedia.inboundTooLarge',
   'messagingMedia.ingestFailed',
   'messagingMedia.outboundUnsupportedType',
+  // POO-665 U0: quote-forward lines + unsupported-kind sentences.
+  'messagingMedia.quoteLine',
+  'messagingMedia.quoteLineFile',
+  'messagingMedia.quoteLineImage',
+  'messagingMedia.quoteLineUnavailable',
+  'messagingMedia.unsupportedOther',
+  'messagingMedia.unsupportedSticker',
+  'messagingMedia.unsupportedVideo',
+  'messagingMedia.unsupportedVoice',
 ] as const
 
 afterEach(() => {
@@ -55,6 +64,28 @@ describe('attachmentCopy without an injected resolver', () => {
         ext: '.exe',
       }),
     ).toBe('飞书不支持发送 .exe 格式的文件。')
+    // POO-665 U0 — the new quote lines interpolate, the unsupported
+    // sentences are fixed literals.
+    expect(attachmentCopy('messagingMedia.quoteLine', { text: '帮我把这张表整理成文档' })).toBe(
+      '引用了：帮我把这张表整理成文档',
+    )
+    expect(attachmentCopy('messagingMedia.quoteLineFile', { name: '报价.xlsx' })).toBe(
+      '引用了：文件「报价.xlsx」',
+    )
+    expect(attachmentCopy('messagingMedia.quoteLineImage')).toBe('引用了：一张图片')
+    expect(attachmentCopy('messagingMedia.quoteLineUnavailable')).toBe('引用了：一条没能取回的消息')
+    expect(attachmentCopy('messagingMedia.unsupportedVoice')).toBe(
+      '语音我还没法听，发文字、图片或文件给我吧。',
+    )
+    expect(attachmentCopy('messagingMedia.unsupportedVideo')).toBe(
+      '视频我还没法看，发文字、图片或文件给我吧。',
+    )
+    expect(attachmentCopy('messagingMedia.unsupportedSticker')).toBe(
+      '表情包我还没法看，发文字、图片或文件给我吧。',
+    )
+    expect(attachmentCopy('messagingMedia.unsupportedOther')).toBe(
+      '这种消息我还没法看，发文字、图片或文件给我吧。',
+    )
     for (const key of MEDIA_KEYS) {
       expect(attachmentCopy(key)).not.toBe(key)
       expect(attachmentCopy(key).length).toBeGreaterThan(0)
@@ -139,7 +170,7 @@ describe('messagingMedia locale completeness (seven locales)', () => {
     ]),
   ) as Record<(typeof LOCALES)[number], Record<string, string>>
 
-  it('has all nine keys in every locale with non-empty values', () => {
+  it('has all seventeen keys in every locale with non-empty values', () => {
     for (const lang of LOCALES) {
       for (const key of MEDIA_KEYS) {
         const value = tables[lang][key]
@@ -149,7 +180,7 @@ describe('messagingMedia locale completeness (seven locales)', () => {
     }
   })
 
-  it('carries no extra messagingMedia keys beyond the planned nine', () => {
+  it('carries no extra messagingMedia keys beyond the planned seventeen', () => {
     for (const lang of LOCALES) {
       const keys = Object.keys(tables[lang]).filter((k) => k.startsWith('messagingMedia.'))
       expect(keys.sort()).toEqual([...MEDIA_KEYS].sort())

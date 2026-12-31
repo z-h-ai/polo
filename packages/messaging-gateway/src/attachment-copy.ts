@@ -39,6 +39,16 @@ const ZH_HANS_ATTACHMENT_COPY: Record<string, string> = {
   'messagingMedia.inboundTooLarge': '{{platform}}不支持超过 {{limit}} 的{{kind}}，这份没有接收，请压缩后再发。',
   'messagingMedia.ingestFailed': '{{name}}没能保存进会话，这次只让助手读取了一下。',
   'messagingMedia.outboundUnsupportedType': '{{platform}}不支持发送 {{ext}} 格式的文件。',
+  // POO-665 U0 — quote-forward lines + unsupported-kind sentences (七语 in
+  // the locale tables; zh-Hans source literals here).
+  'messagingMedia.quoteLine': '引用了：{{text}}',
+  'messagingMedia.quoteLineFile': '引用了：文件「{{name}}」',
+  'messagingMedia.quoteLineImage': '引用了：一张图片',
+  'messagingMedia.quoteLineUnavailable': '引用了：一条没能取回的消息',
+  'messagingMedia.unsupportedOther': '这种消息我还没法看，发文字、图片或文件给我吧。',
+  'messagingMedia.unsupportedSticker': '表情包我还没法看，发文字、图片或文件给我吧。',
+  'messagingMedia.unsupportedVideo': '视频我还没法看，发文字、图片或文件给我吧。',
+  'messagingMedia.unsupportedVoice': '语音我还没法听，发文字、图片或文件给我吧。',
 };
 
 let attachmentCopyResolver: AttachmentCopyResolver | null = null;

@@ -35,6 +35,7 @@
     "./project-skills": "./src/project-skills/service.ts",
     "./project-prompts": "./src/project-prompts/service.ts",
     "./project-members": "./src/project-members/service.ts",
+    "./messaging-front-desk": "./src/messaging-front-desk/index.ts",
     "./handlers/rpc/project-members": "./src/handlers/rpc/project-members.ts",
     "./handlers/rpc/my-apps": "./src/handlers/rpc/my-apps.ts",
     "./handlers/rpc/labels": "./src/handlers/rpc/labels.ts",
