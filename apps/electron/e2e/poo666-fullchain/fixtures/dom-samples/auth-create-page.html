@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- POO-666 DOM 样本（脱敏合成）：授权窗创建页（config init --new 的验证页）。
+     名称输入框预填「<用户名>的Polo AI」（663 前提），主按钮「创建」。
+     选择器版本 2026-12-29；创建页选择器与写入手法（原生 setter + input 事件）待 U8 活页校准。 -->
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>创建应用 - 飞书开放平台</title></head>
+<body>
+  <div class="app-create-page">
+    <h1 class="page-title">创建企业自建应用</h1>
+    <form class="app-create-form">
+      <label class="form-label" for="app-name-input">应用名称</label>
+      <input id="app-name-input" class="app-create-input" type="text" value="悟知的Polo AI" maxlength="32" placeholder="请输入应用名称">
+      <label class="form-label" for="app-desc-input">应用描述</label>
+      <input id="app-desc-input" class="app-desc-input" type="text" value="" placeholder="选填">
+    </form>
+    <div class="form-actions">
+      <button class="ud__button" id="cancelBtn">取消</button>
+      <button class="ud__button ud__button-primary" id="createBtn">创建</button>
+    </div>
+  </div>
+</body>
+</html>
