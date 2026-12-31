@@ -149,6 +149,120 @@ export interface FeishuInboundEvent {
   replyToMessageId?: string
   /** Raw chat_type when the envelope carried one ('p2p' expected). */
   chatType?: string
+  /**
+   * POO-665 U5: the media the event carries (RESOURCE KEYS ONLY — the
+   * download happens in the gateway's enrichment stage, never here: the
+   * consumer stays synchronous so 664's 表情 can fire on arrival).
+   */
+  attachments?: Array<{ type: 'photo' | 'document'; fileId: string; fileName?: string }>
+  /**
+   * POO-665 U5: kinds Polo cannot process (voice/video/sticker/other) — the
+   * gateway answers one honest sentence instead of silently swallowing.
+   */
+  unsupported?: Array<'voice' | 'video' | 'sticker' | 'other'>
+}
+
+/** One extracted media resource key (photo = image_key, document = file_key). */
+export interface FeishuResourceKey {
+  type: 'photo' | 'document'
+  fileId: string
+  fileName?: string
+}
+
+/**
+ * POO-665 U5 — the ONE resource-key extraction table (U6's quote fetch
+ * reuses it, 一处事实一个识别器). Three content shapes, all tolerated:
+ *   1. JSON: `{"image_key":"img_…"}` / `{"file_key":"file_…","file_name":"…"}`
+ *   2. rendered markers: `<image key="img_…"/>` / `<file key="file_…" name="…"/>`
+ *   3. bare keys: `img_[A-Za-z0-9_]+` / `file_[A-Za-z0-9_]+`
+ */
+export function extractResourceKeys(content: string): FeishuResourceKey[] {
+  const out: FeishuResourceKey[] = []
+  const seen = new Set<string>()
+  const push = (type: 'photo' | 'document', fileId: string, fileName?: string): void => {
+    if (!fileId || seen.has(fileId)) return
+    seen.add(fileId)
+    out.push({ type, fileId, ...(fileName !== undefined ? { fileName } : {}) })
+  }
+  const trimmed = content.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      const imageKey = str(parsed['image_key'])
+      if (imageKey) push('photo', imageKey)
+      const fileKey = str(parsed['file_key'])
+      if (fileKey) push('document', fileKey, str(parsed['file_name']) ?? undefined)
+    } catch {
+      // Not JSON — the marker/bare scans below still apply.
+    }
+  }
+  for (const match of content.matchAll(/<image\s+key="([^"]+)"/g)) push('photo', match[1]!)
+  for (const match of content.matchAll(/<file\s+key="([^"]+)"(?:\s+name="([^"]*)")?/g)) {
+    push('document', match[1]!, match[2] || undefined)
+  }
+  if (out.length === 0) {
+    const img = content.match(/img_[A-Za-z0-9_]+/)
+    if (img) push('photo', img[0])
+    const file = content.match(/file_[A-Za-z0-9_]+/)
+    if (file) push('document', file[0])
+  }
+  return out
+}
+
+/** The declared Feishu message_type → the Polo-side unsupported kind. */
+const DECLARED_UNSUPPORTED: Record<string, 'voice' | 'video' | 'sticker' | 'other'> = {
+  audio: 'voice',
+  media: 'video',
+  sticker: 'sticker',
+}
+
+/** The content string the event carried (JSON text or object serialization). */
+function rawEventContent(event: Record<string, unknown>): string | null {
+  const content = event['content']
+  if (typeof content === 'string') return content
+  if (content && typeof content === 'object') return JSON.stringify(content)
+  return null
+}
+
+/**
+ * POO-665 U5: parse one event's content into (text | media keys | unsupported
+ * kinds). `message_type` drives when present (missing → infer from the
+ * content's keys; no keys → today's text behavior, byte-identical). Text/
+ * post/interactive keep the legacy text extraction.
+ */
+function parseEventContent(event: Record<string, unknown>): {
+  text: string
+  attachments: FeishuResourceKey[]
+  unsupported: Array<'voice' | 'video' | 'sticker' | 'other'>
+} {
+  const declared = str(event['message_type']) ?? undefined
+  const raw = rawEventContent(event)
+  if (declared === 'image' || declared === 'file' || (declared === undefined && raw !== null)) {
+    const keys = raw !== null ? extractResourceKeys(raw) : []
+    const wantPhotos = declared === 'image'
+      || (declared === undefined && keys.some(key => key.type === 'photo'))
+    const wantFiles = declared === 'file'
+      || (declared === undefined && keys.length > 0 && keys.every(key => key.type === 'document'))
+    if (wantPhotos) {
+      return { text: '', attachments: keys.filter(key => key.type === 'photo'), unsupported: [] }
+    }
+    if (wantFiles) {
+      return { text: '', attachments: keys.filter(key => key.type === 'document'), unsupported: [] }
+    }
+    // A declared image/file whose content yields no key: empty text (never
+    // route the raw JSON/markers as user words).
+    if (declared === 'image' || declared === 'file') {
+      return { text: '', attachments: [], unsupported: [] }
+    }
+  }
+  if (declared !== undefined && DECLARED_UNSUPPORTED[declared] !== undefined) {
+    return { text: '', attachments: [], unsupported: [DECLARED_UNSUPPORTED[declared]!] }
+  }
+  // 其余非 text/post/interactive 的已知类型 → other (如实回「还没法看」).
+  if (declared !== undefined && !['text', 'post', 'interactive'].includes(declared)) {
+    return { text: '', attachments: [], unsupported: ['other'] }
+  }
+  return { text: extractEventText(event), attachments: [], unsupported: [] }
 }
 
 /**
@@ -196,18 +310,26 @@ export function mapConsumeLine(line: string, seen: Set<string>): FeishuInboundEv
   const senderId = str(event['sender_id'])
   if (!senderId) return null
 
-  const replyTo = str(event['reply_to']) ?? str(event['root_id']) ?? undefined
+  const replyTo = str(event['reply_to'])
+    ?? str(event['root_id'])
+    // POO-665 U5: 零成本兜底 — some envelopes carry the direct parent instead.
+    ?? str(event['parent_id'])
+    ?? str(event['upper_message_id'])
+    ?? undefined
   const senderName = str(event['sender_name']) ?? undefined
 
+  const media = parseEventContent(event)
   return {
     channelId: senderId,
     messageId,
     senderId,
     ...(senderName ? { senderName } : {}),
-    text: extractEventText(event),
+    text: media.text,
     timestamp: extractEventTimestamp(event),
     ...(replyTo ? { replyToMessageId: replyTo } : {}),
     ...(chatType ? { chatType } : {}),
+    ...(media.attachments.length > 0 ? { attachments: media.attachments } : {}),
+    ...(media.unsupported.length > 0 ? { unsupported: media.unsupported } : {}),
   }
 }
 

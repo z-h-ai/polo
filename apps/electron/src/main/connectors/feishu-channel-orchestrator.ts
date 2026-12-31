@@ -59,8 +59,9 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import { onRuntimeScopeChanged, getRuntimeActiveProductSpace } from '@polo-ai/server-core/runtime/product-space-executions'
-import type { ConnectorChannelDeps, PlatformType } from '@polo-ai/messaging-gateway'
-import { BridgedAdapter } from '@polo-ai/messaging-gateway'
+import type { ConnectorChannelDeps, ConnectorInboundMediaPort, PlatformType } from '@polo-ai/messaging-gateway'
+import { attachmentCopy, BridgedAdapter } from '@polo-ai/messaging-gateway'
+import { formatBytes, getPlatformAttachmentLimits } from '@polo-ai/shared/utils'
 import {
   FeishuMessageConsumer,
   sendBotText,
@@ -72,6 +73,7 @@ import {
   type FeishuInboundEvent,
   type HealthProbeHandle,
 } from './feishu-message-channel'
+import { downloadMessageResource, fetchQuotedMessage, sendBotFile } from './feishu-media'
 import { disposeLarkCliHome, ensureLarkCliHome, type LarkCliHomePlan } from './lark-cli-home'
 import { instanceCliEnv } from './feishu-driver'
 import type { FeishuConnectorDriver, FeishuConnectOutcome } from './feishu-driver'
@@ -139,6 +141,12 @@ interface LiveChannel {
   health: HealthProbeHandle
   /** POO-578 真机缺口①: tails the daemon's bus.log for reconnect sequences. */
   reconnectWatch: HealthProbeHandle
+  /**
+   * POO-665 U6: the channel's inbound media port (download + quote fetch).
+   * The gateway's merge-layer enrichment stage calls it AFTER dispatch —
+   * the consumer itself stays synchronous so 664's 表情 fires on arrival.
+   */
+  media: ConnectorInboundMediaPort
   workspaceId: string
   scope: FeishuChannelScope
   /**
@@ -1110,6 +1118,14 @@ export class FeishuChannelOrchestrator {
       processingFeedback: createFeishuReactionFeedback(() => channelCtx, {
         logger: { warn: (message, meta) => config.logger?.warn(message, meta) },
       }),
+      // POO-665 U6: the outbound file delegate (send_chat_file's delivery
+      // leg) + the inbound media face. The channelId of a p2p channel IS the
+      // peer open id (the consumer maps sender_id → channelId).
+      sendFile: async (channelId, file, filename, caption) => {
+        const sent = await sendBotFile(channelCtx, channelId, file, filename, caption)
+        return { messageId: sent.messageId ?? `local-file-${Date.now()}` }
+      },
+      inboundMedia: ['photo', 'document'],
       logger: config.logger as never,
     })
     // POO-578 真机缺口①: the bus reconnect watch rides every channel — a
@@ -1123,9 +1139,13 @@ export class FeishuChannelOrchestrator {
       },
       intervalMs: config.busReconnectWatchIntervalMs,
     })
+    // POO-665 U6: the receipt leg needs the peer id — the consumer's events
+    // carry it (p2p channelId IS the peer open id); toIncoming stays pure.
+    const recentPeer: { id: string } = { id: '' }
     const channel: LiveChannel = {
       consumer,
       adapter,
+      media: this.buildMediaPort(channelCtx, recentPeer, config),
       health: startChannelHealthProbe({
         ctx: channelCtx,
         onRevoked: () => { void this.handleRevoked(workspaceId, scope) },
@@ -1163,7 +1183,10 @@ export class FeishuChannelOrchestrator {
     await config.registry.registerExternalAdapter(workspaceId, adapter)
     // The consumer's events → the (now wired) adapter door.
     ;(consumer as unknown as { opts: { onEvent: (event: FeishuInboundEvent) => void } }).opts.onEvent =
-      (event) => channel.adapter.emitIncoming(this.toIncoming(event))
+      (event) => {
+        recentPeer.id = event.channelId
+        channel.adapter.emitIncoming(this.toIncoming(event))
+      }
     if (opts.manageExits ?? true) {
       this.wireConsumerExitHandler(channel)
     }
@@ -1322,6 +1345,25 @@ export class FeishuChannelOrchestrator {
   }
 
   private toIncoming(event: FeishuInboundEvent): Parameters<BridgedAdapter['emitIncoming']>[0] {
+    // POO-665 U6: keys only (downloads ride the merge layer's enrichment
+    // stage); unsupported kinds become error-stamped stubs so the gateway
+    // answers ONE honest sentence per batch; sourceMessageId keeps every
+    // attachment addressable to ITS message (a merge batch dispatches under
+    // the LAST id, but the resource key is scoped to its own message).
+    const attachments = [
+      ...(event.attachments ?? []).map(attachment => ({
+        type: attachment.type,
+        fileId: attachment.fileId,
+        ...(attachment.fileName !== undefined ? { fileName: attachment.fileName } : {}),
+        sourceMessageId: event.messageId,
+      })),
+      ...(event.unsupported ?? []).map(kind => ({
+        type: kind as 'voice' | 'video' | 'sticker' | 'other',
+        fileId: event.messageId,
+        sourceMessageId: event.messageId,
+        error: 'unsupported' as const,
+      })),
+    ]
     return {
       platform: 'lark',
       channelId: event.channelId,
@@ -1331,8 +1373,102 @@ export class FeishuChannelOrchestrator {
       text: event.text,
       timestamp: event.timestamp,
       ...(event.replyToMessageId ? { replyToMessageId: event.replyToMessageId } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
       raw: event,
     }
+  }
+
+  /**
+   * POO-665 U6: the channel's inbound media port. Downloads run through the
+   * CLI with the platform's inbound byte cap; a failure sends the SAME
+   * receipt wording as the lark adapter (inboundDownloadFailed /
+   * inboundTooLarge) — the user hears an honest no, never silence — and
+   * writes the connector_inbound_media_failed diag (machine codes only).
+   */
+  private buildMediaPort(
+    channelCtx: FeishuChannelContext,
+    recentPeer: { id: string },
+    config: NonNullable<FeishuChannelOrchestratorConfig>,
+  ): ConnectorInboundMediaPort {
+    const limits = getPlatformAttachmentLimits('lark')
+    const kindCopy = (attachmentType: string): string =>
+      attachmentType === 'photo' ? '图片' : '文件'
+    /** The receipt leg — best-effort, never throws into the gateway. */
+    const sendReceipt = async (key: string, params: Record<string, string>): Promise<void> => {
+      const peer = recentPeer.id
+      if (!peer) return
+      try {
+        await sendBotText(channelCtx, peer, attachmentCopy(key, params))
+      } catch (err) {
+        config.logger?.warn('media receipt send failed (non-fatal)', {
+          event: 'connector_inbound_media_failed',
+          connector: 'feishu',
+          ok: false,
+          reason: 'receipt_send_failed',
+          error: err,
+        })
+      }
+    }
+    return {
+      downloadAttachment: async ({ messageId, attachment }) => {
+        const isImage = attachment.type === 'photo'
+        const limitBytes = isImage
+          ? (limits?.inboundImageBytes ?? limits?.inboundFileBytes ?? null)
+          : (limits?.inboundFileBytes ?? null)
+        const result = await downloadMessageResource(channelCtx, {
+          messageId,
+          fileKey: attachment.fileId,
+          type: isImage ? 'image' : 'file',
+          ...(attachment.fileName !== undefined ? { fileName: attachment.fileName } : {}),
+          limitBytes,
+        })
+        if (result.outcome === 'ok') {
+          return {
+            ...attachment,
+            localPath: result.localPath,
+            ...(attachment.fileSize === undefined ? { fileSize: result.size } : {}),
+          }
+        }
+        if (result.outcome === 'too_large') {
+          try {
+            writeDiagEvent({ event: 'connector_inbound_media_failed', connector: 'feishu', ok: false, reason: 'too_large' })
+          } catch {
+            // Diagnostics are best-effort.
+          }
+          await sendReceipt('messagingMedia.inboundTooLarge', {
+            platform: '飞书',
+            kind: kindCopy(attachment.type),
+            limit: formatBytes(limitBytes ?? 0),
+          })
+          return { ...attachment, error: 'too_large' }
+        }
+        try {
+          writeDiagEvent({ event: 'connector_inbound_media_failed', connector: 'feishu', ok: false, reason: 'download_failed' })
+        } catch {
+          // Diagnostics are best-effort.
+        }
+        await sendReceipt('messagingMedia.inboundDownloadFailed', {
+          platform: '飞书',
+          kind: kindCopy(attachment.type),
+        })
+        return { ...attachment, error: 'download_failed' }
+      },
+      fetchQuotedOriginal: async (messageId) => fetchQuotedMessage(channelCtx, messageId),
+    }
+  }
+
+  /**
+   * POO-665 U6: the workspace→platform media port accessor (the
+   * ConnectorChannelDeps' getInboundMediaPort routes through here). null =
+   * no live channel (or a non-lark platform) — the gateway's enrichment
+   * stage passes messages through unchanged.
+   */
+  mediaPortFor(workspaceId: string, platform: PlatformType): ConnectorInboundMediaPort | null {
+    if (platform !== 'lark') return null
+    const scope = this.resolveScope(workspaceId)
+    if (!scope) return null
+    const channel = this.channels.get(instKey(scope))
+    return channel?.media ?? null
   }
 
   /** messaging.state merge-write + push (hook path). POO-664: 'reconnecting'

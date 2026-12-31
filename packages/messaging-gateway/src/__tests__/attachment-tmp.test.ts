@@ -183,3 +183,45 @@ describe('sweepStaleInboundTmp', () => {
     }
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-665: a MISSING file is silently skipped — with the merge layer one
+// batch may be cleaned twice (the sendToSession exit AND a duplicate path);
+// the second pass must not warn.
+// ---------------------------------------------------------------------------
+
+describe('cleanupInboundTmpFiles ENOENT (POO-665)', () => {
+  it('an already-removed candidate path is skipped SILENTLY (no warn)', async () => {
+    const p = tmpChild(`lark-test-enoent-${Date.now()}.png`)
+    const warns: unknown[] = []
+    const log = {
+      info: () => {},
+      warn: (...args: unknown[]) => { warns.push(args) },
+      error: () => {},
+      child: () => log,
+    }
+    await cleanupInboundTmpFiles(msgWith([p]), log as never)
+    expect(existsSync(p)).toBe(false)
+    expect(warns).toHaveLength(0)
+  })
+
+  it('a REAL unlink failure still warns (a stuck file must not vanish silently)', async () => {
+    const dir = tmpChild(`lark-test-faildir-${Date.now()}`)
+    mkdirSync(dir)
+    const warns: unknown[] = []
+    const log = {
+      info: () => {},
+      warn: (...args: unknown[]) => { warns.push(args) },
+      error: () => {},
+      child: () => log,
+    }
+    try {
+      // A DIRECTORY fails the isFile() check first — untouched, no warn.
+      await cleanupInboundTmpFiles(msgWith([dir]), log as never)
+      expect(existsSync(dir)).toBe(true)
+      expect(warns).toHaveLength(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

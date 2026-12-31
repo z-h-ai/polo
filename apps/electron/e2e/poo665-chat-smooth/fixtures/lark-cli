@@ -1,0 +1,179 @@
+#!/bin/sh
+# POO-665 chat-smooth journey fixture — the FAKE lark-cli. Poo664's message
+# channel contract (identity stages, dry-run, spool consumer, readiness line,
+# reactions surface) PLUS the POO-665 media verbs:
+#
+#   im +messages-resources-download --message-id <om> --file-key <key>
+#        --type image|file --output ./lark-<token> --json
+#        → copies the per-key FIXTURE file into CWD, answers
+#          {"ok":true,"data":{"saved_path":"<cwd>/<out>","size_bytes":<n>}}
+#   im +messages-mget --as bot --message-ids <om> --no-reactions --json
+#        → answers the envelope recorded in POO665_MGET_JSON (absent = miss)
+#   im +messages-send … --file ./名 | --image ./名 --json
+#        → logs the args + the staged file's sha256, answers om-file
+#
+# Every invocation appends `lark-cli args: $*` to POO665_CLI_LOG. Downloads
+# log `lark-cli download: <file-key>`; mget logs `lark-cli mget: <id>`.
+
+STATE_FILE="${POO665_LARK_STATE:-}"
+SPOOL_FILE="${POO665_LARK_SPOOL:-}"
+CONSUME_MODE_FILE="${POO665_CONSUME_MODE:-}"
+FIXTURE_DIR="${POO665_FIXTURE_DIR:-}"
+MGET_JSON="${POO665_MGET_JSON:-}"
+INIT_MARKER="${HOME}/poo665-cli-init-done"
+if [ -n "${POO665_CLI_LOG:-}" ]; then
+  echo "lark-cli args: $* home=${HOME}" >> "$POO665_CLI_LOG" 2>/dev/null
+fi
+
+case "$1 $2 $3" in
+  "config init --new")
+    touch "$INIT_MARKER" 2>/dev/null
+    echo '{"verification_url":"https://example.invalid/authorize?token=poo665-fixture"}'
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$INIT_MARKER" ]; then
+      echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+    else
+      echo '{"ok":true,"appId":"cli_poo665fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"open_id":"ou_owner_test","user_id":"uid_owner_test"}},"identity":"user"}'
+    fi
+    exit 0
+    ;;
+esac
+
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then
+    echo '{"ok":true}'
+    exit 0
+  fi
+  if [ -n "${POO665_CLI_LOG:-}" ]; then
+    echo "lark-cli consume-start home=${HOME}" >> "$POO665_CLI_LOG" 2>/dev/null
+  fi
+  echo "[event] ready event_key=poo665-fixture" >&2
+  cursor_file="${HOME}/poo665-spool-cursor"
+  if [ ! -f "$cursor_file" ]; then
+    echo 0 > "$cursor_file" 2>/dev/null
+  fi
+  while :; do
+    if [ -n "$CONSUME_MODE_FILE" ] && [ -f "$CONSUME_MODE_FILE" ]; then
+      cmode=$(cat "$CONSUME_MODE_FILE" 2>/dev/null)
+      if [ "$cmode" = "transient" ]; then
+        echo 'consume: read ECONNRESET' >&2
+        exit 1
+      fi
+    fi
+    if [ -n "$SPOOL_FILE" ] && [ -f "$SPOOL_FILE" ]; then
+      total=$(wc -l < "$SPOOL_FILE" 2>/dev/null | tr -d ' ')
+      [ -z "$total" ] && total=0
+      emitted=$(cat "$cursor_file" 2>/dev/null)
+      [ -z "$emitted" ] && emitted=0
+      while [ "$emitted" -lt "$total" ]; do
+        emitted=$((emitted + 1))
+        sed -n "${emitted}p" "$SPOOL_FILE"
+      done
+      echo "$emitted" > "$cursor_file" 2>/dev/null
+    fi
+    sleep 0.2
+  done
+fi
+
+if [ "$1 $2" = "event stop" ]; then
+  if [ -n "${POO665_CLI_LOG:-}" ]; then
+    echo "lark-cli event-stop: $*" >> "$POO665_CLI_LOG" 2>/dev/null
+  fi
+  exit 0
+fi
+
+if [ "$1" = "im" ]; then
+  if [ "$2 $3" = "reactions create" ] || [ "$2 $3" = "reactions delete" ] || [ "$2 $3" = "reactions list" ]; then
+    if [ -n "${POO665_CLI_LOG:-}" ]; then
+      echo "lark-cli reactions: $*" >> "$POO665_CLI_LOG" 2>/dev/null
+    fi
+    if [ "$2 $3" = "reactions create" ]; then
+      n=$(cat "${HOME}/poo665-react-cnt" 2>/dev/null || echo 0)
+      n=$((n+1))
+      echo "$n" > "${HOME}/poo665-react-cnt" 2>/dev/null
+      echo "{\"ok\":true,\"data\":{\"reaction_id\":\"rid-$n\"}}"
+      exit 0
+    fi
+    if [ "$2 $3" = "reactions list" ]; then
+      echo '{"ok":true,"data":{"items":[{"reaction_id":"rid-listed","operator_type":"app"}]}}'
+      exit 0
+    fi
+    echo '{"ok":true}'
+    exit 0
+  fi
+  if [ "$2" = "+messages-resources-download" ]; then
+    prev=""
+    out=""
+    fkey=""
+    ftype=""
+    for a in "$@"; do
+      if [ "$prev" = "--output" ]; then out="$a"; fi
+      if [ "$prev" = "--file-key" ]; then fkey="$a"; fi
+      if [ "$prev" = "--type" ]; then ftype="$a"; fi
+      prev="$a"
+    done
+    if [ -n "${POO665_CLI_LOG:-}" ]; then
+      echo "lark-cli download: $fkey type=$ftype" >> "$POO665_CLI_LOG" 2>/dev/null
+    fi
+    src="$FIXTURE_DIR/$fkey"
+    if [ ! -f "$src" ]; then
+      echo "poo665 fake lark-cli: no fixture for $fkey" >&2
+      exit 5
+    fi
+    # Failure-injection mode: a mode file naming this key forces a failure.
+    if [ -n "${POO665_DOWNLOAD_MODE:-}" ] && [ -f "${POO665_DOWNLOAD_MODE:-}" ]; then
+      mode=$(cat "${POO665_DOWNLOAD_MODE:-}" 2>/dev/null)
+      if [ "$mode" = "fail:$fkey" ]; then
+        echo "download: permission denied" >&2
+        exit 6
+      fi
+    fi
+    cp "$src" "$out" 2>/dev/null || exit 6
+    size=$(wc -c < "$out" | tr -d ' ')
+    echo "{\"ok\":true,\"data\":{\"saved_path\":\"$(pwd)/$out\",\"size_bytes\":$size}}"
+    exit 0
+  fi
+  if [ "$2" = "+messages-mget" ]; then
+    mid=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--message-ids" ]; then mid="$a"; fi
+      prev="$a"
+    done
+    if [ -n "${POO665_CLI_LOG:-}" ]; then
+      echo "lark-cli mget: $mid" >> "$POO665_CLI_LOG" 2>/dev/null
+    fi
+    if [ -n "$MGET_JSON" ] && [ -f "$MGET_JSON" ]; then
+      cat "$MGET_JSON"
+    else
+      echo '{"ok":true,"data":{"items":[]}}'
+    fi
+    exit 0
+  fi
+  prev=""
+  fname=""
+  for a in "$@"; do
+    if [ "$prev" = "--file" ] || [ "$prev" = "--image" ]; then fname="$a"; fi
+    prev="$a"
+  done
+  body=$(cat)
+  if [ -n "${POO665_CLI_LOG:-}" ]; then
+    echo "lark-cli im-send: $* body=${body}" >> "$POO665_CLI_LOG" 2>/dev/null
+  fi
+  if [ -n "$fname" ]; then
+    # The staged file arrives CWD-relative — hash the bytes we received.
+    hash=$(shasum -a 256 "$fname" 2>/dev/null | cut -d' ' -f1)
+    if [ -n "${POO665_CLI_LOG:-}" ]; then
+      echo "lark-cli file-send: $fname sha256=${hash}" >> "$POO665_CLI_LOG" 2>/dev/null
+    fi
+    echo '{"ok":true,"data":{"message_id":"om-file-1"}}'
+    exit 0
+  fi
+  echo '{"ok":true,"data":{"message_id":"om-fixture-1"}}'
+  exit 0
+fi
+
+echo "poo665 fake lark-cli: unknown args: $*" >&2
+exit 1
