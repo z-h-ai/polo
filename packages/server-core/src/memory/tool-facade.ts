@@ -21,8 +21,8 @@
  * 内部记录 kind 'search_tool'（D13）。
  */
 
-import { normalizeSuppressionStripped } from '@polo-ai/shared/memory/matcher';
-import { MEMORY_ENTRY_TITLE_MAX_CHARS } from '@polo-ai/shared/memory/limits';
+import { MEMORY_SUPPRESSION_MIN_CHARS, normalizeSuppressionStripped } from '@polo-ai/shared/memory/matcher';
+import { MEMORY_ENTRY_TITLE_MAX_CHARS, MEMORY_FORGET_ITEM_MAX_CHARS } from '@polo-ai/shared/memory/limits';
 import type { MemoryAdminClient } from '@polo-ai/shared/admin/memory-admin-client';
 import type { PersonalMemoryChannelFacade, MemoryRememberItem, MemoryRememberOutcome, MemoryRememberItemResult, MemoryForgetOutcome, MemorySearchToolOutcome, MemorySearchToolHit } from '@polo-ai/session-tools-core';
 import type { MemoryLogEntry, MemoryLogSpaceKey } from './internal-log';
@@ -31,10 +31,9 @@ import { truncateAtSentence } from './extractor';
 /** 工具可声明的类目（裁决②：remember 项可选 category，缺省 facade 推断）。 */
 const REMEMBER_CATEGORIES: ReadonlySet<string> = new Set(['preference', 'ongoing', 'lesson', 'background']);
 
-/** forget 单条长度上限（契约 500）。 */
-const FORGET_ITEM_MAX_CHARS = 500;
-/** 抑制匹配最短长度（账本创建侧口径；预校验同门槛）。 */
-const FORGET_ITEM_MIN_NORMALIZED_CHARS = 4;
+// 批 3 顺带 A3（单一来源）：forget 单条长度上限收进 shared limits（契约
+// MEMORY_FORGET_ITEM_MAX_CHARS）；归一化最短长度直接引用匹配器导出的
+// MEMORY_SUPPRESSION_MIN_CHARS（不再各存一份字面量）。
 
 /**
  * 修-A：createSchema strict `title: min(1)`——不发 title 每次必 400。生成
@@ -54,8 +53,8 @@ function buildEntryTitle(body: string): string {
  * 后只有 3 字符，照拒——不再用本地内联副本漏过）。
  */
 function isValidForgetText(text: string): boolean {
-  if (text.length > FORGET_ITEM_MAX_CHARS) return false;
-  return normalizeSuppressionStripped(text).length >= FORGET_ITEM_MIN_NORMALIZED_CHARS;
+  if (text.length > MEMORY_FORGET_ITEM_MAX_CHARS) return false;
+  return normalizeSuppressionStripped(text).length >= MEMORY_SUPPRESSION_MIN_CHARS;
 }
 
 /**

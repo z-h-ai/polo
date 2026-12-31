@@ -114,4 +114,21 @@ describe('顺带①：预召回结果槽位机制（takeMemoryReferencesForTurn�
     expect(internals.memoryRecallResultBySession.has('S')).toBe(false);
     expect(sm.takeMemoryReferencesForTurn(managed)).toEqual([]);
   });
+
+  // 批 3 复查 A1：上轮注入未消费＋下轮不合格（spaceKey null）→ begin 语义
+  // ＝每轮开始即清上一轮结果；不合格提前返回分支同样清槽位，take 返回空。
+  // （修前实跑复现：残留 [old] 后下一轮 spaceKey=null，take 仍返回 [old]。）
+  it('上轮注入未消费＋下轮不合格（spaceKey null）→ take 返回空（残留不跨轮泄漏）', async () => {
+    const { sm, internals, managed, nextResult } = makeHarness();
+    nextResult(injected(['old']));
+    internals.beginMemoryPreRecall(managed, '用户第一问', 'desktop');
+    await internals.awaitMemoryPreRecall(managed);
+    expect(internals.memoryRecallResultBySession.get('S')?.injectedIds).toEqual(['old']);
+    // 第二轮：空间围栏不过（spaceKey null）——提前返回分支；槽位必须已清。
+    internals.memorySpaceKeyFor = () => null;
+    nextResult(injected(['new']));
+    internals.beginMemoryPreRecall(managed, '用户第二问', 'desktop');
+    expect(internals.memoryRecallResultBySession.has('S')).toBe(false);
+    expect(sm.takeMemoryReferencesForTurn(managed)).toEqual([]);
+  });
 });

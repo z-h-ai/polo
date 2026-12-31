@@ -24009,6 +24009,11 @@ export class SessionManager implements ISessionManager {
    */
   private beginMemoryPreRecall(managed: ManagedSession, message: string, invocationSource: InvocationSource): void {
     try {
+      // 批 3 复查 A1：begin 语义＝每轮开始即清上一轮结果——delete 必须在资格
+      // 判断之前。放在资格判断之后时，提前返回分支（spaceKey null/不合格）与
+      // 外层 catch 分支都不清槽位，上一轮未消费的 injectedIds 会跨轮泄漏
+      // （复查实跑复现：残留 [old] 后下一轮 spaceKey=null，take 仍返回 [old]）。
+      this.memoryRecallResultBySession.delete(managed.id)
       const eligibility = this.memoryEligibilityInput(managed, invocationSource)
       const spaceKey = this.memorySpaceKeyFor(managed)
       // 子智能体/mini 回合不召回（D6）；资格门同沉淀（desktop/messaging×围栏）。
@@ -24043,8 +24048,6 @@ export class SessionManager implements ISessionManager {
           this.memoryRecallResultBySession.delete(managed.id)
           return null
         })
-      // 下轮 begin 清理上一轮未消费的参考行残留。
-      this.memoryRecallResultBySession.delete(managed.id)
       this.memoryRecallBySession.set(managed.id, { promise })
     } catch (error) {
       sessionLog.warn(`[memory] pre-recall start failed for session ${managed.id}:`, error)

@@ -108,6 +108,23 @@ describe('严格解析 parseExtractionOutput', () => {
     // 无句读时硬切。
     expect(truncateAtSentence('啊'.repeat(3000), 2000).text).toHaveLength(2000);
   });
+
+  // 批 3 顺带 A4：截断点落在代理对（emoji）中间——末尾去掉孤立的半边代理，
+  // title/正文不以半个 emoji 结尾（且不再含孤立代理码点）。
+  it('截断点落在 emoji 中间：末尾不剩孤立代理（高代理半边被去掉）', () => {
+    // 199 个 '.' 后 emoji 占第 200/201 位：slice(0,200) 恰好切在高代理之后。
+    const body = '.'.repeat(199) + '😀' + '。尾';
+    const truncated = truncateAtSentence(body, 200);
+    expect(truncated.truncated).toBe(true);
+    const last = [...truncated.text].pop()!;
+    // 末字符是完整字符（不再是孤立半边代理）。
+    expect(last.codePointAt(0)! >= 0x10000).toBe(false); // 不是完整 emoji
+    expect(/[\ud800-\udfff]/.test(last)).toBe(false); // 也不是半个代理
+    expect(truncated.text.endsWith('.')).toBe(true); // 末尾是截断前的 '.'
+    // 对照：完整 emoji 不被误伤（截断点不落在代理对中间时原样保留）。
+    const whole = truncateAtSentence('要记住：😀 ' + '。'.repeat(300), 10);
+    expect(whole.text).toContain('😀');
+  });
 });
 
 describe('抑制后过滤（matcher 确定性）', () => {

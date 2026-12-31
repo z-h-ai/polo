@@ -298,4 +298,26 @@ describe('U-C6 memory_search（只读＋MEM-16＋注册门）', () => {
     expect(delegate).toContain('delegate');
     expect(delegate).not.toContain('memory_search');
   });
+
+  // 批 3 前置 A2：handler 按模式校验的两条边界——list:true 与 query 同给
+  // （isListMode=false）时 limit 走 query 模式上限 50；query 全空白同给时
+  // hasQuery=false、仍按 list 模式放行（memory-search.ts:51-56 分支无用例）。
+  it('list:true＋query 非空＋limit=80 → 报错（有 query 时按 query 模式校验，上限 50）', async () => {
+    const ctx = makeCtx({});
+    const result = await resultOf(handleMemorySearch(ctx, { list: true, query: 'x', limit: 80 } as never));
+    expect(result.ok).toBe(false);
+    expect(result.content).toContain('limit');
+    expect(result.content).toContain('50');
+    // 同参数收敛到上限 50 后放行——证明拒绝来自模式判定而非 limit 本身。
+    const ok = await resultOf(handleMemorySearch(makeCtx({}), { list: true, query: 'x', limit: 50 } as never));
+    expect(ok.ok).toBe(true);
+  });
+
+  it('list:true＋query 纯空白＋limit=80 → 放行（空白 query 不算 hasQuery，仍按 list 模式上限 100）', async () => {
+    const ctx = makeCtx({});
+    const result = await resultOf(handleMemorySearch(ctx, { list: true, query: '   ', limit: 80 } as never));
+    expect(result.ok).toBe(true);
+    // 对照：同样 80 在显式 query 模式下会被拒（上面用例），这里放行证明
+    // 走的是 list 模式的 100 上限分支。
+  });
 });

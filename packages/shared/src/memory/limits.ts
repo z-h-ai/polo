@@ -63,6 +63,11 @@ export const MEMORY_ENTRY_BODY_MAX_CHARS = 2000;
 /** 历史会话提炼上限（超限按句界截断并标记）。 */
 export const MEMORY_DIGEST_MAX_CHARS = 1000;
 
+// ── 抑制/忘掉（D11／§4）────────────────────────────────────────────────
+
+/** forget 单条长度上限（契约 §2 MEMORY_FORGET_ITEM_MAX_CHARS；批 3 顺带 A3 收进单一来源）。 */
+export const MEMORY_FORGET_ITEM_MAX_CHARS = 500;
+
 // ── 沉淀漏斗与排水（D3 r2 机制 2/4/6）────────────────────────────────────
 
 /** 单次采集快照字符上限（超限保尾部、丢头部，写 snapshot_truncated）。 */

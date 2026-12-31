@@ -77,6 +77,19 @@ export interface StrictParseResult {
 const EXTRACT_CATEGORIES: ReadonlySet<string> = new Set(['preference', 'ongoing', 'lesson', 'background']);
 const EXTRACT_SCOPES: ReadonlySet<string> = new Set(['global', 'project']);
 
+/**
+ * 批 3 顺带 A4：截断点落在代理对（emoji 等）中间时，末尾会留下孤立的半边
+ * 代理（高代理 \ud83d 类或孤立低代理）——title/正文以半个 emoji 结尾。把
+ * 末尾的孤立半边去掉（只影响截断结果，不改未截断原文）。
+ */
+function stripTrailingOrphanSurrogate(text: string): string {
+  if (text.length === 0) return text;
+  const last = text.charCodeAt(text.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) return text.slice(0, -1); // 孤立高代理
+  if (last >= 0xdc00 && last <= 0xdfff) return text.slice(0, -1); // 孤立低代理
+  return text;
+}
+
 /** 句界截断：优先在 。！？!?.;\n 处收尾；无句读硬切。 */
 export function truncateAtSentence(text: string, max: number): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false };
@@ -92,7 +105,7 @@ export function truncateAtSentence(text: string, max: number): { text: string; t
     slice.lastIndexOf('\n'),
   );
   const cut = lastStop >= Math.floor(max * 0.5) ? lastStop + 1 : max;
-  return { text: slice.slice(0, cut).trimEnd(), truncated: true };
+  return { text: stripTrailingOrphanSurrogate(slice.slice(0, cut).trimEnd()), truncated: true };
 }
 
 /**
