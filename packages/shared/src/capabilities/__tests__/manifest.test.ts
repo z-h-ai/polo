@@ -116,6 +116,46 @@ describe('POO-667 capability manifest (AC-C0-1)', () => {
   })
 })
 
+describe('POO-667 structured capability summaries (review P2-7)', () => {
+  it('every entry returns {summaryKey,params} whose key is capability.<id>.summary.* in all 7 locales', () => {
+    for (const entry of CAPABILITY_MANIFEST) {
+      const produced = entry.summarizeArgs({})
+      expect(produced.summaryKey.startsWith(`capability.${entry.id}.summary.`), entry.id).toBe(true)
+      expect(produced.summaryKey.startsWith(`${entry.titleKey.slice(0, -'title'.length)}summary.`), entry.id).toBe(true)
+      for (const locale of LOCALES) {
+        expect(typeof loadLocale(locale)[produced.summaryKey], `${locale} ${produced.summaryKey}`).toBe('string')
+      }
+      for (const value of Object.values(produced.params ?? {})) {
+        expect(['string', 'number'], `${entry.id} params`).toContain(typeof value)
+      }
+    }
+    // The one multi-variant summary: project.list flips leaf keys on includeArchived.
+    const archived = CAPABILITY_BY_ID.get('project.list')!.summarizeArgs({ includeArchived: true })
+    expect(archived.summaryKey).toBe('capability.project.list.summary.withArchived')
+    for (const locale of LOCALES) {
+      expect(typeof loadLocale(locale)[archived.summaryKey], `${locale} ${archived.summaryKey}`).toBe('string')
+    }
+  })
+
+  it('member summaries carry the target member count and role (review P3: audit answers "who/what role")', () => {
+    const add = CAPABILITY_BY_ID.get('project.memberAdd')!.summarizeArgs({ projectId: 'p1', accountIds: ['a', 'b'], role: 'manager' })
+    expect(add.summaryKey).toBe('capability.project.memberAdd.summary.default')
+    expect(add.params).toEqual({ members: 2, role: 'manager', projectId: 'p1' })
+    const update = CAPABILITY_BY_ID.get('project.memberUpdateRole')!.summarizeArgs({ projectId: 'p1', targetAccountId: 'a', role: 'member' })
+    expect(update.params).toEqual({ members: 1, role: 'member', projectId: 'p1' })
+    const remove = CAPABILITY_BY_ID.get('project.memberRemove')!.summarizeArgs({ projectId: 'p1', targetAccountId: 'a' })
+    expect(remove.params).toEqual({ members: 1, projectId: 'p1' })
+  })
+
+  it('library.upload keeps only the basename when name is absent (review P3: no full local path in audit)', () => {
+    const upload = CAPABILITY_BY_ID.get('library.upload')!
+    expect(upload.summarizeArgs({ projectId: 'p', filePath: '/Users/wow/notes/report final.png' }).params).toEqual({ name: 'report final.png' })
+    expect(upload.summarizeArgs({ projectId: 'p', filePath: 'C:\\Users\\wow\\a.png' }).params).toEqual({ name: 'a.png' })
+    expect(upload.summarizeArgs({ projectId: 'p', filePath: '/x/ignored.png', name: 'given.png' }).params).toEqual({ name: 'given.png' })
+    expect(upload.summarizeArgs({ projectId: 'p' }).params).toEqual({ name: '' })
+  })
+})
+
 describe('POO-667 capability i18n keys (AC-C0-9 seed)', () => {
   it('has title+summary for all 17 exposed capabilities and 16 error keys, in all 7 locales', () => {
     const exposedIds = EXPOSED_CAPABILITIES.map((entry) => entry.id)

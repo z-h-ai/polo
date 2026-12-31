@@ -1,0 +1,5 @@
+{"role":"notice","content":"会话开始","at":1798897800000}
+{"role":"user","content":"POO666-T1：请输出 1 到 20 的整数，每行一个，不要其他文字。","at":1798897860000,"invocationSource":"messaging"}
+{"role":"assistant","content":"悟知的Polo AI › 飞书\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20","at":1798897920000}
+{"role":"user","content":"引用了：悟知的Polo AI › 飞书\n1\n2\nPOO666-T3：我引用的这段内容最后一个数字是多少？只回复数字。","at":1798897980000,"invocationSource":"messaging"}
+{"role":"assistant","content":"20","at":1798898010000}

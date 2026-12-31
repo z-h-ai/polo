@@ -60,7 +60,7 @@ describe('AvatarGroup — the Q7-A 定案默认形态 (POO-624 样式对齐)', (
   it('every shown face is wrapped with a relative circle carrying the inset 2px surface ring; −6px overlap kept', () => {
     const { container } = render(createElement(AvatarGroup, { max: 2, children: faces(5) }))
     const root = container.firstElementChild as HTMLElement
-    expect(root.className).toBe('flex -space-x-1.5')
+    expect(root.className).toBe('flex -space-x-[6px]')
     const wrappers = Array.from(root.children).filter(child => !child.textContent!.startsWith('+'))
     expect(wrappers).toHaveLength(2)
     for (const wrapper of wrappers) {

@@ -41,6 +41,10 @@ const WHITELIST: Record<string, string> = {
   // 不跟随 $HOME）；判定与留痕函数集中在这一处。
   'packages/shared/src/config/real-config-guard.ts':
     'join(passwdHomeDir(), \'.polo-ai\')',
+  // POO-669 裁决 3：外部访问审计路径是渲染层仅展示的推导（C0 契约不带路径
+  // 通道），有意按家目录默认显示、不跟随配置目录；真实读取走主进程。
+  'apps/electron/src/renderer/hooks/useExternalAccess.ts':
+    '<home>/.polo-ai/external-access/audit.jsonl',
 }
 
 /** 整文件拷贝后单独运行的模块，运行时导入只允许 node: 内置。 */
