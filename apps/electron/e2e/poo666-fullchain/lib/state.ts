@@ -184,6 +184,17 @@ export function readChecksLog(paths: EvidencePaths): Array<{ acc: string; phase:
   return out
 }
 
+/**
+ * 汇总用 latest-wins：同一检查名在流水里可多次追加（联调修复后重做某步/断点续跑），
+ * 退出码与 results/REPORT 一律取**最后一次**记录——失败尝试保留在 checks-log.jsonl
+ * 作联调史证，但不让旧红永久钉死续跑轮的汇总。
+ */
+export function latestChecks(checks: ReturnType<typeof readChecksLog>): ReturnType<typeof readChecksLog> {
+  const byKey = new Map<string, ReturnType<typeof readChecksLog>[number]>()
+  for (const c of checks) byKey.set(c.name, c)
+  return [...byKey.values()]
+}
+
 // ---------------------------------------------------------------------------
 // handoff / agent 结果文件
 // ---------------------------------------------------------------------------
@@ -442,8 +453,8 @@ export async function nextStep(paths: EvidencePaths, deps: JourneyDeps): Promise
     state.stepIndex += 1
     saveState(paths, state)
   }
-  // 游标走完：汇总退出码（红=任何检查非 true；全绿=0）。
-  const checks = readChecksLog(paths)
+  // 游标走完：汇总退出码（红=任何检查非 true；全绿=0；汇总取 latest-wins，见 latestChecks）。
+  const checks = latestChecks(readChecksLog(paths))
   const red = checks.filter((c) => c.ok !== true)
   const exitCode = red.length > 0 ? 1 : 0
   await deps.finalize(state, paths, exitCode, null)
