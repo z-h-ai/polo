@@ -408,7 +408,7 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(screen.getByTestId('home-continue-card').textContent).toContain('5 位成员')
   })
 
-  it('POO-624 a) r5 members 行：横卡渲染头像堆叠（3 圆面 + h-[22px] 胶囊 +2 徽标），旧文字门让位', async () => {
+  it('POO-624 a·Q7A) r5 members 行：横卡渲染头像堆叠（4 张 22px 圆面 + 同尺寸圆形 +1 徽标，2px surface 环），旧文字门让位；横卡按钮常显故堆叠不挂悬停淡出', async () => {
     const twoHoursAgo = Date.now() - 2 * HOUR_MS
     installProjectDirectory([
       projectSummary('pj-continue', '连续项目', {
@@ -416,7 +416,7 @@ describe('POO-430 U2 — 继续上次横卡', () => {
         members: [
           { accountId: 'acc-1', displayName: '李明', avatarUrl: '/api/avatars/acc-1' },
           { accountId: 'acc-2', displayName: '王芳', avatarUrl: null },
-          // The unnamed member rides INSIDE the max=3 slice so the fallback
+          // The unnamed member rides INSIDE the max=4 slice so the fallback
           // face is actually rendered (joined-time ascending on the wire).
           { accountId: 'acc-3', displayName: null, avatarUrl: null },
           { accountId: 'acc-4', displayName: '赵六', avatarUrl: null },
@@ -439,19 +439,26 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     await waitFor(() => expect(screen.getByTestId('home-continue-card')).toBeTruthy())
 
     const stack = screen.getByTestId('home-continue-members')
-    // max=3 faces; the badge counts the rest from memberCount (5 − 3 = +2).
-    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(3)
+    // max=4 faces; the badge counts the rest from memberCount (5 − 4 = +1).
+    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(4)
     // The unnamed member falls back to the shared 未命名成员 label.
     expect(stack.textContent).toContain('未')
-    // The badge is a CAPSULE: same height as the faces it sits with, but the
-    // width adapts (min-w floor + padding, never a fixed w) so a +N ≥ 10
-    // badge grows instead of clipping (P3-8 审查修复).
-    const badge = Array.from(stack.children).find(child => child.textContent === '+2')
+    // The badge is a CIRCLE the same size as the faces (Q7-A `.ph-av.is-more`)
+    // with the 2px surface ring — the capsule form (min-w floor + padding,
+    // P3-8) is retired with the 定案.
+    const badge = Array.from(stack.children).find(child => child.textContent === '+1')
     expect(badge).toBeTruthy()
-    expect(badge!.className).toContain('h-[22px]')
-    expect(badge!.className).toContain('min-w-[22px]')
-    expect(badge!.className).toContain('w-auto')
-    expect(badge!.className).toContain('px-[3px]')
+    expect(badge!.className).toContain('size-[22px]')
+    expect(badge!.className).toContain('rounded-full')
+    expect(badge!.className).toContain('border-2 border-surface')
+    expect(badge!.className).not.toContain('min-w')
+    expect(badge!.className).not.toContain('w-auto')
+    expect(badge!.className).not.toContain('px-')
+    // Every face carries the inset 2px surface separator ring (4 shown).
+    expect(stack.querySelectorAll('span.border-2.border-surface')).toHaveLength(4)
+    // NO hover fade on the horizontal card: its primary button is always
+    // visible and never swaps with the stack (fadeOnGroupHover not passed).
+    expect(stack.className).not.toContain('group-hover:opacity-0')
     // The stack names the size for screen readers; the frozen 文字门 text is
     // gone from the card face (the stack replaces it).
     expect(stack.getAttribute('aria-label')).toContain('5 位成员')
