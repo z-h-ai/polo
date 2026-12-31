@@ -165,11 +165,54 @@ describe('extAccess handlers — 补丁 21 自查 / AC-C1-15 / AC-C1-20', () => 
     expect(await handlers.get(CH.SET_ENABLED)!(renderer, false)).toMatchObject({ ok: true, enabled: false })
     expect(await handlers.get(CH.SET_ENABLED)!(renderer, true)).toMatchObject({ ok: true, enabled: true })
     expect(await handlers.get(CH.CONFIRM_RESPOND)!(renderer, 'no-such-id', true)).toMatchObject({ ok: true, accepted: false })
-    expect(await handlers.get(CH.AUDIT_TAIL)!(renderer, 5)).toMatchObject({ lines: [] })
+    // 二轮 P1-2e：关总开关落一行 pair.disabled 审计（上面的 false 切换）。
+    const tail = await handlers.get(CH.AUDIT_TAIL)!(renderer, 5) as { lines: Array<{ capability: string }> }
+    expect(tail.lines.map(l => l.capability)).toEqual(['pair.disabled'])
     const paired = makeCtx({ caller: { kind: 'paired', pairId: 'pair-x' } })
     await expect(handlers.get(CH.SET_ENABLED)!(paired, true)).rejects.toMatchObject({ code: 'EXT_ACCESS_RENDERER_REQUIRED' })
     await expect(handlers.get(CH.CONFIRM_RESPOND)!(paired, 'x', true)).rejects.toMatchObject({ code: 'EXT_ACCESS_RENDERER_REQUIRED' })
     await expect(handlers.get(CH.AUDIT_TAIL)!(paired)).rejects.toMatchObject({ code: 'EXT_ACCESS_RENDERER_REQUIRED' })
+  })
+
+  it('setEnabled(false)：关全部 approved 配对连接 + cancelAll 挂起确认 + pair.disabled 审计（P1-2e：关=暂停全部配对）', async () => {
+    pairStore.requestPair({ pairId: 'pair-on', name: 'on', secretHash: hashPairSecret('son'), workspaceId: 'ws-1' })
+    pairStore.approvePair('pair-on', { accountId: 'acc-1', workspaceId: 'ws-1' })
+    pairStore.requestPair({ pairId: 'pair-pend', name: 'pend', secretHash: hashPairSecret('sp'), workspaceId: 'ws-1' })
+    const closedPairs: string[] = []
+    deps.closePairConnections = pairId => { closedPairs.push(pairId) }
+    // 两个挂起确认（present 直推、无人回应），observe cancelAll 的结算。
+    const first = deps.confirmations.request({
+      capabilityId: 'connector.feishu.connect', titleKey: 't', summary: 's',
+      source: 'cli-direct', pairId: 'pair-on', workspaceId: 'ws-1',
+      assertCurrent: () => {},
+    })
+    const second = deps.confirmations.request({
+      capabilityId: 'connector.feishu.connect', titleKey: 't', summary: 's',
+      source: 'cli-direct', pairId: 'pair-pend', workspaceId: 'ws-1',
+      assertCurrent: () => {},
+    })
+    const rejectionOf = (promise: Promise<unknown>): Promise<string> =>
+      promise.then(
+        () => 'resolved',
+        error => (error as Error).name,
+      )
+    const firstRace = rejectionOf(first.promise)
+    const secondRace = rejectionOf(second.promise)
+    const renderer = makeCtx({ caller: { kind: 'renderer' }, webContentsId: 42 })
+    expect(await handlers.get(CH.SET_ENABLED)!(renderer, false)).toMatchObject({ ok: true, enabled: false })
+    // 只关 approved 配对的连接；changed 推送照常。
+    expect(closedPairs).toEqual(['pair-on'])
+    expect(pushes.some(p => p.channel === CH.CHANGED)).toBe(true)
+    // 挂起确认全部按 unavailable 结算（cancelAll → ConfirmUnavailableError）。
+    expect(await firstRace).toBe('ConfirmUnavailableError')
+    expect(await secondRace).toBe('ConfirmUnavailableError')
+    // 审计：恰一行 pair.disabled。
+    expect(deps.auditLog.tail(10).filter(l => l.capability === 'pair.disabled')).toHaveLength(1)
+    // 重复关闭（已是关态）不再重复审计/关连接。
+    closedPairs.length = 0
+    await handlers.get(CH.SET_ENABLED)!(renderer, false)
+    expect(closedPairs).toEqual([])
+    expect(deps.auditLog.tail(10).filter(l => l.capability === 'pair.disabled')).toHaveLength(1)
   })
 
   it('auditTail 响应回填 filePath=审计文件真实绝对路径（复审 P2-4；渲染端不猜路径）', async () => {

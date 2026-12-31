@@ -110,6 +110,21 @@ describe('PairStore — AC-C1-4/21', () => {
     expect(store.findActiveBySecretHash(hash)).toBeNull()
   })
 
+  it('总开关关闭时握手对表不判配对身份（findActiveBySecretHash → null；P1-2e：关=暂停全部配对）', () => {
+    const now = new Date('2026-01-01T00:00:00Z')
+    requestPair(1, now)
+    const pairId = 'pair-1'.padEnd(8, '0')
+    const hash = hashPairSecret('secret-1')
+    store.approvePair(pairId, { accountId: 'a', workspaceId: 'w' }, now)
+    expect(store.findActiveBySecretHash(hash, now)).not.toBeNull()
+    // 关总开关 → 握手对表不命中（连接回落非配对类，配对通道整体不可用）。
+    store.setEnabled(false)
+    expect(store.findActiveBySecretHash(hash)).toBeNull()
+    // 重新打开 → 恢复命中（配对记录本身未被撤销）。
+    store.setEnabled(true)
+    expect(store.findActiveBySecretHash(hash)).not.toBeNull()
+  })
+
   it('总开关：关闭拒新配对（DISABLED）；重启读盘一致（原子写落盘）', () => {
     expect(store.isEnabled()).toBe(true)
     store.setEnabled(false)

@@ -15,9 +15,16 @@
 import { describe, it, expect, afterEach } from 'bun:test'
 import WebSocket from 'ws'
 import { WsRpcServer } from '../server'
-import { PROTOCOL_VERSION } from '@polo-ai/shared/protocol'
+import { PROTOCOL_VERSION, RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { RequestContext } from '../types'
+import { registerExtAccessHandlers } from '../../external-access/handlers'
+import { PairStore, hashPairSecret } from '../../external-access/pair-store'
+import { AuditLog } from '../../external-access/audit'
+import { AppLevelConfirmationService } from '../../external-access/confirmation'
 
 const SERVER_TOKEN = 'server-token-with-enough-entropy'
 const PAIR_SECRET = 'pair-secret-32-bytes-of-entropy!!'
@@ -216,6 +223,57 @@ describe('WsRpcServer 身份钩子（POO-668 C1）', () => {
     void ackA
     activePair = false
     expect((await connect(h.url, { token: PAIR_HASH })).error).toBe('AUTH_FAILED')
+  })
+
+  it('P2-1（AC-C2-12 口径）：配对方自撤先回 {ok:true} 再关自己的连接；服务端状态 revoked', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'extaccess-revoke-'))
+    try {
+      const pairStore = new PairStore(join(root, 'external-access', 'pairs.json'), { now: () => new Date('2026-01-01T00:00:00Z') })
+      pairStore.requestPair({ pairId: 'pair-1', name: 'dev-cli', secretHash: PAIR_HASH, workspaceId: 'ws-1' })
+      pairStore.approvePair('pair-1', { accountId: 'acc-1', workspaceId: 'ws-1' })
+      const h = await startServer({
+        resolveTokenIdentity: async token => {
+          const pair = pairStore.findActiveBySecretHash(hashPairSecret(token))
+          return pair ? { kind: 'pair', pairId: pair.pairId } : null
+        },
+      })
+      registerExtAccessHandlers(h.server, {
+        pairStore,
+        auditLog: new AuditLog(join(root, 'external-access', 'audit.jsonl')),
+        confirmations: new AppLevelConfirmationService({ present: () => {} }),
+        resolveScope: () => ({ accountId: 'acc-1', productSpaceId: 'space-1', workspaceId: 'ws-1' }),
+        resolveApprover: () => null,
+        resolveWindowWorkspace: () => null,
+        closePairConnections: pairId => { h.server.disconnectPairClients(pairId) },
+        presentPairRequested: () => {},
+      })
+      const ws = new WebSocket(h.url)
+      await openAndHandshake(ws, h.url, { token: PAIR_SECRET })
+      const requestId = crypto.randomUUID()
+      // 响应必须先于关闭到达——审查前的实现 terminate 抢在回包前，客户端
+      // 收不到响应只看到 code=1006（polo unpair 因此误报 serverRevoked:false）。
+      const gotResponse = new Promise<{ result?: { ok?: boolean } }>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('P2-1: revoke 响应未在关连接前到达')), 5_000)
+        ws.on('message', data => {
+          const msg = JSON.parse(data.toString())
+          if (msg.type === 'response' && msg.id === requestId) {
+            clearTimeout(timeout)
+            resolve(msg)
+          }
+        })
+      })
+      const closed = new Promise<number>(resolve => { ws.on('close', code => resolve(code)) })
+      ws.send(JSON.stringify({ id: requestId, type: 'request', channel: RPC_CHANNELS.extAccess.REVOKE_PAIR, args: ['pair-1'], serverId: 'test' }))
+      const response = await gotResponse
+      expect(response.result).toMatchObject({ ok: true })
+      // 响应之后连接被服务端关闭（terminate → 异常关闭码）。
+      const code = await closed
+      expect(code).toBe(1006)
+      // 服务端状态已是 revoked——CLI 收到 ok 后读 pairStatus 得 serverRevoked:true。
+      expect(pairStore.pairStatus('pair-1')).toEqual({ status: 'revoked' })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 

@@ -8,9 +8,9 @@
  * 三个 bootstrapServer 钩子与 attachToServer（注册十通道 handler +
  * configureCapabilityGate）。
  *
- * C5 追加点：registerConnectorCapabilityExecutors(deps, registry) 在本文件
- * attachToServer 里追加一行（补丁 09；deps 取 registerAllRpcHandlers 的
- * 同一 HandlerDeps，不新增第二个 deps 来源）。
+ * C5 装配：registerMainCapabilityExecutors（本文件导出，幂等出口）由
+ * registerAllRpcHandlers 直调（deps 取 registerAllRpcHandlers 的同一
+ * HandlerDeps，不新增第二个 deps 来源，AC-C5-8）。
  */
 
 import { CONFIG_DIR } from '@polo-ai/shared/config'
@@ -25,10 +25,9 @@ import { PairStore, getPairStorePath, hashPairSecret } from '@polo-ai/server-cor
 import { AuditLog, getAuditLogPath } from '@polo-ai/server-core/external-access/audit'
 import { AppLevelConfirmationService } from '@polo-ai/server-core/external-access/confirmation'
 import { registerExtAccessHandlers } from '@polo-ai/server-core/external-access/handlers'
-import { configureCapabilityGate } from '@polo-ai/server-core/external-access/registry'
+import { configureCapabilityGate, registeredCapabilityExecutorIds, registerCapabilityExecutor } from '@polo-ai/server-core/external-access/registry'
 import { createCallerPolicyAuthorizer } from './policy'
 import { createExtAccessPresenter } from './presenter'
-import { registeredCapabilityExecutorIds, registerCapabilityExecutor } from '@polo-ai/server-core/external-access/registry'
 import { CONNECTOR_FEISHU_STATUS_CAPABILITY_ID, registerConnectorCapabilityExecutors } from '../connectors/connector-lifecycle-facade'
 import type { ConnectorHandlerDeps } from '../handlers/connectors'
 
@@ -116,7 +115,7 @@ export function installExternalAccess(input: ExternalAccessInstallInput, paths?:
       // 不等 120s；AC-C1-19）。
       confirmations.cancelConfirmsForClient(clientId)
     },
-    attachToServer: (server, deps, sessionManager) => {
+    attachToServer: (server, _deps, sessionManager) => {
       sink = server.push.bind(server)
       registerExtAccessHandlers(server, {
         pairStore,
@@ -146,8 +145,6 @@ export function installExternalAccess(input: ExternalAccessInstallInput, paths?:
         resolveScope,
         resolveChatProjectId: sessionId => sessionManager.capabilityChatProjectId(sessionId),
       })
-      void deps
-      // C5 appends here: 连接器生命周期执行器经 registerMainCapabilityExecutors（registerAllRpcHandlers 直调，AC-C5-8）
       extAccessLog.info('external-access service attached', {
         pairStorePath,
         auditPath: auditLogPath,

@@ -140,6 +140,38 @@ describe('sessions handlers — POO-668 盖章与计划命令自查', () => {
     expect(captured[0]).toMatchObject({ invocationSource: 'headless', pairedCaller: true })
   })
 
+  it('P1-2a：paired 盖章带 pairedPairId=ctx.caller.pairId；线上自带 pairedPairId 一律剥离', async () => {
+    seedSession('stamp-pairid')
+    const captured = captureSendOptions()
+    await handlers.get(RPC_CHANNELS.sessions.SEND_MESSAGE)!(
+      { ...SEND_CTX_BASE, caller: { kind: 'paired', pairId: 'pair-1' } } as RequestContext,
+      'stamp-pairid',
+      'hello',
+      undefined,
+      undefined,
+      // 客户端伪造 pairedPairId：与 pairedCaller 同一纪律，线上值一律丢弃，
+      // 服务端从 ctx.caller.pairId 盖章（总闸逐次复核的事实来源）。
+      { pairedPairId: 'forged-pair' } as SendMessageOptions,
+    )
+    expect(captured[0]).toMatchObject({ invocationSource: 'headless', pairedCaller: true, pairedPairId: 'pair-1' })
+    // renderer 自带 pairedPairId 同样剥离（host-consumed，不钳制形态不变）。
+    seedSession('stamp-pairid-renderer')
+    await handlers.get(RPC_CHANNELS.sessions.SEND_MESSAGE)!(
+      { ...SEND_CTX_BASE, caller: { kind: 'renderer' } } as RequestContext,
+      'stamp-pairid-renderer', 'hello', undefined, undefined,
+      { invocationSource: 'desktop', pairedPairId: 'forged-pair' } as SendMessageOptions,
+    )
+    expect(captured[1]).toMatchObject({ invocationSource: 'desktop' })
+    expect(captured[1]!.pairedPairId).toBeUndefined()
+    // legacy-cli：不盖配对身份（无 pair 可言）。
+    seedSession('stamp-pairid-legacy')
+    await handlers.get(RPC_CHANNELS.sessions.SEND_MESSAGE)!(
+      { ...SEND_CTX_BASE, caller: { kind: 'legacy-cli' } } as RequestContext,
+      'stamp-pairid-legacy', 'hello', undefined, undefined,
+    )
+    expect(captured[2]!.pairedPairId).toBeUndefined()
+  })
+
   it('renderer/remote/caller 缺失：不钳制（自报 desktop 保持 desktop；WebUI 形态不变）', async () => {
     seedSession('stamp-renderer')
     const captured = captureSendOptions()

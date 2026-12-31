@@ -302,6 +302,64 @@ describe('invokeCapability 总闸', () => {
     expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
   })
 
+  // ---- 配对 headless 回合的应用级卡（二轮 P1-2b/d/f；AC-C1-18 端到端） ------
+
+  it('AC-C1-18 端到端：chat 配对回合高危能力弹应用级卡 → 批准 → 执行 → 审计 cli-turn', async () => {
+    seedApprovedPair()
+    const presentations: Array<import('../confirmation').AppLevelConfirmPresentation> = []
+    const confirmations = new AppLevelConfirmationService({
+      present: presentation => { presentations.push(presentation) },
+    })
+    configureCapabilityGate({ confirmations })
+    registerEcho('connector.feishu.connect')
+    // 盖章链 downstream 形态（SendMessage 盖章 → activeTurnPairId → facade
+    // 分流）在本文件收敛为 caller {chat, headless, pairedCaller, pairId} +
+    // confirm app-level；卡的 source 归属与执行、审计在这里全链断言。
+    const pending = invoke({
+      id: 'connector.feishu.connect',
+      caller: pairedTurnCaller(),
+      confirm: { kind: 'app-level', signal: undefined },
+    })
+    await new Promise(r => setTimeout(r, 10))
+    expect(presentations).toHaveLength(1)
+    // 卡面：应用级来源 cli-turn、带 pairId 与 sessionId（会话上下文呈现）。
+    expect(presentations[0]).toMatchObject({ source: 'cli-turn', pairId: 'pair-1', sessionId: 'sess-1', capabilityId: 'connector.feishu.connect' })
+    expect(confirmations.resolveConfirm(presentations[0]!.requestId, true)).toBe(true)
+    const result = await pending
+    expect(result.ok).toBe(true)
+    // 审计行：confirm_approved + source='cli-turn' + 配对身份。
+    expect(auditLines.at(-1)).toMatchObject({
+      outcome: 'confirm_approved', source: 'cli-turn', capability: 'connector.feishu.connect',
+      sessionId: 'sess-1', pairId: 'pair-1',
+    })
+  })
+
+  it('配对回合的应用级确认不绑 callerClientId：polo send 断连后确认不被误杀（P1-2d）', async () => {
+    seedApprovedPair()
+    const presentations: Array<import('../confirmation').AppLevelConfirmPresentation> = []
+    const confirmations = new AppLevelConfirmationService({
+      present: presentation => { presentations.push(presentation) },
+    })
+    configureCapabilityGate({ confirmations })
+    registerEcho('connector.feishu.connect')
+    const pending = invoke({
+      id: 'connector.feishu.connect',
+      caller: pairedTurnCaller(),
+      // 故意带 callerClientId（appConfirm 同款）——证明压制发生在总闸
+      // （chat 出口一律不绑），不是靠 facade 不传。
+      confirm: appConfirm(),
+    })
+    await new Promise(r => setTimeout(r, 10))
+    // 模拟 polo send 拿到 accepted 即断连：cancelConfirmsForClient 扫不到
+    // 配对回合的确认（总闸对 chat 出口强制不绑 callerClientId）——确认仍
+    // 挂着，随后的用户批准照常结算执行。
+    confirmations.cancelConfirmsForClient('client-1')
+    expect(confirmations.resolveConfirm(presentations[0]!.requestId, true)).toBe(true)
+    const result = await pending
+    expect(result.ok).toBe(true)
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_approved', source: 'cli-turn' })
+  })
+
   // ---- scope 与执行 ---------------------------------------------------------
 
   it('可信 scope 缺失 → SCOPE_REQUIRED（denied 审计）', async () => {
@@ -365,7 +423,7 @@ describe('invokeCapability 总闸', () => {
     expect(auditLines.at(-1)).toMatchObject({ outcome: 'failed', errorCode: 'pm_forbidden', capability: 'project.list' })
   })
 
-  it('execCtx.source 三态（补丁 32/POO-671 C4）：cli 直调 cli-direct、chat 桌面回合 chat、chat+app-level cli-turn', async () => {
+  it('execCtx.source 三态（补丁 32/POO-671 C4；二轮 P1-2 改按 turnSource 推导）：cli cli-direct、chat 桌面回合 chat、chat+headless 配对 cli-turn', async () => {
     const seen: Array<string | undefined> = []
     registerCapabilityExecutor('project.list', async (_args, execCtx) => {
       seen.push(execCtx.source)
@@ -376,15 +434,75 @@ describe('invokeCapability 总闸', () => {
     await invoke({ caller: cliCaller(), confirm: appConfirm() })
     // chat + desktop-turn → chat。
     await invoke({ caller: chatCaller() })
-    // chat + app-level（配对 headless 回合的确认形态）→ cli-turn。
-    // （project.list 是 standard：无确认步，执行器直接跑；high 风险走
-    // app-level 时 chat caller 无 pairId 会 fail-closed——归 facade 待决。）
+    // chat + headless 配对回合 → cli-turn。二轮 P1-2：来源由回合事实
+    // （turnSource==='headless' && pairedCaller）推导——审查前的实现按
+    // confirm.kind 推导，且 chat caller 无 pairId 走不到 app-level（测试
+    // 自注「归 facade 待决」）；facade 分流 + 盖章链落 pairId 后本行真实
+    // 可达（AC-C1-18）。
+    await invoke({
+      caller: chatCaller({ turnSource: 'headless', pairedCaller: true, pairId: 'pair-1' }),
+      confirm: appConfirm(),
+    })
+    // 对照：desktop 回合即使配了 app-level 也归 'chat'（来源只看回合事实，
+    // 确认上下文不再是事实来源）。
     await invoke({ caller: chatCaller(), confirm: appConfirm() })
-    expect(seen).toEqual(['cli-direct', 'chat', 'cli-turn'])
-    // 审计行与 execCtx.source 同源：三行各带自己的 source。
+    expect(seen).toEqual(['cli-direct', 'chat', 'cli-turn', 'chat'])
+    // 审计行与 execCtx.source 同源：各行带自己的 source。
     expect(auditLines.filter(l => l.capability === 'project.list').map(l => l.source)).toEqual([
-      'cli-direct', 'chat', 'cli-turn',
+      'cli-direct', 'chat', 'cli-turn', 'chat',
     ])
+  })
+
+  // ---- chat 配对回合：配对事实到总闸（二轮 P1-2c/f；补丁 30「关=暂停全部
+  // 配对」与撤销复核对配对回合同样成立——AC-C3-4 补缺口） --------------------
+
+  const pairedTurnCaller = (): CapabilityCaller =>
+    chatCaller({ turnSource: 'headless', pairedCaller: true, pairId: 'pair-1' })
+
+  it('chat 配对回合：总开关关闭 → EXT_ACCESS_DISABLED（P1-2a：总开关对配对回合不再漏气）', async () => {
+    seedApprovedPair()
+    registerEcho('project.list')
+    pairStore.setEnabled(false)
+    const result = await invoke({ caller: pairedTurnCaller(), confirm: appConfirm() })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_DISABLED' })
+    expect(auditLines.at(-1)).toMatchObject({
+      outcome: 'denied', errorCode: 'EXT_ACCESS_DISABLED', source: 'cli-turn',
+      sessionId: 'sess-1', pairId: 'pair-1',
+    })
+  })
+
+  it('chat 配对回合：撤销后在途回合的后续调用 → PAIR_REVOKED（P1-2f：撤销对配对回合同样成立）', async () => {
+    seedApprovedPair()
+    registerEcho('project.list')
+    pairStore.revokePair('pair-1')
+    const result = await invoke({ caller: pairedTurnCaller(), confirm: appConfirm() })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_PAIR_REVOKED' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'denied', errorCode: 'EXT_ACCESS_PAIR_REVOKED', source: 'cli-turn' })
+  })
+
+  it('chat 配对回合：配对身份缺失（盖章缺口）→ PAIR_REQUIRED fail closed', async () => {
+    seedApprovedPair()
+    registerEcho('project.list')
+    const result = await invoke({
+      caller: chatCaller({ turnSource: 'headless', pairedCaller: true }),
+      confirm: appConfirm(),
+    })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_PAIR_REQUIRED' })
+  })
+
+  it('chat 配对回合（开关开、配对活跃）：正常执行；审计行带 sessionId+pairId+pairName（P1-2c 归因）', async () => {
+    seedApprovedPair()
+    registerEcho('project.list')
+    const result = await invoke({ caller: pairedTurnCaller(), confirm: appConfirm() })
+    expect(result.ok).toBe(true)
+    expect(auditLines.at(-1)).toMatchObject({
+      outcome: 'allowed', source: 'cli-turn', capability: 'project.list',
+      sessionId: 'sess-1', pairId: 'pair-1', pairName: 'dev-cli',
+    })
+    // 对照：非配对 chat 回合审计行不带 pairId（原行为不变）。
+    await invoke({ caller: chatCaller() })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'allowed', source: 'chat', sessionId: 'sess-1' })
+    expect(auditLines.at(-1)!.pairId).toBeUndefined()
   })
 
   it('重复注册抛错；清单外 id 拒注册（装配期暴露拼错）', () => {
