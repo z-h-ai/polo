@@ -2007,8 +2007,11 @@ export interface ElectronAPI {
   extAccessSetEnabled(enabled: boolean): Promise<{ ok: true; enabled: boolean }>
   /** Answer ONE pending high-risk confirmation. `accepted:false` = already settled or unknown id. */
   extAccessConfirmRespond(requestId: string, allow: boolean): Promise<{ ok: true; accepted: boolean }>
-  /** The audit tail (≤200 lines) for the settings page. */
-  extAccessAuditTail(limit?: number): Promise<{ lines: import('@polo-ai/shared/protocol').AuditLine[] }>
+  /** The audit tail (≤200 lines) for the settings page. `filePath` is the
+   * optional server-authoritative audit file path (POO-670 review P2-4; the
+   * renderer falls back to its home-dir inference when an older server omits
+   * it — the display row and the copy button consume the same value). */
+  extAccessAuditTail(limit?: number): Promise<{ lines: import('@polo-ai/shared/protocol').AuditLine[]; filePath?: string }>
   /** Push (all): a CLI asked to pair — everything but pairId/timestamps is caller self-reported. */
   onExtAccessPairRequested(callback: (event: import('@polo-ai/shared/protocol').PairRequestedEvent) => void): () => void
   /** Push (all; 裁决 5): one pairing request settled — every overlay self-closes on its id, first answer wins. */

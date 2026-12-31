@@ -15,10 +15,14 @@ import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
  * triggers a fresh `listPairs`/`auditTail` read, so two windows converge on
  * the same truth and a revoke in window A empties the list in window B.
  *
- * The audit FILE PATH is display-only and derived renderer-side (C0's
- * contract carries no path channel): `<home>/.polo-ai/external-access/audit.jsonl`
- * — the same CONFIG_DIR derivation the CLI and main process use. The block
- * offers path + copy only; there is no「打开」bridge by plan (裁决 3).
+ * The audit FILE PATH is display-only (never a channel; the block offers
+ * path + copy, no「打开」bridge by plan 裁决 3). POO-670 review P2-4: the
+ * SERVER is the path authority — `auditTail` may carry `filePath` (optional
+ * contract field, the real CONFIG_DIR derivation that honors
+ * `POLO_AI_CONFIG_DIR`); when the response carries it, it wins. The
+ * renderer-side `<home>/.polo-ai/external-access/audit.jsonl` inference is
+ * only the fallback for a server that predates the field (and a failed home
+ * read leaves the path unset rather than fabricated).
  */
 
 /** The audit block shows the most recent tail; the server caps at 200. */
@@ -79,7 +83,8 @@ export interface ExternalAccessController {
   authorizedPairs: PairRecord[]
   /** Recent audit tail (server-capped 200), newest first. */
   auditLines: AuditLine[]
-  /** Display-only audit file path (null until the home dir resolves). */
+  /** Display-only audit file path — the auditTail response's server-authoritative
+   * `filePath` when carried, else the home-dir inference (null until one lands). */
   auditFilePath: string | null
   loading: boolean
   /** i18n key of the load failure (null while fine). */
@@ -126,6 +131,12 @@ export function useExternalAccess(): ExternalAccessController {
       .then((response) => {
         if (generation !== generationRef.current) return
         setAuditLines(response.lines)
+        // P2-4 lenient read: prefer the server's authoritative path when the
+        // response carries it (an empty/absent field keeps whatever the
+        // home-dir inference already produced — never clobbered back to null).
+        if (typeof response.filePath === 'string' && response.filePath.length > 0) {
+          setAuditFilePath(response.filePath)
+        }
       })
       .catch((error: unknown) => {
         if (generation !== generationRef.current) return
@@ -150,12 +161,17 @@ export function useExternalAccess(): ExternalAccessController {
     return () => { for (const unsub of unsubs) unsub() }
   }, [refresh])
 
-  // Display-only audit path (never a channel): <home>/.polo-ai/external-access/audit.jsonl.
+  // Display-only audit path fallback (never a channel): <home>/.polo-ai/external-access/audit.jsonl.
+  // Fills ONLY a still-unset path — whichever of this read and the auditTail
+  // response lands first, the server's filePath (P2-4) keeps priority and this
+  // inference never overwrites it.
   useEffect(() => {
     let cancelled = false
     window.electronAPI.getHomeDir()
       .then((homeDir) => {
-        if (!cancelled && homeDir) setAuditFilePath(`${homeDir}/.polo-ai/external-access/audit.jsonl`)
+        if (!cancelled && homeDir) {
+          setAuditFilePath((current) => current ?? `${homeDir}/.polo-ai/external-access/audit.jsonl`)
+        }
       })
       .catch(() => {
         // A failed home read leaves the path unset — the row renders without
