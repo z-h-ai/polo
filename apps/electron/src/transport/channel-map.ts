@@ -636,6 +636,32 @@ export const CHANNEL_MAP = {
   // would otherwise erase.
   pmListProductSpacesR3: invokeCoded(RPC_CHANNELS.projectMembers.LIST_PRODUCT_SPACES_R3),
 
+  // 能力直通 (POO-667 C0): the external-access (extAccess) renderer surface
+  // — the pair store management, the global kill switch, the high-risk
+  // confirmation answers and the audit tail. Six methods, ALL invokeCoded:
+  // the renderer's per-code recovery copy branches on the EXT_ACCESS_* codes
+  // (PAIR_EXPIRED / DISABLED / RENDERER_REQUIRED …) which the context bridge
+  // would otherwise erase. The CLI-only channels (pairRequest / pairStatus /
+  // capabilities / invoke) deliberately have NO renderer entry — they are
+  // addressed by the paired CLI, never by the app UI. Handlers arrive with
+  // C1; the six listeners below are the push half of the same contract.
+  extAccessPairRespond: invokeCoded(RPC_CHANNELS.extAccess.PAIR_RESPOND),
+  extAccessListPairs: invokeCoded(RPC_CHANNELS.extAccess.LIST_PAIRS),
+  extAccessRevokePair: invokeCoded(RPC_CHANNELS.extAccess.REVOKE_PAIR),
+  extAccessSetEnabled: invokeCoded(RPC_CHANNELS.extAccess.SET_ENABLED),
+  extAccessConfirmRespond: invokeCoded(RPC_CHANNELS.extAccess.CONFIRM_RESPOND),
+  extAccessAuditTail: invokeCoded(RPC_CHANNELS.extAccess.AUDIT_TAIL),
+  onExtAccessPairRequested: listener(RPC_CHANNELS.extAccess.PAIR_REQUESTED),
+  onExtAccessPairResolved: listener(RPC_CHANNELS.extAccess.PAIR_RESOLVED),
+  onExtAccessConfirmRequested: listener(RPC_CHANNELS.extAccess.CONFIRM_REQUESTED),
+  onExtAccessConfirmResolved: listener(RPC_CHANNELS.extAccess.CONFIRM_RESOLVED),
+  onExtAccessChanged: listener(RPC_CHANNELS.extAccess.CHANGED),
+  // 能力直通 (POO-667 C0): the project-directory refresh push — C4's change
+  // executors send one after every successful project/member mutation; C3's
+  // bridge filters on the payload scope (same push discipline as
+  // onConnectorsChanged).
+  onProjectMembersChanged: listener(RPC_CHANNELS.projectMembers.CHANGED),
+
   // Member apps (POO-205, Q7/Q11): each space's "我的应用". The bundle bytes
   // never transit the renderer — create hands over a Main-packaged zip path
   // and the trusted side reads/uploads it. Publish/withdraw act on the

@@ -150,6 +150,34 @@ describe('CHANNEL_MAP runtime contract', () => {
     ])
   })
 
+  it('exposes the POO-667 extAccess surface with codedErrors and the six listeners', () => {
+    // 能力直通 (POO-667 C0): the six renderer methods are ALL invokeCoded —
+    // the renderer's per-code recovery copy branches on the EXT_ACCESS_*
+    // codes, which the context bridge would otherwise erase. The CLI-only
+    // channels (pairRequest/pairStatus/capabilities/invoke) have NO renderer
+    // entry by contract.
+    for (const method of ['extAccessPairRespond', 'extAccessListPairs', 'extAccessRevokePair', 'extAccessSetEnabled', 'extAccessConfirmRespond', 'extAccessAuditTail'] as const) {
+      expect(CHANNEL_MAP[method]).toEqual({
+        type: 'invoke',
+        channel: expect.any(String),
+        codedErrors: true,
+      })
+    }
+    expect(CHANNEL_MAP.extAccessPairRespond).toMatchObject({ channel: RPC_CHANNELS.extAccess.PAIR_RESPOND })
+    expect(CHANNEL_MAP.extAccessListPairs).toMatchObject({ channel: RPC_CHANNELS.extAccess.LIST_PAIRS })
+    expect(CHANNEL_MAP.extAccessRevokePair).toMatchObject({ channel: RPC_CHANNELS.extAccess.REVOKE_PAIR })
+    expect(CHANNEL_MAP.extAccessSetEnabled).toMatchObject({ channel: RPC_CHANNELS.extAccess.SET_ENABLED })
+    expect(CHANNEL_MAP.extAccessConfirmRespond).toMatchObject({ channel: RPC_CHANNELS.extAccess.CONFIRM_RESPOND })
+    expect(CHANNEL_MAP.extAccessAuditTail).toMatchObject({ channel: RPC_CHANNELS.extAccess.AUDIT_TAIL })
+    // The six listeners (patch 08) — five extAccess pushes + projectMembers:changed.
+    expect(CHANNEL_MAP.onExtAccessPairRequested).toEqual({ type: 'listener', channel: RPC_CHANNELS.extAccess.PAIR_REQUESTED })
+    expect(CHANNEL_MAP.onExtAccessPairResolved).toEqual({ type: 'listener', channel: RPC_CHANNELS.extAccess.PAIR_RESOLVED })
+    expect(CHANNEL_MAP.onExtAccessConfirmRequested).toEqual({ type: 'listener', channel: RPC_CHANNELS.extAccess.CONFIRM_REQUESTED })
+    expect(CHANNEL_MAP.onExtAccessConfirmResolved).toEqual({ type: 'listener', channel: RPC_CHANNELS.extAccess.CONFIRM_RESOLVED })
+    expect(CHANNEL_MAP.onExtAccessChanged).toEqual({ type: 'listener', channel: RPC_CHANNELS.extAccess.CHANGED })
+    expect(CHANNEL_MAP.onProjectMembersChanged).toEqual({ type: 'listener', channel: RPC_CHANNELS.projectMembers.CHANGED })
+  })
+
   it('routes billing refresh through the local-only admin channel (POO-177 QUOTA-01)', async () => {
     expect(CHANNEL_MAP.adminRefreshBilling).toEqual({
       type: 'invoke',
