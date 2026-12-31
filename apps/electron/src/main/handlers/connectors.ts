@@ -1467,6 +1467,17 @@ function startFeishuSession(
       if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'feishu')
       else wm?.openExternalUrl(url, 'connector-feishu')
     },
+    // POO-663 U5 (FCONN-01): the create stage settled — tear the stale
+    // create-page window down NOW (the login page's URL re-opens a fresh one
+    // through onVerificationUrl above). The conservative swap
+    // (`swapConnectorAuthWindow`) keeps the close-guard registration, so the
+    // NEW window's manual close still cancels (FCONN-08). Doubles without
+    // the method (e2e harness stubs, older test doubles) skip the swap —
+    // byte-identical to the pre-663 behavior.
+    onCreateStageDone: () => {
+      const wm = deps.windowManager
+      if (typeof wm?.swapConnectorAuthWindow === 'function') wm.swapConnectorAuthWindow('feishu')
+    },
     ...(extraHooks as Record<string, never>),
   })
   pendingFeishuSessions.set(`${accountId}::${productSpaceId}::feishu`, session)

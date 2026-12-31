@@ -23,7 +23,15 @@ class FakeWindow extends EventEmitter {
     id: nextId++, mainFrame: {}, isDestroyed: () => this.destroyed,
     isLoadingMainFrame: () => this.loading,
     setWindowOpenHandler() {}, send() {},
-    getURL: () => '',
+    getURL: () => this.urlToLoad,
+    // POO-663 U6: the injected rename scripts, recorded for the gate tests.
+    executeJavaScriptCalls: [] as string[],
+    executeJavaScript: (code: string) => {
+      this.webContents.executeJavaScriptCalls.push(code)
+      return this.executeJavaScriptMode === 'reject'
+        ? Promise.reject(new Error('injection refused'))
+        : Promise.resolve(undefined)
+    },
   })
   destroyed = false
   visible = false
@@ -31,6 +39,17 @@ class FakeWindow extends EventEmitter {
   loading = false
   minimized = false
   moveTopCalls = 0
+  /** POO-663 U6: the URL the page reports (loadURL mirrors the real seam). */
+  urlToLoad = ''
+  /** POO-663 U6: the executeJavaScript result mode (the swallowed-rejection path). */
+  executeJavaScriptMode: 'resolve' | 'reject' = 'resolve'
+  /**
+   * POO-663 U4: the variant environment — an Electron build whose destroy()
+   * ALSO delivers a `close` event. Production destroy() fires none (Electron
+   * 39 d.ts); the flag exists to pin "our swap close is not a user cancel"
+   * in that variant.
+   */
+  static emitCloseOnDestroy = false
   /** Every instance ever created (tests grab the connector auth windows). */
   static readonly created: FakeWindow[] = []
   constructor() {
@@ -39,7 +58,7 @@ class FakeWindow extends EventEmitter {
   }
   setTitle() {}
   loadFile() { return Promise.resolve() }
-  loadURL() { return Promise.resolve() }
+  loadURL(url: string) { this.urlToLoad = url; return Promise.resolve() }
   isDestroyed() { return this.destroyed }
   isVisible() { return this.visible }
   isFocused() { return this.focused }
@@ -50,7 +69,11 @@ class FakeWindow extends EventEmitter {
   restore() { this.minimized = false }
   moveTop() { this.moveTopCalls += 1 }
   getBounds() { return { x: 0, y: 0, width: 1200, height: 800 } }
-  destroy() { this.destroyed = true; this.emit('closed') }
+  destroy() {
+    this.destroyed = true
+    if (FakeWindow.emitCloseOnDestroy) this.emit('close', { preventDefault: () => {} })
+    this.emit('closed')
+  }
 }
 mock.module('electron', () => ({
   BrowserWindow: FakeWindow,
@@ -314,5 +337,165 @@ describe('POO-577 U4-A: connector auth windows', () => {
     expect(dingtalkWin.destroyed).toBe(true)
     expect(manager.focusConnectorAuthWindow('feishu')).toBe(false)
     expect(manager.focusConnectorAuthWindow('dingtalk')).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-663 U4 — swapConnectorAuthWindow: the connect flow's own window swap.
+// Conservative teardown (guard registration SURVIVES — a `close` here would
+// have deleted it and broken FCONN-08 后半), the swapping flag silences the
+// guard for OUR close during the swap, and every open/close/close-all clears
+// the flag.
+// ---------------------------------------------------------------------------
+
+describe('POO-663 U4: swapConnectorAuthWindow（保守卫销毁 + 主动换窗标志）', () => {
+  function openAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom' = 'feishu'): { manager: InstanceType<typeof WindowManager>; win: FakeWindow } {
+    const manager = new WindowManager()
+    manager.openConnectorAuthWindow('https://open.feishu.cn/verify?code=x', connectorId)
+    const win = FakeWindow.created[FakeWindow.created.length - 1]!
+    return { manager, win }
+  }
+
+  it('验收8：swap 销毁窗口、guard 登记仍在；新窗的手动关窗仍被同一 guard 拦截', () => {
+    const { manager, win } = openAuthWindow()
+    const token = manager.setConnectorAuthCloseGuard('feishu', () => true)
+    manager.swapConnectorAuthWindow('feishu')
+    // The create-page window is gone…
+    expect(win.destroyed).toBe(true)
+    // …but the guard registration SURVIVED (closeConnectorAuthWindow would
+    // have deleted it — the FCONN-08 trap the Plan flags).
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    // The login page re-opens a FRESH window (default position, not the old
+    // bounds)…
+    manager.openConnectorAuthWindow('https://open.feishu.cn/page/cli?code=login', 'feishu')
+    const win2 = FakeWindow.created[FakeWindow.created.length - 1]!
+    expect(win2).not.toBe(win)
+    // …and its user close is judged by the SAME registration (hide, not
+    // destroy — the verdict machinery stays intact).
+    let prevented = 0
+    win2.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(1)
+    expect(win2.destroyed).toBe(false)
+    expect(win2.visible).toBe(false)
+  })
+
+  it('验收9：destroy 同时发 close 的变体环境里，换窗的 close 不问 guard、零拦截', () => {
+    const { manager, win } = openAuthWindow()
+    let guardCalls = 0
+    manager.setConnectorAuthCloseGuard('feishu', () => {
+      guardCalls += 1
+      return true
+    })
+    FakeWindow.emitCloseOnDestroy = true
+    try {
+      manager.swapConnectorAuthWindow('feishu')
+      expect(win.destroyed).toBe(true)
+      // The swap's own close is NOT a user close: the guard never ran (a
+      // guard verdict of true would have preventDefault'ed + hidden instead
+      // of letting the window go down).
+      expect(guardCalls).toBe(0)
+    } finally {
+      FakeWindow.emitCloseOnDestroy = false
+    }
+  })
+
+  it('标志置与清：无窗 swap 也置标志（无害）；open / close / closeAll 都清', () => {
+    // ① No window at all: the swap still marks the connector (harmless) and
+    //    the next open clears it.
+    const manager = new WindowManager()
+    manager.swapConnectorAuthWindow('feishu')
+    manager.openConnectorAuthWindow('https://open.feishu.cn/page/cli?code=late', 'feishu')
+    const win1 = FakeWindow.created[FakeWindow.created.length - 1]!
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    let prevented = 0
+    win1.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(1)
+
+    // ② The settle-style close clears the flag too: re-mark via a swap, then
+    //    close, RE-ARM a guard (the settle close legitimately removed the old
+    //    registration), open — the fresh window's close is judged normally.
+    manager.swapConnectorAuthWindow('feishu')
+    manager.closeConnectorAuthWindow('feishu')
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    manager.openConnectorAuthWindow('https://open.feishu.cn/page/cli?code=late2', 'feishu')
+    const win2 = FakeWindow.created[FakeWindow.created.length - 1]!
+    prevented = 0
+    win2.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(1)
+
+    // ③ The quit path clears the WHOLE set.
+    manager.swapConnectorAuthWindow('feishu')
+    manager.closeAllConnectorAuthWindows()
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    manager.openConnectorAuthWindow('https://open.feishu.cn/page/cli?code=late3', 'feishu')
+    const win3 = FakeWindow.created[FakeWindow.created.length - 1]!
+    prevented = 0
+    win3.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-663 U6 — the auth-window bot-name rewrite: ONLY the feishu window,
+// ONLY on the create page (host + exact path), both main-frame load signals,
+// and a rejected injection must stay silent.
+// ---------------------------------------------------------------------------
+
+describe('POO-663 U6: 授权窗改名注入门控', () => {
+  function openAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom' = 'feishu'): { manager: InstanceType<typeof WindowManager>; win: FakeWindow } {
+    const manager = new WindowManager()
+    manager.openConnectorAuthWindow('https://open.feishu.cn/verify?code=x', connectorId)
+    const win = FakeWindow.created[FakeWindow.created.length - 1]!
+    return { manager, win }
+  }
+
+  it('feishu 窗挂两个主框架事件；创建页 URL 触发脚本（dom-ready 与 did-finish-load 各一次）', () => {
+    const { manager, win } = openAuthWindow()
+    expect(manager).toBeDefined()
+    // The verify page (opened above) is NOT the create page: nothing injected.
+    win.webContents.emit('dom-ready')
+    win.webContents.emit('did-finish-load')
+    expect(win.webContents.executeJavaScriptCalls).toHaveLength(0)
+    // The page navigates to the create page → both signals inject the script.
+    win.loadURL('https://open.feishu.cn/page/cli?code=create')
+    win.webContents.emit('dom-ready')
+    win.webContents.emit('did-finish-load')
+    expect(win.webContents.executeJavaScriptCalls).toHaveLength(2)
+    expect(win.webContents.executeJavaScriptCalls[0]).toContain('的飞书 CLI')
+  })
+
+  it('accounts.feishu.cn 登录页与 dingtalk 窗不注入；Lark 域创建页注入（白名单同形）', () => {
+    const { manager, win } = openAuthWindow()
+    win.loadURL('https://accounts.feishu.cn/oauth/v1/device/verify?code=x')
+    win.webContents.emit('dom-ready')
+    win.webContents.emit('did-finish-load')
+    expect(win.webContents.executeJavaScriptCalls).toHaveLength(0)
+
+    manager.openConnectorAuthWindow('https://login.dingtalk.com/device?code=x', 'dingtalk')
+    const dingtalkWin = FakeWindow.created[FakeWindow.created.length - 1]!
+    dingtalkWin.webContents.emit('dom-ready')
+    dingtalkWin.webContents.emit('did-finish-load')
+    expect(dingtalkWin.webContents.executeJavaScriptCalls).toHaveLength(0)
+
+    // A Lark-domain create page is the SAME official-host shape — close the
+    // old feishu window first so a FRESH one (with the listeners) opens.
+    manager.closeConnectorAuthWindow('feishu')
+    manager.openConnectorAuthWindow('https://open.larksuite.com/page/cli?code=create', 'feishu')
+    const larkWin = FakeWindow.created[FakeWindow.created.length - 1]!
+    larkWin.webContents.emit('did-finish-load')
+    expect(larkWin.webContents.executeJavaScriptCalls).toHaveLength(1)
+  })
+
+  it('executeJavaScript reject 不产生未处理拒绝（注入失败静默，连接不受影响）', async () => {
+    const { win } = openAuthWindow()
+    win.loadURL('https://open.feishu.cn/page/cli?code=create')
+    win.executeJavaScriptMode = 'reject'
+    win.webContents.emit('dom-ready')
+    // Let the rejected promise settle — the WindowManager wiring swallows it
+    // (void applyFeishuBotNameDefault), so nothing throws and no unhandled
+    // rejection escapes this test.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(win.webContents.executeJavaScriptCalls).toHaveLength(1)
+    win.executeJavaScriptMode = 'resolve'
   })
 })

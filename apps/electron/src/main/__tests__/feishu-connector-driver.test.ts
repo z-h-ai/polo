@@ -335,8 +335,16 @@ esac
 
       const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
       const urls: string[] = []
+      // POO-663 U3 (acceptance 1): the host hook fires BETWEEN the create
+      // page and the login page — the swap happens before the new window's
+      // URL arrives.
+      const events: string[] = []
       session = driver.startConnect('acc-chain', 'space-chain', {
-        onVerificationUrl: (url) => urls.push(url),
+        onVerificationUrl: (url) => {
+          urls.push(url)
+          events.push('url')
+        },
+        onCreateStageDone: () => events.push('swap'),
       })
       const outcome = await session.done
       expect(outcome.outcome).toBe('connected')
@@ -345,6 +353,8 @@ esac
         'https://open.feishu.cn/page/cli?code=fake-create',
         'https://accounts.feishu.cn/oauth/v1/device/verify?code=fake-auth',
       ])
+      // Event order: url:create → swap → url:login.
+      expect(events).toEqual(['url', 'swap', 'url'])
       // The auth login round ran exactly once, AFTER init settled.
       expect(existsSync(loginMarker)).toBe(true)
     } finally {
@@ -456,8 +466,15 @@ esac
       process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
       const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
       const urls: string[] = []
+      // POO-663 U3 (acceptance 2): the state-probe path (init non-zero but
+      // app configured) swaps the auth window too, BEFORE the login URL.
+      const events: string[] = []
       session = driver.startConnect('acc-unclean', 'space-unclean', {
-        onVerificationUrl: (url) => urls.push(url),
+        onVerificationUrl: (url) => {
+          urls.push(url)
+          events.push('url')
+        },
+        onCreateStageDone: () => events.push('swap'),
       })
       const outcome = await session.done
       expect(outcome.outcome).toBe('connected')
@@ -466,6 +483,7 @@ esac
         'https://open.feishu.cn/page/cli?code=create-1',
         'https://open.feishu.cn/page/cli?code=login-2',
       ])
+      expect(events).toEqual(['url', 'swap', 'url'])
     } finally {
       session?.cancel()
       delete process.env.FAKE_INIT_FILE
@@ -643,9 +661,17 @@ esac
 `)
       process.env.FAKE_INIT_FILE = join(root, 'init-done')
       const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
-      session = driver.startConnect('acc-u4-netinit', 'space-u4')
+      // POO-663 U3 (acceptance 3): a failed create stage NEVER swaps — the
+      // hook stays silent on this path.
+      let swapCalls = 0
+      session = driver.startConnect('acc-u4-netinit', 'space-u4', {
+        onCreateStageDone: () => {
+          swapCalls += 1
+        },
+      })
       const outcome = await session.done
       expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_exit', detail: 'network' })
+      expect(swapCalls).toBe(0)
       // The retry variant is WITHDRAWN: the create stage ran exactly once.
       const initCalls = readFileSync(callLog, 'utf-8').split('\n').filter(l => l.includes('config init')).length
       expect(initCalls).toBe(1)
@@ -907,6 +933,43 @@ describe('parseAuthStatusOwner (POO-513 U5 主人身份解析)', () => {
     expect(parseAuthStatusOwner('{"identities":{"bot":{"status":"ready"}}}')).toBeNull()
     expect(parseAuthStatusOwner('{"identities":{"user":{}}}')).toBeNull()
     expect(parseAuthStatusOwner('garbage')).toBeNull()
+  })
+})
+
+describe('parseAuthStatusOwner (POO-663 U1 驼峰真实形状)', () => {
+  // The REAL lark-cli ≥1.0.98 envelope (本机亲跑): camelCase openId +
+  // userName under identities.user. This is the shape the two e2e fixtures
+  // (poo486/poo578) now mirror.
+  test('real camelCase envelope: openId + userName → { openId }', () => {
+    expect(parseAuthStatusOwner('{"ok":true,"appId":"cli_real","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"openId":"ou_real_1","userName":"悟知"}},"identity":"user"}'))
+      .toEqual({ openId: 'ou_real_1' })
+  })
+
+  test('camelCase openId + userId → both ids', () => {
+    expect(parseAuthStatusOwner('{"identities":{"user":{"status":"ready","openId":"ou_c","userId":"uid_c"}}}'))
+      .toEqual({ openId: 'ou_c', userId: 'uid_c' })
+  })
+
+  test('mixed spellings: camelCase wins per field, the other field still read from snake', () => {
+    expect(parseAuthStatusOwner('{"identities":{"user":{"openId":"ou_camel","user_id":"uid_snake"}}}'))
+      .toEqual({ openId: 'ou_camel', userId: 'uid_snake' })
+    expect(parseAuthStatusOwner('{"identities":{"user":{"open_id":"ou_snake","userId":"uid_camel"}}}'))
+      .toEqual({ openId: 'ou_snake', userId: 'uid_camel' })
+  })
+
+  test('only the BOT identity carries openId → null (no deep search — the bot is never the owner)', () => {
+    expect(parseAuthStatusOwner('{"ok":true,"identities":{"bot":{"status":"ready","available":true,"openId":"ou_bot_1"},"user":{"status":"missing","available":false}},"identity":"bot"}'))
+      .toBeNull()
+  })
+
+  test('user ready/available but NO id fields → null (FCONN-06 pairing fallback)', () => {
+    expect(parseAuthStatusOwner('{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"userName":"悟知"}}}'))
+      .toBeNull()
+  })
+
+  test('camelCase whitespace-only ids → null', () => {
+    expect(parseAuthStatusOwner('{"identities":{"user":{"openId":"   ","userId":"uid_x"}}}'))
+      .toEqual({ userId: 'uid_x' })
   })
 })
 
@@ -1549,7 +1612,7 @@ if [ "$1 $2 $3" = "auth status --json" ]; then
   elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
     echo '{"identities":{"bot":{"status":"missing","available":false},"user":{"status":"missing","available":false}}}'
   else
-    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_owner","user_id":"uid_1"}},"identity":"user"}'
+    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"openId":"ou_owner","userId":"uid_1","userName":"Polo 主人"}},"identity":"user"}'
   fi
   exit 0
 fi
@@ -2833,6 +2896,330 @@ esac
       session.cancel()
       await session.done
       expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(false)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// ===========================================================================
+// POO-663 U3 — the auth-window swap hook (onCreateStageDone) and the login
+// page swap deadline: the visible-failure fallback (兜底 30s), the ladder
+// exemption with its re-arm, and the no-hook byte-identical behavior.
+// ===========================================================================
+
+describe('POO-663 U3: 换窗兜底（登录页 30s 计时）', () => {
+  /**
+   * The swap-deadline workhorse CLI: the create stage settles clean (URL +
+   * exit 0), the login rounds are SCRIPTED per case (quiet exit / network
+   * lapse / hang), auth status stays not-ready so only the deadline can end
+   * the session.
+   */
+  function writeSwapDeadlineCli(
+    root: string,
+    loginRoundBody: string,
+  ): string {
+    return writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=create-swap"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+${loginRoundBody}
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+      exit 3
+    fi
+    echo '{"identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}}}'
+    ;;
+esac
+`)
+  }
+
+  test('验收4：hook 在、L1 exit 0 无输出 → 计时到期结算 failed/cli_error/tool_error（不再静默悬挂）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      // L1 exits 0 with NO output: no URL, no device_code → the round makes
+      // no progress → the deadline settles the session visibly.
+      const cliPath = writeSwapDeadlineCli(root, `    exit 0`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 200,
+        swapLoginPageDeadlineMs: 300,
+      })
+      const startedAt = Date.now()
+      let swapCalls = 0
+      session = driver.startConnect('acc-swap-deadline', 'space-swap', {
+        onCreateStageDone: () => {
+          swapCalls += 1
+        },
+      })
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
+      if (outcome.outcome === 'failed') expect(outcome.message).toContain('auth window swap deadline')
+      // The hook fired exactly once, and the verdict arrived with the
+      // deadline (not after the CLI_RUN_TIMEOUT or a poll cycle).
+      expect(swapCalls).toBe(1)
+      expect(Date.now() - startedAt).toBeLessThan(8_000)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('验收4b：首轮 L1 网络退出 → 到期豁免（梯子接管）→ 第二轮悬挂 → 第二个计时到期结算（计时重武装）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const round2Marker = join(root, 'round-2')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=create-rearm"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    if [ -f "$ROUND2_MARKER" ]; then
+      sleep 30
+      exit 0
+    fi
+    touch "$ROUND2_MARKER"
+    echo 'dial tcp: i/o timeout' >&2
+    exit 1
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+      exit 3
+    fi
+    echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.ROUND2_MARKER = round2Marker
+      // Backoff 400ms > deadline 300ms: the FIRST deadline expiry lands
+      // while the ladder owns the wait (exempt), the re-arm at the second
+      // round's start produces the SECOND deadline that actually settles.
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 5_000,
+        retryBackoffInitialMs: 400,
+        swapLoginPageDeadlineMs: 300,
+      })
+      const startedAt = Date.now()
+      session = driver.startConnect('acc-swap-rearm', 'space-swap', {
+        onCreateStageDone: () => {},
+      })
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
+      // ≈ backoff(400) + deadline(300): the exemption did NOT settle early,
+      // the re-armed deadline did.
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(600)
+      expect(Date.now() - startedAt).toBeLessThan(10_000)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.ROUND2_MARKER
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('验收5：L1 网络类失败（梯子不限次）时到期不结算，会话仍活（直到用户取消）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeSwapDeadlineCli(root, `    echo 'dial tcp: connect timeout' >&2
+    exit 1`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 5_000,
+        // The ladder's first delay (30s) outlives the deadline many times
+        // over: every expiry lands in the ladder-exempt branch.
+        retryBackoffInitialMs: 30_000,
+        swapLoginPageDeadlineMs: 300,
+      })
+      session = driver.startConnect('acc-swap-net', 'space-swap', {
+        onCreateStageDone: () => {},
+      })
+      // Far past the deadline: the network policy (POO-577, unlimited until
+      // cancel) must NOT be cut short by the swap deadline.
+      await new Promise((resolve) => setTimeout(resolve, 900))
+      expect(session.finished).toBe(false)
+      session.cancel()
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('cancelled')
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('验收6：L1 悬挂（sleep）时到期结算，且 L1 进程已死', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const l1PidFile = join(root, 'l1-pid')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=create-hang"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo $$ > "$L1_PID_FILE"
+    sleep 30
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+      exit 3
+    fi
+    echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.L1_PID_FILE = l1PidFile
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 5_000,
+        swapLoginPageDeadlineMs: 300,
+      })
+      session = driver.startConnect('acc-swap-hang', 'space-swap', {
+        onCreateStageDone: () => {},
+      })
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
+      // The hung L1 was SIGTERM'd before the settle — the pid goes away.
+      let l1Dead = false
+      for (let i = 0; i < 100 && !l1Dead; i++) {
+        try {
+          const pid = Number.parseInt(readFileSync(l1PidFile, 'utf-8').trim(), 10)
+          process.kill(pid, 0)
+        } catch {
+          l1Dead = true
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(l1Dead).toBe(true)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.L1_PID_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('验收7：不提供 hook 时，同一夹具不因兜底结束（旧行为字节级不变）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeSwapDeadlineCli(root, `    exit 0`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 200,
+        swapLoginPageDeadlineMs: 300,
+      })
+      session = driver.startConnect('acc-swap-nohook', 'space-swap')
+      // Far past the deadline: no host hook → NO deadline at all.
+      await new Promise((resolve) => setTimeout(resolve, 900))
+      expect(session.finished).toBe(false)
+      session.cancel()
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('cancelled')
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// ===========================================================================
+// POO-663 U1/FCONN-06 (flow level) — the camelCase real envelope rides the
+// message stage; a user block WITHOUT id fields keeps the outcome ownerless
+// (the pairing fallback stays reachable).
+// ===========================================================================
+
+describe('POO-663 U1 (flow): 驼峰信封进 connected owner', () => {
+  test('驼峰 user ready 但无 id 字段 → connected 且 outcome 无 owner（FCONN-06 配对码兜底可达）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  if [ ! -f "$FAKE_INIT_FILE" ]; then
+    echo '{"error":{"type":"config","subtype":"not_configured"}}'
+  elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+    echo '{"identities":{"bot":{"status":"missing"},"user":{"status":"missing","available":false}}}'
+  else
+    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"userName":"悟知"}},"identity":"user"}'
+  fi
+  exit 0
+fi
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=camel-noid"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=camel-noid-login","device_code":"dc-camel"}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+esac
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then echo '{"ok":true}'; exit 0; fi
+  echo '[event] ready event_key=camel-noid' >&2
+  if read _; then :; fi
+  exit 0
+fi
+if [ "$1 $2" = "event status" ]; then echo '{"ok":true,"data":{"consumers":1}}'; exit 0; fi
+if [ "$1 $2" = "event stop" ]; then exit 0; fi
+exit 1
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+      })
+      session = driver.startConnect('acc-camel-noid', 'space-camel', {
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // NO owner: the identity block carries no openId/userId — the pairing
+      // fallback (PAIR 语义) stays reachable, never a fake owner.
+      expect(outcome.outcome === 'connected' && 'owner' in outcome).toBe(false)
     } finally {
       session?.cancel()
       delete process.env.FAKE_INIT_FILE

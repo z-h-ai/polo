@@ -7,8 +7,11 @@
 #
 #   auth status --json → pre-init:  error.not_configured envelope;
 #                        init done, no user id: real envelope, user missing;
-#                        STATE=connected: real envelope, user ready + open_id
-#                        ou_owner_test (the connect outcome's owner).
+#                        STATE=connected: real envelope (POO-663 U2: CAMEL
+#                        field spellings — identities.user.openId/userId +
+#                        userName, the verified lark-cli ≥1.0.98 shape),
+#                        user ready + openId ou_owner_test (the connect
+#                        outcome's owner).
 #   config init --new  → non-whitelisted verification URL (example.invalid —
 #                        the whitelist must refuse it), then exit 0.
 #   auth login --domain→ non-whitelisted URL-2 + device_code.
@@ -72,7 +75,7 @@ case "$1 $2 $3" in
     if [ ! -f "$INIT_MARKER" ]; then
       echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
     elif [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && grep -q connected "$STATE_FILE" 2>/dev/null; then
-      echo '{"ok":true,"appId":"cli_poo578fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"open_id":"ou_owner_test","user_id":"uid_owner_test"}},"identity":"user"}'
+      echo '{"ok":true,"appId":"cli_poo578fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"openId":"ou_owner_test","userId":"uid_owner_test","userName":"Polo 测试用户"}},"identity":"user"}'
     else
       echo '{"ok":true,"appId":"cli_poo578fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
     fi
