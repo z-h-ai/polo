@@ -374,6 +374,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.connectors.DISCONNECT,
   RPC_CHANNELS.connectors.CLAIM_CODE,
   RPC_CHANNELS.connectors.CHANGED,
+  // POO-635 card B: the 应用连接 (tool connector) RPC family. Credentials
+  // land in THIS device's encrypted credential store, the oauth sub-flow's
+  // callback server binds a localhost port and the probe hits the real
+  // endpoint from the local runtime — nothing here is workspace-routable.
+  RPC_CHANNELS.connectors.CONNECT_TOOL,
+  RPC_CHANNELS.connectors.START_TOOL_OAUTH,
+  RPC_CHANNELS.connectors.CANCEL_TOOL_OAUTH,
 
   // genui — canvas app pin audit writes the local session directory; card
   // registration feeds the Main-owned UiCardRegistry (POO-103); the publish

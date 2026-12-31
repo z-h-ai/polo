@@ -202,6 +202,13 @@ export const CHANNEL_MAP = {
   connectorsClaimCode: invoke(RPC_CHANNELS.connectors.CLAIM_CODE),
   onConnectorsChanged: listener(RPC_CHANNELS.connectors.CHANGED),
 
+  // 应用连接 (tool connectors, POO-635 card B): the connect wizard's RPC
+  // family — connect (validate → probe → write), the oauth sub-flow and its
+  // cancel. All ride the device-local store/credential/OAuth chain, LOCAL_ONLY.
+  connectorsConnectTool: invoke(RPC_CHANNELS.connectors.CONNECT_TOOL),
+  connectorsStartToolOAuth: invoke(RPC_CHANNELS.connectors.START_TOOL_OAUTH),
+  connectorsCancelToolOAuth: invoke(RPC_CHANNELS.connectors.CANCEL_TOOL_OAUTH),
+
   // POO-576/579 (review 2): workspace-config recovery notice — the renderer
   // PULLS the parked notice once per window mount (one-shot; null when
   // nothing is pending; payload WorkspacesRecoveryNotice | null).

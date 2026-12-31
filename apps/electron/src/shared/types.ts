@@ -1068,7 +1068,8 @@ export interface ElectronAPI {
   connectorsGet(): Promise<import('@polo-ai/shared/connectors').ConnectionInstance[]>
   /** POO-578 U6: connects are credential-free — wecom ALWAYS rides the QR pairing flow. */
   connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
-  connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
+  /** POO-635/636: the row id widened to AnyConnectorId — tool seats ride the same disconnect. */
+  connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').AnyConnectorId): Promise<void>
   /**
    * POO-512/513 U6 (the real channel lands here): the ONE-TIME claim code
    * of a connected-but-unclaimed messaging connector in the current scope —
@@ -1077,6 +1078,19 @@ export interface ElectronAPI {
    */
   connectorsClaimCode(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<{ code: string; expiresAt: string } | null>
   onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void
+
+  // 应用连接 (tool connectors, POO-635 card B) — the credential wizard's RPC
+  // family. CONNECT_TOOL carries the seat id + its wizard field values and
+  // resolves to the settled ConnectionInstance (or a failure push on the
+  // CHANGED channel). START_TOOL_OAUTH resolves when the authorization
+  // completed and validation may run (评审修订 8); a user cancel / chain
+  // failure rejects. All are LOCAL_ONLY like the rest of the connectors.
+  // POO-637 评审修复 (P3-6): the three signatures narrow string →
+  // ToolConnectorId — the wizard can only address DECLARED tool seats, and
+  // the renderer typecheck now proves it.
+  connectorsConnectTool(request: { connectorId: import('@polo-ai/shared/connectors').ToolConnectorId; fields?: Record<string, string> }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  connectorsStartToolOAuth(connectorId: import('@polo-ai/shared/connectors').ToolConnectorId): Promise<void>
+  connectorsCancelToolOAuth(connectorId: import('@polo-ai/shared/connectors').ToolConnectorId): Promise<void>
 
   // POO-576/579 (review 2): a broken workspace config was recovered — the
   // renderer PULLS the parked notice once per window mount. One-shot: the

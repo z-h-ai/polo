@@ -20,7 +20,7 @@ import { join } from 'node:path'
 import { CONFIG_DIR } from '../config/paths'
 import { debug } from '../utils/debug'
 import { atomicWriteFileSync, readJsonFileSync, withCrossProcessFileLockSync } from '../utils/files'
-import type { ConnectionInstance, ConnectorId, ConnectorMessagingState, ConnectorOwner, ConnectorScope } from './types'
+import type { AnyConnectorId, ConnectionInstance, ConnectorMessagingState, ConnectorOwner, ConnectorScope } from './types'
 
 const CONNECTORS_DIR = join(CONFIG_DIR, 'connectors')
 const LOCKS_DIR = join(CONNECTORS_DIR, 'locks')
@@ -107,7 +107,9 @@ function assertValidInstance(instance: ConnectionInstance): ConnectionInstance {
   if (instance.owner !== undefined && owner === undefined) throw new Error('CONNECTORS_INSTANCE_INVALID')
   const messaging = normalizeMessagingState(instance.messaging)
   if (instance.messaging !== undefined && messaging === undefined) throw new Error('CONNECTORS_INSTANCE_INVALID')
-  const normalized: ConnectionInstance = { connectorId: instance.connectorId as ConnectorId, status: instance.status }
+  // POO-635/636: the row id is an opaque string on disk (typeof check above)
+  // — the narrow four-id world and the 16 tool seats both ride this shape.
+  const normalized: ConnectionInstance = { connectorId: instance.connectorId as AnyConnectorId, status: instance.status }
   if (typeof instance.connectedAt === 'string') normalized.connectedAt = instance.connectedAt
   if (typeof instance.error === 'string') normalized.error = instance.error
   if (owner !== undefined) normalized.owner = owner
@@ -207,12 +209,14 @@ export function upsertConnectorInstance(
 
 /**
  * Remove ONE instance (disconnect = back to idle: the row disappears).
+ * POO-635/636: accepts AnyConnectorId — application connections disconnect
+ * through the same path as the four messaging bundles.
  * Returns the scope's fresh instance list.
  */
 export function removeConnectorInstance(
   accountId: string,
   productSpaceId: string,
-  connectorId: ConnectorId,
+  connectorId: AnyConnectorId,
 ): ConnectionInstance[] {
   return withCrossProcessFileLockSync(lockDirFor(accountId), () => {
     const store = readStoreUnlocked(accountId)

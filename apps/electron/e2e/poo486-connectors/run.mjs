@@ -78,6 +78,13 @@ rmSync(join(build, 'lark-consume-mode'), { force: true })
 rmSync(join(build, 'lark-spool.ndjson'), { force: true })
 rmSync(join(build, 'lark-consume-count'), { force: true })
 writeFileSync(join(build, 'lark-spool.ndjson'), '')
+// POO-638 card C (评审修订 1 / X3): the loopback MCP mock's behavior modes —
+// tianyancha host 'ok' (handshake served), github host 'fast-fail' (oauth
+// discovery refused; TC05 parks it with 'hang' mid-flight).
+rmSync(join(build, 'mock-mcp-mode'), { force: true })
+rmSync(join(build, 'mock-oauth-mode'), { force: true })
+writeFileSync(join(build, 'mock-mcp-mode'), 'ok\n')
+writeFileSync(join(build, 'mock-oauth-mode'), 'fast-fail\n')
 
 let sourceRef = process.env.POO486_SOURCE_REF || 'unknown'
 try {
@@ -112,6 +119,10 @@ function runPhase(phase) {
         POO486_LARK_SPOOL: join(build, 'lark-spool.ndjson'),
         POO486_LARK_DRYRUN: join(build, 'lark-dryrun'),
         POO486_LARK_CONSUME_MODE: join(build, 'lark-consume-mode'),
+        // POO-638 card C: the loopback MCP mock behavior files (mcp host /
+        // oauth host modes, see fixtures/mock-mcp.ts).
+        POO486_MOCK_MCP_MODE: join(build, 'mock-mcp-mode'),
+        POO486_MOCK_OAUTH_MODE: join(build, 'mock-oauth-mode'),
         POLO_AI_CONFIG_DIR: configDir,
         POLO_AI_SHARED_CREDENTIALS_DIR: join(build, 'credentials'),
         ELECTRON_ENABLE_LOGGING: '1',

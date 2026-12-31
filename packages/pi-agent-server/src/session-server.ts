@@ -851,10 +851,11 @@ function preDeliverRuntimeDeps(turnId: string): TurnRuntimePreDeliverDeps {
   };
 }
 
-// Proxy tool definitions from main process — session tools are REPLACED
-// wholesale per registration (per-turn capability bits like request_user_input
-// must fail closed); pool (MCP/API source) tools merge by name. See
-// proxy-tool-registry.ts for the scope semantics.
+// Proxy tool definitions from main process — BOTH scopes are REPLACED
+// wholesale per registration (session: per-turn capability bits like
+// request_user_input must fail closed; pool: the sender always sends the
+// complete source-tool set, so omission is removal and an empty set clears
+// it — POO-639 D1). See proxy-tool-registry.ts for the scope semantics.
 const proxyToolRegistry = new ProxyToolRegistry();
 
 // Speculative prefetch for read-only tools (enables parallel execution despite Pi SDK's sequential loop).
@@ -2802,7 +2803,13 @@ function handleRegisterTools(msg: Extract<InboundMessage, { type: 'register_tool
   // complete session-tool set on every registration, so tools omitted from
   // the list (e.g. request_user_input after a desktop → messaging turn
   // switch) are removed — the per-turn capability bit fails closed.
-  // Pool tools (MCP/API sources) keep the legacy merge-by-name behavior.
+  // Pool tools (MCP/API sources) use REPLACE semantics too (POO-639 D1):
+  // the main process always sends the COMPLETE pool set, so omission is
+  // removal and an EMPTY pool set clears every source tool (disconnect /
+  // expiry / user disabled the last source must not leave ghost tools).
+  // Do NOT reintroduce merge-by-name here — the only production sender is
+  // pi-agent.ts registerPoolToolsWithSubprocess, which always sends full
+  // sets (empty set included).
   const scope = msg.scope ?? 'pool';
   if (initConfig?.toolExecutionPolicy === 'app-sandbox' && scope !== 'session') {
     debugLog(`${APP_SANDBOX_TOOL_UNSUPPORTED}: rejecting ${scope} tool registration in app-sandbox`);
@@ -2818,8 +2825,11 @@ function handleRegisterTools(msg: Extract<InboundMessage, { type: 'register_tool
 
   // If session exists, mark for recreation on next prompt.
   // Don't dispose mid-generation — the flag is checked in handlePrompt().
-  if (piSession) {
-    // registry marks changed internally on any effective-set mutation
+  // POO-639 D1: the zero-source send path now re-registers the (unchanged)
+  // empty pool set on EVERY message — log only when the effective set
+  // actually mutated (registry marks changed internally), otherwise this
+  // line claims a recreation that will not happen.
+  if (piSession && proxyToolRegistry.toolsChanged) {
     debugLog('Proxy tools changed — session will be recreated on next prompt');
   }
 }

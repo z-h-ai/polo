@@ -8,6 +8,13 @@ import type { PreparedOAuthFlow, OAuthExchangeParams, OAuthExchangeResult } from
 
 export interface OAuthConfig {
   mcpUrl: string; // Full MCP URL including path (e.g., https://mcp.polo.ai/my/mcp)
+  /**
+   * POO-635 card B (评审修订 9): the client_name sent during DYNAMIC
+   * registration. Absent → the module default (CLIENT_NAME) — every existing
+   * constructor is untouched; the tool-connector flow passes 'Polo AI'
+   * explicitly (card E's operations registry).
+   */
+  clientName?: string;
 }
 
 export interface OAuthTokens {
@@ -22,11 +29,38 @@ export interface OAuthCallbacks {
   onError: (error: string) => void;
 }
 
+/**
+ * POO-639 D2 review (P2-1): a TYPED token-refresh failure carrying the token
+ * endpoint's HTTP status and body — same shape idea as
+ * McpClientRegistrationError below. The session-side removal policy
+ * (connectors/tool-sources.ts) must distinguish an EXPLICIT refusal (4xx /
+ * invalid_grant body) from a network outage or a 5xx and only removes an
+ * expired seat on the former; a plain Error would make every refusal look
+ * like an outage.
+ */
+export class McpTokenRefreshError extends Error {
+  status?: number;
+  body?: string;
+
+  constructor(message: string, status?: number, body?: string) {
+    super(message);
+    this.name = 'McpTokenRefreshError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
 // Port range for OAuth callback server - tries ports sequentially until one is available
 const CALLBACK_PORT_START = 8914;
 const CALLBACK_PORT_END = 8924;
 const CALLBACK_PATH = '/oauth/callback';
 const CLIENT_NAME = 'Claude Code (Polo AI)';
+/**
+ * The canonical cancel message. tool-connector-flow.ts matches it literally
+ * to tell a USER cancel (no failure push) from a chain failure — keep both
+ * sides in sync if this ever changes.
+ */
+const OAUTH_CANCELLED_MESSAGE = 'OAuth flow cancelled';
 
 // Generate PKCE code verifier and challenge
 function generatePKCE(): { verifier: string; challenge: string } {
@@ -45,11 +79,66 @@ export class PoloOAuth {
   private server: Server | null = null;
   private callbacks: OAuthCallbacks;
   private sessionContext?: OAuthSessionContext;
+  /**
+   * POO-635 card B (评审修订 5): the pending callback's rejector and the
+   * 5-minute watchdog, hoisted from startCallbackServer's locals to instance
+   * fields so cancel() can settle BOTH — otherwise a cancelled flow leaves
+   * authenticate() awaiting a promise nobody will ever settle.
+   */
+  private rejectPendingCode?: (error: Error) => void;
+  private callbackTimeout?: ReturnType<typeof setTimeout>;
+  /**
+   * POO-637 评审修复 P1-1: set the moment cancel() lands. Before this flag a
+   * cancel during the DISCOVERY phase was silently swallowed — rejectPendingCode
+   * /callbackTimeout only exist once startCallbackServer runs, so a cancel
+   * that arrived while the metadata HEAD/GET/POST probes (each with its own
+   * 5s timeout) were still in flight let the flow sail on: browser opened,
+   * callback port bound, for a caller that had already given up. Every
+   * await-scan checkpoint in authenticate() reads this flag.
+   */
+  private cancelled = false;
 
   constructor(config: OAuthConfig, callbacks: OAuthCallbacks, sessionContext?: OAuthSessionContext) {
     this.config = config;
     this.callbacks = callbacks;
     this.sessionContext = sessionContext;
+  }
+
+  /**
+   * POO-637 评审修复 P1-1: fail the flow with the canonical cancel message
+   * when a cancel landed before/during the current phase. Used at the
+   * checkpoints BEFORE the callback server exists (discovery).
+   */
+  private throwIfCancelled(): void {
+    if (this.cancelled) throw new Error(OAUTH_CANCELLED_MESSAGE);
+  }
+
+  /**
+   * Same check for the checkpoints AFTER the callback server is up — the
+   * server (and its 5-minute watchdog) must come down too, or it stays bound
+   * and the orphaned watchdog later rejects a codePromise nobody handles
+   * (unhandledRejection).
+   */
+  private throwIfCancelledAfterServerStart(): void {
+    if (this.cancelled) {
+      this.abortFlow();
+      throw new Error(OAUTH_CANCELLED_MESSAGE);
+    }
+  }
+
+  /**
+   * POO-637 评审修复 P3-1: tear the whole live flow down — server closed AND
+   * the watchdog cleared AND the pending rejector dropped (without rejecting:
+   * a rejection of the now-unawaited codePromise would itself be an unhandled
+   * rejection). Every post-serverStart failure/cancel exit rides this.
+   */
+  private abortFlow(): void {
+    if (this.callbackTimeout !== undefined) {
+      clearTimeout(this.callbackTimeout);
+      this.callbackTimeout = undefined;
+    }
+    this.rejectPendingCode = undefined;
+    this.stopServer();
   }
 
   // Get OAuth server metadata using progressive discovery
@@ -77,7 +166,7 @@ export class PoloOAuth {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        client_name: CLIENT_NAME,
+        client_name: this.config.clientName ?? CLIENT_NAME,
         redirect_uris: [redirectUri],
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
@@ -87,7 +176,10 @@ export class PoloOAuth {
 
     if (!response.ok) {
       const error = await response.text();
-      throw new Error(`Failed to register OAuth client: ${error}`);
+      // POO-635 card B (评审修订 4): a TYPED error carrying the HTTP status —
+      // the authenticate() fallback ladder checks 401/403 on exactly this
+      // type; a plain Error would make the fallback unreachable.
+      throw new McpClientRegistrationError(`Failed to register OAuth client: ${error}`, response.status);
     }
 
     return response.json() as Promise<{
@@ -165,7 +257,11 @@ export class PoloOAuth {
     });
 
     if (!response.ok) {
-      throw new Error('Failed to refresh token');
+      // POO-639 D2 review (P2-1): the status and body ride the error so the
+      // session-side policy can tell an explicit refusal (4xx / invalid_grant)
+      // from an outage (5xx / network) — see McpTokenRefreshError.
+      const body = await response.text();
+      throw new McpTokenRefreshError(`Failed to refresh token: ${body}`, response.status, body);
     }
 
     const data = await response.json() as {
@@ -209,8 +305,10 @@ export class PoloOAuth {
     }
   }
 
-  // Start the OAuth flow
-  async authenticate(): Promise<{ tokens: OAuthTokens; clientId: string }> {
+  // Start the OAuth flow. POO-635 card B: `options.clientId` (a DECLARED
+  // static client from the package declaration) overrides dynamic
+  // registration entirely.
+  async authenticate(options?: { clientId?: string }): Promise<{ tokens: OAuthTokens; clientId: string }> {
     this.callbacks.onStatus('Fetching OAuth server configuration...');
 
     // 1. Get server metadata — no port dependency
@@ -223,6 +321,11 @@ export class PoloOAuth {
       this.callbacks.onStatus(`Failed to get OAuth metadata: ${msg}`);
       throw error;
     }
+    // POO-637 评审修复 P1-1 (发现后查一次): the discovery leg (RFC 9728
+    // HEAD/GET/POST + the RFC 8414 candidates, each fetch with its own 5s
+    // timeout) can stretch tens of seconds — a cancel that landed mid-scan
+    // must end the flow HERE instead of silently opening a browser.
+    this.throwIfCancelled();
 
     // 2. Generate PKCE and state — no dependencies
     const pkce = generatePKCE();
@@ -246,27 +349,54 @@ export class PoloOAuth {
       this.callbacks.onStatus(`Failed to start callback server: ${msg}`);
       throw error;
     }
+    // POO-637 评审修复 P1-1 (绑定竞态兜底): startCallbackServer returned
+    // AFTER a cancel slipped in during its bind awaits — without this check
+    // the just-bound server would stay up for the watchdog's full 5 minutes.
+    // Stop it, then fail the flow.
+    this.throwIfCancelledAfterServerStart();
 
-    // 4. Register client if endpoint available — now has the bound port
+    // 4. Resolve the client id. Order (POO-635 card B): a DECLARED static
+    //    clientId (options) skips registration entirely; otherwise dynamic
+    //    registration when the endpoint exists — with the 401/403 fallback to
+    //    the default public client (评审修订 4, mirrors prepareMcpOAuth's
+    //    shouldFallbackToDefaultMcpClient ladder); otherwise the default.
     let clientId: string;
-    if (metadata.registration_endpoint) {
+    if (options?.clientId) {
+      clientId = options.clientId;
+      this.callbacks.onStatus(`Using declared client ID: ${clientId}`);
+    } else if (metadata.registration_endpoint) {
       this.callbacks.onStatus(`Registering client at ${metadata.registration_endpoint}...`);
       try {
         const client = await this.registerClient(metadata.registration_endpoint, port);
         clientId = client.client_id;
         this.callbacks.onStatus(`Registered as client: ${clientId}`);
       } catch (error) {
-        // Clean up the callback server if registration fails
-        this.stopServer();
-        const msg = error instanceof Error ? error.message : 'Unknown error';
-        this.callbacks.onStatus(`Client registration failed: ${msg}`);
-        throw error;
+        if (shouldFallbackToDefaultMcpClient(error)) {
+          // Dynamic client registration can be intentionally gated by
+          // providers (401/403 for unapproved clients) — fall back to the
+          // default public client and PROCEED (the callback server stays up).
+          clientId = 'polo-ai';
+          this.callbacks.onStatus('Client registration gated — using default client ID: polo-ai');
+        } else {
+          // Clean up the callback server if registration fails.
+          // POO-637 评审修复 P3-1: abortFlow ALSO clears the 5-minute
+          // watchdog and drops the pending rejector — a bare stopServer left
+          // the watchdog armed, and when it fired it rejected a codePromise
+          // nobody awaits anymore (unhandledRejection hazard).
+          this.abortFlow();
+          const msg = error instanceof Error ? error.message : 'Unknown error';
+          this.callbacks.onStatus(`Client registration failed: ${msg}`);
+          throw error;
+        }
       }
     } else {
       // Use a default client ID for public clients
       clientId = 'polo-ai';
       this.callbacks.onStatus(`Using default client ID: ${clientId}`);
     }
+    // POO-637 评审修复 P1-1 (注册后查一次): registration is another network
+    // stretch — a cancel landing during it must take the server down.
+    this.throwIfCancelledAfterServerStart();
 
     // 5. Build authorization URL
     const redirectUri = `http://localhost:${port}${CALLBACK_PATH}`;
@@ -279,6 +409,9 @@ export class PoloOAuth {
     authUrl.searchParams.set('code_challenge_method', 'S256');
 
     // 6. Open browser for authorization
+    // POO-637 评审修复 P1-1 (openUrl 前查一次): the LAST gate — a cancel that
+    // lands after registration must not open a browser nobody will dismiss.
+    this.throwIfCancelledAfterServerStart();
     this.callbacks.onStatus('Opening browser for authorization...');
     await openUrl(authUrl.toString());
 
@@ -318,16 +451,37 @@ export class PoloOAuth {
   ): Promise<{ port: number; codePromise: Promise<string> }> {
     // Set up the deferred code promise — resolved/rejected by the request handler
     let resolveCode: (code: string) => void;
-    let rejectCode: (error: Error) => void;
+    let rejectCodeRaw: (error: Error) => void;
     const codePromise = new Promise<string>((resolve, reject) => {
       resolveCode = resolve;
-      rejectCode = reject;
+      rejectCodeRaw = reject;
     });
+    // POO-637 评审修复 P1-1: swallow the no-handler window — a cancel during
+    // the bind awaits (or any checkpoint exit) can reject this promise before
+    // authenticate()'s step-7 await is ever reached. The await still sees the
+    // rejection; this only prevents an unhandledRejection when the flow exits
+    // early (same discipline as the connect watchdog in mcp/validation.ts).
+    codePromise.catch(() => {});
 
     const timeout = setTimeout(() => {
       this.stopServer();
       rejectCode(new Error('OAuth timeout - no callback received'));
     }, 300000); // 5 minute timeout
+
+    // POO-635 card B (评审修订 5): hoist the watchdog and the pending-code
+    // rejector onto the instance so cancel() can settle a LIVE flow. The
+    // wrapper self-clears both fields, so every existing reject path (the
+    // timeout, error/state/no-code callbacks, server errors) leaves no
+    // dangling rejector behind — a settled flow can never be rejected twice.
+    this.callbackTimeout = timeout;
+    let rejectCode: (error: Error) => void;
+    rejectCode = (error: Error) => {
+      clearTimeout(timeout);
+      this.callbackTimeout = undefined;
+      this.rejectPendingCode = undefined;
+      rejectCodeRaw(error);
+    };
+    this.rejectPendingCode = rejectCode;
 
     // Try binding on each candidate port in the range
     for (let port = CALLBACK_PORT_START; port <= CALLBACK_PORT_END; port++) {
@@ -387,6 +541,8 @@ export class PoloOAuth {
           }));
 
           clearTimeout(timeout);
+          this.callbackTimeout = undefined;
+          this.rejectPendingCode = undefined;
           this.stopServer();
           resolveCode(code);
         } else {
@@ -403,29 +559,53 @@ export class PoloOAuth {
             resolve();
           });
         });
-
-        // Bind succeeded — keep this server
-        this.server = candidate;
-        this.server.on('error', (err) => {
-          clearTimeout(timeout);
-          rejectCode(new Error(`Callback server error: ${err.message}`));
-        });
-        return { port, codePromise };
       } catch (err: unknown) {
         // Port in use — close the candidate and try the next one
         candidate.close();
+        // POO-637 评审修复 P1-1 (窄竞态): cancel() ran while the bind await
+        // was in flight — codePromise is already rejected and cancel's
+        // stopServer was a no-op (this.server was still null). Stop trying
+        // ports and surface the cancellation instead of binding a server for
+        // a dead flow.
+        if (this.cancelled) {
+          this.abortFlow();
+          throw new Error(OAUTH_CANCELLED_MESSAGE);
+        }
         const isAddressInUse =
           err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EADDRINUSE';
         if (!isAddressInUse) {
           // Unexpected error — clean up and propagate
           clearTimeout(timeout);
+          this.callbackTimeout = undefined;
+          this.rejectPendingCode = undefined;
           throw err instanceof Error ? err : new Error(String(err));
         }
       }
+
+      // Bind succeeded.
+      // POO-637 评审修复 P1-1 (窄竞态): cancel() slipped in while the bind
+      // await was in flight — the candidate JUST bound, but the flow it was
+      // bound for is already dead. Close it (so the port doesn't stay held
+      // for the watchdog's full 5 minutes), tear the flow down, and fail.
+      if (this.cancelled) {
+        candidate.close();
+        this.abortFlow();
+        throw new Error(OAUTH_CANCELLED_MESSAGE);
+      }
+
+      // Keep this server
+      this.server = candidate;
+      this.server.on('error', (err) => {
+        clearTimeout(timeout);
+        rejectCode(new Error(`Callback server error: ${err.message}`));
+      });
+      return { port, codePromise };
     }
 
     // All ports exhausted
     clearTimeout(timeout);
+    this.callbackTimeout = undefined;
+    this.rejectPendingCode = undefined;
     throw new Error(
       `All OAuth callback ports (${CALLBACK_PORT_START}-${CALLBACK_PORT_END}) are in use. Please restart the application.`
     );
@@ -438,9 +618,24 @@ export class PoloOAuth {
     }
   }
 
-  // Cancel the OAuth flow
+  // Cancel the OAuth flow. POO-635 card B (评审修订 5): a cancel must settle
+  // the LIVE flow — stop the server AND reject the outstanding code promise
+  // (clearing the 5-minute watchdog), so authenticate() fails fast with
+  // 'OAuth flow cancelled' instead of hanging forever after a cancel.
+  // POO-637 评审修复 P1-1: the flow ALSO arms a phase-independent
+  // `cancelled` flag, so a cancel landing BEFORE the callback server exists
+  // (mid-discovery) is honored at authenticate()'s checkpoints instead of
+  // being silently swallowed until the browser opens.
   cancel(): void {
+    this.cancelled = true;
     this.stopServer();
+    if (this.callbackTimeout !== undefined) {
+      clearTimeout(this.callbackTimeout);
+      this.callbackTimeout = undefined;
+    }
+    const reject = this.rejectPendingCode;
+    this.rejectPendingCode = undefined;
+    reject?.(new Error(OAUTH_CANCELLED_MESSAGE));
   }
 }
 

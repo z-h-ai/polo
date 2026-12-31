@@ -1034,20 +1034,32 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
   it('a slow revalidation shows the 2px line past the threshold; the result swaps it out', async () => {
     const harness = makeHarness({ listDelayMs: 450 })
     renderLibrary(harness)
+    // POO-628 终轮诊断（run cnb-71u-1kb4oeqeb 实录本用例 70094ms、cnb-fbk
+    // 68218ms 两轮近等值＝确定性慢段而非抖动）：分段 stderr 计时随泳道日志
+    // 落盘，CNB 重跑据此定位 68-70s 落在哪一段（渲染 swap／内层 timeout 是否
+    // 生效）。诊断面，收官验证后移除。
+    const diagT0 = Date.now()
+    const step = (label: string): void => console.error(`[2px-line-diag] ${label} @${Date.now() - diagT0}ms`)
     await screen.findByTestId('pc-asset-row-a-1')
+    step('first-rows-visible')
     // The first (parallel) load validated too fast to ever owe a line.
     expect(screen.queryByTestId('pc-list-progress-line')).toBeNull()
+    step('no-line-before-search')
 
     // The debounced search revalidates a NEW key: the fetch outlives 300ms →
     // the line appears, then the answer replaces it.
     fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'spec' } })
-    await screen.findByTestId('pc-list-progress-line', {}, { timeout: 3000 })
-    await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 3000 })
+    step('search-fired')
+    await screen.findByTestId('pc-list-progress-line', {}, { timeout: 15000 })
+    step('line-appeared')
+    await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 15000 })
+    step('line-swapped-out')
     expect(harness.listCalls.at(-1)).toMatchObject({ q: 'spec' })
-    // 负载预算：listDelayMs 450 真实定时器 + 三段 3s 等待链，共享开发机高负载
-    // （load≥5.7）下会超过默认 5s 用例预算（isolated sweep 记录 75s 后红；
-    // 单文件与专项低负载 sweep 恒绿），放宽到 30s——断言与等待语义不变。
-  }, 30000)
+    // 负载预算：listDelayMs 450 真实定时器 + 等待链。CNB runner 渲染环境慢于
+    // 开发机（run cnb-71u 实录 70094ms 完成＝确定性慢段）：内层等待 3s→15s
+    // 分层放宽（覆盖单核容器实测 4.4s 的数倍余量），外层用例预算 120s 不变，
+    // 断言与等待语义不变。
+  }, 120000)
 
   it('a cache miss borrows the previous rows DEGRADED (half-transparent, inert) until the truth lands', async () => {
     const harness = makeHarness({ listDelayMs: 450 })
@@ -1268,7 +1280,11 @@ describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
   it('首载（无借用内容）渲染 5 条固定行高骨架行，而非「加载中」文字', async () => {
     const harness = makeHarness({ listDelayMs: 250 })
     renderLibrary(harness)
-    const loading = await screen.findByTestId('pc-loading')
+    // POO-628 终轮分层校准（与 2px 线用例同族）：CNB runner 渲染 swap 慢于本机
+    // 一个量级（run cnb-3al-1kb4u54nq 实录本用例 5194ms 红＝首载 swap 超 3s
+    // 内层；同 build 的 2px 线 swap 段实测 ~6.9s）——内层统一 15s，断言语义
+    // 不变。
+    const loading = await screen.findByTestId('pc-loading', {}, { timeout: 15000 })
     expect(loading.children).toHaveLength(5)
     for (const child of Array.from(loading.children)) {
       expect(child.className).toContain('animate-pulse')
@@ -1277,8 +1293,8 @@ describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
     }
     // No 「加载中」 text — the skeleton IS the status face (role=status stays).
     expect(loading.textContent).toBe('')
-    await waitFor(() => expect(screen.queryByTestId('pc-loading')).toBeNull(), { timeout: 3000 })
-    await screen.findByTestId('pc-asset-row-a-1')
+    await waitFor(() => expect(screen.queryByTestId('pc-loading')).toBeNull(), { timeout: 15000 })
+    await screen.findByTestId('pc-asset-row-a-1', {}, { timeout: 15000 })
   })
 })
 

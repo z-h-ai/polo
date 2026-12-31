@@ -1,6 +1,6 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.130.0",
+  "version": "0.131.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
   "type": "module",
@@ -55,6 +55,7 @@
     "./config/types": "./src/config/types.ts",
     "./connectors": "./src/connectors/index.ts",
     "./connectors/storage": "./src/connectors/storage.ts",
+    "./connectors/tool-sources": "./src/connectors/tool-sources.ts",
     "./credentials": "./src/credentials/index.ts",
     "./credentials/insufficient-credit-codes": "./src/credentials/insufficient-credit-codes.ts",
     "./credentials/managed-billing-observation": "./src/credentials/managed-billing-observation.ts",
@@ -62,6 +63,7 @@
     "./diagnostics/sanitize": "./src/diagnostics/sanitize.ts",
     "./genui": "./src/genui/index.ts",
     "./mcp": "./src/mcp/index.ts",
+    "./mcp/fixtures/http-mcp-server": "./src/mcp/fixtures/mcp-http-server.ts",
     "./prompts": "./src/prompts/index.ts",
     "./sessions": "./src/sessions/index.ts",
     "./sessions/permission-state-codec": "./src/sessions/permission-state-codec.ts",

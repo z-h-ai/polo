@@ -9,8 +9,13 @@
  *   `request_user_input` on messaging/automation/headless turns) is removed.
  *   This is what makes the per-turn invocation-source capability bit
  *   fail-closed on the Pi path.
- * - `pool` — MERGED by name (existing behavior for MCP/API source tools,
- *   which arrive incrementally from the McpClientPool).
+ * - `pool` — REPLACED wholesale as well (POO-639 D1). The only production
+ *   sender (pi-agent.ts registerPoolToolsWithSubprocess) always sends the
+ *   complete pool set derived from the McpClientPool, so omission IS
+ *   removal: a disconnect, an expiry, or a user disabling the last source
+ *   sends an EMPTY pool set, and the pool scope must actually clear — the
+ *   old merge-by-name semantics never removed anything and kept "ghost"
+ *   source tools alive on the Pi path forever.
  *
  * The effective tool list is the union of both scopes. Any mutation flags
  * `toolsChanged` so `handlePrompt` recreates the Pi session before the next
@@ -32,19 +37,19 @@ export class ProxyToolRegistry {
   private changed = false;
 
   /**
-   * Register tools for a scope. `session` replaces the scope's tool set;
-   * `pool` merges by name. Returns the number of effective tools.
+   * Register tools for a scope. BOTH scopes replace the scope's tool set
+   * (POO-639 D1): the sender owns the complete set for its domain, and an
+   * empty pool set clears every source tool. Returns the number of
+   * effective tools.
    */
   register(scope: ProxyToolScope, tools: ProxyToolDef[]): number {
+    // Explicit replace in BOTH domains: the sender owns the complete set
+    // for its scope; for `pool` an empty set means "all source tools gone"
+    // and must actually remove them (merge-by-name would keep ghosts).
     if (scope === 'session') {
-      // Explicit replace: the sender owns the complete session-tool set.
       this.sessionTools = [...tools];
     } else {
-      const incoming = new Map(tools.map(t => [t.name, t]));
-      this.poolTools = [
-        ...this.poolTools.filter(t => !incoming.has(t.name)),
-        ...tools,
-      ];
+      this.poolTools = [...tools];
     }
     this.rebuild();
     return this.defs.length;

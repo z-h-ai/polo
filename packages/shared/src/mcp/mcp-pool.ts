@@ -132,6 +132,16 @@ export class McpClientPool {
   /** Called after sync() connects/disconnects sources, so clients can be notified */
   onToolsChanged?: () => void;
 
+  /**
+   * POO-639 D2: an optional provider of EXTRA MCP servers (connector seats)
+   * merged into every sync()'s desired set. The pool owns NO refresh/scope
+   * logic — the provider (SessionManager's buildConnectorMcpServers closure)
+   * resolves seats per trusted scope and must never throw (a throw would
+   * break the send chain's source sync; it is caught defensively below and
+   * only the connector seats are skipped).
+   */
+  private readonly extraServers?: () => Promise<Record<string, SdkMcpServerConfig>>;
+
   private readonly environmentPolicy: McpEnvironmentPolicy;
 
   constructor(options?: {
@@ -139,10 +149,12 @@ export class McpClientPool {
     workspaceRootPath?: string;
     sessionPath?: string;
     environmentPolicy?: McpEnvironmentPolicy;
+    extraServers?: () => Promise<Record<string, SdkMcpServerConfig>>;
   }) {
     this.debugFn = options?.debug;
     this.workspaceRootPath = options?.workspaceRootPath;
     this.sessionPath = options?.sessionPath;
+    this.extraServers = options?.extraServers;
     this.environmentPolicy = options?.environmentPolicy
       ?? (process.env.POLO_AI_RUNTIME_PROFILE === 'cli-one-shot'
         ? 'cli-one-shot'
@@ -259,10 +271,30 @@ export class McpClientPool {
     mcpServers: Record<string, SdkMcpServerConfig>,
     apiServers: Record<string, ApiServerConfig> = {}
   ): Promise<string[]> {
+    // POO-639 D2: merge the connector seats in BEFORE the desired set is
+    // computed, so their slugs participate in the connect/disconnect
+    // reconciliation like any user source. On a slug collision the CONNECTOR
+    // wins — the `connector-<id>` namespace belongs to the connected seats,
+    // and their config is the fresher credential owner (a user hand-arming
+    // the same slug must never shadow or duplicate a live seat). The
+    // provider is never expected to throw (see the constructor doc); the
+    // catch keeps a provider bug from skipping the USER sources' sync.
+    let mergedMcp = mcpServers;
+    if (this.extraServers) {
+      try {
+        const extra = await this.extraServers();
+        if (extra && Object.keys(extra).length > 0) {
+          mergedMcp = { ...mcpServers, ...extra };
+        }
+      } catch (err) {
+        this.debug(`extraServers provider failed; connector seats skipped: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     // Filter out stdio sources when local MCP is disabled for this workspace.
     const localEnabled = !this.workspaceRootPath || isLocalMcpEnabled(this.workspaceRootPath);
     const filteredMcp: Record<string, SdkMcpServerConfig> = {};
-    for (const [slug, config] of Object.entries(mcpServers)) {
+    for (const [slug, config] of Object.entries(mergedMcp)) {
       if (config.type === 'stdio' && !localEnabled) {
         this.debug(`Filtering out stdio source "${slug}" (local MCP disabled)`);
         continue;

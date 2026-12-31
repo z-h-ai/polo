@@ -26,6 +26,7 @@ import {
   finalizeRelease,
   rollback,
   rollbackFailedRelease,
+  sameContents,
   validateSource,
   type ReleaseArguments,
 } from './publish-electron-release'
@@ -609,5 +610,63 @@ describe('release publisher filesystem behavior', () => {
       await expect(rollback(fixture.volume, '../latest')).rejects.toThrow('strict SemVer')
       await expect(rollbackFailedRelease(fixture.volume, '../latest')).rejects.toThrow('strict SemVer')
     } finally { await destroy(fixture) }
+  })
+})
+
+// POO-628 终轮（授权修的回归钉）：sameContents 曾用 JSON.stringify 直比
+// inventory——键序＝readdir 序（卷相关），runner 卷上把幂等重试随机判成
+// 「contents differ」（run cnb-71u-1kb4oeqeb 实录 4 用例红）。修后键排序再
+// 比较：本钉用两个**插入序不同**的同内容目录锁死键序无关语义，并钉内容差异
+// （任一字节改写、缺一个文件）照旧 false——安全性质不变。
+describe('sameContents key-order independence (POO-628 终轮回归钉)', () => {
+  const bytes: Record<string, string> = {
+    'Polo-AI-x64.zip': 'macOS release',
+    'Polo-AI-arm64.zip': 'macOS arm64 release',
+    'Polo-AI-x64.dmg': 'macOS x64 DMG',
+    'Polo-AI-arm64.dmg': 'macOS arm64 DMG',
+    'latest-mac.yml': 'manifest mac',
+    'latest-linux.yml': 'manifest linux',
+    'release-contract.json': 'contract',
+    'install-app.sh': '#!/bin/sh\n',
+  }
+
+  it('identical contents built in DIFFERENT insertion orders compare equal', async () => {
+    const forward = await mkdtemp(join(tmpdir(), 'polo-same-forward-'))
+    const reverse = await mkdtemp(join(tmpdir(), 'polo-same-reverse-'))
+    try {
+      // 同字节集、相反插入序：排序后键序无关，必须判等（readdir 序在
+      // 创建序 FS 与 hash 序 FS 上都不得影响结论）。
+      for (const [name, body] of Object.entries(bytes)) await writeFile(join(forward, name), body)
+      for (const [name, body] of [...Object.entries(bytes)].reverse()) await writeFile(join(reverse, name), body)
+      expect(await sameContents(forward, reverse)).toBe(true)
+    } finally {
+      await rm(forward, { recursive: true, force: true })
+      await rm(reverse, { recursive: true, force: true })
+    }
+  })
+
+  it('any value difference or an extra/missing key still compares unequal', async () => {
+    const left = await mkdtemp(join(tmpdir(), 'polo-same-left-'))
+    const right = await mkdtemp(join(tmpdir(), 'polo-same-right-'))
+    try {
+      for (const [name, body] of Object.entries(bytes)) {
+        await writeFile(join(left, name), body)
+        await writeFile(join(right, name), body)
+      }
+      // 任一键值不同（一字节改写）→ false。
+      await writeFile(join(right, 'Polo-AI-x64.zip'), 'tampered')
+      expect(await sameContents(left, right)).toBe(false)
+      await writeFile(join(right, 'Polo-AI-x64.zip'), bytes['Polo-AI-x64.zip']!)
+      // 多一个键（右侧多一个文件）→ false。
+      await writeFile(join(right, 'unexpected.pkg'), 'extra')
+      expect(await sameContents(left, right)).toBe(false)
+      await rm(join(right, 'unexpected.pkg'))
+      // 缺一个键（右侧少一个文件）→ false。
+      await rm(join(right, 'install-app.sh'))
+      expect(await sameContents(left, right)).toBe(false)
+    } finally {
+      await rm(left, { recursive: true, force: true })
+      await rm(right, { recursive: true, force: true })
+    }
   })
 })
