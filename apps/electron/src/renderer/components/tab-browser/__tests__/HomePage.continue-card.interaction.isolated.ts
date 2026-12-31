@@ -445,9 +445,11 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(stack.textContent).toContain('未')
     // The badge is a CIRCLE the same size as the faces (Q7-A `.ph-av.is-more`)
     // with the 2px surface ring — the capsule form (min-w floor + padding,
-    // P3-8) is retired with the 定案.
+    // P3-8) is retired with the 定案; `relative` tiers it with the face
+    // wrappers so it paints ON TOP of the 4th face (复验 P1).
     const badge = Array.from(stack.children).find(child => child.textContent === '+1')
     expect(badge).toBeTruthy()
+    expect(badge!.className).toContain('relative')
     expect(badge!.className).toContain('size-[22px]')
     expect(badge!.className).toContain('rounded-full')
     expect(badge!.className).toContain('border-2 border-surface')

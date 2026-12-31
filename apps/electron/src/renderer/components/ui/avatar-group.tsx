@@ -45,7 +45,12 @@ export function AvatarGroup({ children, max = 3, className, overflowCount, badge
         </div>
       ))}
       {overflow > 0 && (
-        <div className={cn("flex items-center justify-center size-[22px] rounded-full border-2 border-surface bg-foreground-10 text-[9.5px] font-bold text-foreground-70", badgeClassName)}>
+        // `relative` puts the badge in the SAME painting tier as the face
+        // wrappers (each `relative` too) — as a later sibling it then paints
+        // ON TOP of the last face and its ring, exactly the design's
+        // non-positioned .ph-av.is-more stacking; without it the 4th face
+        // covers the badge's left edge.
+        <div className={cn("relative flex items-center justify-center size-[22px] rounded-full border-2 border-surface bg-foreground-10 text-[9.5px] font-bold text-foreground-70", badgeClassName)}>
           +{overflow}
         </div>
       )}

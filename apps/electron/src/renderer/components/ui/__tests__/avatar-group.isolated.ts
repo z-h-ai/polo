@@ -29,8 +29,11 @@ const { AvatarGroup } = await import('../avatar-group')
 afterEach(() => cleanup())
 
 /** The Q7-A badge defaults — a 22px circle with the 2px surface ring, the
- * muted fg-10/fg-70 token pair and the 9.5px/700 face typography. */
+ * muted fg-10/fg-70 token pair and the 9.5px/700 face typography. `relative`
+ * tiers the badge WITH the positioned face wrappers so it paints on top of
+ * the last face (复验 P1: an unpositioned badge sank under the 4th face). */
 const Q7A_BADGE_CLASSES = [
+  'relative',
   'size-[22px]',
   'rounded-full',
   'border-2 border-surface',

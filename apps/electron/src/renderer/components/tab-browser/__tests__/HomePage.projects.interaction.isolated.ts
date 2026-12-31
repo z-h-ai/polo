@@ -424,15 +424,21 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // The faces are the Q7-A 22px circles (design `.ph-av` 22px).
     const face = stack.querySelector('[data-testid="user-avatar"] > div')
     expect(face?.className).toContain('size-[22px]')
-    // The initials ride the 9.5px/700 white face typography (textClassName).
-    expect(face?.textContent).toBeTruthy()
+    // The initials ride the 9.5px/700 face typography (textClassName lands on
+    // the fallback span — the white COLOR comes from the palette's inline
+    // style, so no color class is pinned).
+    const initials = face?.querySelector('span')
+    expect(initials?.className).toContain('text-[9.5px]')
+    expect(initials?.className).toContain('font-bold')
     // Every face carries the 2px surface separator ring drawn INSIDE its
     // edge (the inset overlay span — design `border: 2px solid surface`).
     const rings = stack.querySelectorAll('span.border-2.border-surface')
     expect(rings).toHaveLength(4)
     // The badge is a CIRCLE the same size as the faces (Q7-A `.ph-av.is-more`)
-    // — never the retired capsule (min-w floor + padding).
+    // — never the retired capsule (min-w floor + padding); `relative` tiers
+    // it with the face wrappers so it paints ON TOP of the 4th face (复验 P1).
     const badge = Array.from(stack.children).find(child => child.textContent === '+1')
+    expect(badge?.className).toContain('relative')
     expect(badge?.className).toContain('size-[22px]')
     expect(badge?.className).toContain('rounded-full')
     expect(badge?.className).toContain('border-2 border-surface')
@@ -451,6 +457,11 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const plainCard = card('pj-b')
     expect(plainCard.querySelector('[data-testid="home-project-members"]')).toBeNull()
     expect(plainCard.textContent).toContain('2 位成员')
+    // 复验 P2: with NO stack to swap with, the resume button stays in flow —
+    // none of the same-spot overlay machinery is applied to it.
+    const plainResume = plainCard.querySelector('[data-testid="home-project-resume"]')
+    expect(plainResume?.className).not.toContain('absolute')
+    expect(plainResume?.className).not.toContain('pointer-events-none')
   })
 
   it('POO-624 a·补) an EMPTY members array is not a preview — the 文字门 keeps counting (2 位成员), no stack', async () => {
@@ -474,13 +485,19 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const cardEl = card('pj-hover')
     const stack = screen.getByTestId('home-project-members')
     const resume = screen.getByTestId('home-project-resume')
-    // The Q7-A crossfade CONTRACT (CSS :hover is not simulated in the
-    // harness — the class pair is what the same-spot swap rides on, the
+    // The Q7-A swap CONTRACT (CSS :hover is not simulated in the harness —
+    // the class pair is what the same-spot swap rides on, the
     // ConnectCard.states precedent):
-    // the stack sits in flow and fades out on card hover (150ms);
+    // the stack sits in flow and hides INSTANTLY on card hover — 复验 P3:
+    // the design's `.ph-members` fade has NO transition (only the button
+    // fades in), so none is pinned here;
     expect(stack.className).toContain('group-hover:opacity-0')
-    expect(stack.className).toContain('transition-opacity')
-    expect(stack.className).toContain('duration-150')
+    expect(stack.className).not.toContain('transition-opacity')
+    expect(stack.className).not.toContain('duration-')
+    // 复验 P2: keyboard focus alone must ALSO clear the stack — the card is
+    // a Tab stop, so focusing it (focus-within) floats the resume button
+    // over a still-visible stack otherwise.
+    expect(stack.className).toContain('group-focus-within:opacity-0')
     // the resume button overlays the SAME spot (absolute, right-aligned,
     // vertically centered on the 22px row) and only takes pointers while
     // shown — an invisible button must not swallow the card's clicks.
@@ -493,15 +510,14 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(resume.parentElement?.className).toContain('relative')
     expect(resume.parentElement?.className).toContain('min-h-[22px]')
 
-    // mouseEnter / mouseLeave round-trip: both nodes stay mounted with the
-    // swap classes intact (pure CSS owns the visual flip; nothing flips in
-    // state, and leaving restores the rest state).
+    // mouseEnter / mouseLeave round-trip: the visual flip is owned entirely
+    // by CSS (the classes above are static and cannot change), so there is
+    // nothing stateful to assert across the round trip — these events just
+    // prove both nodes stay mounted through it.
     fireEvent.mouseEnter(cardEl)
-    expect(stack.className).toContain('group-hover:opacity-0')
-    expect(resume.className).toContain('group-hover:opacity-100')
+    expect(screen.getByTestId('home-project-members')).toBe(stack)
     fireEvent.mouseLeave(cardEl)
-    expect(stack.className).toContain('group-hover:opacity-0')
-    expect(resume.className).toContain('group-hover:opacity-100')
+    expect(screen.getByTestId('home-project-members')).toBe(stack)
   })
 
   it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {
