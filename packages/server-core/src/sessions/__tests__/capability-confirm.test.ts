@@ -27,7 +27,7 @@ const { SessionManager, createManagedSession } = await import('../SessionManager
 
 describe('capability_confirm（POO-668 C1 补丁 18）', () => {
   let tmpRoot: string
-  let sm: SessionManager
+  let sm: import('../SessionManager.ts').SessionManager
   const events: Array<Record<string, unknown>> = []
 
   beforeEach(() => {
@@ -105,7 +105,7 @@ describe('capability_confirm（POO-668 C1 补丁 18）', () => {
   it('AC-C1-22：alwaysAllow / rememberForMinutes / persistent 一律 false；plain 允许送达 gate', async () => {
     const seeded = seed('desktop')
     const { requestId, promise } = await present(seeded)
-    const respond = (sm as unknown as { respondToPermission: SessionManager['respondToPermission'] }).respondToPermission.bind(sm)
+    const respond = (sm as unknown as { respondToPermission: (sessionId: string, requestId: string, allowed: boolean, alwaysAllow: boolean, options?: import('@polo-ai/shared/protocol').PermissionResponseOptions) => boolean }).respondToPermission.bind(sm)
     // alwaysAllow → false（且不结算 gate）。
     expect(respond(seeded.sid, requestId, true, true)).toBe(false)
     expect(respond(seeded.sid, requestId, true, false, { rememberForMinutes: 30 })).toBe(false)
@@ -120,7 +120,7 @@ describe('capability_confirm（POO-668 C1 补丁 18）', () => {
   it('AC-C1-22：拒绝路径（plain false）→ gate 结算 false（未执行）', async () => {
     const seeded = seed('desktop')
     const { requestId, promise } = await present(seeded)
-    const respond = (sm as unknown as { respondToPermission: SessionManager['respondToPermission'] }).respondToPermission.bind(sm)
+    const respond = (sm as unknown as { respondToPermission: (sessionId: string, requestId: string, allowed: boolean, alwaysAllow: boolean, options?: import('@polo-ai/shared/protocol').PermissionResponseOptions) => boolean }).respondToPermission.bind(sm)
     expect(respond(seeded.sid, requestId, false, false)).toBe(true)
     expect(await promise).toBe(false)
   })

@@ -174,7 +174,7 @@ describe('extAccess handlers — 补丁 21 自查 / AC-C1-15 / AC-C1-20', () => 
 
   it('pairRequest：成功推 presentPairRequested+changed；RATE_LIMITED 与 DISABLED 错误码（AC-C1-21 handler 侧）', async () => {
     const presented: Array<Record<string, unknown>> = []
-    deps.presentPairRequested = event => { presented.push(event as Record<string, unknown>) }
+    deps.presentPairRequested = event => { presented.push(event as unknown as Record<string, unknown>) }
     const legacy = makeCtx({ caller: { kind: 'legacy-cli' } })
     for (let i = 1; i <= 3; i++) {
       const result = await handlers.get(CH.PAIR_REQUEST)!(legacy, {

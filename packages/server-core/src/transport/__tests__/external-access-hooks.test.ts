@@ -46,11 +46,11 @@ async function startServer(opts: {
   ;(server as unknown as Record<symbol, RequestContext['caller'][]>)[SEEN] = []
   await server.listen()
   server.handle('test:whoAmI', async (ctx: RequestContext) => {
-    server[SEEN].push(ctx.caller)
+    ;(server as unknown as Record<symbol, (RequestContext['caller'])[]>)[SEEN].push(ctx.caller)
     return { caller: ctx.caller ?? null, localSocket: ctx.localSocket === true }
   })
   const url = `ws://127.0.0.1:${server.port}`
-  const harness: Harness = { server, url, seenCallers: server[SEEN] }
+  const harness: Harness = { server, url, seenCallers: (server as unknown as Record<symbol, RequestContext['caller'][]>)[SEEN] }
   servers.push(server)
   return harness
 }

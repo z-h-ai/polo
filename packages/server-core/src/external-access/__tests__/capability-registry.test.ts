@@ -28,7 +28,7 @@ function cliCaller(pairId = 'pair-1'): CapabilityCaller {
   return { kind: 'cli', pairId, clientId: 'client-1' }
 }
 
-const desktopConfirm = (fn: () => Promise<boolean>): CapabilityConfirmContext => ({
+const desktopConfirm = (fn: (req: { capabilityId: string; titleKey: string; summary: string }) => Promise<boolean>): CapabilityConfirmContext => ({
   kind: 'desktop-turn',
   sessionId: 'sess-1',
   request: fn,
