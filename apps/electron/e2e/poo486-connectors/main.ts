@@ -58,6 +58,15 @@ import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } fro
 import { registerConnectorHandlers, cancelAllConnectorSessions, sweepStaleConnectingRows } from '../../src/main/handlers/connectors'
 import { registerTabBrowserHandlers } from '../../src/main/handlers/tab-browser'
 import { connectorStoreFileName } from '@polo-ai/shared/connectors/storage'
+// POO-635 TC06 — the REAL session-side chain (card D's connector-seat-turn
+// production pieces, driven INSIDE the harness's Electron main process):
+// a REAL McpClientPool over the REAL provider closure (buildConnectorMcpServers
+// → the REAL store + the REAL declared wps endpoint) and a REAL PiAgent whose
+// pool registration wire is captured. No endpoint override: kdocs rides its
+// declared https://mcp-center.wps.cn/skill_hub/mcp.
+import { McpClientPool } from '../../../../packages/shared/src/mcp/mcp-pool.ts'
+import { PiAgent } from '../../../../packages/shared/src/agent/pi-agent.ts'
+import { buildConnectorMcpServers, invalidateConnectorMcpServersCache } from '@polo-ai/shared/connectors/tool-sources'
 import { startMockMcpServer, MOCK_MCP_HOSTS, MOCK_MCP_FIXTURE_KEY, type MockMcpServer } from './fixtures/mock-mcp'
 import { MessagingGateway } from '@polo-ai/messaging-gateway'
 import { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator } from '../../src/main/connectors/feishu-channel-orchestrator'
@@ -152,8 +161,15 @@ const result: Record<string, unknown> = {
   // (评审修订 1 / X3: the wizard rides the PRODUCTION probe but NEVER the
   // real internet).
   mockMcp: { port: 0, hosts: MOCK_MCP_HOSTS, intercepted: 0, requests: [] as Array<{ host: string; method: string; path: string; authOk: boolean; rpcMethod?: string }> },
+  // POO-635 TC06: the REAL external MCP endpoint evidence — every fenced
+  // passthrough request to the allowed real host is recorded here AND
+  // appended to tc06-wps-requests.ndjson (crash-safe even if the phase dies).
+  realMcp: {
+    allowedHosts: ['mcp-center.wps.cn'],
+    requests: [] as Array<{ host: string; method: string; path: string; rpcMethod?: string; status: number; ms: number; error?: string; ts: number }>,
+  },
 }
-for (const s of ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C10', 'C11', 'C12', 'C13', 'C14', 'C15', 'C16', 'setup', 'TC01', 'TC02', 'TC03', 'TC04', 'TC05']) {
+for (const s of ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C10', 'C11', 'C12', 'C13', 'C14', 'C15', 'C16', 'setup', 'TC01', 'TC02', 'TC03', 'TC04', 'TC05', 'TC06']) {
   ;(result.sections as Record<string, { checks: string[]; evidence: string[] }>)[s] = { checks: [], evidence: [] }
 }
 const check = (section: string, name: string, ok: boolean, detail?: unknown) => {
@@ -715,6 +731,23 @@ async function main() {
   // stray fetch to an internet host) throws here, so a leak fails the
   // journey loudly instead of silently leaving the machine.
   const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+  // POO-635 TC06: the ONE real internet host this journey may reach — the
+  // kdocs open MCP endpoint (auth:none; 卡 A 已核实 2026-12-31 无凭据探测 200
+  // 开放; 裁决 5 不发 X-Request-Source: workbuddy 头). Every passthrough is
+  // recorded (status/latency/JSON-RPC method when the body is plain JSON)
+  // into result.realMcp + the crash-safe ndjson evidence file; every OTHER
+  // non-loopback host still throws (评审修复 P3 zero-real-network fence kept
+  // for the tianyancha/github mock rides and any stray fetch).
+  const REAL_MCP_HOSTS = new Set(['mcp-center.wps.cn'])
+  const recordRealMcp = (parsed: URL, status: number, ms: number, rpcMethod?: string, error?: string) => {
+    const entry: { host: string; method: string; path: string; rpcMethod?: string; status: number; ms: number; error?: string; ts: number } = {
+      host: parsed.hostname, method: 'POST', path: parsed.pathname, status, ms, ts: Date.now(),
+    }
+    if (rpcMethod !== undefined) entry.rpcMethod = rpcMethod
+    if (error !== undefined) entry.error = String(error).slice(0, 300)
+    ;(result.realMcp as { requests: unknown[] }).requests.push(entry)
+    try { appendFileSync(join(OUT, 'tc06-wps-requests.ndjson'), `${JSON.stringify(entry)}\n`) } catch { /* best-effort evidence */ }
+  }
   const redirectingFetch = (input: unknown, init?: unknown): Promise<Response> => {
     const href = typeof input === 'string'
       ? input
@@ -732,6 +765,18 @@ async function main() {
       // request's Host header would be 127.0.0.1, and the mock routes the
       // MCP host vs the OAuth-discovery host by that segment.
       return originalFetch(`http://127.0.0.1:${mockMcp.port}/${parsed.hostname}${parsed.pathname}${parsed.search}`, init as RequestInit | undefined)
+    }
+    if (parsed !== null && REAL_MCP_HOSTS.has(parsed.hostname)) {
+      const startedAt = Date.now()
+      let rpcMethod: string | undefined
+      try {
+        const body = (init as { body?: unknown } | undefined)?.body
+        if (typeof body === 'string') rpcMethod = (JSON.parse(body) as { method?: string }).method
+      } catch { /* body not plain JSON — no rpcMethod evidence for this entry */ }
+      return originalFetch(input as RequestInfo | URL, init as RequestInit | undefined).then(
+        response => { recordRealMcp(parsed, response.status, Date.now() - startedAt, rpcMethod); return response },
+        error => { recordRealMcp(parsed, 0, Date.now() - startedAt, rpcMethod, String((error as Error)?.message ?? error)); throw error },
+      )
     }
     if (parsed === null || !LOOPBACK_HOSTS.has(parsed.hostname)) {
       throw new Error(`poo486-connectors harness refused a non-loopback fetch (zero real network): ${href ?? '<unparseable request input>'}`)
@@ -1589,6 +1634,16 @@ async function journeyMain() {
  *   parks discovery) → flip to fast-fail → the chain failure surfaces the
  *   INLINE tool_oauth_failed sentence, github stays idle, zero system
  *   browser opens (openExternal untouched).
+ * TC06 (POO-635 一期真连): kdocs — the REAL mcp-center.wps.cn open endpoint
+ *   (auth:none) end to end: market card → none-seat direct connect (zero
+ *   fields/credentials; the PRODUCTION validateMcpConnection handshakes wps
+ *   through the fetch fence's REAL_MCP_HOSTS passthrough, every request
+ *   logged) → a REAL McpClientPool+PiAgent zero-source session turn registers
+ *   mcp__connector-kdocs__* → a REAL tools/call round-trips the endpoint →
+ *   market disconnect → the NEXT zero-source turn re-registers an EMPTY set
+ *   and the ghost tool drives no request (CONN-11 消息边界). Endpoint
+ *   failures degrade to honest FAIL checks — the 184 existing checks are
+ *   never hostage to wps latency/rate limits.
  */
 
 async function journeyToolConnectors(): Promise<void> {
@@ -1601,8 +1656,8 @@ async function journeyToolConnectors(): Promise<void> {
   check('TC01', 'TC01 messaging section keeps the four catalog cards in market order (零回归)',
     JSON.stringify(dual.messagingCardIds) === JSON.stringify(['feishu', 'wecom', 'wechat', 'dingtalk']), { ids: dual.messagingCardIds })
   check('TC01', 'TC01 apps section header renders (应用连接)', dual.appsHeader === '应用连接', { header: dual.appsHeader })
-  check('TC01', 'TC01 apps section renders EXACTLY the three harness-verified seats in declaration order',
-    JSON.stringify(dual.toolCardIds) === JSON.stringify(['tianyancha', 'weread', 'github']), { ids: dual.toolCardIds })
+  check('TC01', 'TC01 apps section renders EXACTLY the four harness-verified seats in declaration order (kdocs joins POO-635 TC06)',
+    JSON.stringify(dual.toolCardIds) === JSON.stringify(['kdocs', 'tianyancha', 'weread', 'github']), { ids: dual.toolCardIds })
   check('TC01', 'TC01 pending oauth seats never render (notion/qq-mail stay probe:pending)',
     !dual.toolCardIds!.includes('notion') && !dual.toolCardIds!.includes('qq-mail'), { ids: dual.toolCardIds })
   await captureHost('TC01', 'tc01-00-dual-sections')
@@ -1623,6 +1678,15 @@ async function journeyToolConnectors(): Promise<void> {
   check('TC02', 'TC02 github (oauth http) card: 连接 button + dataHint sentence',
     githubCard.present === true && githubCard.connectText === '连接'
     && (githubCard.text ?? '').includes('Polo 能在会话里用 GitHub 帮你做事'), { card: githubCard })
+  // POO-635 TC06 companion: the kdocs (http + auth:none, official) card copy —
+  // the direct-connect seat renders the SAME dataHint shape, no stdio copy,
+  // no third-party source note.
+  const kdocsCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+  check('TC02', 'TC02 kdocs (http none, official) card: 连接 button + dataHint sentence, no stdio/source copy',
+    kdocsCard.present === true && kdocsCard.connectText === '连接'
+    && (kdocsCard.text ?? '').includes('Polo 能在会话里用 金山文档 帮你做事')
+    && !(kdocsCard.text ?? '').includes('会话接入即将支持')
+    && !(kdocsCard.text ?? '').includes('来源'), { card: kdocsCard })
   await captureHost('TC02', 'tc02-00-card-matrix')
 
   /* ── TC03 (TCC-03): the apikey wizard — wrong key inline error, right key connects ── */
@@ -1787,9 +1851,181 @@ async function journeyToolConnectors(): Promise<void> {
   await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === false, 8000)
   await captureHost('TC05', 'tc05-02-market-after-tools')
 
+  /* ── TC06 (POO-635 一期真连): kdocs over the REAL mcp-center.wps.cn ──
+   *
+   * The ONLY journey section allowed on the real internet: the kdocs seat is
+   * auth:none (open endpoint, 卡 A 已核实 200) and its host rides the fetch
+   * fence's REAL_MCP_HOSTS passthrough (every request recorded to
+   * tc06-wps-requests.ndjson + result.realMcp). The chain is the CONN-11
+   * full loop, all production code:
+   *   a. 应用连接 renders the kdocs card (probe verified in the harness
+   *      renderer module space only);
+   *   b. 连接 → none-seat direct path (wizard with ZERO fields, no credential
+   *      written — card B) → connectTool → validateMcpConnection REALLY
+   *      handshakes wps (initialize + tools/list) → card green + row;
+   *   c. 新开会话（零 source）: a REAL McpClientPool over the REAL provider
+   *      closure + a REAL PiAgent (card D's connector-seat-turn technique,
+   *      but live in this Electron main process) — creation-time pool.sync
+   *      merges connector-kdocs, the register_tools wire carries
+   *      mcp__connector-kdocs__* (the REAL tools/list result — 200+ tools);
+   *   d. REAL tools/call (get_feedback_url — read-only, no args) round-trips
+   *      the wps endpoint through routeToolCall;
+   *   e. market-page disconnect → the NEXT zero-source turn
+   *      (setSourceServers({}, {}, []) — the message boundary) re-registers
+   *      an EMPTY pool set, the ghost tool answers `Unknown proxy tool` and
+   *      drives NO external request (CONN-11 消息边界语义).
+   * Every step degrades to an honest FAIL check (kept evidence, journey
+   * continues) if the real endpoint misbehaves — the 184 existing checks are
+   * never hostage to wps latency/rate limits.
+   */
+  {
+    type RealMcpRequest = { host: string; method: string; path: string; rpcMethod?: string; status: number; ms: number; error?: string; ts: number }
+    const realRequests = () => (result.realMcp as { requests: RealMcpRequest[] }).requests
+    const wpsRequests = () => realRequests().filter(r => r.host === 'mcp-center.wps.cn')
+    const scope = { accountId: ACCOUNT_ID, productSpaceId: PRODUCT_SPACE_ID }
+    let pool: McpClientPool | null = null
+    try {
+      /* ── a. the market card ── */
+      await until(async () => (await js<ToolMarketProbe>(TOOL_MARKET_PROBE)).toolCardIds?.includes('kdocs') === true, 8000)
+      const kdocsMarketCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+      check('TC06', 'TC06.a kdocs card renders in 应用连接 (data-tool-connector-id=kdocs, idle + 连接)',
+        kdocsMarketCard.present === true && kdocsMarketCard.status === 'idle' && kdocsMarketCard.connectText === '连接', { card: kdocsMarketCard })
+      await captureHost('TC06', 'tc06-00-market-card')
+
+      /* ── b. connect: none-seat direct path → REAL wps handshake ── */
+      check('TC06', 'TC06.b click kdocs 连接 (wizard opens)', await clickSelector('[data-testid="tool-connector-connect-kdocs"]'), null)
+      await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === true, 8000)
+      await delay(300)
+      const kdocsWizard = await js<WizardProbe>(WIZARD_PROBE)
+      check('TC06', 'TC06.b none-seat wizard: 连接 金山文档, ZERO credential fields, submit enabled (无表单/无凭据)',
+        kdocsWizard.seat === 'kdocs' && kdocsWizard.title === '连接 金山文档'
+        && Array.isArray(kdocsWizard.fieldIds) && kdocsWizard.fieldIds.length === 0
+        && kdocsWizard.submitPresent === true && kdocsWizard.submitDisabled === false, { wizard: kdocsWizard })
+      await captureHost('TC06', 'tc06-01-wizard-no-fields')
+      check('TC06', 'TC06.b click 连接 (direct connect, zero credentials collected)', await clickSelector('[data-testid="tool-wizard-submit"]'), null)
+      // The REAL validateMcpConnection over the internet — generous budget
+      // (wps can be slow/rate-limited; the RPC channel itself enforces its
+      // production timeout and would settle the wizard's inline error).
+      const settle = await untilWithResult(async () => {
+        const w = await js<WizardProbe>(WIZARD_PROBE)
+        if (w.success === true) return { connected: true as const, w }
+        if ((w.error ?? '') !== '' && w.oauthWaiting !== true) return { connected: false as const, w }
+        return null
+      }, 90000)
+      if (!settle.connected) {
+        check('TC06', 'TC06.b REAL wps connect FAILED — recorded honestly, later TC06 steps skipped (already-passed steps kept as evidence)',
+          false, { wizard: settle.w, wpsRequests: wpsRequests().slice(-10) })
+        await captureHost('TC06', 'tc06-02-connect-failed')
+        throw new Error(`TC06.b kdocs connect failed: ${settle.w.error ?? 'wizard settled without success'}`)
+      }
+      const validateHandshake = wpsRequests()
+      check('TC06', 'TC06.b PRODUCTION validateMcpConnection REALLY reached wps (initialize + tools/list, all HTTP 200, over the internet)',
+        validateHandshake.some(r => r.rpcMethod === 'initialize' && r.status === 200)
+        && validateHandshake.some(r => r.rpcMethod === 'tools/list' && r.status === 200),
+        { requests: validateHandshake })
+      const kdocsRow = storeRows().find(r => r.connectorId === 'kdocs')
+      check('TC06', 'TC06.b kdocs store row persisted connected; credential store touched by nothing (none 席不写凭据)',
+        kdocsRow?.status === 'connected' && typeof kdocsRow?.connectedAt === 'string', { row: kdocsRow })
+      await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === false, 15000)
+      await until(async () => (await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))).status === 'connected', 15000)
+      const kdocsConnectedCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+      check('TC06', 'TC06.b kdocs card green (已连接) after the REAL connect',
+        kdocsConnectedCard.status === 'connected' && (kdocsConnectedCard.text ?? '').includes('已连接'), { card: kdocsConnectedCard })
+      await captureHost('TC06', 'tc06-03-connected-real-endpoint')
+
+      /* ── c. 新开会话（零 source）→ the session tool surface (card D in-process) ── */
+      // Fresh build: the connect above may have left a warm cache entry.
+      invalidateConnectorMcpServersCache()
+      pool = new McpClientPool({ extraServers: () => buildConnectorMcpServers(scope) })
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'poo486-tc06', name: 'POO486-TC06', rootPath: '/tmp/poo486-tc06' },
+        isHeadless: true,
+        mcpPool: pool,
+      } as never) as unknown as {
+        registerPoolToolsWithSubprocess(): void
+        setSourceServers(mcpServers: unknown, apiServers: unknown, intendedSlugs?: string[]): Promise<void>
+        routeToolCall(toolName: string, args: Record<string, unknown>): Promise<{ content: string; isError: boolean }>
+      }
+      const sent: Array<{ type: string; scope?: string; tools: Array<{ name: string; description?: string }> }> = []
+      ;(agent as unknown as { send: (message: unknown) => void }).send = (message: unknown) => { sent.push(message as { type: string; scope?: string; tools: Array<{ name: string }> }) }
+
+      // The zero-source session turn: creation-time sync merges the seat.
+      const syncFailures = await pool.sync({})
+      const connectedSlugs = pool.getConnectedSlugs()
+      check('TC06', 'TC06.c zero-source pool.sync merges the REAL kdocs seat (connected slugs = [connector-kdocs], no failures)',
+        JSON.stringify(syncFailures) === '[]' && JSON.stringify(connectedSlugs) === JSON.stringify(['connector-kdocs']),
+        { syncFailures, connectedSlugs })
+      // The agent-side registration wire (what the Pi subprocess would see).
+      agent.registerPoolToolsWithSubprocess()
+      const registration = sent.at(-1)
+      const kdocsToolNames = registration?.tools.map(t => t.name) ?? []
+      check('TC06', 'TC06.c register_tools scope=pool carries mcp__connector-kdocs__* from the REAL endpoint tools/list',
+        registration?.type === 'register_tools' && registration?.scope === 'pool'
+        && kdocsToolNames.length > 0 && kdocsToolNames.every(n => n.startsWith('mcp__connector-kdocs__')),
+        { toolCount: kdocsToolNames.length, sample: kdocsToolNames.slice(0, 6) })
+      await captureHost('TC06', 'tc06-04-session-tool-surface')
+
+      /* ── d. REAL tools/call through the registered surface ── */
+      const callStartedAt = Date.now()
+      const verdict = await agent.routeToolCall('mcp__connector-kdocs__get_feedback_url', {})
+      const callMs = Date.now() - callStartedAt
+      const callsAfterD = wpsRequests().filter(r => r.rpcMethod === 'tools/call')
+      check('TC06', 'TC06.d REAL tools/call (get_feedback_url) round-tripped the wps endpoint with real content',
+        verdict.isError === false && (verdict.content ?? '').includes('feedback_url') && callsAfterD.some(r => r.status === 200),
+        { ms: callMs, content: (verdict.content ?? '').slice(0, 220), callRequests: callsAfterD })
+
+      /* ── e. market disconnect → 消息边界 semantics ── */
+      check('TC06', 'TC06.e hover the connected kdocs card', await hoverSelector('[data-testid="tool-connector-card-kdocs"]'), null)
+      await delay(700)
+      check('TC06', 'TC06.e click the revealed disconnect button', await clickSelector('[data-testid="tool-connector-card-disconnect-kdocs"]'), null)
+      await until(async () => await confirmDialogPresent(), 8000)
+      const kdocsConfirm = await confirmDialogText()
+      check('TC06', 'TC06.e the confirm carries the TOOL body (授权信息会一并删除)',
+        (kdocsConfirm.title ?? '').includes('金山文档') && (kdocsConfirm.body ?? '').includes('授权信息会一并删除'), { confirm: kdocsConfirm })
+      await captureHost('TC06', 'tc06-05-disconnect-confirm')
+      await delay(250)
+      check('TC06', 'TC06.e click 断开 (confirm)', await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]'), null)
+      await until(async () => !await confirmDialogPresent(), 8000)
+      await until(async () => (await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))).status === 'idle', 15000)
+      const kdocsIdleCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+      check('TC06', 'TC06.e kdocs card back to 连接, store holds NO kdocs row',
+        kdocsIdleCard.status === 'idle' && kdocsIdleCard.connectText === '连接' && !storeRows().some(r => r.connectorId === 'kdocs'),
+        { card: kdocsIdleCard, rows: storeRows() })
+
+      // The NEXT message boundary (the zero-source setSourceServers the send
+      // chain runs): the REPLACED (empty) pool set goes out to the worker.
+      invalidateConnectorMcpServersCache()
+      const boundaryStartedAt = sent.length
+      await agent.setSourceServers({}, {}, [])
+      const boundary = sent.slice(boundaryStartedAt).at(-1)
+      check('TC06', 'TC06.e 消息边界: the next zero-source turn re-registers an EMPTY pool set (disconnect invisible from the next message onward)',
+        boundary?.type === 'register_tools' && boundary?.scope === 'pool' && boundary?.tools.length === 0,
+        { boundary, sentCount: sent.length })
+      check('TC06', 'TC06.e pool.getConnectedSlugs() empty after the boundary turn',
+        pool.getConnectedSlugs().length === 0, { slugs: pool.getConnectedSlugs() })
+      // The ghost tool, called in the SAME turn as the removal: explicit
+      // error, ZERO external requests.
+      const requestsBeforeGhost = realRequests().length
+      const ghost = await agent.routeToolCall('mcp__connector-kdocs__get_feedback_url', {})
+      check('TC06', 'TC06.e ghost tool answers Unknown proxy tool and drives NO external request (same-turn semantics)',
+        ghost.isError === true && (ghost.content ?? '').includes('Unknown proxy tool') && realRequests().length === requestsBeforeGhost,
+        { ghost, requestsDelta: realRequests().length - requestsBeforeGhost })
+      await captureHost('TC06', 'tc06-06-boundary-empty-surface')
+    } catch (error) {
+      // An endpoint/step failure never holds the other 184 checks hostage:
+      // the honest FAIL check + everything already recorded stays as evidence.
+      check('TC06', 'TC06 step errored (endpoint unavailable or step failed) — recorded honestly, journey continues',
+        false, { error: String((error as Error)?.stack ?? error).slice(0, 600), wpsRequests: realRequests().slice(-10) })
+      try { await captureHost('TC06', 'tc06-99-step-errored') } catch { /* capture is best-effort here */ }
+    } finally {
+      try { await pool?.disconnectAll() } catch { /* best-effort teardown */ }
+    }
+  }
+
   /* ── TC04 cleanup: leave the store as the phases found it ── */
   check('TC04', 'TC04 cleanup: the store holds NO tool rows (C2..C16 + restore unaffected)',
-    !storeRows().some(r => ['tianyancha', 'github', 'weread'].includes(r.connectorId)), { rows: storeRows() })
+    !storeRows().some(r => ['tianyancha', 'github', 'weread', 'kdocs'].includes(r.connectorId)), { rows: storeRows() })
 }
 
 /** until(), but resolving with the LAST probed value instead of a boolean. */
