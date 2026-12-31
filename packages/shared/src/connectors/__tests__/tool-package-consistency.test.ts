@@ -100,11 +100,15 @@ describe('tool connector package consistency (POO-635/636)', () => {
   })
 
   it('ships every seat probe:pending until card E flips them (TCA-01/02)', () => {
-    for (const pkg of TOOL_CONNECTOR_PACKAGES) {
-      expect(pkg.probe.status).toBe('pending')
-    }
-    // So the 应用连接 section starts empty on purpose.
-    expect(LISTED_TOOL_CONNECTOR_PACKAGES).toEqual([])
+    // Card E flipped exactly one seat so far — kdocs, the only seat with a
+    // full live acceptance record (TC06: real wps MCP, 242 tools, tools/call
+    // 200, message-boundary empty set). Every flip must land here + in that
+    // seat's probe.note, or this tripwire goes red.
+    const flipped = TOOL_CONNECTOR_PACKAGES.filter(pkg => pkg.probe.status !== 'pending').map(pkg => pkg.id)
+    expect(flipped).toEqual(['kdocs'])
+    const verified = TOOL_CONNECTOR_PACKAGES.filter(pkg => pkg.probe.status === 'verified').map(pkg => pkg.id)
+    expect(verified).toEqual(['kdocs'])
+    expect(LISTED_TOOL_CONNECTOR_PACKAGES.map(pkg => pkg.id)).toEqual(['kdocs'])
     // 轻流 stays declared but its pending probe keeps it out of LISTED (一期不上架).
     expect(BY_ID.get('qingflow')?.probe.status).toBe('pending')
   })

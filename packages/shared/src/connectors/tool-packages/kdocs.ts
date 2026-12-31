@@ -19,7 +19,9 @@ export const KDOCS_TOOL_PACKAGE: ToolConnectorPackage = {
   auth: { kind: 'none' },
   endpoint: { kind: 'http', url: 'https://mcp-center.wps.cn/skill_hub/mcp' },
   probe: {
-    status: 'pending',
-    note: '端点已核实（WorkBuddy 缓存 kdocs/mcp.json）；2026-12-31 无凭据试探 200（开放）；按主卡裁决 5 不发 X-Request-Source: workbuddy 头',
+    status: 'verified',
+    via: 'static',
+    checkedAt: '2026-12-31',
+    note: '真连验收留证（POO-635 TC06，2026-12-31）：生产 validateMcpConnection 真连 initialize/tools/list 200；会话注册 242 个 mcp__connector-kdocs__* 工具；routeToolCall 真回 tools/call 200（51ms）；断开后消息边界空集。端点核实（WorkBuddy 缓存 kdocs/mcp.json）+ 2026-12-31 无凭据试探 200（开放）；按主卡裁决 5 不发 X-Request-Source: workbuddy 头',
   },
 }
