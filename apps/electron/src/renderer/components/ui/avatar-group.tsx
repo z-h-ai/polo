@@ -2,6 +2,12 @@
  * AvatarGroup - Display overlapping avatars with overflow indicator
  *
  * Shows up to `max` avatars with slight overlap, plus a "+N" badge for overflow.
+ * POO-624 (POO-430 Q7-A 定案): the faces overlap by -6px and each carries a
+ * 2px surface ring drawn INSIDE its edge (an absolutely-positioned overlay —
+ * layout stays at the face's own size, matching the design's border-box
+ * `.ph-av`); the badge is a CIRCLE the same size as the faces (`--ph-fg-10`
+ * background / `--ph-fg-70` text → the `foreground-10`/`foreground-70`
+ * tokens), not a capsule.
  */
 
 import * as React from 'react'
@@ -14,11 +20,11 @@ interface AvatarGroupProps extends React.HTMLAttributes<HTMLDivElement> {
   /** POO-624: an explicit overflow total — when present the badge reads
    * `+overflowCount`, overriding the children−max derivation (a caller counts
    * from `memberCount`, which can exceed the preview it renders). Absent →
-   * the legacy derivation, byte-identical behavior. */
+   * the legacy derivation. */
   overflowCount?: number
   /** POO-624: extra classes for the "+N" badge — merged AFTER the defaults
-   * (`h-4 w-4 text-[14px]`), so `size-[20px] text-[11px]` wins via
-   * tailwind-merge and the badge matches the avatars it sits with. */
+   * (`size-[22px] text-[9.5px] font-bold`), so a caller override wins via
+   * tailwind-merge. */
   badgeClassName?: string
 }
 
@@ -30,12 +36,16 @@ export function AvatarGroup({ children, max = 3, className, overflowCount, badge
   return (
     <div className={cn("flex -space-x-1.5", className)} {...rest}>
       {shown.map((child, i) => (
-        <div key={i} className="ring-1 ring-background rounded-full">
+        <div key={i} className="relative rounded-full">
           {child}
+          {/* The separator ring rides INSIDE the face's edge (inset overlay,
+          like the design's 2px border-box ring) so the face keeps its own
+          size and the ring never grows the stack. */}
+          <span aria-hidden="true" className="pointer-events-none absolute inset-0 rounded-full border-2 border-surface" />
         </div>
       ))}
       {overflow > 0 && (
-        <div className={cn("flex items-center justify-center h-4 w-4 rounded-full bg-muted text-[14px] font-medium text-muted-foreground ring-1 ring-background", badgeClassName)}>
+        <div className={cn("flex items-center justify-center size-[22px] rounded-full border-2 border-surface bg-foreground-10 text-[9.5px] font-bold text-foreground-70", badgeClassName)}>
           +{overflow}
         </div>
       )}
