@@ -366,7 +366,15 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
     // false（与 AC-C2-12 的 --json 口径相反）。自撤分支把关闭推迟到响应
     // 写出之后的宏任务；撤他人（渲染方）仍即时关。
     deps.confirmations.cancelConfirmsForPair(pairId)
-    deps.closePairConnections(pairId)
+    // P2-1：配对方自撤时连接关闭让路给响应——terminate 若抢在响应写出
+    // 之前执行，polo unpair 按「Connection lost」分支误报 serverRevoked:
+    // false（与 AC-C2-12 的 --json 口径相反）。自撤分支把关闭推迟到响应
+    // 写出之后的宏任务；撤他人（渲染方）仍即时关。
+    if (caller.kind === 'paired') {
+      setTimeout(() => deps.closePairConnections(pairId), 0)
+    } else {
+      deps.closePairConnections(pairId)
+    }
     auditPairEvent(deps.auditLog, 'revoked', { pairId, name: pair?.name })
     pushChanged()
     return { ok: true as const }
