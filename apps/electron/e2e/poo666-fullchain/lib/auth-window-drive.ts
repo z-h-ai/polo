@@ -126,7 +126,9 @@ export const AUTH_CREATE_WORDS = ['创建', '创建应用'] as const
  * 预填值由 663 代改写为「<用户名>的Polo AI」。
  */
 export const AUTH_NAME_INPUT_SELECTORS = [
-  'input.ud__native-input[type="text"]',
+  // 活页再校准（run1b next5 实证）：真实输入框无 type 属性（IDL 默认才是 text），
+  // CSS 属性选择器 [type="text"] 不中——去掉属性限定，类名已足够特异。
+  'input.ud__native-input',
   '.app-create-input',
   'input[placeholder*="应用名称"]',
   'input[placeholder*="名称"]',

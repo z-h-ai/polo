@@ -156,7 +156,7 @@ describe('授权窗 page functions（auth-create / consent / login 样本）', (
   })
 
   it('名称输入框候选清单以活页实证的 ud__native-input 打头（活页校准改这里）', () => {
-    expect(AUTH_NAME_INPUT_SELECTORS[0]).toBe('input.ud__native-input[type="text"]')
+    expect(AUTH_NAME_INPUT_SELECTORS[0]).toBe('input.ud__native-input')
     // 旧合成样本选择器保留在候选尾部（样本未跟进时兜底）。
     expect(AUTH_NAME_INPUT_SELECTORS).toContain('.app-create-input')
   })
