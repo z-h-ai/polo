@@ -10,16 +10,19 @@
  *
  * 骨架提交：函数体为空——C1 后续提交把聚合器调用接进 registerCoreRpcHandlers
  * 时，未注册任何执行器的 invokeCapability 一律 CAPABILITY_UNAVAILABLE
- * （fail closed），所以空实现是安全的零行为。
+ * （fail closed），所以空实现是安全的零行为。POO-671 C4 追加两行注册：
+ * 域A 十个项目执行器与域B 四个资料库执行器在此装配。
  */
 
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../../handlers/handler-deps'
+import { registerProjectCapabilityExecutors } from './project'
+import { registerLibraryCapabilityExecutors } from './library'
 
 export function registerServerCoreCapabilityExecutors(
-  _deps: HandlerDeps,
-  _server: RpcServer,
+  deps: HandlerDeps,
+  server: RpcServer,
 ): void {
-  // C4 appends: registerProjectCapabilityExecutors(deps, server)
-  // C4 appends: registerLibraryCapabilityExecutors(deps, server)
+  registerProjectCapabilityExecutors(deps, server)
+  registerLibraryCapabilityExecutors(deps, server)
 }
