@@ -16821,6 +16821,15 @@ export class SessionManager implements ISessionManager {
           sessionLog.info(`Applied ${mcpCount} MCP + ${apiCount} API sources to session ${sessionId} (${allSources.length} total)`)
         }
         sendSpan.mark('servers.applied')
+      } else {
+        // POO-639 D1: a zero-source turn must EXPLICITLY clear the agent's
+        // source set instead of leaving whatever the previous turn applied.
+        // agent.setSourceServers({}, {}, []) syncs the pool AND re-registers
+        // the (empty) proxy tool set with the Pi subprocess, so tools whose
+        // source was disconnected / expired / disabled since the last turn
+        // disappear at this message boundary. A bare mcpPool.sync would NOT
+        // reach the subprocess (no register_tools) and would leave ghosts.
+        await agent.setSourceServers({}, {}, [])
       }
     } catch (prepError) {
       sendSpan.mark('prep.failed')

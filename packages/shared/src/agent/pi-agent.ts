@@ -1459,7 +1459,8 @@ export class PiAgent extends BaseAgent {
     this.assertBackendSessionToolParity();
     this.sendSessionToolRegistration();
 
-    // If pool has source tools, register them with the subprocess.
+    // Register the pool's (possibly empty) source-tool set with the
+    // subprocess — replace semantics mean the full set, even when empty.
     this.registerPoolToolsWithSubprocess();
   }
 
@@ -1595,18 +1596,23 @@ export class PiAgent extends BaseAgent {
 
   /**
    * Send pool's proxy tool defs to subprocess for model visibility.
+   *
+   * POO-639 D1: sent UNCONDITIONALLY — even an EMPTY pool set goes out so
+   * the subprocess's replace-semantics registry actually removes source
+   * tools when the last one disappears (disconnect / expiry / user disabled
+   * a source). Sends that happen before the subprocess exists are dropped
+   * harmlessly (stdin not writable); the ready path re-registers the full
+   * set afterwards (registerPoolToolsWithSubprocess runs again on ready).
    */
   private registerPoolToolsWithSubprocess(): void {
     if (this.managedFileOnly || !this.mcpPool) return;
     const proxyDefs = this.mcpPool.getProxyToolDefs();
-    if (proxyDefs.length > 0) {
-      this.send({
-        type: 'register_tools',
-        tools: proxyDefs,
-        scope: 'pool',
-      });
-      this.debug(`Registered ${proxyDefs.length} MCP source tools from pool with subprocess`);
-    }
+    this.send({
+      type: 'register_tools',
+      tools: proxyDefs,
+      scope: 'pool',
+    });
+    this.debug(`Registered ${proxyDefs.length} MCP source tools from pool with subprocess`);
   }
 
   /**
