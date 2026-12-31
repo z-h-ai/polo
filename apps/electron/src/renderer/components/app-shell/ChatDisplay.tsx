@@ -411,10 +411,18 @@ interface ChatDisplayProps {
   /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
   onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
   /**
-   * POO-260 U-C6/U-C12 先位: the latest memory_notice info text (statusType
-   * 'memory_notice') — rendered as the 「已记住：……」 line; absent → nothing.
+   * POO-260 U-C12: host open for ONE history digest's source session — the
+   * host resolves the LOCAL session (reads it via getSessionMessages), finds
+   * the user message nearest the digest's occurredAt (原则 22 顶对齐) and
+   * navigates with the existing focusMessage deep link. Return false (or
+   * absent) → the references row shows the notOnDevice hint instead.
    */
-  memoryNotice?: string
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean
+  /**
+   * POO-260 U-C12: host open for the manage page (the 「已记住」 notice
+   * line's disclosure-layer entry → the memory manage tab).
+   */
+  onOpenMemoryManage?: () => void
   /**
    * POO-332 T5 (丙卡 P9): the transfer result rows' jump — the file PAGE with
    * the row highlighted (NOT the sidebar preview; that is onOpenProjectAsset).
@@ -762,7 +770,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectFile,
   memoryReferencesByTurnId,
   onOpenMemoryEntry,
-  memoryNotice,
+  onOpenHistorySession,
+  onOpenMemoryManage,
   onOpenProjectFilesView,
   projectComposer,
   projectSkillDraftCards,
@@ -2225,6 +2234,24 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // historical card during streaming instead of re-rendering the whole
   // conversation per text delta.
   const previousTurnsRef = React.useRef<Turn[]>([])
+  // POO-260 U-C12: the injected-set map for the 「参考了 N 条记忆」 row —
+  // read from the server-stamped final assistant messages
+  // (takeMemoryReferencesForTurn 生产调用); keyed by backend turnId.
+  const stampedMemoryReferencesByTurnId = React.useMemo(() => {
+    const map: Record<string, MemoryReferenceItem[]> = {}
+    for (const message of session?.messages ?? []) {
+      if (message.role !== 'assistant' || !message.turnId) continue
+      const refs = message.memoryReferences
+      if (!Array.isArray(refs) || refs.length === 0) continue
+      const list = map[message.turnId] ?? (map[message.turnId] = [])
+      for (const ref of refs) {
+        if (list.some(existing => existing.id === ref.id)) continue
+        list.push({ id: ref.id, ...(ref.title ? { title: ref.title } : {}), via: 'injected' })
+      }
+    }
+    return map
+  }, [session?.messages])
+
   const allTurns = React.useMemo(() => {
     const nextTurns = session
       ? groupMessagesByTurn(session.messages, { isSessionProcessing: session.isProcessing }, previousTurnsRef.current)
@@ -3010,6 +3037,30 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
                     // System turns (error, status, info, warning) - render with MemoizedMessageBubble
                     if (turn.type === 'system') {
+                      // POO-260 U-C12: the 「已记住：……」 notice line rides ITS
+                      // OWN info message (statusType 'memory_notice') — it lands
+                      // after the turn it belongs to (沉淀在回合后 15s+ 排水),
+                      // renders as the quiet one-line face with the disclosure
+                      // layer; persisted (reload-safe), never a chat bubble.
+                      if (turn.message.statusType === 'memory_notice') {
+                        return (
+                          <div
+                            key={turnKey}
+                            ref={el => { if (el) turnRefs.current.set(turnKey, el); else turnRefs.current.delete(turnKey) }}
+                            tabIndex={-1}
+                            data-latest-highlight={isLatestHighlighted || undefined}
+                            className={cn(
+                              "rounded-lg transition-all duration-200",
+                              isLatestHighlighted && "outline outline-2 outline-info outline-offset-2",
+                            )}
+                          >
+                            <MemoryNoticeLine
+                              message={turn.message.content}
+                              onOpenManage={onOpenMemoryManage}
+                            />
+                          </div>
+                        )
+                      }
                       // POO-567 (Q8-A 更轻量留痕 → review P1-3): the server
                       // records the 「直接执行」 choice as an info message
                       // carrying statusType plan_mode_declined — classified
@@ -3179,7 +3230,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onOpenProjectEntry={handleOpenProjectEntryForTurn}
                         // POO-260 U-C6/U-C12 先位: the memory reference row
                         // （注入 ∪ 工具命中；批 3 接数据链与点击回链）。
-                        memoryReferences={memoryReferencesByTurnId?.[turn.turnId]}
+                        memoryReferences={memoryReferencesByTurnId?.[turn.turnId] ?? stampedMemoryReferencesByTurnId[turn.turnId]}
                         onOpenMemoryEntry={onOpenMemoryEntry}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.
@@ -3332,9 +3383,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                           }
                         }}
                       />
-                      {memoryNotice ? (
-                        <MemoryNoticeLine message={memoryNotice} />
-                      ) : null}
                       </div>
                     )
                   })

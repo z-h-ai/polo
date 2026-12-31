@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next'
 import {
   CONNECTOR_APP_ID,
+  MEMORY_APP_ID,
   POLO_APP_ID,
   type AdminConsoleTabKind,
   type AppDefinition,
@@ -44,6 +45,9 @@ export function localizedTabTitle(
   if (tab.appId === POLO_APP_ID || tab.type === 'polo') return t('tabName.poloAssistant')
   // POO-486 U0: the connector market builtin resolves at render time too.
   if (tab.appId === CONNECTOR_APP_ID || tab.id === CONNECTOR_APP_ID) return t('connector.tabTitle')
+  // POO-260 U-C11: the memory manage page builtin resolves at render time
+  // (the persisted zh-Hans literal is only a fallback, same as the connector).
+  if (tab.appId === MEMORY_APP_ID || tab.id === MEMORY_APP_ID) return t('memory.app.tabTitle')
   return tab.title
 }
 
@@ -55,5 +59,7 @@ export function localizedAppName(
   if (app.id === POLO_APP_ID) return t('tabName.poloAssistant')
   // POO-486 U0: the connector market builtin keeps the same render-time rule.
   if (app.id === CONNECTOR_APP_ID) return t('connector.tabTitle')
+  // POO-260 U-C11: the memory builtin's name rides the same rule.
+  if (app.id === MEMORY_APP_ID) return t('memory.app.tabTitle')
   return app.name
 }

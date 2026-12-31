@@ -536,6 +536,30 @@ export const RPC_CHANNELS = {
     /** Main → renderer push: { state: reading|thinking|done|capped|empty|failed, source? }. */
     PROGRESS: 'insight:progress',
   },
+  // POO-260 U-C11 — the personal-memory manage page (管理面): LOCAL_ONLY
+  // channels; the trusted Admin session is derived Main-side on every call
+  // (never from renderer arguments) and the MemoryAdminClient rides it. Every
+  // reply is a STRUCTURED outcome ({ok:true,data}|{ok:false,code,message}) —
+  // pm_* codes ride the body so the renderer can map them to copy (失败三分
+  // 语义保持：故障绝不折叠成空列表，见 memory-handler.ts 头注)。
+  memory: {
+    /** Cheap local-only gate: {visible:boolean}（已登录＋运营开；不发网络）。 */
+    VISIBILITY: 'memory:visibility',
+    CAPABILITIES: 'memory:capabilities',
+    GET_SETTINGS: 'memory:getSettings',
+    UPDATE_SETTINGS: 'memory:updateSettings',
+    LIST_ENTRIES: 'memory:listEntries',
+    ENTRY_DETAIL: 'memory:entryDetail',
+    UPDATE_ENTRY: 'memory:updateEntry',
+    TRASH_ENTRY: 'memory:trashEntry',
+    RESTORE_ENTRY: 'memory:restoreEntry',
+    RESTORE_ENTRY_VERSION: 'memory:restoreEntryVersion',
+    LIST_HISTORY: 'memory:listHistory',
+    TRASH_HISTORY: 'memory:trashHistory',
+    LIST_SUPPRESSIONS: 'memory:listSuppressions',
+    RELEASE_SUPPRESSION: 'memory:releaseSuppression',
+    LIST_ORGANIZE_RUNS: 'memory:listOrganizeRuns',
+  },
   productSpace: {
     LIST: 'product-space:list',
     CATALOG: 'product-space:catalog',

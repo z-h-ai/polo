@@ -4,6 +4,8 @@ import {
   CONNECTOR_APP_ID,
   CONNECTOR_TAB,
   CONNECTOR_TAB_ID,
+  MEMORY_TAB,
+  MEMORY_TAB_ID,
   createTabId,
   HOME_TAB_ID,
   normalizeInstalledApps,
@@ -176,6 +178,24 @@ export const openConnectorTabAtom = atom(
     if (options?.focusConnectorId) {
       set(requestConnectorFocusAtom, options.focusConnectorId)
     }
+  },
+)
+
+/**
+ * POO-260 U-C11: the singleton memory manage page tab (constant id
+ * `MEMORY_TAB_ID`; `polo://memory` is a marker URL, never a webview
+ * location). Re-entering focuses the existing tab instead of stacking a
+ * duplicate; the tab persists across restarts like the connector's.
+ */
+export const openMemoryTabAtom = atom(
+  null,
+  (get, set) => {
+    if (!get(openTabsAtom).some((tab) => tab.id === MEMORY_TAB_ID)) {
+      // Append like every other tab (the ⌘-digit mapping must not renumber
+      // mid-session — same rule as the connector above).
+      set(openTabsAtom, [...get(openTabsAtom), MEMORY_TAB])
+    }
+    set(activeTabIdAtom, MEMORY_TAB_ID)
   },
 )
 

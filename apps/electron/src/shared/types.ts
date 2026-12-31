@@ -1827,6 +1827,40 @@ export interface ElectronAPI {
   // outcome (held / held-by-other / unavailable / forbidden / released) —
   // downgrades ride the return value, never a throw with details.
   pcEditLease(input: import('@polo-ai/shared/protocol').PcEditLeaseInput): Promise<import('@polo-ai/shared/protocol').PcEditLeaseResult>
+
+  // POO-260 U-C11: the personal-memory manage page family. Handlers answer
+  // STRUCTURED outcomes — {ok:true,data} | {ok:false,code,message} — so the
+  // renderer branches on the shape (pm_* codes ride the body; 失败三分由
+  // main handler 保：故障绝不折叠成空列表).
+  memoryVisibility(): Promise<{ visible: boolean }>
+  memoryCapabilities(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryCapabilities } | { ok: false; code: string; message: string }>
+  memoryGetSettings(): Promise<{ ok: true; data: { enabled: boolean } } | { ok: false; code: string; message: string }>
+  memoryUpdateSettings(input: { enabled: boolean }): Promise<{ ok: true; data: { enabled: boolean } } | { ok: false; code: string; message: string }>
+  memoryListEntries(input: {
+    q?: string
+    category?: 'preference' | 'ongoing' | 'lesson' | 'background'
+    layer?: 'global' | 'project'
+    status?: 'active' | 'archived' | 'trashed'
+    cursor?: string
+    limit?: number
+  }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryListResponse } | { ok: false; code: string; message: string }>
+  memoryEntryDetail(input: { entryId: string }): Promise<{
+    ok: true
+    data: {
+      entry: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto
+      versions: { contentVersion?: number; items: Array<Record<string, unknown>> }
+      related: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto[]
+    }
+  } | { ok: false; code: string; message: string }>
+  memoryUpdateEntry(input: { entryId: string; title?: string; body?: string; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
+  memoryTrashEntry(input: { entryId: string; expectedRevision: number }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryRestoreEntry(input: { entryId: string; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
+  memoryRestoreEntryVersion(input: { entryId: string; version: number; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
+  memoryListHistory(input: { q?: string; sinceDays?: number; cursor?: string; limit?: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryHistoryListResponse } | { ok: false; code: string; message: string }>
+  memoryTrashHistory(input: { digestId: string }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryListSuppressions(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemorySuppressionDto[] } | { ok: false; code: string; message: string }>
+  memoryReleaseSuppression(input: { suppressionId: string }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryListOrganizeRuns(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryOrganizeRunDto[] } | { ok: false; code: string; message: string }>
   pcUploadFile(input: import('@polo-ai/shared/protocol').PcUploadFileInput): Promise<import('@polo-ai/shared/protocol').PcCompleteUploadResponse>
   // POO-385: the upload engine — ONE streamed size+sha256 pass in the MAIN
   // process (the renderer never whole-reads a file to hash it), a cancel for

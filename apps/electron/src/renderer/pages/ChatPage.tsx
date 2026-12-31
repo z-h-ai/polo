@@ -23,7 +23,10 @@ import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu
 import { StyledDropdownMenuContent, StyledDropdownMenuItem, StyledDropdownMenuSeparator } from '@/components/ui/styled-dropdown'
 import { useAppShellContext, usePendingPermission, usePendingCredential, usePendingQuestion, usePendingPlanModeRequest, useSessionOptionsFor, useSession as useSessionData } from '@/context/AppShellContext'
 import { rendererPerf } from '@/lib/perf'
-import { routes } from '@/lib/navigate'
+import { navigate, routes } from '@/lib/navigate'
+import { openMemoryTabAtom } from '@/atoms/tab-browser'
+import { sessionAtomFamily } from '@/atoms/sessions'
+import type { MemoryReferenceItem } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
 import { coerceInputText } from '@/lib/input-text'
 import { deriveSessionMessagesLoadState, formatSessionLoadFailure, isSessionSendBlockedByLoadState } from '@/lib/session-load'
@@ -1200,6 +1203,43 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       console.error('Failed to open the project file preview tab:', error)
     })
   }, [sessionId, projectScope])
+  const setMemoryTabOpen = useSetAtom(openMemoryTabAtom)
+  const getStore = useStore()
+  // ── POO-260 U-C12 — the chat face's memory outlets ───────────────────────
+  // 条目 → 单例记忆管理页 tab；历史提炼 → 本机回链（读该会话找 occurredAt
+  // 之前最近的一条用户消息，走既有 focusMessage 深链＝视口顶对齐，原则 22）；
+  // 本机无该会话 → 返回 false，引用行显示 notOnDevice 行内提示。
+  const openMemoryManage = useCallback(() => {
+    setMemoryTabOpen()
+  }, [setMemoryTabOpen])
+  const openMemoryEntry = useCallback((_entryId: string, _item: MemoryReferenceItem) => {
+    setMemoryTabOpen()
+  }, [setMemoryTabOpen])
+  const openHistorySession = useCallback((item: MemoryReferenceItem): boolean => {
+    const sessionId = item.sourceSessionId
+    if (!sessionId) return false
+    let sessionRecord: { messages?: Array<{ id: string; role: string; timestamp: number }> } | null = null
+    try {
+      const raw = getStore.get(sessionAtomFamily(sessionId))
+      sessionRecord = (raw as { messages?: Array<{ id: string; role: string; timestamp: number }> } | null) ?? null
+    } catch {
+      sessionRecord = null
+    }
+    const messages = sessionRecord?.messages ?? []
+    if (messages.length === 0) {
+      // 内存态没有（未打开/另一设备）→ notOnDevice（不静默）。
+      return false
+    }
+    const occurredAt = typeof (item as { occurredAt?: unknown }).occurredAt === 'number'
+      ? (item as unknown as { occurredAt: number }).occurredAt
+      : Number.MAX_SAFE_INTEGER
+    const candidates = messages.filter(message => message.role === 'user' && message.timestamp <= occurredAt)
+    const target = candidates.length > 0 ? candidates[candidates.length - 1]! : undefined
+    if (!target) return false
+    navigate(routes.view.allSessions(sessionId, { focusMessage: target.id }))
+    return true
+  }, [getStore])
+
   const handlePreviewProjectEntry = React.useCallback((entryId: string, item?: { version?: number | null; name?: string }) => {
     void window.electronAPI?.browserArea?.openFile?.({
       sessionId,

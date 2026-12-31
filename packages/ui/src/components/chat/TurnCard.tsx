@@ -46,6 +46,7 @@ import { splitGenUiByReply } from './genui-placement'
 import { DistillSuggestionCard, isDistillCapableActivity, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { MemoryReferencesLine, type MemoryReferenceItem } from './MemoryReferencesLine'
+import { parseMemoryRefs } from './memory-refs'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
 import { ChatTransferRows, type ChatTransferRowActions } from './ChatTransferRow'
 import { chatTransferMemoSignature, chatTransferToolUseIdsOf, type ChatTransferProgressSnapshot } from './chat-transfer-result'
@@ -444,6 +445,10 @@ export interface TurnCardProps {
   memoryReferences?: MemoryReferenceItem[]
   /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
   onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
+  /** POO-260 U-C12: open ONE history digest's source session (the host
+   * navigates + top-aligns the user message, 原则 22). Returning false (or
+   * absent) → the row shows the notOnDevice hint instead. */
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */
@@ -3206,6 +3211,7 @@ export const TurnCard = React.memo(function TurnCard({
   onOpenProjectAsset,
   onOpenProjectEntry,
   memoryReferences,
+  onOpenHistorySession,
   onOpenMemoryEntry,
   onAcceptPlan,
   onAcceptPlanWithCompact,
@@ -3483,6 +3489,15 @@ export const TurnCard = React.memo(function TurnCard({
   const projectRefs = useMemo(
     () => parseProjectRefs(sortedActivities),
     [sortedActivities]
+  )
+
+  // POO-260 U-C12 「参考了 N 条记忆」: the injected set (stamped on the
+  // turn's final assistant message by the server — takeMemoryReferencesForTurn)
+  // unions the memory_search tool hits parsed from this turn's completed tool
+  // messages (parseMemoryRefs — PC_REFS_V1 discipline). Empty → no row.
+  const memoryRefs = useMemo(
+    () => parseMemoryRefs(sortedActivities, memoryReferences),
+    [sortedActivities, memoryReferences]
   )
 
   // Don't render if nothing to show and turn is complete
@@ -3941,8 +3956,9 @@ export const TurnCard = React.memo(function TurnCard({
           row rides the SAME slot family right after the project refs row.
           Empty (no injected ∪ tool-hit items this turn) renders nothing. */}
       <MemoryReferencesLine
-        items={memoryReferences ?? []}
+        items={memoryRefs}
         onOpenMemoryEntry={onOpenMemoryEntry}
+        onOpenHistorySession={onOpenHistorySession}
       />
 
       {/* POO-331 S5 (D7) + POO-332 T5: the chat-side transfer result rows —
@@ -4006,6 +4022,7 @@ export const TurnCard = React.memo(function TurnCard({
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
   if (prev.memoryReferences !== next.memoryReferences) return false
+  if (prev.onOpenHistorySession !== next.onOpenHistorySession) return false
   if (prev.onOpenMemoryEntry !== next.onOpenMemoryEntry) return false
 
   // POO-416 review fix 2: once a completed card truly skips a render, every

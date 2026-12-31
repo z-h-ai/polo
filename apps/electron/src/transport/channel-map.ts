@@ -545,6 +545,25 @@ export const CHANNEL_MAP = {
   // POO-261 C6: fetch ONE file's current version into the on-device project
   // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
+  // POO-260 U-C11: the personal-memory manage page family. Handlers answer
+  // STRUCTURED outcomes ({ok,data}|{ok:false,code,message}) so pm_* codes ride
+  // the body across the bridge (plain invoke — no coded-error bridging needed;
+  // the renderer branches on the outcome shape, 失败三分语义由 handler 保).
+  memoryVisibility: invoke(RPC_CHANNELS.memory.VISIBILITY),
+  memoryCapabilities: invoke(RPC_CHANNELS.memory.CAPABILITIES),
+  memoryGetSettings: invoke(RPC_CHANNELS.memory.GET_SETTINGS),
+  memoryUpdateSettings: invoke(RPC_CHANNELS.memory.UPDATE_SETTINGS),
+  memoryListEntries: invoke(RPC_CHANNELS.memory.LIST_ENTRIES),
+  memoryEntryDetail: invoke(RPC_CHANNELS.memory.ENTRY_DETAIL),
+  memoryUpdateEntry: invoke(RPC_CHANNELS.memory.UPDATE_ENTRY),
+  memoryTrashEntry: invoke(RPC_CHANNELS.memory.TRASH_ENTRY),
+  memoryRestoreEntry: invoke(RPC_CHANNELS.memory.RESTORE_ENTRY),
+  memoryRestoreEntryVersion: invoke(RPC_CHANNELS.memory.RESTORE_ENTRY_VERSION),
+  memoryListHistory: invoke(RPC_CHANNELS.memory.LIST_HISTORY),
+  memoryTrashHistory: invoke(RPC_CHANNELS.memory.TRASH_HISTORY),
+  memoryListSuppressions: invoke(RPC_CHANNELS.memory.LIST_SUPPRESSIONS),
+  memoryReleaseSuppression: invoke(RPC_CHANNELS.memory.RELEASE_SUPPRESSION),
+  memoryListOrganizeRuns: invoke(RPC_CHANNELS.memory.LIST_ORGANIZE_RUNS),
   // POO-450 U3 (POL-403): the edit lease commands — the structured outcome
   // rides the return value; invokeCoded keeps the exceptional pc_* throws
   // (signin/validation) classable on the renderer side.

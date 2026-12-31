@@ -24901,6 +24901,15 @@ export class SessionManager implements ISessionManager {
           turnId: event.turnId,
           parentToolUseId: event.parentToolUseId,
         }
+        // POO-260 U-C12：takeMemoryReferencesForTurn 的生产调用——最终答复
+        // 消息盖上本轮预召回注入集（读后清；工具命中由渲染层从 memory_search
+        // 工具消息并集）。空集不盖（fail closed，行不渲染）。
+        if (!event.isIntermediate) {
+          const memoryReferences = this.takeMemoryReferencesForTurn(managed)
+          if (memoryReferences.length > 0) {
+            assistantMessage.memoryReferences = memoryReferences
+          }
+        }
         managed.messages.push(assistantMessage)
         managed.streamingText = ''
 
