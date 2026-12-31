@@ -112,7 +112,7 @@ export interface CapabilityDefinition {
 // zod 加载校验（数据字段；summarizeArgs 用谓词校验函数性）
 // ============================================================
 
-const CAPABILITY_ID_PATTERN = /^[a-z][a-z0-9]*(\.[a-z][a-zA-Z0-9]*)+$/
+const CAPABILITY_ID_PATTERN = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)+$/
 
 const CapabilityDefinitionSchema = z
   .object({
