@@ -347,6 +347,19 @@ export async function sameContents(left: string, right: string): Promise<boolean
   return serialized(leftInventory) === serialized(rightInventory)
 }
 
+/** POO-628 终轮诊断增强（授权）：sameContents 判 false 时把两侧 inventory 的
+ *  差异键拼进拒绝消息，CNB 重跑拿 ground truth（只读，不改判定语义）。各栏
+ *  最多列 5 键防消息爆炸。 */
+export async function describeContentsDifference(left: string, right: string): Promise<string> {
+  const [leftInventory, rightInventory] = await Promise.all([inventory(left), inventory(right)])
+  const clip = (keys: string[]): string =>
+    keys.length === 0 ? '∅' : `${keys.slice(0, 5).join(',')}${keys.length > 5 ? ` +${keys.length - 5} more` : ''}`
+  const onlyInSource = Object.keys(leftInventory).filter((key) => !(key in rightInventory))
+  const onlyInDestination = Object.keys(rightInventory).filter((key) => !(key in leftInventory))
+  const hashDiffers = Object.keys(leftInventory).filter((key) => key in rightInventory && leftInventory[key] !== rightInventory[key])
+  return `only-in-source=[${clip(onlyInSource)}] only-in-destination=[${clip(onlyInDestination)}] hash-differs=[${clip(hashDiffers)}]`
+}
+
 async function readLatestContract(electronRoot: string): Promise<ParsedReleaseContract | undefined> {
   const latest = join(electronRoot, 'latest')
   try {
@@ -707,7 +720,8 @@ export async function publish(
     try {
       await lstat(destination)
       if (!(await sameContents(source, destination))) {
-        throw new Error(`Release ${args.version} already exists with different contents`)
+        // POO-628 终轮诊断增强（授权）：差异键进消息——CNB 重跑的 ground truth。
+        throw new Error(`Release ${args.version} already exists with different contents (${await describeContentsDifference(source, destination)})`)
       }
       // A runner may resume after confirm but before GitHub publication. In
       // that state .confirmed records the only exact predecessor; recreating
