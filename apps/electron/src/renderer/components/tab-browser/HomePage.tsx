@@ -3082,18 +3082,21 @@ export function HomePage({ onEnterProject }: {
             />
           )}
           <div className="flex shrink-0 items-center gap-[12px]">
-            {/* POO-624 (POL-422 r5): the members preview paints the avatar
-            stack here too through the SHARED ProjectMemberAvatarStack
-            (round size-[22px] faces + the capsule +N badge). One member =
-            one avatar, no badge (the +0 derivation clamps to 0 — the 拍板
-            assumption retires the old 文字门 for rows that carry members). */}
+            {/* POO-624 (POL-422 r5, POO-430 Q7-A 定案): the members preview
+            paints the avatar stack here too through the SHARED
+            ProjectMemberAvatarStack (22px faces + the SAME-SIZE circular +N
+            badge, 2px surface rings). One member = one avatar, no badge (the
+            +0 derivation clamps to 0 — the 拍板 assumption retires the old
+            文字门 for rows that carry members). NO fadeOnGroupHover: this
+            card's primary button is always visible and never swaps with the
+            stack. */}
             {spaceKind !== 'personal' && continueEntry.members?.length ? (
               <ProjectMemberAvatarStack
                 testId="home-continue-members"
                 members={continueEntry.members}
                 memberCount={continueEntry.memberCount}
                 sizeClass="size-[22px]"
-                badgeClassName="h-[22px] w-auto min-w-[22px] px-[3px] text-[11px]"
+                badgeClassName="size-[22px]"
               />
             ) : spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
               /* The member fallback (enterprise rows only, and only when the

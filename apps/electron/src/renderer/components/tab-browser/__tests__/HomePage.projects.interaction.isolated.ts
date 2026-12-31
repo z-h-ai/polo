@@ -403,7 +403,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     ]
   }
 
-  it('POO-624 a) an r5 row renders the member avatar stack (3 round faces + the +2 capsule badge); an r1 row without members keeps the 文字门', async () => {
+  it('POO-624 a·Q7A) an r5 row renders the member avatar stack (4 round 22px faces with 2px surface rings + the SAME-SIZE circular +1 badge); an r1 row without members keeps the 文字门', async () => {
     installProjectDirectory([
       projectSummary('pj-r5', '五人项目', { memberCount: 5, members: r5MembersFixture() }),
       projectSummary('pj-b', '无预览项目'),
@@ -411,29 +411,44 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(2))
 
-    // The r5 card: exactly max=3 faces inside the stack, and the badge
-    // counts the rest from memberCount (5 − 3 = +2).
+    // The r5 card: exactly max=4 faces inside the stack, and the badge
+    // counts the rest from memberCount (5 − 4 = +1) — the Q7-A 定案 slice.
     const stack = screen.getByTestId('home-project-members')
-    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(3)
-    expect(stack.textContent).toContain('+2')
+    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(4)
+    expect(stack.textContent).toContain('+1')
     // The stack names the project's size for screen readers (memberCount wins
     // when the row carries it).
     expect(stack.getAttribute('aria-label')).toContain('5 位成员')
     // The stack is an accessible GROUP of member faces (审查修复 P3).
     expect(stack.getAttribute('role')).toBe('group')
-    // The faces keep the work-card 20px contract (审查修复 c — same form as
-    // the continue-card badge pin).
+    // The faces are the Q7-A 22px circles (design `.ph-av` 22px).
     const face = stack.querySelector('[data-testid="user-avatar"] > div')
-    expect(face?.className).toContain('size-[20px]')
-    // The badge is a capsule: the same 20px HEIGHT, adaptive width (审查修复
-    // P3-8 — min-w floor + padding, never a fixed w).
-    const badge = Array.from(stack.children).find(child => child.textContent === '+2')
-    expect(badge?.className).toContain('h-[20px]')
-    expect(badge?.className).toContain('min-w-[20px]')
+    expect(face?.className).toContain('size-[22px]')
+    // The initials ride the 9.5px/700 face typography (textClassName lands on
+    // the fallback span — the white COLOR comes from the palette's inline
+    // style, so no color class is pinned).
+    const initials = face?.querySelector('span')
+    expect(initials?.className).toContain('text-[9.5px]')
+    expect(initials?.className).toContain('font-bold')
+    // Every face carries the 2px surface separator ring drawn INSIDE its
+    // edge (the inset overlay span — design `border: 2px solid surface`).
+    const rings = stack.querySelectorAll('span.border-2.border-surface')
+    expect(rings).toHaveLength(4)
+    // The badge is a CIRCLE the same size as the faces (Q7-A `.ph-av.is-more`)
+    // — never the retired capsule (min-w floor + padding); `relative` tiers
+    // it with the face wrappers so it paints ON TOP of the 4th face (复验 P1).
+    const badge = Array.from(stack.children).find(child => child.textContent === '+1')
+    expect(badge?.className).toContain('relative')
+    expect(badge?.className).toContain('size-[22px]')
+    expect(badge?.className).toContain('rounded-full')
+    expect(badge?.className).toContain('border-2 border-surface')
+    expect(badge?.className).not.toContain('min-w')
+    expect(badge?.className).not.toContain('w-auto')
+    expect(badge?.className).not.toContain('px-')
     // The unnamed member (displayName null) falls back to the shared
     // 未命名成员 label instead of a blank face — the pinned glyph is 未
     // (审查修复 d: the old 「王」 assertion matched NAMED member 王芳 and
-    // proved nothing about the fallback).
+    // proved nothing about the fallback); it rides INSIDE the max=4 slice.
     expect(stack.textContent).toContain('未')
 
     // The r1 row (no members key) keeps the frozen fallback: the 「N 位成员」
@@ -442,6 +457,11 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const plainCard = card('pj-b')
     expect(plainCard.querySelector('[data-testid="home-project-members"]')).toBeNull()
     expect(plainCard.textContent).toContain('2 位成员')
+    // 复验 P2: with NO stack to swap with, the resume button stays in flow —
+    // none of the same-spot overlay machinery is applied to it.
+    const plainResume = plainCard.querySelector('[data-testid="home-project-resume"]')
+    expect(plainResume?.className).not.toContain('absolute')
+    expect(plainResume?.className).not.toContain('pointer-events-none')
   })
 
   it('POO-624 a·补) an EMPTY members array is not a preview — the 文字门 keeps counting (2 位成员), no stack', async () => {
@@ -455,7 +475,52 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(card('pj-empty').textContent).toContain('2 位成员')
   })
 
-  it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+2) and the accessible name says 5', async () => {
+  it('POO-624 c·Q7A) 工作卡悬停同位换位：堆叠挂 group-hover:opacity-0 淡出、resume 按钮绝对定位同位浮现（pointer-events 同步门），移出类不丢', async () => {
+    installProjectDirectory([
+      projectSummary('pj-hover', '悬停项目', { memberCount: 5, members: r5MembersFixture() }),
+    ], 'poo205-contract-r5')
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(card('pj-hover')).toBeTruthy())
+
+    const cardEl = card('pj-hover')
+    const stack = screen.getByTestId('home-project-members')
+    const resume = screen.getByTestId('home-project-resume')
+    // The Q7-A swap CONTRACT (CSS :hover is not simulated in the harness —
+    // the class pair is what the same-spot swap rides on, the
+    // ConnectCard.states precedent):
+    // the stack sits in flow and hides INSTANTLY on card hover — 复验 P3:
+    // the design's `.ph-members` fade has NO transition (only the button
+    // fades in), so none is pinned here;
+    expect(stack.className).toContain('group-hover:opacity-0')
+    expect(stack.className).not.toContain('transition-opacity')
+    expect(stack.className).not.toContain('duration-')
+    // 复验 P2: keyboard focus alone must ALSO clear the stack — the card is
+    // a Tab stop, so focusing it (focus-within) floats the resume button
+    // over a still-visible stack otherwise.
+    expect(stack.className).toContain('group-focus-within:opacity-0')
+    // the resume button overlays the SAME spot (absolute, right-aligned,
+    // vertically centered on the 22px row) and only takes pointers while
+    // shown — an invisible button must not swallow the card's clicks.
+    expect(resume.className).toContain('group-hover:opacity-100')
+    expect(resume.className).toContain('absolute right-0 top-1/2 -translate-y-1/2')
+    expect(resume.className).toContain('pointer-events-none')
+    expect(resume.className).toContain('group-hover:pointer-events-auto')
+    // The swap zone keeps its height (the min-h guard on the relative
+    // container) so the footer never collapses.
+    expect(resume.parentElement?.className).toContain('relative')
+    expect(resume.parentElement?.className).toContain('min-h-[22px]')
+
+    // mouseEnter / mouseLeave round-trip: the visual flip is owned entirely
+    // by CSS (the classes above are static and cannot change), so there is
+    // nothing stateful to assert across the round trip — these events just
+    // prove both nodes stay mounted through it.
+    fireEvent.mouseEnter(cardEl)
+    expect(screen.getByTestId('home-project-members')).toBe(stack)
+    fireEvent.mouseLeave(cardEl)
+    expect(screen.getByTestId('home-project-members')).toBe(stack)
+  })
+
+  it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {
     installProjectDirectory([
       projectSummary('pj-nocount', '无数项目', { memberCount: undefined, members: r5MembersFixture() }),
     ], 'poo205-contract-r5')
@@ -463,10 +528,10 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
 
     // The `memberCount ?? members.length` branch: the preview (5) stands in
-    // for the missing count — 5 − 3 = +2, aria-label 5 位成员.
+    // for the missing count — 5 − 4 = +1, aria-label 5 位成员.
     const stack = screen.getByTestId('home-project-members')
-    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(3)
-    expect(stack.textContent).toContain('+2')
+    expect(stack.querySelectorAll('[data-testid="user-avatar"]')).toHaveLength(4)
+    expect(stack.textContent).toContain('+1')
     expect(stack.getAttribute('aria-label')).toContain('5 位成员')
   })
 

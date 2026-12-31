@@ -188,6 +188,9 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
 }) {
   const { t, i18n } = useTranslation()
   const facts = handlers.factsFor(entry.id)
+  // POO-430 Q7-A: when the members preview renders, the resume button
+  // swaps places WITH it on hover (crossfade) instead of sitting beside it.
+  const membersPreview = spaceKind !== 'personal' && Boolean(entry.members?.length)
   return (
     <article
       data-testid="home-project-card"
@@ -268,20 +271,22 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
         <span data-testid="home-project-chats">
           {t('home.card.chatsCount', { count: facts.chatsCount })}
         </span>
-        <div className="flex min-w-0 items-center gap-[6px]">
+        {/* POO-430 Q7-A 定案: the right cluster is ONE relative container —
+        the members stack is always in flow and fades OUT on card hover
+        (fadeOnGroupHover), while the resume button is absolutely positioned
+        over the same spot (opacity-0 → group-hover:opacity-100 kept). The
+        min-h keeps the footer from collapsing when neither the stack nor
+        the 文字门 renders; the 文字门 fallback (old backends, no preview)
+        stays in flow beside the button, byte-identical. */}
+        <div className="relative flex min-h-[22px] min-w-0 items-center gap-[6px]">
           {spaceKind !== 'personal' && entry.members?.length ? (
-            // POO-624 (POL-422 r5): the members preview paints the avatar
-            // stack through the SHARED ProjectMemberAvatarStack (3 round
-            // faces + the capsule +N badge; N counts from memberCount when
-            // the row carries it). An absent/empty preview (or an unnamed
-            // member) degrades to the existing semantics — the 文字门 below
-            // and the UserAvatar initials block stay byte-identical.
             <ProjectMemberAvatarStack
               testId="home-project-members"
               members={entry.members}
               memberCount={entry.memberCount}
-              sizeClass="size-[20px]"
-              badgeClassName="h-[20px] w-auto min-w-[20px] px-[3px] text-[11px]"
+              sizeClass="size-[22px]"
+              badgeClassName="size-[22px]"
+              fadeOnGroupHover
             />
           ) : spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
             <span className="whitespace-nowrap">
@@ -291,7 +296,7 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           <button
             type="button"
             data-testid="home-project-resume"
-            className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+            className={`inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100${membersPreview ? ' absolute right-0 top-1/2 -translate-y-1/2 pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto' : ''}`}
             onClick={() => {
               handlers.onEnter(entry, facts.lastSession
                 ? { targetSessionId: facts.lastSession.sessionId }
