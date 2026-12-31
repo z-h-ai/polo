@@ -120,8 +120,10 @@ function formatHit(hit: RecallHit): string {
 }
 
 function buildMemoryBlock(hits: RecallHit[]): string {
-  const lines = hits.map(formatHit).join('\n');
-  return sanitizeMemoryBlockText(`<system-reminder>${MEMORY_BLOCK_HEADER}\n${lines}\n${MEMORY_BLOCK_FOOTER}</system-reminder>`);
+  // 先剥内容、后包帧：sanitize 只作用于记忆正文/头尾文案（服务端常量），
+  // 绝不作用于包裹标签本身——否则帧会被自己的围栏剥掉（测试抓过）。
+  const inner = sanitizeMemoryBlockText(`${MEMORY_BLOCK_HEADER}\n${hits.map(formatHit).join('\n')}\n${MEMORY_BLOCK_FOOTER}`);
+  return `<system-reminder>${inner}</system-reminder>`;
 }
 
 /** 滚动窗口 p95（成功请求的耗时样本）。 */
@@ -140,6 +142,9 @@ export class PreRecallEngine {
   private readonly client: RecallSearchClient;
   private readonly now: () => number;
   private readonly log: (entry: MemoryLogEntry) => void;
+  /** 截止定时器（可注入假时钟；产品实现 setTimeout＋unref）。 */
+  private readonly scheduleDeadline: (fn: () => void, ms: number) => unknown;
+  private readonly cancelDeadline: (handle: unknown) => void;
   /** 成功请求耗时滚动样本（≤20）。 */
   private readonly elapsedSamples: number[] = [];
   /** 连续超时计数与首枚时间戳（5 分钟窗口）。 */
@@ -148,10 +153,21 @@ export class PreRecallEngine {
   /** 熔断截至时刻（ms 纪元）。 */
   private suspendedUntil = 0;
 
-  constructor(client: RecallSearchClient, options?: { now?: () => number; log?: (entry: MemoryLogEntry) => void }) {
+  constructor(client: RecallSearchClient, options?: {
+    now?: () => number
+    log?: (entry: MemoryLogEntry) => void
+    scheduleDeadline?: (fn: () => void, ms: number) => unknown
+    cancelDeadline?: (handle: unknown) => void
+  }) {
     this.client = client;
     this.now = options?.now ?? Date.now;
     this.log = options?.log ?? (() => {});
+    this.scheduleDeadline = options?.scheduleDeadline ?? ((fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      (timer as { unref?: () => void }).unref?.();
+      return timer;
+    });
+    this.cancelDeadline = options?.cancelDeadline ?? (handle => clearTimeout(handle as ReturnType<typeof setTimeout>));
   }
 
   /** 当前生效截止（自适应：滚动 20 轮 p95>600ms → 400ms）。 */
@@ -208,11 +224,15 @@ export class PreRecallEngine {
         keywords: keywords.length > 0 ? keywords : ['*'],
         ...(input.spaceKey.projectId ? { projectId: input.spaceKey.projectId } : {}),
       });
+      let deadlineHandle: unknown;
       const timeout = new Promise<never>((_, reject) => {
-        const timer = setTimeout(() => reject(new Error('recall deadline')), deadlineMs);
-        (timer as { unref?: () => void }).unref?.();
+        deadlineHandle = this.scheduleDeadline(() => reject(new Error('recall deadline')), deadlineMs);
       });
-      hits = await Promise.race([search, timeout]);
+      try {
+        hits = await Promise.race([search, timeout]);
+      } finally {
+        this.cancelDeadline(deadlineHandle);
+      }
       elapsed = this.now() - startedAt;
     } catch (error) {
       elapsed = this.now() - startedAt;
@@ -226,10 +246,10 @@ export class PreRecallEngine {
         this.log({ v: 1, ts: this.now(), kind: 'recall', sessionId: input.sessionId, turnId: input.turnId, spaceKey: input.spaceKey, outcome: 'disabled', elapsedMs: elapsed, keywords });
         return finish({ outcome: 'disabled', injectedIds: [] });
       }
-      // 不可达/出错：注入告知行（经围栏——文案是常量，围栏为空操作，
-      // 保留调用以与记忆块同路）。
+      // 不可达/出错：注入告知行（常量文案内层剥字样、外层包帧——先剥后包，
+      // 帧不被自己的围栏剥掉）。
       this.log({ v: 1, ts: this.now(), kind: 'recall', sessionId: input.sessionId, turnId: input.turnId, spaceKey: input.spaceKey, outcome: 'unreachable', elapsedMs: elapsed, keywords, error: error instanceof Error ? error.message : String(error) });
-      return finish({ outcome: 'unreachable', injectedIds: [], block: sanitizeMemoryBlockText(`<system-reminder>${MEMORY_RECALL_UNAVAILABLE_NOTICE}</system-reminder>`) });
+      return finish({ outcome: 'unreachable', injectedIds: [], block: `<system-reminder>${sanitizeMemoryBlockText(MEMORY_RECALL_UNAVAILABLE_NOTICE)}</system-reminder>` });
     }
 
     // 成功：样本入滚动窗（≤20），连超计数清零。

@@ -26,6 +26,7 @@ import { PreRecallEngine, type PreRecallResult } from '../memory/recall'
 import type { MemoryCaptureState, MemoryRound, NoteTurnBoundaryInput } from '../memory/turn-boundary'
 import { noteTurnBoundary, nextBoundarySeq } from '../memory/turn-boundary'
 import { getMemoryAdminSessionFactory } from '../memory/session-funnel'
+import { createPersonalMemoryChannelFacade } from '../memory/tool-facade'
 import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 每回合目录）。
 // POO-610（C3）：结算观察不再接线（一期整个关掉自动攒——不再喂引擎），
@@ -3097,6 +3098,14 @@ export class SessionManager implements ISessionManager {
         : this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
           return this.buildProjectAutomationsFacade(managed)
         }),
+      // POO-260 U-C6 (D11): the personal-memory channel effectiveness for
+      // THIS session — drives the system-prompt guide section swap AND the
+      // memory_search tool-visibility arm (未登录窗口/关闭态 both keep the
+      // legacy guide and no tool). Fresh read per call (registration is
+      // per-session; the switch cache may change mid-session).
+      memoryChannelActive: this.guardManagedCallback(managed, 'self.memoryChannelActive', () => {
+        return this.isMemoryChannelEffective(managed)
+      }),
       // POO-552 (U6/D2): the send_chat_file execution entry — guard-wrapped
       // so a scope/owner change invalidates it mid-turn (附录 C 回调守卫).
       // Bound to THIS managed session (no session parameter exists on the
@@ -11479,6 +11488,19 @@ export class SessionManager implements ISessionManager {
         // the HandlerDeps live; the shared backends only see the factory (the
         // dependency direction stays server-core → shared). Absent deps = no
         // factory = the tools fail closed.
+        getPersonalMemoryChannel: (): import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null => {
+          const spaceKey = this.memoryChannelScopeFor(managed)
+          if (!spaceKey) return null
+          return createPersonalMemoryChannelFacade({
+            spaceKey,
+            resolveClient: async () => {
+              const factory = getMemoryAdminSessionFactory()
+              if (!factory) return null
+              return factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+            },
+            appendLog: entry => appendMemoryLog(entry),
+          })
+        },
         ...(this.projectContextFacadeDeps
           ? {
             getProjectContext: (): import('@polo-ai/session-tools-core').ProjectContextFacade | null =>
@@ -23546,6 +23568,39 @@ export class SessionManager implements ISessionManager {
       productSpaceId: managed.productSpaceId,
       ...(managed.projectId ? { projectId: managed.projectId } : {}),
     }
+  }
+
+  /**
+   * 记忆通道（工具面）的scope与生效裁决（U-C6）：trusted scope 权威（账户
+   * 过渡期 fail closed）×运营开×用户开关缓存非关×空间存在。未登录窗口/
+   * 关闭态 → null —— update_user_preferences 旧行为、memory_search 不注册、
+   * 引导段保留旧段（三面同一事实，sessionMemoryChannelActive/isMemoryChannel
+   * Effective/getPersonalMemoryChannel 同源）。
+   */
+  private memoryChannelScopeFor(managed: ManagedSession): { accountId: string; productSpaceId: string; projectId?: string } | null {
+    try {
+      const scope = this.managedTrustedScope(managed)
+      if (!scope || !scope.productSpaceId) return null
+      if (!getAdminPersonalMemory()) return null
+      const cachedSwitch = getMemorySpaceSwitch(
+        createProductSpaceContextKey(scope.accountId as never, scope.productSpaceId as never),
+      )?.enabled
+      // 缓存无行＝未知：通道按「未生效」保守处理（省调用且不伪造开）；
+      // 服务端仍是唯一权威（真正裁决在每个记忆 API 调用内）。
+      if (cachedSwitch !== true) return null
+      return {
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+        ...(scope.projectId ? { projectId: scope.projectId } : {}),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  /** sessionMemoryChannelActive 读的事实（引导段＋工具可见性同一裁决）。 */
+  private isMemoryChannelEffective(managed: ManagedSession): boolean {
+    return this.memoryChannelScopeFor(managed) !== null
   }
 
   /**

@@ -548,6 +548,13 @@ export abstract class BaseAgent implements AgentBackend {
    */
   protected readonly getConnectorTools: (() => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null) | null;
   /**
+   * POO-260 U-C6: host-injected per-call re-authorized personal-memory
+   * channel facade factory (from {@link BackendConfig.getPersonalMemoryChannel}).
+   * Same fail-closed discipline as {@link getProjectContext}: null/absent =
+   * the memory channel is not effective and the handlers keep legacy behavior.
+   */
+  protected readonly getPersonalMemoryChannel: (() => import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null) | null;
+  /**
    * The processing generation of the turn whose events this agent is
    * currently processing. Injected by the SessionManager at every turn start
    * (and after agent creation) so tool-call callbacks can carry their
@@ -819,6 +826,9 @@ export abstract class BaseAgent implements AgentBackend {
     // POO-486 U2: the connector facade factory — same host-injected,
     // fail-closed discipline as getProjectContext.
     this.getConnectorTools = config.getConnectorTools ?? null;
+    // POO-260 U-C6: the personal-memory channel facade factory — same
+    // host-injected, fail-closed discipline as getProjectContext.
+    this.getPersonalMemoryChannel = config.getPersonalMemoryChannel ?? null;
 
     // Initialize core modules
     // PermissionManager: handles permission evaluation, mode management, and command whitelisting

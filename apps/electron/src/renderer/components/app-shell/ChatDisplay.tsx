@@ -41,6 +41,8 @@ import {
   type DiffViewerSettings,
 } from "@polo-ai/ui"
 import { clearGenUiToolInputDeltasForSession } from "@polo-ai/ui/chat/genuiToolInputDeltas"
+import { MemoryNoticeLine } from "@polo-ai/ui"
+import type { MemoryReferenceItem } from "@polo-ai/ui"
 // POO-332 T5 (D7 #5): the live transfer progress snapshots (transient atom
 // store) + the row actions type the TurnCard mounts pass through.
 import { useAtomValue } from "jotai"
@@ -401,6 +403,19 @@ interface ChatDisplayProps {
    * (D12): the read-only sidebar entry tab (same loose ride). */
   onOpenProjectEntry?: (entryId: string, item?: { version?: number | null; name?: string }) => void
   /**
+   * POO-260 U-C6/U-C12 先位: per-turn used-memory items（注入 ∪ 工具命中）
+   * for the 「参考了 N 条记忆」 row, keyed by turn id. Batch 3 (U-C12) wires
+   * the data chain; empty/absent → the row renders nothing.
+   */
+  memoryReferencesByTurnId?: Record<string, MemoryReferenceItem[]>
+  /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
+  onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
+  /**
+   * POO-260 U-C6/U-C12 先位: the latest memory_notice info text (statusType
+   * 'memory_notice') — rendered as the 「已记住：……」 line; absent → nothing.
+   */
+  memoryNotice?: string
+  /**
    * POO-332 T5 (丙卡 P9): the transfer result rows' jump — the file PAGE with
    * the row highlighted (NOT the sidebar preview; that is onOpenProjectAsset).
    * ChatPage passes handleOpenProjectAsset. Absent → done rows render inert
@@ -745,6 +760,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectAsset,
   onOpenProjectEntry,
   onOpenProjectFile,
+  memoryReferencesByTurnId,
+  onOpenMemoryEntry,
+  memoryNotice,
   onOpenProjectFilesView,
   projectComposer,
   projectSkillDraftCards,
@@ -3159,6 +3177,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         // adapted onto the loose chip callback shape.
                         onOpenProjectAsset={handleOpenProjectAssetForTurn}
                         onOpenProjectEntry={handleOpenProjectEntryForTurn}
+                        // POO-260 U-C6/U-C12 先位: the memory reference row
+                        // （注入 ∪ 工具命中；批 3 接数据链与点击回链）。
+                        memoryReferences={memoryReferencesByTurnId?.[turn.turnId]}
+                        onOpenMemoryEntry={onOpenMemoryEntry}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.
                         chatTransferProgressByToolUseId={chatTransferProgressByToolUseId}
@@ -3310,6 +3332,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                           }
                         }}
                       />
+                      {memoryNotice ? (
+                        <MemoryNoticeLine message={memoryNotice} />
+                      ) : null}
                       </div>
                     )
                   })

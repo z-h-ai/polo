@@ -109,6 +109,12 @@ export interface ClaudeContextOptions {
    */
   getProjectContext?: () => import('@polo-ai/session-tools-core').ProjectContextFacade | null;
   /**
+   * POO-260 U-C6: per-call re-authorized personal-memory channel facade
+   * factory (same discipline as getProjectContext). Null/absent = the memory
+   * channel is not effective; update_user_preferences keeps legacy behavior.
+   */
+  getPersonalMemoryChannel?: () => import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null;
+  /**
    * POO-450 (U6): per-call re-authorized file-edit facade factory. Read by
    * the edit_file_at / open_file_in_sidebar handlers AT TOOL-CALL TIME —
    * a null/absent factory fails the tools closed. Optional: hosts without
@@ -161,7 +167,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getProjectAutomations, onArgsRejected } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getPersonalMemoryChannel, getProjectAutomations, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -295,6 +301,7 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     workspacePath,
     getTurnGeneration,
     getProjectContext,
+    ...(getPersonalMemoryChannel ? { getPersonalMemoryChannel } : {}),
     ...(getFileEditAt ? { getFileEditAt } : {}),
     ...(getConnectorTools ? { getConnectorTools } : {}),
     ...(getProjectAutomations ? { getProjectAutomations } : {}),

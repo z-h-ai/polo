@@ -307,6 +307,15 @@ export interface CoreBackendConfig {
   getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
 
   /**
+   * POO-260 U-C6: per-call re-authorized personal-memory channel facade
+   * factory, injected by the session layer (same discipline as
+   * getProjectContext). Null/absent = the memory channel is NOT effective
+   * (未登录窗口/运营未配/用户开关关) — update_user_preferences keeps its
+   * legacy behavior and memory_search answers unavailable.
+   */
+  getPersonalMemoryChannel?: () => import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null;
+
+  /**
    * POO-486 U2: per-call re-authorized connector facade factory, injected by
    * the session layer (same discipline as getProjectContext). Null/absent =
    * the connector_* handlers fail closed (未连接) — never a fabricated answer.

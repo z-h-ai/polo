@@ -127,6 +127,14 @@ export interface SessionScopedToolCallbacks {
    * TIME. Null/absent = not a managed project conversation — fail closed.
    */
   getProjectAutomationsFn?: () => import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null;
+  /**
+   * POO-260 U-C6 (D11): whether the personal-memory channel is effective for
+   * THIS session (logged in x operations on x user switch not off x space
+   * fence) — the session layer stamps it per registration like
+   * getProjectAutomationsFn. Read per turn for the system-prompt guide
+   * section swap; the not-signed-in window keeps the legacy guide.
+   */
+  memoryChannelActive?: () => boolean;
 
   /**
    * Agent-native LLM query callback for call_llm tool (OAuth path).
@@ -513,6 +521,15 @@ export function getSessionScopedToolCallbacks(sessionId: string): SessionScopedT
  */
 export function sessionAllowsProjectAutomations(sessionId: string): boolean {
   return typeof getSessionScopedToolCallbacks(sessionId)?.getProjectAutomationsFn === 'function'
+}
+
+/**
+ * POO-260 U-C6 (D11): the session's personal-memory channel effectiveness —
+ * drives the system-prompt guide section swap AND the backend's
+ * allowMemoryTools tool-visibility arm. Absent registration = not effective.
+ */
+export function sessionMemoryChannelActive(sessionId: string): boolean {
+  return getSessionScopedToolCallbacks(sessionId)?.memoryChannelActive?.() === true
 }
 
 /**

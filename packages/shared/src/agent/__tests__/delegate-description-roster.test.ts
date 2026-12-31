@@ -348,7 +348,8 @@ describe('SA-C6-05 缓存键：清单变→键变；不变→同键；未武装�
       allowDingtalkConnectorTools: false, allowWecomConnectorTools: false,
       projectFilesWritable: true, allowFileEditAt: false, allowProjectAutomations: false,
       allowHostTools: false, allowDelegate, allowChatFileSend: false,
-      allowPlanModeRequest: false, renderUiCatalogKey: '', officialSubAgentsKey,
+      allowPlanModeRequest: false,
+        allowMemoryTools: false, renderUiCatalogKey: '', officialSubAgentsKey,
     });
   }
 
@@ -414,7 +415,8 @@ describe('POO-614 review R4：现缓存键＝改前键字面量 + ::sa-<签名>'
       allowDingtalkConnectorTools: false, allowWecomConnectorTools: false,
       projectFilesWritable: true, allowFileEditAt: false, allowProjectAutomations: false,
       allowHostTools: false, allowDelegate: true, allowChatFileSend: false,
-      allowPlanModeRequest: false, renderUiCatalogKey: 'stat-card,table', officialSubAgentsKey: sig,
+      allowPlanModeRequest: false,
+        allowMemoryTools: false, renderUiCatalogKey: 'stat-card,table', officialSubAgentsKey: sig,
     });
     expect(key).toBe(`${BEFORE_CACHE_KEY_LITERAL}::sa-${sig}`);
   });

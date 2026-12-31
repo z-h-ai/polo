@@ -45,6 +45,7 @@ import { GenUICard } from './GenUICard'
 import { splitGenUiByReply } from './genui-placement'
 import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
+import { MemoryReferencesLine, type MemoryReferenceItem } from './MemoryReferencesLine'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
 import { ChatTransferRows, type ChatTransferRowActions } from './ChatTransferRow'
 import { chatTransferMemoSignature, chatTransferToolUseIdsOf, type ChatTransferProgressSnapshot } from './chat-transfer-result'
@@ -435,6 +436,14 @@ export interface TurnCardProps {
   /** POO-261 C7/D12: host open for a referenced fact ENTRY — POO-304 U3
    * (D12): the read-only sidebar tab (same item ride). */
   onOpenProjectEntry?: (entryId: string, item?: ProjectRefItem) => void
+  /**
+   * POO-260 U-C6/U-C12 先位: this turn's used-memory items（口径＝预召回注入
+   * ∪ memory_search 工具命中）for the 「参考了 N 条记忆」 row. Empty → the
+   * row renders nothing (batch 3 wires the data chain + click-through).
+   */
+  memoryReferences?: MemoryReferenceItem[]
+  /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
+  onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */
@@ -3196,6 +3205,8 @@ export const TurnCard = React.memo(function TurnCard({
   onLoadRelatedEntry,
   onOpenProjectAsset,
   onOpenProjectEntry,
+  memoryReferences,
+  onOpenMemoryEntry,
   onAcceptPlan,
   onAcceptPlanWithCompact,
   onRevisePlan,
@@ -3926,6 +3937,14 @@ export const TurnCard = React.memo(function TurnCard({
         />
       )}
 
+      {/* POO-260 U-C6/U-C12 先位: 「参考了 N 条记忆」— the memory reference
+          row rides the SAME slot family right after the project refs row.
+          Empty (no injected ∪ tool-hit items this turn) renders nothing. */}
+      <MemoryReferencesLine
+        items={memoryReferences ?? []}
+        onOpenMemoryEntry={onOpenMemoryEntry}
+      />
+
       {/* POO-331 S5 (D7) + POO-332 T5: the chat-side transfer result rows —
           the app-decision lifecycle rides the install/upload tool messages'
           CHAT_TRANSFER_RESULT_V1 marker lines, re-derived from the message
@@ -3986,6 +4005,8 @@ export const TurnCard = React.memo(function TurnCard({
   // binds late — same stale-callback hazard as onOpenSourceUrl.
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
+  if (prev.memoryReferences !== next.memoryReferences) return false
+  if (prev.onOpenMemoryEntry !== next.onOpenMemoryEntry) return false
 
   // POO-416 review fix 2: once a completed card truly skips a render, every
   // prop outside this comparator stays frozen at its LAST rendered value.

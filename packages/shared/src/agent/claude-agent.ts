@@ -75,7 +75,7 @@ import {
   cleanupSessionScopedTools,
   type AuthRequest,
 } from './session-scoped-tools.ts';
-import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
+import { sessionAllowsProjectAutomations, sessionMemoryChannelActive } from './session-scoped-tool-callback-registry.ts';
 import type { SessionScopedToolCallbackLease } from './session-scoped-tool-callback-registry.ts';
 import { type AutomationSystem, type SdkAutomationCallbackMatcher } from '../automations/index.ts';
 import {
@@ -1703,7 +1703,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, allowChatFileSend: this.allowChatFileSend, allowPlanModeRequest: this.allowPlanModeRequest, sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, allowChatFileSend: this.allowChatFileSend, allowPlanModeRequest: this.allowPlanModeRequest, allowMemoryTools: sessionMemoryChannelActive(sessionId), sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed
@@ -3683,7 +3683,9 @@ This is a branched conversation. All prior messages in this conversation are par
       this.pinnedIncludeCoAuthoredBy ?? undefined,
       // POO-503: the 项目自动任务 section rides the SAME delegation-facade
       // fact as the automations_* tool visibility — no facade, no guidance.
-      { projectAutomations: sessionAllowsProjectAutomations(this.modeSessionId) }
+      // POO-260 U-C6: the memory guide section rides the SAME session-scoped
+      // channel fact — 未登录窗口/关闭态 keeps the legacy guide section.
+      { projectAutomations: sessionAllowsProjectAutomations(this.modeSessionId), memoryGuide: sessionMemoryChannelActive(this.modeSessionId) }
     );
     // POO-526: the stable project id rides the same block as its own line.
     const { context: projectContext, projectId } = this.effectiveProjectContext();

@@ -272,6 +272,17 @@ export type {
   UploadProjectFilesResult,
 } from './project-context-types.ts';
 
+// POO-260 U-C6: the personal-memory channel facade + outcome shapes.
+export type {
+  PersonalMemoryChannelFacade,
+  MemoryRememberItem,
+  MemoryRememberItemResult,
+  MemoryRememberOutcome,
+  MemoryForgetOutcome,
+  MemorySearchToolHit,
+  MemorySearchToolOutcome,
+} from './memory-types.ts';
+
 // Chat transfer result markers + app-decision payload (POO-331 S3 / POO-332 T3)
 export {
   CHAT_TRANSFER_RESULT_V1,

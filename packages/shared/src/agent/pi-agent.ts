@@ -140,7 +140,7 @@ import {
   setLastPlanFilePath,
   getSessionScopedToolCallbacks,
 } from './session-scoped-tools.ts';
-import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
+import { sessionAllowsProjectAutomations, sessionMemoryChannelActive } from './session-scoped-tool-callback-registry.ts';
 import { attachSessionSelfManagementBindings } from './session-self-management-bindings.ts';
 
 // Session tool proxy definitions (for registering with subprocess)
@@ -1693,6 +1693,10 @@ export class PiAgent extends BaseAgent {
       // session layer arms it for desktop attended turns on a plan-capable
       // backend). Participates in the drift detection below.
       allowPlanModeRequest: this.allowPlanModeRequest,
+      // POO-260 U-C6: memory_search rides the personal-memory channel fact —
+      // the session layer stamps it per registration; no channel → the tool
+      // is absent (not visible-but-refusing).
+      allowMemoryTools: sessionMemoryChannelActive(this.config.session?.id || ''),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -3418,6 +3422,9 @@ export class PiAgent extends BaseAgent {
       // POO-450 (U6): same live factory forward for the file-edit facade —
       // resolved at tool-call time, never cached.
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
+      // POO-260 U-C6: same live factory forward for the personal-memory
+      // channel facade — resolved at tool-call time, never cached.
+      getPersonalMemoryChannel: () => this.getPersonalMemoryChannel?.() ?? null,
       // POO-361 (rule 05): a rejected session-tool call lands in the
       // diagnostic log (and from there in the feedback diag-tail and the
       // polo-admin client-error mirror). `this._model` is the RUNTIME model —
@@ -4956,6 +4963,9 @@ export class PiAgent extends BaseAgent {
         {
           compact: onDemandActive,
           projectAutomations: sessionAllowsProjectAutomations(this.config.session?.id || ''),
+          // POO-260 U-C6: the memory guide section — same session-scoped
+          // channel fact (未登录窗口/关闭态 keeps the legacy guide).
+          memoryGuide: sessionMemoryChannelActive(this.config.session?.id || ''),
         }
       );
       // POO-196 R3 P12-5: project context metadata rides EVERY turn of a
