@@ -6,7 +6,7 @@
  * 与 computeProjectContextEligibility 的关键差异单独钉住：messaging 合格。
  */
 import { describe, expect, it } from 'bun:test';
-import { computeMemoryEligibility, isMemoryEligibleTurnSource, type MemoryEligibilityInput } from './eligibility.ts';
+import { computeMemoryEligibility, isMemoryEligibleTurnSource, memoryEligibilityReason, type MemoryEligibilityInput } from './eligibility.ts';
 
 const BASE: MemoryEligibilityInput = {
   operationsEnabled: true,
@@ -83,5 +83,24 @@ describe('isMemoryEligibleTurnSource — 类型收窄面', () => {
     expect(isMemoryEligibleTurnSource('headless')).toBe(false);
     expect(isMemoryEligibleTurnSource('internal')).toBe(false);
     expect(isMemoryEligibleTurnSource(undefined)).toBe(false);
+  });
+});
+
+describe('P2 审查：switch 缓存无行（unknown）如实透传', () => {
+  it('userSwitchEnabled undefined → 不合格且 reason=switch:unknown（不折写成 off）', () => {
+    const input = {
+      operationsEnabled: true,
+      userSwitchEnabled: undefined,
+      accountId: 'acc',
+      sessionProductSpaceId: 'space',
+      activeProductSpaceId: 'space',
+      activeTurnSource: 'desktop' as const,
+      hidden: false,
+      isMini: false,
+    };
+    expect(computeMemoryEligibility(input)).toBe(false);
+    expect(memoryEligibilityReason(input)).toBe('switch:unknown');
+    // 显式 false → switch:off。
+    expect(memoryEligibilityReason({ ...input, userSwitchEnabled: false })).toBe('switch:off');
   });
 });

@@ -277,7 +277,11 @@ function renderForgetOutcome(outcome: import('../memory-types.ts').MemoryForgetO
   const parts: string[] = [];
   if (outcome.matchedCount > 0) parts.push(`已忘掉 ${outcome.matchedCount} 条匹配记忆（移入回收站并登记抑制）`);
   if (outcome.suppressedWithoutMatch > 0) parts.push(`${outcome.suppressedWithoutMatch} 条无匹配，已登记抑制（以后不会再被沉淀）`);
-  if (parts.length === 0) parts.push('已完成忘掉流程');
+  // 顺带④：预校验剔除的条数如实说明（不拖垮整批）。
+  if ((outcome.dropped ?? 0) > 0) parts.push(`${outcome.dropped} 条未提交（每条需归一化后 ≥4 字符且 ≤500 字符）`);
+  if (parts.length === 0) {
+    parts.push(outcome.error ?? '已完成忘掉流程');
+  }
   return parts.join('；') + '。';
 }
 

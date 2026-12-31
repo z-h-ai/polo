@@ -237,6 +237,38 @@ describe('P1-6 tool-facade × handler 全链（契约实响形状）', () => {
     expect(result.text).toContain('抑制');
   });
 
+  it('顺带④：forget 预校验（真 facade）——归一化 <4 逐条剔除不拖垮整批', async () => {
+    const seenBodies: Array<unknown> = [];
+    const client = new MemoryAdminClient({
+      adminUrl: 'https://admin.test',
+      accountId: SPACE_KEY.accountId,
+      productSpaceId: SPACE_KEY.productSpaceId,
+      transport: {
+        async request(request) {
+          if (request.path.endsWith('/forget') && request.method === 'POST') {
+            seenBodies.push(request.body);
+            return {
+              status: 200,
+              json: { items: [{ displayText: '忘掉排期表', suppressionId: 's1', matchedEntryIds: ['e1'] }], trashedCount: 1 },
+            };
+          }
+          return { status: 200, json: {} };
+        },
+      },
+    });
+    const facade = createPersonalMemoryChannelFacade({
+      spaceKey: SPACE_KEY,
+      resolveClient: async () => client,
+      appendLog: () => {},
+    });
+    const outcome = await facade.forget(['忘掉排期表', 'abc']);
+    // 契约：归一化 ≥4 才能建抑制——'abc'（3 字符）被预校验剔除，未发给服务端。
+    expect(outcome.ok).toBe(true);
+    expect(outcome.matchedCount).toBe(1);
+    expect(outcome.dropped).toBe(1);
+    expect((seenBodies[0] as { items: string[] }).items).toEqual(['忘掉排期表']);
+  });
+
   it('share:true 无项目工具 → 回退项目层私有写入并在结果中说明', async () => {
     const client = new MemoryAdminClient({
       adminUrl: 'https://admin.test',

@@ -117,12 +117,53 @@ describe('故障语义（U-C7）', () => {
     expect(result.block).toBeUndefined();
   });
 
-  it('P0-2：无关键词且非首轮 → 不发任何请求（不再发 ["*"]）', async () => {
+  it('顺带⑤：无关键词且非首轮 → 零请求（不再发 ["*"]；requests===0 真断言）', async () => {
     const { engine, requests } = makeEngine({});
-    const result = await engine.run({ ...BASE, userMessage: '一句话都抽不出关键词？？？' });
-    // 该句抽不出契约字符集关键词……但「关键词」抽得出——换一句真空文本：
-    void requests;
+    // '？？？？？' 全标点——契约字符集抽取为空（真空输入）。
+    const result = await engine.run({ ...BASE, userMessage: '？？？？？' });
     expect(result.outcome).toBe('no_hits');
+    expect(requests).toBe(0);
+  });
+
+  it('修-C：admin keywords 分支命中缺 kind → 缺省按条目参与分段（实响形状）', async () => {
+    const { engine } = makeEngine({
+      hits: [
+        // admin keywords 分支实响：无 kind 字段。
+        { id: 'e1', body: '排期相关记忆', matchScore: 2 } as RecallHit,
+        { id: 'd1', kind: 'digest', body: '历史提炼命中', matchScore: 5 },
+      ],
+    });
+    const result = await engine.run(BASE);
+    expect(result.outcome).toBe('injected');
+    // 缺 kind 的命中按条目参与；digest 被排除在关键词补满段之外。
+    expect(result.injectedIds).toContain('e1');
+  });
+
+  it('P0-1：引擎单例＋按会话绑定 client——并发两会话不串块', async () => {
+    const logs: MemoryLogEntry[] = [];
+    const engine = new PreRecallEngine({
+      async searchByKeywords() { return []; },
+      async listPreferenceFloor() { return []; },
+    }, { log: entry => logs.push(entry) });
+    const seenBlocks: Array<{ id: string; block: string | undefined }> = [];
+    const makeBoundClient = (marker: string): import('./recall').RecallSearchClient => ({
+      async searchByKeywords() {
+        return [{ id: `${marker}-1`, kind: 'entry', body: `${marker} 独有记忆正文`, matchScore: 5 }];
+      },
+      async listPreferenceFloor() { return []; },
+    });
+    // 同一引擎、两个按会话绑定的 client 并发 run——各拿各的命中。
+    const runA = engine.run({ ...BASE, sessionId: 'A', userMessage: '会话甲的问题' }, { client: makeBoundClient('甲') })
+      .then(result => { seenBlocks.push({ id: 'A', block: result.block }); });
+    const runB = engine.run({ ...BASE, sessionId: 'B', userMessage: '会话乙的问题' }, { client: makeBoundClient('乙') })
+      .then(result => { seenBlocks.push({ id: 'B', block: result.block }); });
+    await Promise.all([runA, runB]);
+    const blockA = seenBlocks.find(entry => entry.id === 'A')!.block ?? '';
+    const blockB = seenBlocks.find(entry => entry.id === 'B')!.block ?? '';
+    expect(blockA).toContain('甲 独有记忆正文');
+    expect(blockA).not.toContain('乙 独有记忆正文');
+    expect(blockB).toContain('乙 独有记忆正文');
+    expect(blockB).not.toContain('甲 独有记忆正文');
   });
 
   it('P0-2：首轮且无关键词 → 只走偏好地板（一次 listPreferenceFloor，零关键词请求）', async () => {

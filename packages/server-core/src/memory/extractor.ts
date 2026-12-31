@@ -473,7 +473,7 @@ export class MemoryExtractor {
       suppressions,
       hasProject: Boolean(spaceKey.projectId),
     });
-    let completion: { text: string; cost?: number; usage?: Record<string, number>; model?: string };
+    let completion: { text: string; cost?: number; usage?: Record<string, number>; model?: string; pricingEstimated?: boolean };
     try {
       completion = await this.host.runCompletion({
         prompt,
@@ -553,7 +553,7 @@ export class MemoryExtractor {
         outcome: parsed.digest ? 'digest_only' : 'no_items',
         ids: group.map(record => record.id),
         ...(completion.usage ? { usage: completion.usage } : {}),
-        ...(completion.cost !== undefined ? { cost: completion.cost, pricingEstimated: true } : {}),
+        ...(completion.cost !== undefined ? { cost: completion.cost, pricingEstimated: completion.pricingEstimated ?? true } : {}),
       }));
       return;
     }
@@ -589,10 +589,13 @@ export class MemoryExtractor {
       }
       : undefined;
     const hasFiniteCost = typeof completion.cost === 'number' && Number.isFinite(completion.cost);
+    // 顺带⑦：pricingEstimated 按后端回报落（claude total_cost_usd＝实际价 →
+    // false），不再与 costSource:'computed' 硬绑矛盾；未回报缺省 true。
+    const pricingEstimated = completion.pricingEstimated ?? true;
     const batchCost = {
       ...(completion.model ? { model: completion.model } : {}),
       ...(completion.usage ? { usage: completion.usage } : {}),
-      ...(hasFiniteCost ? { cost: completion.cost, pricingEstimated: true } : { cost: null }),
+      ...(hasFiniteCost ? { cost: completion.cost, pricingEstimated } : { cost: null }),
       costSource: (hasFiniteCost ? 'computed' : 'unavailable') as 'computed' | 'unavailable',
     };
     let applied: Awaited<ReturnType<MemoryExtractionClient['batchApply']>>;
@@ -614,7 +617,7 @@ export class MemoryExtractor {
         }
         return;
       }
-      this.failGroup(group, error, completion.cost, completion.usage);
+      this.failGroup(group, error, completion.cost, completion.usage, completion.pricingEstimated);
       return;
     }
 
@@ -643,14 +646,14 @@ export class MemoryExtractor {
       outcome: 'ok',
       ids: [...group.map(record => record.id), ...appliedIds],
       ...(completion.usage ? { usage: completion.usage } : {}),
-      ...(completion.cost !== undefined ? { cost: completion.cost, pricingEstimated: true } : {}),
+      ...(completion.cost !== undefined ? { cost: completion.cost, pricingEstimated: completion.pricingEstimated ?? true } : {}),
     }));
     // M6 安静（P2）：只在沉淀了 ≥1 条时提示；digest-only 不 emit。
     this.host.emitNotice(sessionId, appliedTitles, unchangedCount, applied.digest !== null);
   }
 
   /** 失败：全组 attempts+1；≥5 次 failed；否则按退避步长安排重试。 */
-  private failGroup(group: PendingExtractionRecord[], error: unknown, cost?: number, usage?: Record<string, number>): void {
+  private failGroup(group: PendingExtractionRecord[], error: unknown, cost?: number, usage?: Record<string, number>, pricingEstimated?: boolean): void {
     const sessionId = group[0].sessionId;
     this.host.appendLog(withMemoryLogCost({
       v: 1,
@@ -662,7 +665,7 @@ export class MemoryExtractor {
       ids: group.map(record => record.id),
       error: error instanceof Error ? error.message : String(error),
       ...(usage ? { usage } : {}),
-      ...(cost !== undefined ? { cost, pricingEstimated: true } : {}),
+      ...(cost !== undefined ? { cost, pricingEstimated: pricingEstimated ?? true } : {}),
     }));
     let maxDelayMs = 0;
     for (const record of group) {

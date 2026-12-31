@@ -307,7 +307,7 @@ export const MemorySearchArgsSchema = z.object({
   scope: z.enum(['global', 'project', 'history']).optional().describe("Layer to search: 'global' (default) = the user's global memories, 'project' = the bound project's layer, 'history' = past-session digests."),
   projectId: z.string().optional().describe('Restrict to one project (project/history scopes).'),
   sinceDays: z.number().optional().describe('History scope: only items from the last N days.'),
-  limit: z.number().optional().describe('Max hits (1-100; default 10).'),
+  limit: z.number().optional().describe('Max hits (1-50; default 10; list mode caps at 100).'),
 });
 
 export const TransformDataSchema = z.object({

@@ -537,7 +537,8 @@ export class MemoryAdminClient {
     layer: MemoryEntryLayer
     projectId?: string
     category: MemoryEntryCategory
-    title?: string
+    /** 契约 createSchema strict：title 必带（1..200）——调用方生成，缺省即 400。 */
+    title: string
     body: string
     origin?: 'user' | 'migration'
   }): Promise<MemoryEntryCreateResponse> {

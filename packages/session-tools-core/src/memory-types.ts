@@ -45,6 +45,8 @@ export interface MemoryForgetOutcome {
   matchedCount: number
   /** 无匹配也写了抑制的条数（防未来沉淀，D11）。 */
   suppressedWithoutMatch: number
+  /** 顺带④：预校验剔除的条数（归一化 <4 或原文 >500），结果里说明。 */
+  dropped?: number
   error?: string
 }
 

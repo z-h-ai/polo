@@ -322,6 +322,99 @@ describe('排水器（合并 / 退避 / 花费不变量）', () => {
     expect(undone.logs.some(entry => entry.kind === 'skip' && entry.outcome === 'turn_undone')).toBe(true);
   });
 
+  it('P0-5 三态（审查缺口）：adjudicable:false → view_unavailable 记录保持挂起（不误判、不退避）', async () => {
+    const queueDir = mkdtempSync(join(tmpdir(), 'poo260-extract-adjudicable-'));
+    const clock = new FakeClock();
+    const logs: MemoryLogEntry[] = [];
+    const completions: unknown[] = [];
+    appendPendingRecord(buildPendingRecord({
+      sessionId: 'S', generation: 1, seq: 1, exit: 'complete', source: 'desktop',
+      spaceKey: SPACE, capturedAt: clock.now, attempts: 0,
+      from: null, to: { msgId: 'a', ts: clock.now },
+      messageIds: ['a'], anchorUserMessageIds: ['a'],
+      snapshot: { userText: 'u', assistantText: '', toolSummary: '', headTruncated: false },
+    }), { dir: queueDir });
+    const extractor = new MemoryExtractor({
+      now: () => clock.now,
+      setTimer: (fn, ms) => clock.setTimer(fn, ms),
+      clearTimer: handle => clock.clearTimer(handle),
+      // 会话文件损坏读不出（P0-5）：exists:true 但不可裁决。
+      getSessionView: async () => ({ exists: true, messageIds: new Set<string>(), adjudicable: false }),
+      runCompletion: async input => { completions.push(input); return { text: fixture.completionText }; },
+      getClient: () => ({
+        searchCandidates: async () => [],
+        listOngoing: async () => [],
+        listSuppressions: async () => [],
+        batchApply: async () => ({ created: [], updated: [], unchanged: [], suppressed: [], digest: null }),
+      }),
+      appendLog: entry => logs.push(entry),
+      emitNotice: () => {},
+      queueOptions: { dir: queueDir },
+    });
+    const fixture = { completionText: JSON.stringify({ items: [{ category: 'preference', body: 'x' }], digest: 'd' }) };
+    extractor.recover();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // 记录保持挂起（未置 done、未 failed）；无补全无批量；留 skip(view_unavailable)。
+    expect(readPendingRecords({ dir: queueDir })).toHaveLength(1);
+    expect(readPendingRecords({ dir: queueDir })[0]!.attempts).toBe(0);
+    expect(completions).toHaveLength(0);
+    expect(logs.some(entry => entry.kind === 'skip' && entry.outcome === 'view_unavailable')).toBe(true);
+  });
+
+  it('P1-3（有用量路径）：usage/cost 回传 → cost 信封 costSource computed＋日志带 cost', async () => {
+    const queueDir = mkdtempSync(join(tmpdir(), 'poo260-extract-usage-'));
+    const clock = new FakeClock();
+    const logs: MemoryLogEntry[] = [];
+    const batches: Array<{ items: Array<Record<string, unknown>>; cost?: Record<string, unknown> }> = [];
+    appendPendingRecord(buildPendingRecord({
+      sessionId: 'S', generation: 1, seq: 1, exit: 'complete', source: 'desktop',
+      spaceKey: SPACE, capturedAt: clock.now, attempts: 0,
+      from: null, to: { msgId: 'a', ts: clock.now },
+      messageIds: ['a'], anchorUserMessageIds: ['a'],
+      snapshot: { userText: '用户消息', assistantText: '', toolSummary: '', headTruncated: false },
+    }), { dir: queueDir });
+    const extractor = new MemoryExtractor({
+      now: () => clock.now,
+      setTimer: (fn, ms) => clock.setTimer(fn, ms),
+      clearTimer: handle => clock.clearTimer(handle),
+      getSessionView: async () => ({ exists: true, adjudicable: true, messageIds: new Set(['a']) }),
+      runCompletion: async () => ({
+        text: JSON.stringify({ items: [{ category: 'preference', body: '沉淀条目' }], digest: '提炼' }),
+        cost: 0.0123,
+        usage: { input_tokens: 100, output_tokens: 50 },
+        model: 'claude-mini',
+        pricingEstimated: false,
+      }),
+      getClient: () => ({
+        searchCandidates: async () => [],
+        listOngoing: async () => [],
+        listSuppressions: async () => [],
+        batchApply: async request => {
+          batches.push(request);
+          return { created: [{ id: 'e1', revision: 1 }], updated: [], unchanged: [], suppressed: [], digest: null };
+        },
+      }),
+      appendLog: entry => logs.push(entry),
+      emitNotice: () => {},
+      queueOptions: { dir: queueDir },
+    });
+    extractor.recover();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // 顺带⑦：pricingEstimated 按后端回报（false＝实价），不再与 computed 矛盾。
+    expect(batches[0]!.cost).toMatchObject({
+      model: 'claude-mini',
+      cost: 0.0123,
+      pricingEstimated: false,
+      costSource: 'computed',
+    });
+    const okLog = logs.find(entry => entry.kind === 'extract' && entry.outcome === 'ok')!;
+    expect(okLog.cost).toBe(0.0123);
+    expect(okLog.pricingEstimated).toBe(false);
+    expect(okLog.costSource).toBeUndefined();
+  });
+
   it('抑制清单命中候选 → 过滤后不入批量并写 suppressed 记录', async () => {
     const fixture = makeFixture({
       records: [{ id: 'S:g1:1' }],

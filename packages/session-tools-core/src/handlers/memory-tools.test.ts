@@ -160,6 +160,39 @@ describe('U-C6 share:true 转发（用户确认门）', () => {
     expect(result.content).toContain('确认');
   });
 
+  it('修-B：notes+share 同调用、记忆文本含花括号——信封仍从 marker 前最近 { 解析', async () => {
+    const ctx = makeCtx({ projectSuggest: () => ({ ok: true }) });
+    const result = await resultOf(handleUpdatePreferences(ctx, {
+      notes: '旧式备注一次带过',
+      remember: [{ text: '团队约定：响应体一律 {"ok":true} 形状', share: true }],
+    } as UpdatePreferencesArgs));
+    expect(result.ok).toBe(true);
+    // 与渲染层 parseDistillSuggestions 同逻辑：marker 之前最近的 { 起。
+    const markerIndex = result.content.indexOf('"marker"');
+    expect(markerIndex).toBeGreaterThan(0);
+    const start = result.content.lastIndexOf('{', markerIndex);
+    const end = result.content.lastIndexOf('}');
+    const parsed = JSON.parse(result.content.slice(start, end + 1)) as { marker?: string; suggestions?: Array<{ title: string }> };
+    expect(parsed.marker).toBe('PC_DISTILL_SUGGESTIONS_V1');
+    expect(parsed.suggestions![0]!.title).toContain('团队约定');
+    // notes 指引与 share 说明并存。
+    expect(result.content).toContain('未写入 notes');
+    expect(result.content).toContain('确认清单');
+  });
+
+  it('顺带④：forget 预校验剔除数（dropped）如实进结果说明（render 层）', async () => {
+    // 真实预校验在 facade（见 server-core tool-facade.isolated）——这里钉
+    // render 层：outcome.dropped 出现在结果里且不吞掉命中计数（假 facade 以
+    // 与真实预校验输出同形状的 dropped 回报）。
+    const ctx = makeCtx({ forgetResult: { matchedCount: 1, suppressedWithoutMatch: 0, dropped: 1 } as never });
+    const result = await resultOf(handleUpdatePreferences(ctx, {
+      forget: ['忘掉排期表', 'abc'],
+    } as UpdatePreferencesArgs));
+    expect(result.ok).toBe(true);
+    expect(result.content).toContain('已忘掉 1 条匹配记忆');
+    expect(result.content).toContain('1 条未提交');
+  });
+
   it('无项目工具资格 → 回退项目层私有写入并在结果中说明', async () => {
     const ctx = makeCtx({ projectId: 'proj-9' });
     const result = await resultOf(handleUpdatePreferences(ctx, {

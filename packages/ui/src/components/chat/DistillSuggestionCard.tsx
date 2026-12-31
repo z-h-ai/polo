@@ -488,7 +488,11 @@ export function parseDistillSuggestions(content: string | undefined): DistillSug
   if (markerIndex < 0) return null
   // The envelope is the whole (single-line) tool result; find the JSON object
   // bounds defensively in case a backend prepends or appends plain text.
-  const start = content.indexOf('{')
+  // POO-260 review 修-B: the envelope may carry a PREFIX that itself contains
+  // braces (update_user_preferences 的 remember 指引 `remember:[{"text":…}]`、
+  // 或记忆文本含花括号)——从 `"marker"` 之前最近的 `{` 起解析，而不是全文
+  // 第一个 `{`（那会截到前缀的花括号→null 或错对象）。
+  const start = content.lastIndexOf('{', markerIndex)
   const end = content.lastIndexOf('}')
   if (start < 0 || end <= start) return null
   try {

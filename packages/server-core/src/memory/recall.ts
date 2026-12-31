@@ -392,14 +392,14 @@ export function composeSegments(
   // 与关键词命中无关；最近更新优先，置顶）。
   if (options.isFirstUserMessage) {
     (options.preferenceFloor ?? [])
-      .filter(hit => hit.kind === 'entry')
+      .filter(hit => hit.kind !== 'digest')
       .sort(byRecency)
       .slice(0, MEMORY_RECALL_PREFERENCE_FLOOR_ITEMS)
       .forEach(admit);
   }
   // ② 延续语 ongoing 兜底（本项目优先，其次全局；须达准入线）。
   if (options.isContinuation) {
-    const ongoing = hits.filter(hit => hit.category === 'ongoing' && hit.kind === 'entry' && meetsFloor(hit));
+    const ongoing = hits.filter(hit => hit.category === 'ongoing' && hit.kind !== 'digest' && meetsFloor(hit));
     const projectFirst = [
       ...ongoing.filter(hit => hit.layer === 'project').sort(byRecency),
       ...ongoing.filter(hit => hit.layer !== 'project').sort(byRecency),

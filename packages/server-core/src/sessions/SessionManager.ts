@@ -23637,11 +23637,33 @@ export class SessionManager implements ISessionManager {
       const eligibility = this.memoryEligibilityInput(managed, source)
       const spaceKey = this.memorySpaceKeyFor(managed)
       // P2 审查（scope 同源）：不可信 scope（含账户过渡）→ skip(space-fence)
-      // 一条如实记录，不拼假 spaceKey、不建水位。
+      // 一条如实记录，不拼假 spaceKey、不建水位。顺带②：中断出口例外——
+      // 排除本轮 assistant/工具产物与 space 无关，必须照常执行（否则未登录
+      // 过渡期的中断轮产物会在重新登录后被下一合格边界错误带走）。
       if (!spaceKey) {
+        const interruptionExit = exit === 'interrupted' || exit === 'error' || exit === 'timeout'
+        if (!interruptionExit) {
+          appendMemoryLog({
+            v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
+            outcome: 'space-fence',
+          })
+          return
+        }
+        const startedAt = managed.memoryRound?.startedAt ?? Number.MAX_SAFE_INTEGER
+        const excludedIds = managed.messages
+          .filter(message => message.timestamp >= startedAt && (message.role === 'assistant' || message.role === 'tool'))
+          .map(message => message.id)
+        const capture = managed.memoryCapture
+          ? { initialized: managed.memoryCapture.initialized, settled: { ...managed.memoryCapture.settled }, excluded: [...managed.memoryCapture.excluded] }
+          : { initialized: false, settled: { msgId: null, ts: 0 }, excluded: [] }
+        for (const id of excludedIds) {
+          if (!capture.excluded.includes(id)) capture.excluded.push(id)
+        }
+        if (capture.excluded.length > 500) capture.excluded.splice(0, capture.excluded.length - 500)
+        managed.memoryCapture = capture
         appendMemoryLog({
           v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
-          outcome: 'space-fence',
+          outcome: exit,
         })
         return
       }
@@ -23730,7 +23752,7 @@ export class SessionManager implements ISessionManager {
           // P1-3（裁决④）：onUsage 必须接线——runHeadlessCompletion 透传到
           // 后端 runMiniCompletion；取不到用量时 extractor 侧仍按 D13 兜底
           // （cost:null/costSource:'unavailable'）。
-          let captured: { model?: string; usage?: Record<string, number>; cost?: number } = {}
+          let captured: { model?: string; usage?: Record<string, number>; cost?: number; pricingEstimated?: boolean } = {}
           const text = await manager.runHeadlessCompletion({
             workspaceRootPath,
             prompt: input.prompt,
@@ -23743,6 +23765,8 @@ export class SessionManager implements ISessionManager {
                   ...(usage.model ? { model: usage.model } : {}),
                   ...(usage.usage ? { usage: usage.usage } : {}),
                   cost: usage.cost,
+                  // 顺带⑦：按后端回报落（claude 实价 → false）。
+                  ...(usage.pricingEstimated !== undefined ? { pricingEstimated: usage.pricingEstimated } : {}),
                 }
               }
             },
@@ -23767,17 +23791,22 @@ export class SessionManager implements ISessionManager {
    * ＝会话在本机已不存在（session_gone 判定才有依据）。
    */
   private async memorySessionDiskView(sessionId: string): Promise<{ exists: boolean; messageIds: ReadonlySet<string>; adjudicable: boolean } | undefined> {
-    const root = this.runtimeWorkspace?.rootPath
-    if (!root) return undefined
-    let projectRoots: string[] = []
-    try {
-      projectRoots = listProjectSessionStoreRoots(root)
-    } catch {
-      projectRoots = []
+    // 顺带③：runtimeWorkspace 在桌面端可为空——用与 loadSessionsFromDisk
+    // 相同的多 workspace 根集合（每个 workspace 根＋其项目 store roots）。
+    const roots: string[] = []
+    for (const workspace of this.getRuntimeWorkspaces()) {
+      roots.push(workspace.rootPath)
+      try {
+        roots.push(...listProjectSessionStoreRoots(workspace.rootPath))
+      } catch {
+        // 列举失败跳过该 workspace 的项目根。
+      }
     }
-    for (const candidate of [root, ...projectRoots]) {
+    let readableStoreSeen = false
+    for (const candidate of roots) {
       try {
         const stored = this.sessionStorage.load(candidate, sessionId)
+        readableStoreSeen = true
         if (stored) {
           return {
             exists: true,
@@ -23786,8 +23815,12 @@ export class SessionManager implements ISessionManager {
           }
         }
       } catch {
-        // 损坏/不可读：换下一个根；全部失败落到「不存在」之前先试尽候选。
+        // 损坏/不可读：换下一个根；全部读不出 → adjudicable:false（无法裁决，
+        // 记录保持挂起，绝不误判 session_gone）。
       }
+    }
+    if (!readableStoreSeen) {
+      return { exists: true, messageIds: new Set<string>(), adjudicable: false }
     }
     return { exists: false, messageIds: new Set<string>(), adjudicable: true }
   }
@@ -23811,7 +23844,9 @@ export class SessionManager implements ISessionManager {
           limit: 20,
         })
         return response.items
-          .filter(hit => hit.kind === 'entry')
+          // 修-C：admin keywords 分支命中项当前不带 kind（该分支按构造只有
+          // 条目）——缺省补 'entry'（admin 侧补 kind 已转派 POL-430）。
+          .filter(hit => (hit.kind ?? 'entry') === 'entry')
           .map(hit => ({
             id: hit.id,
             ...(hit.title ? { title: hit.title } : {}),
@@ -23926,10 +23961,11 @@ export class SessionManager implements ISessionManager {
           limit: 24,
         })
         // P0-4：admin 命中项 → RecallHit（matchScore 准入线；ISO 时间由
-        // composeSegments 的 recency 解析）。
+        // composeSegments 的 recency 解析）。修-C：keywords 分支命中缺 kind
+        // → 缺省 'entry'（admin 侧补 kind 已转派 POL-430）。
         return response.items.map(hit => ({
           id: hit.id,
-          kind: hit.kind,
+          kind: hit.kind ?? 'entry',
           ...(hit.category !== undefined ? { category: hit.category } : {}),
           ...(hit.title ? { title: hit.title } : {}),
           body: hit.body,
@@ -23963,8 +23999,13 @@ export class SessionManager implements ISessionManager {
   /** P0-1：预召回轮按会话存取——并发会话绝不串块。 */
   private memoryRecallBySession = new Map<string, {
     promise: Promise<string | null>
-    result?: PreRecallResult
   }>()
+
+  /**
+   * 顺带①：装配点消费完 promise 即删条目——result 另存独立槽位供
+   * takeMemoryReferencesForTurn 消费（下轮 begin 清理上一轮残留）。
+   */
+  private memoryRecallResultBySession = new Map<string, PreRecallResult>()
 
   /**
    * sendMessage 的预召回接缝：资格合格时并行发起（fire-and-forget promise），
@@ -23998,16 +24039,16 @@ export class SessionManager implements ISessionManager {
           { client: this.buildRecallClient(spaceKey) },
         )
         .then((result: PreRecallResult) => {
-          const entry = this.memoryRecallBySession.get(managed.id)
-          if (entry) entry.result = result
+          this.memoryRecallResultBySession.set(managed.id, result)
           return result.block ?? null
         })
         .catch((error: unknown) => {
           sessionLog.warn(`[memory] pre-recall failed for session ${managed.id}:`, error)
-          const entry = this.memoryRecallBySession.get(managed.id)
-          if (entry) entry.result = undefined
+          this.memoryRecallResultBySession.delete(managed.id)
           return null
         })
+      // 下轮 begin 清理上一轮未消费的参考行残留。
+      this.memoryRecallResultBySession.delete(managed.id)
       this.memoryRecallBySession.set(managed.id, { promise })
     } catch (error) {
       sessionLog.warn(`[memory] pre-recall start failed for session ${managed.id}:`, error)
@@ -24038,11 +24079,10 @@ export class SessionManager implements ISessionManager {
   /** 装配点兜底截止（引擎 deadline 800/400ms＋调度余量）。 */
   private static readonly MEMORY_RECALL_AWAIT_CAP_MS = 1_500
 
-  /** 本轮「参考了」行的数据（注入清单）；轮内读取，读后清。 */
+  /** 本轮「参考了」行的数据（注入清单）；从独立结果槽位读取，读后清。 */
   takeMemoryReferencesForTurn(managed: ManagedSession): Array<{ id: string; title?: string }> {
-    const entry = this.memoryRecallBySession.get(managed.id)
-    const result = entry?.result
-    if (entry) entry.result = undefined
+    const result = this.memoryRecallResultBySession.get(managed.id)
+    this.memoryRecallResultBySession.delete(managed.id)
     if (!result || result.outcome !== 'injected') return []
     return result.injectedIds.map(id => ({ id }))
   }

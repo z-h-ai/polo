@@ -155,7 +155,7 @@ describe('pm_disabled / pm_feature_disabled（D7/D8）', () => {
   it('403 pm_disabled → MemoryDisabledError 且缓存回写为关', async () => {
     const transport = stubTransport(() => ({ status: 403, json: { code: 'pm_disabled', message: 'user off' } }));
     await expect(makeClient(transport).createEntry(SPACE, {
-      layer: 'global', category: 'preference', body: '正文',
+      layer: 'global', category: 'preference', title: '正文', body: '正文',
     })).rejects.toBeInstanceOf(MemoryDisabledError);
     expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
   });
@@ -277,7 +277,7 @@ describe('带码失败（§4 错误码）', () => {
     const conflict = await client.updateEntry(SPACE, 'e1', { expectedRevision: 1 }).catch(e => e);
     expect((conflict as MemoryApiError).code).toBe('pm_revision_conflict');
     const tooLong = await client.createEntry(SPACE, {
-      layer: 'global', category: 'background', body: 'x'.repeat(2001),
+      layer: 'global', category: 'background', title: '超限条目', body: 'x'.repeat(2001),
     }).catch(e => e);
     expect((tooLong as MemoryApiError).code).toBe('pm_body_too_long');
   });

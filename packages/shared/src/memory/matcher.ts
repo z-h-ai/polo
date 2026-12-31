@@ -91,8 +91,10 @@ export function isMemorySuppressed(
     const storedFolded = normalizeSuppressionFolded(suppression.displayText);
     // 契约：匹配器自身不加长度门槛——账本创建时已强制 ≥4；运行期短值按
     // 字面子串处理（不因长度直接放行）。
-    // 子串臂：去空白形态两侧。
-    if (candidateStripped.includes(normalizeSuppressionStripped(storedFolded))) return true;
+    // 子串臂：去空白形态两侧（⑥空针守卫：存储值归一化为空 → 跳过该条，
+    // 不让 includes('') 恒真）。
+    const storedStripped = normalizeSuppressionStripped(storedFolded);
+    if (storedStripped.length > 0 && candidateStripped.includes(storedStripped)) return true;
     // Jaccard 臂：折叠形态两侧（空格参与成 gram）。
     if (suppressionJaccard(candidateFolded, storedFolded) >= MEMORY_SUPPRESSION_JACCARD_THRESHOLD) return true;
   }

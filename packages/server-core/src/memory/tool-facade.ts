@@ -28,6 +28,42 @@ import type { MemoryLogEntry, MemoryLogSpaceKey } from './internal-log';
 /** 工具可声明的类目（裁决②：remember 项可选 category，缺省 facade 推断）。 */
 const REMEMBER_CATEGORIES: ReadonlySet<string> = new Set(['preference', 'ongoing', 'lesson', 'background']);
 
+/** 条目标题上限（契约 200）。 */
+const ENTRY_TITLE_MAX_CHARS = 200;
+/** forget 单条长度上限（契约 500）。 */
+const FORGET_ITEM_MAX_CHARS = 500;
+/** 抑制匹配最短长度（账本创建侧口径；预校验同门槛）。 */
+const FORGET_ITEM_MIN_NORMALIZED_CHARS = 4;
+
+/**
+ * 修-A：createSchema strict `title: min(1)`——不发 title 每次必 400。生成
+ * 规则与 extractor 兜底同法：正文首行、句界截断 ≤200。
+ */
+function buildEntryTitle(body: string): string {
+  const firstLine = (body.split('\n')[0] ?? body).trim() || body.trim();
+  if (firstLine.length <= ENTRY_TITLE_MAX_CHARS) return firstLine;
+  const slice = firstLine.slice(0, ENTRY_TITLE_MAX_CHARS);
+  const lastStop = Math.max(
+    slice.lastIndexOf('。'), slice.lastIndexOf('！'), slice.lastIndexOf('？'),
+    slice.lastIndexOf('.'), slice.lastIndexOf('!'), slice.lastIndexOf('?'),
+    slice.lastIndexOf(';'),
+  );
+  const cut = lastStop >= Math.floor(ENTRY_TITLE_MAX_CHARS * 0.5) ? lastStop + 1 : ENTRY_TITLE_MAX_CHARS;
+  return slice.slice(0, cut).trimEnd();
+}
+
+/** forget 预校验（顺带④）：归一化 ≥4 且原文 ≤500 才入批；否则剔除并说明。 */
+function isValidForgetText(text: string): boolean {
+  if (text.length > FORGET_ITEM_MAX_CHARS) return false;
+  const normalized = text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^ a-z0-9\u3400-\u4dbf\u4e00-\u9fff]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return normalized.length >= FORGET_ITEM_MIN_NORMALIZED_CHARS;
+}
+
 /**
  * 裁决②缺省推断（确定性，单点可切）：about_me→preference（用户亲述的
  * 偏好/事实进首轮保底段）；project→background（项目层事实）。
@@ -100,6 +136,8 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
           layer,
           ...(layer === 'project' && spaceKey.projectId ? { projectId: spaceKey.projectId } : {}),
           category: inferCategory(item),
+          // 修-A：title 必发（契约 strict min(1)；首行＋句界截断 ≤200）。
+          title: buildEntryTitle(item.text),
           body: item.text,
           origin: 'user',
         });
@@ -121,6 +159,22 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
   };
 
   const forget = async (texts: string[]): Promise<MemoryForgetOutcome> => {
+    // 顺带④：逐条预校验——归一化 <4 或原文 >500 的条目剔除并在结果说明，
+    // 绝不让单条坏文本拖垮整批（契约 forget items 1..20、每条 ≤500）。
+    const validTexts: string[] = [];
+    let dropped = 0;
+    for (const text of texts) {
+      if (isValidForgetText(text)) validTexts.push(text);
+      else dropped++;
+    }
+    if (validTexts.length === 0) {
+      return {
+        ok: true,
+        matchedCount: 0,
+        suppressedWithoutMatch: 0,
+        ...(dropped > 0 ? { error: `${dropped} 条未提交：每条需归一化后 ≥4 字符且 ≤500 字符` } : {}),
+      };
+    }
     let client: MemoryAdminClient | null;
     try {
       client = await resolveClient();
@@ -132,11 +186,11 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
     }
     try {
       // 契约复核修-3：{items[{displayText, suppressionId, releasedNow,
-      // matchedEntryIds}], trashedCount}。
-      const response = await client.forget(spaceKey.productSpaceId, texts);
+      // matchedEntryIds}], trashedCount}。只发预校验通过的条目（顺带④）。
+      const response = await client.forget(spaceKey.productSpaceId, validTexts);
       const matchedCount = response.items.reduce((sum, item) => sum + (Array.isArray(item.matchedEntryIds) ? item.matchedEntryIds.length : 0), 0);
       const suppressedWithoutMatch = response.items.filter(item => !Array.isArray(item.matchedEntryIds) || item.matchedEntryIds.length === 0).length;
-      return { ok: true, matchedCount, suppressedWithoutMatch };
+      return { ok: true, matchedCount, suppressedWithoutMatch, ...(dropped > 0 ? { dropped } : {}) };
     } catch (error) {
       return { ok: false, matchedCount: 0, suppressedWithoutMatch: 0, error: error instanceof Error ? error.message : String(error) };
     }
@@ -174,7 +228,9 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
       return { ok: outcome === 'ok', hits, ...(error ? { error } : {}) };
     };
     try {
-      const limit = Math.min(Math.max(args.limit ?? 10, 1), 100);
+      // 修-D：admin searchSchema limit `.max(50)`——query 模式钳到 50（模型
+      // 要 51+ 会整次 400）；list 模式走 listEntries（上限 100）不变。
+      const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
       const scope = args.scope ?? 'global';
       // P1-3 契约：scope=project 必须带 projectId——会话未绑定项目时该层
       // 没有锚，按校验错误答（不静默降级）。
