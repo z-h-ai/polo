@@ -5,6 +5,9 @@
  * messaging-stack logging contracts.
  */
 
+// POO-664 U2: type-only — the optional adapter capability surface.
+import type { ProcessingFeedbackChannel } from './processing-feedback'
+
 // ---------------------------------------------------------------------------
 // Platform types
 // ---------------------------------------------------------------------------
@@ -139,10 +142,26 @@ export type FrontDeskRouteDecision =
        * gateway keeps a non-pinned final_only delivery binding for it —
        * the reply-delivery route — without re-arming an inbound bypass
        * (the front desk still sees every next message; 易错 #1 intact).
-       * When the landing differs from the channel's PINNED session the
+       * When the landing DIFFERS from the channel's PINNED session the
        * gateway releases the pin (ROUTE-14: 新开一个/换个话题 不再被钉死).
        */
       landedSessionId?: string
+      /**
+       * POO-664 r2 (P1-1 dispatched): true ⇔ this decision REALLY dispatched
+       * the user's text into `landedSessionId` via sessionPort.sendMessage —
+       * a session event WILL arrive. false ⇔ landing/focus move only (新开
+       * 一个 with empty text, list acks, 选项问句) — no session event can
+       * ever settle the feedback, so the consumer settles immediately.
+       * Absent = an OLD front desk (pre-dispatched) — consumers settle
+       * (向不残留失败; the old behavior never had feedback to strand).
+       */
+      dispatched?: boolean
+      /**
+       * POO-664: true ⇔ the decision ALSO delivered a visible reply text on
+       * the platform (问句/回执 — the question IS a response, FEED-10).
+       * The controller maps it from `decision.reply !== undefined`.
+       */
+      replySent?: boolean
     }
   | { kind: 'unavailable' }
   | { kind: 'passthrough' }
@@ -450,6 +469,14 @@ export interface PlatformAdapter {
 
   /** Webhook handler for headless server (Telegram only). */
   handleWebhook?(request: Request): Promise<Response>
+
+  /**
+   * POO-664 U2: the OPTIONAL processing-feedback surface (飞书表情 / 微信
+   * 正在输入). Absent → the coordinator treats the platform as 无表现
+   * (企微/钉钉 today). Every method swallows its own failures — the
+   * feedback must never block the message main chain.
+   */
+  processingFeedback?: ProcessingFeedbackChannel
 }
 
 // ---------------------------------------------------------------------------

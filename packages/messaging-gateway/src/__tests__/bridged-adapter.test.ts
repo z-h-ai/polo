@@ -136,3 +136,30 @@ describe('BridgedAdapter', () => {
     expect(delivered).toEqual([{ channelId: 'ou_owner', text: '这是 Polo 的回复' }])
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-664 U3: the processingFeedback capability passthrough — absent by
+// default (the 企微 空实现位), exposed verbatim when the host supplies one.
+// ---------------------------------------------------------------------------
+describe('BridgedAdapter processingFeedback (POO-664)', () => {
+  it('absent by default — the coordinator treats the platform as 无表现', () => {
+    const adapter = new BridgedAdapter({ platform: 'wecom', sendText: async () => ({ messageId: 'm' }) })
+    expect(adapter.processingFeedback).toBeUndefined()
+  })
+
+  it('exposes the host-supplied surface verbatim', async () => {
+    const calls: string[] = []
+    const adapter = new BridgedAdapter({
+      platform: 'lark',
+      sendText: async () => ({ messageId: 'm' }),
+      processingFeedback: {
+        start: async () => { calls.push('start') },
+        finish: async () => { calls.push('finish') },
+      },
+    })
+    expect(adapter.processingFeedback).toBeDefined()
+    await adapter.processingFeedback!.start([{ channelId: 'ou', messageId: 'om' }])
+    await adapter.processingFeedback!.finish([{ channelId: 'ou', messageId: 'om' }], { kind: 'succeeded' })
+    expect(calls).toEqual(['start', 'finish'])
+  })
+})

@@ -79,7 +79,9 @@ function normalizeOwner(owner: unknown): ConnectorOwner | undefined {
 function normalizeMessagingState(state: unknown): ConnectorMessagingState | undefined {
   if (state === undefined || state === null || typeof state !== 'object') return undefined
   const raw = state as Record<string, unknown>
-  if (raw.state !== 'starting' && raw.state !== 'ready' && raw.state !== 'unavailable') return undefined
+  // POO-664: 'reconnecting' joins the whitelist (the transient channel
+  // interruption state); unknown values still drop the whole field.
+  if (raw.state !== 'starting' && raw.state !== 'ready' && raw.state !== 'unavailable' && raw.state !== 'reconnecting') return undefined
   if (raw.firstInboundAt !== undefined && typeof raw.firstInboundAt !== 'string') return undefined
   const normalized: ConnectorMessagingState = { state: raw.state }
   if (typeof raw.firstInboundAt === 'string') normalized.firstInboundAt = raw.firstInboundAt

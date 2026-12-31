@@ -230,3 +230,38 @@ describe('POO-512/513 owner/messaging row fields', () => {
     expect(merged?.messaging).toEqual({ state: 'ready', firstInboundAt: '2026-12-25T00:00:06.000Z' })
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-664: 'reconnecting' joins the messaging-state whitelist — a round-trip
+// survives; unknown values STILL drop the whole field (前向兼容不变).
+// ---------------------------------------------------------------------------
+describe('POO-664 reconnecting messaging state', () => {
+  const U1 = 'acc-poo664'
+  const SPACE_664 = 'space-664'
+  const CONNECTORS_DIR_664 = join(sandboxConfigDir, 'connectors')
+
+  /** Raw on-disk write (bypasses the strict write path) — read-path shapes. */
+  function writeRawStore664(accountId: string, spaces: Record<string, unknown[]>): void {
+    mkdirSync(CONNECTORS_DIR_664, { recursive: true, mode: 0o700 })
+    writeFileSync(join(CONNECTORS_DIR_664, connectorStoreFileName(accountId)), `${JSON.stringify({ version: 1, spaces }, null, 2)}\n`, 'utf-8')
+  }
+
+  it('round-trips the reconnecting state with firstInboundAt preserved (write + read)', () => {
+    upsertConnectorInstance(U1, SPACE_664, instance('feishu', 'connected', {
+      messaging: { state: 'reconnecting', firstInboundAt: '2026-12-31T08:00:00.000Z' },
+    }))
+    const row = readConnectorInstances(U1, SPACE_664).find(r => r.connectorId === 'feishu')
+    expect(row?.messaging).toEqual({ state: 'reconnecting', firstInboundAt: '2026-12-31T08:00:00.000Z' })
+  })
+
+  it('still drops an UNKNOWN messaging state on read (前向兼容: 旧客户端读新行丢字段不崩)', () => {
+    writeRawStore664(U1, {
+      [SPACE_664]: [
+        { connectorId: 'feishu', status: 'connected', messaging: { state: 'something-new' } },
+      ],
+    })
+    const row = readConnectorInstances(U1, SPACE_664).find(r => r.connectorId === 'feishu')
+    expect(row?.status).toBe('connected')
+    expect(row?.messaging).toBeUndefined()
+  })
+})

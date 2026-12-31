@@ -102,18 +102,24 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
   /** 新开会话 + 首条消息 (invocationSource 'messaging' rides the port).
    * POO-516 修复轮（P1-10 B6）: an EMPTY first message creates the session
    * WITHOUT a fake user prompt — the gesture literals (新开一个/换个话题)
-   * must never become the session's first message. */
-  async function landNewSession(projectId: string, firstMessage: string, sourceTag: string, channelKey: string, ctx: FrontDeskRouteContext): Promise<{ sessionId: string; title: string }> {
+   * must never become the session's first message.
+   * POO-664 r2 (P1-1): the return carries `dispatched` — true ⇔ the user's
+   * text REALLY went through sendMessage (a session event WILL arrive and
+   * settle the chat feedback); false ⇔ landing/focus move only (永远等不到
+   * 会话事件 — the gateway must settle the token NOW, not strand the 表
+   * 情 into a phantom 还在办). */
+  async function landNewSession(projectId: string, firstMessage: string, sourceTag: string, channelKey: string, ctx: FrontDeskRouteContext): Promise<{ sessionId: string; title: string; dispatched: boolean }> {
     const created = await deps.sessionPort.createSession({ projectId })
     // POO-578 真机缺口③: the reply route must exist BEFORE the first
     // message rides sendMessage — a fast turn's reply event otherwise
     // outruns the decision-time registration and silently vanishes.
     ctx.onLanded?.(created.sessionId)
-    if (firstMessage.trim().length > 0) {
+    const dispatched = firstMessage.trim().length > 0
+    if (dispatched) {
       await deps.sessionPort.sendMessage(created.sessionId, firstMessage)
     }
     await settleLanded(created.sessionId, projectId, sourceTag, channelKey)
-    return created
+    return { sessionId: created.sessionId, title: created.title, dispatched }
   }
 
   /** Build the ask's numbered options from the candidates (focus continue
@@ -201,7 +207,9 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
     // 修复轮（P1-1）: the corrected landing ALSO names its session — the
     // reply-delivery binding follows the new session (and a stale pin on the
     // corrected-away session is released by the gateway, ROUTE-14).
-    return { kind: 'replied', reply: { text: correctedAck(projectName) }, landedSessionId: created.sessionId }
+    // POO-664 r2: dispatched rides (:204 — the corrected first message is
+    // always non-empty, so true in practice; read the computed field anyway).
+    return { kind: 'replied', reply: { text: correctedAck(projectName) }, landedSessionId: created.sessionId, dispatched: created.dispatched }
   }
 
   return {
@@ -267,19 +275,24 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
               await deps.sessionPort.sendMessage(picked.sessionId, pendingAsk.originalText)
               await settleLanded(picked.sessionId, picked.projectId, input.sourceTag, input.channelKey)
               logDecision('rules', 'session', { projectId: picked.projectId, sessionId: picked.sessionId })
-              return { kind: 'replied', landedSessionId: picked.sessionId }
+              // POO-664 r2 (:270 数字续): the deferred text WAS dispatched.
+              return { kind: 'replied', landedSessionId: picked.sessionId, dispatched: true }
             }
             await settleLanded(picked.sessionId, picked.projectId, input.sourceTag, input.channelKey)
             logDecision('rules', 'session', { projectId: picked.projectId, sessionId: picked.sessionId })
+            // POO-664 r2 (:275-278 列表选编号): a pure pick-ack — focus move
+            // only, no dispatch, no session event can follow.
             return {
               kind: 'replied',
               reply: { text: continuePickAck(picked.title ?? '') },
               landedSessionId: picked.sessionId,
+              dispatched: false,
             }
           }
           const created = await landNewSession(picked.projectId, pendingAsk.originalText, input.sourceTag, input.channelKey, input.ctx)
           logDecision('rules', 'session', { projectId: picked.projectId, sessionId: created.sessionId })
-          return { kind: 'replied', landedSessionId: created.sessionId }
+          // POO-664 r2 (:282 数字新开): dispatched ⇔ the ask carried text.
+          return { kind: 'replied', landedSessionId: created.sessionId, dispatched: created.dispatched }
         }
         // POO-516 修复轮（P1-10 B2）: the reply was NOT an answer — the ask
         // is stale from here on. It used to survive any sentence in between,
@@ -300,7 +313,8 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             })
             if (recent.length === 0) {
               logDecision('rules', 'replied')
-              return { kind: 'replied', reply: { text: LIST_EMPTY } }
+              // POO-664 r2 (:303 空列表): a pure reply — nothing dispatched.
+              return { kind: 'replied', reply: { text: LIST_EMPTY }, dispatched: false }
             }
             // The list doubles as a numbered ask (continue-only): picking a
             // number moves the conversation's focus to that session — the
@@ -322,7 +336,8 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
               return askOptionContinue(card?.name ?? option.projectId, option.title ?? '')
             })
             logDecision('rules', 'replied')
-            return { kind: 'replied', reply: { text: buildListBody(labels) } }
+            // POO-664 r2 (:325 最近列表): a pure reply — nothing dispatched.
+            return { kind: 'replied', reply: { text: buildListBody(labels) }, dispatched: false }
           }
           case 'new-one': {
             // 新开一个: the pinned/focus/default project, in that order.
@@ -339,7 +354,10 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             }
             const created = await landNewSession(targetProjectId, '', input.sourceTag, input.channelKey, input.ctx)
             logDecision('rules', 'session', { projectId: targetProjectId, sessionId: created.sessionId })
-            return { kind: 'replied', landedSessionId: created.sessionId }
+            // POO-664 r2 (:342 新开一个 — the P1 ROOT CAUSE): empty first
+            // message → dispatched=false. MUST stay honest (写死 true would
+            // strand the feedback marks forever).
+            return { kind: 'replied', landedSessionId: created.sessionId, dispatched: created.dispatched }
           }
           case 'new-topic': {
             // 换个话题: a fresh session in the CURRENT project (focus/pinned).
@@ -357,7 +375,9 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             }
             const created = await landNewSession(targetProjectId, '', input.sourceTag, input.channelKey, input.ctx)
             logDecision('rules', 'session', { projectId: targetProjectId, sessionId: created.sessionId })
-            return { kind: 'replied', landedSessionId: created.sessionId }
+            // POO-664 r2 (:360 换个话题): same empty-first-message shape as
+            // 新开一个 → dispatched=false.
+            return { kind: 'replied', landedSessionId: created.sessionId, dispatched: created.dispatched }
           }
           case 'continue-last': {
             // 继续刚才那个: the focus session (lastRoute fallback).
@@ -374,7 +394,8 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             await deps.sessionPort.sendMessage(focus.sessionId, input.text)
             await settleLanded(focus.sessionId, focus.projectId, input.sourceTag, input.channelKey)
             logDecision('rules', 'session', { projectId: focus.projectId ?? undefined, sessionId: focus.sessionId })
-            return { kind: 'replied', landedSessionId: focus.sessionId }
+            // POO-664 r2 (:377 继续刚才): the text WAS dispatched.
+            return { kind: 'replied', landedSessionId: focus.sessionId, dispatched: true }
           }
           case 'continue-named': {
             // 继续「X」: exact title fragment match over the visible sessions.
@@ -389,7 +410,8 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             await deps.sessionPort.sendMessage(hit.sessionId, input.text)
             await settleLanded(hit.sessionId, hit.projectId, input.sourceTag, input.channelKey)
             logDecision('rules', 'session', { projectId: hit.projectId, sessionId: hit.sessionId })
-            return { kind: 'replied', landedSessionId: hit.sessionId }
+            // POO-664 r2 (:392 继续「X」): dispatched.
+            return { kind: 'replied', landedSessionId: hit.sessionId, dispatched: true }
           }
           case 'switch-project': {
             if (!gesture.projectId) break
@@ -436,14 +458,21 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
         const context = deps.sessionPort.getContext(input.ctx.quotedSessionId)
         await settleLanded(input.ctx.quotedSessionId, context?.projectId ?? null, input.sourceTag, input.channelKey)
         logDecision('ctx', 'session', { sessionId: input.ctx.quotedSessionId })
-        return { kind: 'replied', landedSessionId: input.ctx.quotedSessionId }
+        // POO-664 r2 (:439 引用续聊): dispatched.
+        return { kind: 'replied', landedSessionId: input.ctx.quotedSessionId, dispatched: true }
       }
       if (input.ctx.pinnedSessionId) {
+        // POO-664 r2 (:446 钉住): the onLanded registration aligns with the
+        // quote path (:434) — the reply route exists BEFORE the dispatch,
+        // and the gateway's closure token binds at the same moment (裁决
+        // 采纳). Idempotent with the gateway's landedSessionId re-bind.
+        input.ctx.onLanded?.(input.ctx.pinnedSessionId)
         await deps.sessionPort.sendMessage(input.ctx.pinnedSessionId, input.text)
         const context = deps.sessionPort.getContext(input.ctx.pinnedSessionId)
         await settleLanded(input.ctx.pinnedSessionId, context?.projectId ?? null, input.sourceTag, input.channelKey)
         logDecision('ctx', 'session', { sessionId: input.ctx.pinnedSessionId })
-        return { kind: 'replied', landedSessionId: input.ctx.pinnedSessionId }
+        // POO-664 r2 (:446 钉住): dispatched.
+        return { kind: 'replied', landedSessionId: input.ctx.pinnedSessionId, dispatched: true }
       }
 
       // 5. judge: 快判 → 升级 → 问句.
@@ -476,7 +505,8 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
           const owner = sessionProjects.get(result.sessionId) ?? null
           await settleLanded(result.sessionId, owner, input.sourceTag, input.channelKey)
           logDecision('judge', 'session', { confidence: result.confidence, projectId: owner ?? undefined, sessionId: result.sessionId, judgeCalls: verdict.callDetails })
-          return { kind: 'replied', landedSessionId: result.sessionId }
+          // POO-664 r2 (:479 判定续): dispatched.
+          return { kind: 'replied', landedSessionId: result.sessionId, dispatched: true }
         }
         const targetProjectId = result.projectId ?? fallbackProjectId(candidates.cards, candidates.continueOf)
         if (!targetProjectId) {
@@ -485,7 +515,10 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
         }
         const created = await landNewSession(targetProjectId, input.text, input.sourceTag, input.channelKey, input.ctx)
         logDecision('judge', 'session', { confidence: result.confidence, projectId: targetProjectId, sessionId: created.sessionId, judgeCalls: verdict.callDetails })
-        return { kind: 'replied', landedSessionId: created.sessionId }
+        // POO-664 r2 (:488 判定新开): dispatched ⇔ the original text was
+        // non-empty (a media-only 665 message lands empty — 写死 true 回到
+        // 卡死; the honest false settles the feedback immediately).
+        return { kind: 'replied', landedSessionId: created.sessionId, dispatched: created.dispatched }
       }
 
       if (verdict.outcome === 'failed' && verdict.reason === 'no_connection') {
@@ -504,7 +537,9 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
         }
         const created = await landNewSession(fallback, input.text, input.sourceTag, input.channelKey, input.ctx)
         logDecision('judge', 'session', { projectId: fallback, sessionId: created.sessionId })
-        return { kind: 'replied', landedSessionId: created.sessionId }
+        // POO-664 r2 (:507 兜底): dispatched ⇔ the original text was
+        // non-empty (same honest rule as :488).
+        return { kind: 'replied', landedSessionId: created.sessionId, dispatched: created.dispatched }
       }
       const ask = buildAskOptions(candidates.cards, candidates.continueOf)
       deps.stateStore.setPendingAsk(input.channelKey, {
@@ -516,7 +551,9 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
         confidence: verdict.outcome === 'insufficient' ? verdict.result?.confidence : undefined,
         judgeCalls: verdict.callDetails,
       })
-      return { kind: 'replied', reply: { text: buildAskBody(ask.labels) } }
+      // POO-664 r2 (:519 选项问句): a pure reply (the deferred text rides
+      // the ask, dispatched only on a later pick).
+      return { kind: 'replied', reply: { text: buildAskBody(ask.labels) }, dispatched: false }
     },
 
     async sourceLine(sessionId: string): Promise<{ text: string } | null> {

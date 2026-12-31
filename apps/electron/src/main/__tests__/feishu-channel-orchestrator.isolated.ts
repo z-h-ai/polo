@@ -188,6 +188,8 @@ function writeChannelCli(): void {
   process.env.U7_DRYRUN_NETPERM = join(TEMP_CONFIG_DIR, 'dryrun-netperm')
   process.env.U7_PERMANENT_SEEN = join(TEMP_CONFIG_DIR, 'permanent-seen')
   process.env.U7_STATUS_READY = join(TEMP_CONFIG_DIR, 'status-ready')
+  process.env.U7_REACT_CNT = join(TEMP_CONFIG_DIR, 'react-cnt')
+  process.env.U7_FLAP_CNT = join(TEMP_CONFIG_DIR, 'flap-cnt')
   writeFileSync(join(dir, 'lark-cli'), `#!/bin/sh
 echo "args: $*" >> "$U7_CALL_LOG"
 if [ "$1 $2 $3" = "auth status --json" ]; then
@@ -195,6 +197,15 @@ if [ "$1 $2 $3" = "auth status --json" ]; then
   exit 0
 fi
 if [ "$1" = "im" ]; then
+  if [ "$2 $3" = "reactions create" ]; then
+    # POO-664 U3: the reaction surface — a unique reaction_id per create.
+    n=$(cat "$U7_REACT_CNT" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "$U7_REACT_CNT"
+    echo "args: $*" >> "$U7_CALL_LOG"
+    echo "{\"ok\":true,\"data\":{\"reaction_id\":\"rid-$n\"}}"
+    exit 0
+  fi
   echo "im-send: $*" >> "$U7_CALL_LOG"
   cat > /dev/null
   echo '{"ok":true,"data":{"message_id":"om-welcome"}}'
@@ -246,6 +257,24 @@ if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   if [ "$FAKE_CONSUME_MODE" = "auth-crash" ]; then
     echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
     exit 3
+  fi
+  # POO-664 U5: transient FLAP mode — each of the first $U7_FLAP_MAX spawns
+  # goes ready then dies a network-shaped death ~0.3s later (the row must go
+  # 'reconnecting' and come back); every later spawn is healthy.
+  if [ "$FAKE_CONSUME_MODE" = "transient-flap" ]; then
+    n=$(cat "$U7_FLAP_CNT" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "$U7_FLAP_CNT"
+    echo '[event] ready event_key=im.message.receive_v1' >&2
+    sleep 0.3
+    if [ "$n" -le "\${U7_FLAP_MAX:-1}" ]; then
+      echo 'consume: read ECONNRESET' >&2
+      exit 1
+    fi
+    if read _; then :; fi
+    if [ -n "$U7_CONSUME_EOF_DELAY" ]; then sleep "$U7_CONSUME_EOF_DELAY"; fi
+    echo "stdin-eof" >> "$U7_CALL_LOG"
+    exit 0
   fi
   echo '[event] ready event_key=im.message.receive_v1' >&2
   if read _; then :; fi
@@ -308,8 +337,11 @@ beforeEach(() => {
   rmSync(join(TEMP_CONFIG_DIR, 'dryrun-deny'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'permanent-seen'), { force: true })
+  rmSync(join(TEMP_CONFIG_DIR, 'flap-cnt'), { force: true })
+  rmSync(join(TEMP_CONFIG_DIR, 'react-cnt'), { force: true })
   delete process.env.U7_DRYRUN_DELAY
   delete process.env.U7_CONSUME_EOF_DELAY
+  delete process.env.FAKE_CONSUME_MODE
   diagRecords.length = 0
   currentPushes = []
 })
@@ -341,12 +373,17 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
     // under load — poll for the im-send line instead of a fixed sleep.
     await eventuallyU7(() => readLog().split('\n').some(l => l.startsWith('im-send:')))
 
-    // Row merged: owner + messaging starting (the ready stamp rides the
-    // driver hook path in production).
+    // Row merged: owner + messaging (POO-664 U5 行为变更: the consumer's
+    // readiness now ALSO stamps the row honestly — the orchestrator wires
+    // `onState` on the connect path (manageExits gate), so the fake CLI's
+    // `[event] ready` line flips the row 'starting' → 'ready'. Poll for the
+    // settled value; the old pin ('starting') described the pre-U5 gap
+    // where nothing observed consumer readiness on this path).
     const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
     expect(row?.status).toBe('connected')
     expect(row?.owner?.ids).toEqual(['ou_owner', 'uid_owner'])
-    expect(row?.messaging?.state).toBe('starting')
+    await eventuallyU7(() => readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state === 'ready')
+    expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state).toBe('ready')
 
     // The gateway-side adapter registered for the workspace.
     expect(registryDouble.registered).toEqual([{ workspaceId: WORKSPACE_ID, platform: 'lark' }])
@@ -977,3 +1014,98 @@ function dirTree(root: string): Record<string, number> {
   walk(root)
   return out
 }
+
+// ---------------------------------------------------------------------------
+// POO-664 U5 — 断线不装在线（FEED-06/07/08）：运行中瞬时退出 → 行
+// reconnecting；再 ready → 行 ready + 恰一条恢复说明；10 分钟冷却内第二次
+// 抖动 → 不发第二条；bounce → 同一恢复路径；启动恢复 → 零说明。
+// ---------------------------------------------------------------------------
+describe('feishu channel honesty (POO-664 U5)', () => {
+  test('运行中两次抖动：行两度 reconnecting→ready，恢复说明恰好一条（FEED-07+08 冷却）', async () => {
+    configure()
+    writeChannelCli()
+    // Two flaps, then healthy — the second recovery lands INSIDE the 10-min
+    // cooldown, so the notice must NOT repeat.
+    process.env.FAKE_CONSUME_MODE = 'transient-flap'
+    process.env.U7_FLAP_MAX = '2'
+    // A pre-owned row: no welcome — every im-send line is a recovery notice.
+    connectedRow({ owner: { ids: ['ou_owner'], source: 'connect_identity', claimedAt: new Date().toISOString() } })
+    const orchestrator = getFeishuChannelOrchestrator()
+    await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
+    const rowState = (): string | undefined =>
+      readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state
+    const noticeCount = (): number =>
+      readLog().split('\n').filter(l => l.startsWith('im-send:')).length
+
+    // First process ready → the honest 'ready' stamp.
+    await eventuallyU7(() => rowState() === 'ready')
+    expect(noticeCount()).toBe(0)
+    // Flap 1 (~0.3s): transient exit → 'reconnecting' (FEED-06, 不装在线).
+    await eventuallyU7(() => rowState() === 'reconnecting')
+    // The backoff restart (~1s) → ready again + EXACTLY ONE recovery notice.
+    await eventuallyU7(() => rowState() === 'ready', 15_000)
+    await eventuallyU7(() => noticeCount() >= 1, 10_000)
+    expect(noticeCount()).toBe(1)
+    // Flap 2 within the cooldown: reconnecting → ready again, still ONE line.
+    await eventuallyU7(() => rowState() === 'reconnecting', 15_000)
+    await eventuallyU7(() => rowState() === 'ready', 15_000)
+    await Bun.sleep(600)
+    expect(noticeCount()).toBe(1)
+    // The diag trail: two reconnecting entries, two recoveries, one noticeSent.
+    const reconnecting = diagRecords.filter(r => r.event === 'connector_channel_reconnecting')
+    const recovered = diagRecords.filter(r => r.event === 'connector_channel_recovered')
+    expect(reconnecting.length).toBeGreaterThanOrEqual(2)
+    expect(recovered.length).toBeGreaterThanOrEqual(2)
+    expect(recovered.filter(r => r.noticeSent === true)).toHaveLength(1)
+    await orchestrator.stopAllChannels()
+  }, 40_000)
+
+  test('bus bounce：行 reconnecting→ready + 恰一条恢复说明（新通道首个 ready 走同一恢复逻辑）', async () => {
+    configure()
+    writeChannelCli()
+    connectedRow({ owner: { ids: ['ou_owner'], source: 'connect_identity', claimedAt: new Date().toISOString() } })
+    const orchestrator = getFeishuChannelOrchestrator()
+    await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
+    const rowState = (): string | undefined =>
+      readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state
+    const noticeCount = (): number =>
+      readLog().split('\n').filter(l => l.startsWith('im-send:')).length
+    await eventuallyU7(() => rowState() === 'ready')
+    expect(noticeCount()).toBe(0)
+
+    // Drive the bounce through its real entry (same determinism as journey C1).
+    const channel = orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })
+    expect(channel).toBeDefined()
+    await bounceOf(orchestrator, channel)
+    // The bounce wrote 'reconnecting' BEFORE the respawn; the NEW channel's
+    // first ready flips it back and sends the ONE notice (FEED-07).
+    await eventuallyU7(() => rowState() === 'ready', 15_000)
+    await eventuallyU7(() => noticeCount() >= 1, 10_000)
+    expect(noticeCount()).toBe(1)
+    await orchestrator.stopAllChannels()
+  }, 40_000)
+
+  test('启动恢复：starting→ready，零 reconnecting、零说明（残留 reconnecting 行被覆盖）', async () => {
+    configure()
+    writeChannelCli()
+    // A row LEFT reconnecting by the previous process — the boot restore
+    // must overwrite it (never survive a restart) and never speak.
+    connectedRow({
+      owner: { ids: ['ou_owner'], source: 'connect_identity', claimedAt: new Date().toISOString() },
+      messaging: { state: 'reconnecting', firstInboundAt: new Date().toISOString() },
+    })
+    // The instance home must EXIST (a gone home means the orphan-cleanup
+    // reset path, not a restore).
+    const home = join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu')))
+    mkdirSync(home, { recursive: true })
+    const orchestrator = getFeishuChannelOrchestrator()
+    await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    const rowState = (): string | undefined =>
+      readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state
+    await eventuallyU7(() => rowState() === 'ready')
+    expect(readLog().split('\n').filter(l => l.startsWith('im-send:'))).toHaveLength(0)
+    expect(diagRecords.filter(r => r.event === 'connector_channel_reconnecting')).toHaveLength(0)
+    expect(diagRecords.filter(r => r.event === 'connector_channel_recovered')).toHaveLength(0)
+    await orchestrator.stopAllChannels()
+  }, 30_000)
+})

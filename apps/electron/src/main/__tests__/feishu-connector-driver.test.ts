@@ -1376,7 +1376,11 @@ esac
       expect(stopAt).toBeGreaterThan(eofAt)
       expect(forceAt).toBeGreaterThan(stopAt)
       // The transient exit during stopping never reported unavailable.
-      expect(states).toHaveLength(0)
+      // POO-664 U5 行为变更: the consumer NOW reports readiness once per
+      // process (markReady → onState('ready')) — the state trail may carry
+      // 'ready', but a stop-time transient exit must NEVER add
+      // 'unavailable' (the row keeps its honest state).
+      expect(states.some((s) => s === 'unavailable')).toBe(false)
     } finally {
       delete process.env.FAKE_CALL_LOG
       delete process.env.FAKE_STOP_FAIL

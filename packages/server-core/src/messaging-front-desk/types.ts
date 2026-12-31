@@ -165,6 +165,15 @@ export type FrontDeskDecision =
        * reviewer's P1-1 delivery gap).
        */
       landedSessionId?: string
+      /**
+       * POO-664 r2 (P1-1 dispatched): true ⇔ this decision REALLY dispatched
+       * the user's text into `landedSessionId` via sessionPort.sendMessage;
+       * false ⇔ landing/focus-move/pure-reply only (no session event can
+       * follow — the gateway settles the chat feedback immediately). The
+       * INVARIANT every replied decision satisfies:
+       * `dispatched === true || reply !== undefined`.
+       */
+      dispatched?: boolean
     }
   | { kind: 'unavailable'; reply?: { text: string } }
   | { kind: 'passthrough' }

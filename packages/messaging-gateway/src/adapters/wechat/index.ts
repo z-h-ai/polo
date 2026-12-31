@@ -29,6 +29,7 @@ import {
   type WechatWorkerCommand,
   type WechatWorkerEvent,
 } from '@polo-ai/messaging-wechat-worker'
+import type { ProcessingFeedbackChannel } from '../../processing-feedback'
 import type {
   PlatformAdapter,
   PlatformConfig,
@@ -56,6 +57,15 @@ const NOOP_LOGGER: MessagingLogger = {
  */
 const DEFAULT_SEND_TIMEOUT_MS = 30_000
 
+/**
+ * POO-664 U4: the「正在输入」refresh cadence. The typing state decays on the
+ * channel side, so an in-flight turn keeps re-sending `send_typing` every
+ * 6s until the feedback coordinator settles the turn (finish clears the
+ * loop). The 1s-interval probe that calibrated this lives in the card's
+ * 开工前实测 — 6s stays well under the observed throttle.
+ */
+const TYPING_REFRESH_INTERVAL_MS = 6_000
+
 type PendingEntry = {
   resolve: (r: { ok: boolean; messageId?: string; error?: string }) => void
   timer: ReturnType<typeof setTimeout>
@@ -81,6 +91,11 @@ export interface WeChatConfig extends PlatformConfig {
    * exposed through the registry or UI.
    */
   sendTimeoutMs?: number
+  /**
+   * POO-664 U4: override the typing refresh cadence (6000ms). Tests shrink
+   * it; not exposed through the registry or UI.
+   */
+  typingIntervalMs?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +109,15 @@ export type WeChatEvent =
   | { type: 'disconnected'; retriable: boolean; reason?: string }
   | { type: 'unavailable'; reason: string; message: string }
   | { type: 'error'; message: string }
+  /**
+   * POO-664 U6 (POO-644 WR-01): the worker PROCESS died while the adapter
+   * was not being destroyed — the registry's respawn ladder watches this
+   * (never fired for an orderly destroy()). Fired BEFORE the follow-up
+   * `{type:'error'}` so the trigger order is fixed. The registry may
+   * synthesize this shape with `respawnExhausted` when the ladder gives up
+   * (subscribers only — never broadcast to the UI).
+   */
+  | { type: 'worker_exited'; code: number | null; signal: string | null; respawnExhausted?: boolean }
 
 type EventHandler = (event: WeChatEvent) => void
 
@@ -116,6 +140,12 @@ export class WeChatAdapter implements PlatformAdapter {
   private stdoutBuffer = ''
   private connected = false
   private started = false
+  /**
+   * POO-664 U6: true between destroy() entry and its completion — an orderly
+   * shutdown (user disconnect / adapter replacement) must NEVER fire
+   * `worker_exited` (the respawn ladder would fight the teardown, 易错 ⑤).
+   */
+  private stopping = false
   private log: MessagingLogger = NOOP_LOGGER
   private messageHandler: ((msg: IncomingMessage) => Promise<void>) | null = null
   private buttonHandler: ((press: ButtonPress) => Promise<void>) | null = null
@@ -123,6 +153,49 @@ export class WeChatAdapter implements PlatformAdapter {
   private pending = new Map<string, PendingEntry>()
   private nextCmdId = 1
   private sendTimeoutMs = DEFAULT_SEND_TIMEOUT_MS
+  private typingIntervalMs = TYPING_REFRESH_INTERVAL_MS
+  /** POO-664 U4: the live typing loops, keyed by channelId (one per chat). */
+  private readonly typingTimers = new Map<string, ReturnType<typeof setInterval>>()
+
+  /**
+   * POO-664 U4: the processing-feedback surface — 开始处理 = an immediate
+   * `send_typing` plus a refresh loop (typing decays server-side); 终态 =
+   * the loop cleared. Worker-side typing failures surface as `{type:'error'}`
+   * events (worker.ts send_typing error path); the adapter stops ALL loops
+   * on those (不再重试到回合结束 — the feedback coordinator's finish stays
+   * the authoritative cleanup and is idempotent).
+   */
+  readonly processingFeedback: ProcessingFeedbackChannel = {
+    start: async (targets) => {
+      for (const target of targets) {
+        if (!target.channelId) continue
+        if (this.typingTimers.has(target.channelId)) continue // one loop per chat
+        void this.sendTyping(target.channelId).catch(() => {})
+        const timer = setInterval(() => {
+          // A disconnected worker stays silent (no failed-send spam); the
+          // loop itself is cleaned by finish / stopTypingLoops.
+          if (!this.started || !this.connected) return
+          void this.sendTyping(target.channelId).catch(() => {})
+        }, this.typingIntervalMs)
+        timer.unref?.()
+        this.typingTimers.set(target.channelId, timer)
+      }
+    },
+    finish: async (targets) => {
+      for (const target of targets) this.stopTypingLoop(target.channelId)
+    },
+  }
+
+  private stopTypingLoop(channelId: string): void {
+    const timer = this.typingTimers.get(channelId)
+    if (!timer) return
+    clearInterval(timer)
+    this.typingTimers.delete(channelId)
+  }
+
+  private stopTypingLoops(): void {
+    for (const channelId of [...this.typingTimers.keys()]) this.stopTypingLoop(channelId)
+  }
 
   async initialize(config: PlatformConfig): Promise<void> {
     const cfg = config as WeChatConfig
@@ -139,6 +212,9 @@ export class WeChatAdapter implements PlatformAdapter {
 
     if (cfg.sendTimeoutMs !== undefined && cfg.sendTimeoutMs > 0) {
       this.sendTimeoutMs = cfg.sendTimeoutMs
+    }
+    if (cfg.typingIntervalMs !== undefined && cfg.typingIntervalMs > 0) {
+      this.typingIntervalMs = cfg.typingIntervalMs
     }
 
     const nodeBin = cfg.nodeBin ?? process.execPath
@@ -185,6 +261,13 @@ export class WeChatAdapter implements PlatformAdapter {
         code,
         signal,
       })
+      // POO-664 U6: the death is reported BEFORE the error event (fixed
+      // trigger order — the registry's respawn ladder runs first and its
+      // runtime lands 'disconnected', not 'error'). An orderly destroy()
+      // never reports (易错 ⑤: a user disconnect must not trigger a respawn).
+      if (!this.stopping) {
+        this.fireEvent({ type: 'worker_exited', code, signal })
+      }
       if (code !== 0) {
         this.fireEvent({
           type: 'error',
@@ -204,6 +287,10 @@ export class WeChatAdapter implements PlatformAdapter {
   }
 
   async destroy(): Promise<void> {
+    // POO-664 U6: flag FIRST — the SIGKILL timer below fires `exit`, which
+    // must never read as a crash (worker_exited) while we are tearing down.
+    this.stopping = true
+    this.stopTypingLoops()
     if (!this.proc) return
     this.log.info('shutting down WeChat worker', { event: 'wechat_worker_shutdown' })
     try {
@@ -467,6 +554,9 @@ export class WeChatAdapter implements PlatformAdapter {
           event: 'wechat_worker_error',
           error: ev.message,
         })
+        // POO-664 U4: a worker-level failure (incl. send_typing failures) —
+        // stop the typing loops instead of retrying until turn end.
+        this.stopTypingLoops()
         this.fireEvent({ type: 'error', message: ev.message })
         return
       case 'unavailable':
@@ -475,6 +565,7 @@ export class WeChatAdapter implements PlatformAdapter {
           reason: ev.reason,
           error: ev.message,
         })
+        this.stopTypingLoops()
         this.fireEvent({ type: 'unavailable', reason: ev.reason, message: ev.message })
         return
     }
