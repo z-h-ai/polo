@@ -18,8 +18,18 @@
  * re-opens it through openPairing. The WeCom manual credentials modal is gone
  * (U6): wecom「+」runs the QR pairing flow directly.
  *
+ * POO-638 card C — the market is DUAL-SECTION (双区): the messaging grid
+ * keeps its exact internal DOM (the e2e page-order assertions ride the four
+ * data-connector-id cards) and now sits under the「消息通道」heading; below
+ * it the「应用连接」section renders LISTED_TOOL_CONNECTOR_PACKAGES (a seat
+ * whose package probe is not 'verified' never renders — every seat ships
+ * pending, so the section starts EMPTY on purpose, showing the empty-state
+ * line). Tool seats ride their OWN card (ToolConnectCard, data-tool-connector-id)
+ * and their OWN confirm body (connector.tool.disconnect.body); connecting one
+ * opens the ToolConnectWizard whose state machine lives on useConnectors.
+ *
  * Page chrome follows the confirmed picture: heading + subtitle + space
- * small-print, two-column card grid, privacy line pinned to the bottom. All
+ * small-print, two-column card grids, privacy line pinned to the bottom. All
  * copy is i18n (`connector.*`); layout keeps the workbench container
  * discipline (1260px canvas, 44px side padding).
  */
@@ -28,18 +38,35 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { useAtomValue } from 'jotai'
-import { CONNECTOR_PACKAGES, type ConnectorId, type ConnectorPackage } from '@polo-ai/shared/connectors'
+import {
+  CONNECTOR_PACKAGES,
+  getToolConnectorPackage,
+  LISTED_TOOL_CONNECTOR_PACKAGES,
+  type ConnectorId,
+  type ConnectorPackage,
+  type ToolConnectorPackage,
+} from '@polo-ai/shared/connectors'
 import { connectorFocusAtom } from '@/atoms/tab-browser'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useConnectors } from '@/hooks/useConnectors'
 import { useConnectorPairingPrompt } from '@/hooks/useConnectorPairingPrompt'
 import { ConnectCard } from './ConnectCard'
 import { ConnectorPairingDialog } from './ConnectorPairingDialog'
+import { ToolConnectCard } from './ToolConnectCard'
+import { ToolConnectWizard } from './ToolConnectWizard'
 import { WechatConnectModal } from './WechatConnectModal'
 
 export function ConnectorMarketView() {
   const { t } = useTranslation()
-  const { instances, connect, disconnect } = useConnectors()
+  const {
+    instances,
+    connect,
+    disconnect,
+    toolWizardConnectorId,
+    lastToolFailure,
+    requestToolConnect,
+    dismissToolWizard,
+  } = useConnectors()
   const pairing = useConnectorPairingPrompt(instances)
   const { requestConfirm, confirmElement } = useConfirmDialog()
   const focusSignal = useAtomValue(connectorFocusAtom)
@@ -116,6 +143,38 @@ export function ConnectorMarketView() {
     })()
   }
 
+  // POO-638 card C: the TOOL seat's disconnect ask carries the tool body
+  // (本机保存的授权信息会一并删除 — a reconnect re-authorizes, TCC-03).
+  const handleToolDisconnectRequest = (pkg: ToolConnectorPackage): void => {
+    void (async () => {
+      await requestConfirm({
+        testId: 'connector-disconnect-confirm',
+        title: t('connector.disconnect.title', { name: t(pkg.nameKey) }),
+        description: t('connector.tool.disconnect.body', { name: t(pkg.nameKey) }),
+        confirmLabel: t('connector.disconnect.confirm'),
+        cancelLabel: t('connector.disconnect.cancel'),
+        destructive: true,
+        onConfirm: async () => {
+          try {
+            await disconnect(pkg.id)
+          } catch {
+            // Same posture as the messaging ask: the card stays connected,
+            // the dialog stays open for a deliberate retry.
+            throw new Error(t('connector.disconnect.failed'))
+          }
+        },
+      })
+    })()
+  }
+
+  // The connected tool row of one seat (tools never park in 'connecting' —
+  // the connect is ONE RPC that writes the row only on success, card B).
+  const toolInstanceOf = (id: ToolConnectorPackage['id']) =>
+    instances.find(row => row.connectorId === id && row.status === 'connected') ?? null
+  const toolWizardPkg = toolWizardConnectorId
+    ? getToolConnectorPackage(toolWizardConnectorId) ?? null
+    : null
+
   return (
     <div className="h-full min-h-0 overflow-y-auto" data-testid="connector-market-view">
       <div className="mx-auto flex min-h-full w-full max-w-[1260px] flex-col px-[44px] pb-[46px] pt-[40px]">
@@ -129,27 +188,64 @@ export function ConnectorMarketView() {
           {t('connector.market.spaceNote')}
         </p>
 
-        <div className="mt-[28px] grid auto-rows-fr grid-cols-1 gap-[16px] min-[761px]:grid-cols-2">
-          {CONNECTOR_PACKAGES.map(pkg => (
-            <ConnectCard
-              key={pkg.id}
-              pkg={pkg}
-              instance={instanceOf(pkg.id)}
-              onConnect={() => {
-                // WeChat rides its own modal (U0 stub flow); WeCom「+」runs
-                // the QR pairing flow DIRECTLY (POO-486 真机重设计 — the
-                // official「扫码接入智能机器人」channel); every other bundle
-                // connects straight away.
-                if (pkg.id === 'wechat') setWechatModalOpen(true)
-                else void handleConnect(pkg.id)
-              }}
-              onRequestPairing={() => pairing.openPairing(pkg.id)}
-              onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
-              onDisconnectRequest={() => handleDisconnectRequest(pkg)}
-            />
+        {/* POO-638 card C 双区 — the messaging section wraps the EXISTING grid
+            (its internal DOM is untouched: the e2e page-order assertions ride
+            the four data-connector-id cards inside it). */}
+        <section data-testid="connector-market-section-messaging" className="mt-[28px]">
+          <h2 className="m-0 text-[16px] font-semibold leading-[1.4] tracking-[-0.02em] text-foreground">
+            {t('connector.market.section.messaging')}
+          </h2>
+          <div className="mt-[12px] grid auto-rows-fr grid-cols-1 gap-[16px] min-[761px]:grid-cols-2">
+            {CONNECTOR_PACKAGES.map(pkg => (
+              <ConnectCard
+                key={pkg.id}
+                pkg={pkg}
+                instance={instanceOf(pkg.id)}
+                onConnect={() => {
+                  // WeChat rides its own modal (U0 stub flow); WeCom「+」runs
+                  // the QR pairing flow DIRECTLY (POO-486 真机重设计 — the
+                  // official「扫码接入智能机器人」channel); every other bundle
+                  // connects straight away.
+                  if (pkg.id === 'wechat') setWechatModalOpen(true)
+                  else void handleConnect(pkg.id)
+                }}
+                onRequestPairing={() => pairing.openPairing(pkg.id)}
+                onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
+                onDisconnectRequest={() => handleDisconnectRequest(pkg)}
+              />
+            ))}
+          </div>
+        </section>
 
-          ))}
-        </div>
+        {/* POO-638 card C — the 应用连接 section: LISTED_TOOL_CONNECTOR_PACKAGES
+            only (a seat whose package probe is not 'verified' never renders).
+            Every seat ships probe:pending, so this starts EMPTY on purpose and
+            shows the empty-state line instead of a grid. */}
+        <section data-testid="connector-market-section-apps" className="mt-[24px]">
+          <h2 className="m-0 text-[16px] font-semibold leading-[1.4] tracking-[-0.02em] text-foreground">
+            {t('connector.market.section.apps')}
+          </h2>
+          {LISTED_TOOL_CONNECTOR_PACKAGES.length > 0 ? (
+            <div className="mt-[12px] grid auto-rows-fr grid-cols-1 gap-[16px] min-[761px]:grid-cols-2">
+              {LISTED_TOOL_CONNECTOR_PACKAGES.map(pkg => (
+                <ToolConnectCard
+                  key={pkg.id}
+                  pkg={pkg}
+                  connected={toolInstanceOf(pkg.id) !== null}
+                  onConnect={() => requestToolConnect(pkg.id)}
+                  onDisconnectRequest={() => handleToolDisconnectRequest(pkg)}
+                />
+              ))}
+            </div>
+          ) : (
+            <p
+              data-testid="connector-market-section-apps-empty"
+              className="m-0 mt-[12px] text-[13px] leading-[1.5] text-muted-foreground"
+            >
+              {t('connector.market.section.apps.empty')}
+            </p>
+          )}
+        </section>
 
         <p className="m-0 mt-auto pt-[56px] text-center text-[12px] leading-[1.5] text-muted-foreground">
           {t('connector.market.privacy')}
@@ -157,6 +253,16 @@ export function ConnectorMarketView() {
       </div>
 
       {confirmElement}
+
+      {/* POO-638 card C — the credential wizard; its open/close and failure
+          view-model live on useConnectors (the card click and the toast's
+          再试一次 drive the same machine). */}
+      <ToolConnectWizard
+        open={toolWizardConnectorId !== null}
+        pkg={toolWizardPkg}
+        failure={lastToolFailure}
+        onOpenChange={(open) => { if (!open) dismissToolWizard() }}
+      />
 
       <WechatConnectModal
         open={wechatModalOpen}

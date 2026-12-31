@@ -21,6 +21,9 @@ import { TOOL_CONNECTOR_PACKAGES } from './tool-package'
 export const TOOL_CONNECTOR_UI_I18N_KEYS: readonly string[] = [
   // Market sections (双区: 消息通道 / 应用连接).
   'connector.market.section.apps',
+  // POO-638 card C: the 应用连接 section's empty state (every seat ships
+  // probe:pending, so the section starts empty on purpose).
+  'connector.market.section.apps.empty',
   'connector.market.section.messaging',
   // Failure bucket (POO-635: 新增「密钥无效/过期」桶，七语).
   'connector.fail.detail.keyInvalid',
@@ -28,6 +31,9 @@ export const TOOL_CONNECTOR_UI_I18N_KEYS: readonly string[] = [
   'connector.fail.reason.authExpired',
   'connector.fail.reason.toolOauthFailed',
   // Tool card.
+  // POO-638 card C: stdio seats carry no session wiring yet — the card hint
+  // says so instead of the http seats' dataHint sentence.
+  'connector.tool.card.chatComingSoon',
   'connector.tool.card.connect',
   'connector.tool.card.connected',
   'connector.tool.card.dataHint',

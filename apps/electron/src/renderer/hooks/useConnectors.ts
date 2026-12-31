@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { isToolConnectorId, type AnyConnectorId, type ConnectionInstance, type ConnectorFailureDetail, type ConnectorId } from '@polo-ai/shared/connectors'
+import { isToolConnectorId, type AnyConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorFailureDetail, type ConnectorId, type ToolConnectorId } from '@polo-ai/shared/connectors'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 
 /**
@@ -31,7 +31,37 @@ export interface ConnectorsApi {
   loading: boolean
   /** POO-578 U6: credential-free — wecom ALWAYS rides the QR pairing flow. */
   connect: (connectorId: ConnectorId) => Promise<void>
-  disconnect: (connectorId: ConnectorId) => Promise<void>
+  /**
+   * POO-635/636: the row id widened to AnyConnectorId — 应用连接 seats ride
+   * the same disconnect (card C's confirm dialog calls it with a tool id).
+   */
+  disconnect: (connectorId: AnyConnectorId) => Promise<void>
+  /**
+   * POO-638 card C: the tool seat whose credential wizard is open (null =
+   * closed). The host renders ToolConnectWizard from this + the seat below.
+   */
+  toolWizardConnectorId: ToolConnectorId | null
+  /**
+   * POO-638 card C: the last tool-connect failure the CHANGED push carried
+   * (this scope). The wizard turns it into the inline bucket copy; tool
+   * failures never surface the {{name}}-interpolated messaging toasts
+   * (评审修订 4口径: no bare connector.bundle.<tool-id>.name keys).
+   */
+  lastToolFailure: ToolConnectFailure | null
+  /** Opens the credential wizard for ONE tool seat (card or toast retry). */
+  requestToolConnect: (connectorId: ToolConnectorId) => void
+  /** Closes the credential wizard (and clears the transient failure view). */
+  dismissToolWizard: () => void
+}
+
+/**
+ * POO-638 card C: the tool-connect failure as the wizard consumes it — a
+ * narrowed snapshot of the CHANGED push's lastConnectFailure.
+ */
+export interface ToolConnectFailure {
+  connectorId: string
+  reason: ConnectorConnectFailureReason
+  detail?: ConnectorFailureDetail
 }
 
 /**
@@ -53,14 +83,21 @@ const FAILURE_TOAST_KEYS: Record<string, string> = {
   // POO-516 V11: the wecom channel's terminal states (人话提示).
   permission_denied: 'connector.card.wecomPermissionDenied',
   kicked: 'connector.card.wecomKicked',
+  // POO-635/636 (卡 A 修复批): the tool-connector reason families ride their
+  // OWN reason-specific sentences — no {{name}}, so a TOOL id never renders
+  // the bare connector.bundle.<tool-id>.name key through them.
+  tool_oauth_failed: 'connector.fail.reason.toolOauthFailed',
+  auth_expired: 'connector.fail.reason.authExpired',
 
 }
 
 /**
  * POO-577 U5: the shared `detail` bucket → the i18n key suffix (camelCase,
- * U0's connector.fail.detail.* keys; same-name string mapping).
+ * U0's connector.fail.detail.* keys; same-name string mapping). POO-638
+ * card C exports it — the credential wizard picks its inline copy from the
+ * SAME family (connector.fail.detail.*).
  */
-const DETAIL_TOAST_KEY_SUFFIX: Record<ConnectorFailureDetail, string> = {
+export const DETAIL_KEY_SUFFIX: Record<ConnectorFailureDetail, string> = {
   not_confirmed: 'notConfirmed',
   network: 'network',
   permission_missing: 'permissionMissing',
@@ -70,6 +107,15 @@ const DETAIL_TOAST_KEY_SUFFIX: Record<ConnectorFailureDetail, string> = {
   // POO-635/636: the application-connection「密钥无效/过期」bucket.
   key_invalid: 'keyInvalid',
 }
+
+/**
+ * POO-638 card C (评审修订 4口径): the tool reasons whose toast carries a
+ * reason-specific sentence. Every OTHER tool failure surfaces ONLY in the
+ * wizard's inline error (the toast falls to the name-free generic) — the
+ * connector.fail.detail.* sentences interpolate {{name}}, which would need
+ * the bare connector.bundle.<tool-id>.name key for a tool seat.
+ */
+const TOOL_FAILURE_REASON_KEYS = new Set<string>(['tool_oauth_failed', 'auth_expired'])
 
 /** POO-577 U5: the failure toast stays 8s (default 4s is too fast for a toast with an action). */
 const FAILURE_TOAST_DURATION_MS = 8_000
@@ -113,6 +159,17 @@ export function useConnectors(): ConnectorsApi {
 
   const [instances, setInstances] = useState<ConnectionInstance[]>([])
   const [loading, setLoading] = useState(false)
+  // POO-638 card C: the open credential wizard's seat + the last tool
+  // failure push. The wizard state lives HERE (the hook owns the CHANGED
+  // push) so the toast's「再试一次」and the card's connect click drive the
+  // same machine.
+  const [toolWizardConnectorId, setToolWizardConnectorId] = useState<ToolConnectorId | null>(null)
+  const [lastToolFailure, setLastToolFailure] = useState<ToolConnectFailure | null>(null)
+  // The in-flight guard for the tool toast: a failure arriving while the
+  // wizard holds the seat stays INLINE (no toast) — the ref avoids a stale
+  // closure inside the push listener.
+  const toolWizardConnectorIdRef = useRef<ToolConnectorId | null>(null)
+  toolWizardConnectorIdRef.current = toolWizardConnectorId
   // Primitive scope identity for the push filter and the in-flight guards —
   // never the per-render object (useMyApps discipline).
   const scopeRef = useRef<{ accountId: string; productSpaceId: string } | null>(null)
@@ -147,10 +204,23 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [])
 
+  // POO-638 card C: open the credential wizard for ONE tool seat (card click
+  // or toast retry). Any stale failure view is dropped with it.
+  const requestToolConnect = useCallback((connectorId: ToolConnectorId): void => {
+    setLastToolFailure(null)
+    setToolWizardConnectorId(connectorId)
+  }, [])
+
+  const dismissToolWizard = useCallback((): void => {
+    setToolWizardConnectorId(null)
+  }, [])
+
   // Reload on every scope change (primitive identity); a scope gap empties
-  // the view.
+  // the view — and the transient tool surfaces ride THIS scope, so they go too.
   useEffect(() => {
     const generation = ++generationRef.current
+    setToolWizardConnectorId(null)
+    setLastToolFailure(null)
     if (!accountId || !productSpaceId) {
       setInstances([])
       setLoading(false)
@@ -180,12 +250,15 @@ export function useConnectors(): ConnectorsApi {
   // (ConnectorMarketView.handleConnect): no RPC when the card is already
   // connected, and a rejected connect surfaces the SAME honest per-connector
   // copy instead of dying as an unhandled rejection.
-  // POO-635/636 评审修订 2: the failure push's connectorId widened to
-  // AnyConnectorId, so the param widens too — a TOOL id early-returns here
-  // (tool seats never ride connectorsConnect; card C's wizard re-connects
-  // them instead of this messaging retry path).
+  // POO-638 card C (评审修订 4): the failure push's connectorId widened to
+  // AnyConnectorId — a TOOL id retries through the CREDENTIAL WIZARD now:
+  // requesting it open replaces the old silent early-return (the wizard owns
+  // the tool connect, never connectorsConnect).
   const retryFromToast = useCallback((connectorId: AnyConnectorId): void => {
-    if (isToolConnectorId(connectorId)) return
+    if (isToolConnectorId(connectorId)) {
+      requestToolConnect(connectorId)
+      return
+    }
     if (instancesRef.current.some(row => row.connectorId === connectorId && row.status === 'connected')) return
     void connect(connectorId).catch(() => {
       if (connectorId === 'feishu') toast.error(t('connector.feishu.connectFailed'))
@@ -193,7 +266,7 @@ export function useConnectors(): ConnectorsApi {
       else if (connectorId === 'wecom') toast.error(t('connector.wecom.connectFailed'))
       else toast.error(t('connector.fail.generic'))
     })
-  }, [connect, t])
+  }, [connect, requestToolConnect, t])
 
   // Live sync: only THIS scope's transitions are applied. A connect that
   // failed surfaces one honest toast with a「再试一次」action — declared
@@ -209,6 +282,38 @@ export function useConnectors(): ConnectorsApi {
       // POO-577 U5-3: a CANCEL is not a failure — no toast at all (the card
       // quietly returns to「+」). Not in the key maps anymore either.
       if (failure.reason === 'user_cancelled') return
+      // POO-638 card C (评审修订 4口径): a TOOL failure surfaces in the
+      // credential wizard's inline error. Record the bucket for the wizard
+      // FIRST (always — even when the toast below dedupes), then toast only
+      // the reason-specific, {{name}}-free sentence — and only while the
+      // wizard is NOT already holding this seat (no double surfacing).
+      if (isToolConnectorId(failure.connectorId)) {
+        setLastToolFailure({
+          connectorId: failure.connectorId,
+          reason: failure.reason,
+          ...(failure.detail !== undefined ? { detail: failure.detail } : {}),
+        })
+        if (toolWizardConnectorIdRef.current === failure.connectorId) return
+        const now = Date.now()
+        for (const [key, at] of recentFailureToasts) {
+          if (now - at >= failureToastDedupeMs) recentFailureToasts.delete(key)
+        }
+        const dedupeKey = `${failure.connectorId}::${failure.reason}::${failure.detail ?? ''}`
+        const lastShownAt = recentFailureToasts.get(dedupeKey) ?? 0
+        if (now - lastShownAt < failureToastDedupeMs) return
+        recentFailureToasts.set(dedupeKey, now)
+        const toolKey = TOOL_FAILURE_REASON_KEYS.has(failure.reason)
+          ? FAILURE_TOAST_KEYS[failure.reason]!
+          : 'connector.fail.generic'
+        toast.error(t(toolKey), {
+          action: {
+            label: t('connector.fail.retry'),
+            onClick: () => retryFromToast(failure.connectorId),
+          },
+          duration: FAILURE_TOAST_DURATION_MS,
+        })
+        return
+      }
       // POO-577 U5-2: dedupe — the same connector+reason(+detail) toasts
       // only once within 3s (double pushes of the same death stay one toast).
       const now = Date.now()
@@ -223,7 +328,7 @@ export function useConnectors(): ConnectorsApi {
       // (FROOT-06's path_too_long and the classification table's tool_error
       // must speak; the reason family is the FALLBACK), then the generic one.
       const keys = failure.connectorId === 'wechat' ? WECHAT_FAILURE_TOAST_KEYS : FAILURE_TOAST_KEYS
-      const detailSuffix = failure.detail ? DETAIL_TOAST_KEY_SUFFIX[failure.detail] : undefined
+      const detailSuffix = failure.detail ? DETAIL_KEY_SUFFIX[failure.detail] : undefined
       const detailKey = detailSuffix ? `connector.fail.detail.${detailSuffix}` : null
       const key = detailKey ?? keys[failure.reason] ?? 'connector.fail.generic'
       const name = t(`connector.bundle.${failure.connectorId}.name`)
@@ -240,7 +345,7 @@ export function useConnectors(): ConnectorsApi {
     return off
   }, [retryFromToast, t])
 
-  const disconnect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
+  const disconnect = useCallback(async (connectorId: AnyConnectorId): Promise<void> => {
     if (!scopeRef.current) return
     await window.electronAPI.connectorsDisconnect(connectorId)
     // The removal arrives via connectors:changed; nothing optimistic here —
@@ -252,5 +357,9 @@ export function useConnectors(): ConnectorsApi {
     loading,
     connect,
     disconnect,
-  }), [connect, disconnect, instances, loading])
+    toolWizardConnectorId,
+    lastToolFailure,
+    requestToolConnect,
+    dismissToolWizard,
+  }), [connect, disconnect, dismissToolWizard, instances, lastToolFailure, loading, requestToolConnect, toolWizardConnectorId])
 }
