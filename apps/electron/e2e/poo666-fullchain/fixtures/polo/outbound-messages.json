@@ -1,0 +1,29 @@
+{
+  "platforms": {
+    "lark": [
+      {
+        "platform": "lark",
+        "messageId": "om_sample_0001",
+        "sessionId": "ses_t1_sample",
+        "at": 1798897920000,
+        "textPrefix": "悟知的Polo AI › 飞书\n"
+      },
+      {
+        "platform": "lark",
+        "messageId": "om_sample_0002",
+        "sessionId": "ses_t1_sample",
+        "at": 1798898010000,
+        "textPrefix": "20"
+      }
+    ],
+    "wecom": [
+      {
+        "platform": "wecom",
+        "messageId": "om_other_0001",
+        "sessionId": "ses_wecom_sample",
+        "at": 1798897000000,
+        "textPrefix": "无关平台条目"
+      }
+    ]
+  }
+}

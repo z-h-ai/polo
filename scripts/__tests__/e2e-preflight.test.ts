@@ -23,6 +23,7 @@ import {
   defaultCliRunner,
   defaultRunner,
   inspectBuildFreshness,
+  evaluateFeishuFullchainGates,
   inspectConnectorIdentity,
   inspectOpenExternalGuard,
   inspectWorkerLink,
@@ -1849,8 +1850,122 @@ exit 3
         expect(source).toContain('授权窗登录态夹具检查未完成（内部错误）')
         expect(source).toContain('# auth-partition internal error:')
         // 状态取自身份侧（分区任何状态都不改本项状态），detail 才做拼接。
-        expect(source).toContain('status: connectorIdentity.status,')
-        expect(source).toContain('detail: authPartitionDetail ? `${connectorIdentity.detail}；${authPartitionDetail}` : connectorIdentity.detail,')
+        // POO-666：itemStatus/itemDetail 初始恒等身份侧；只有显式旗标才可能改写为 blocked。
+        expect(source).toContain('let itemStatus: PreflightStatus = connectorIdentity.status')
+        expect(source).toContain('let itemDetail = authPartitionDetail ? `${connectorIdentity.detail}；${authPartitionDetail}` : connectorIdentity.detail')
+        expect(source).toContain('if (options.requireFeishuFullchain === true) {')
+        expect(source).toContain('evaluateFeishuFullchainGates(')
+      })
+
+      // ----- POO-666：--require-feishu-fullchain 旗标（第 7 项唯一可阻塞例外） -----
+
+      /** 建授权窗分区夹具的 Cookies 库（bun:sqlite；只放 host_key/expires_utc 两列）。 */
+      function makePartitionFixture(root: string, expiryMicros: number): string {
+        const identitiesRoot = join(root, 'ff-identities')
+        const dir = join(identitiesRoot, 'feishu', 'auth-partition')
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const db = new Database(join(dir, 'Cookies'))
+        db.exec('CREATE TABLE cookies (host_key TEXT, expires_utc INTEGER)')
+        db.exec(`INSERT INTO cookies (host_key, expires_utc) VALUES ('feishu.cn', ${expiryMicros})`)
+        db.close()
+        return identitiesRoot
+      }
+
+      async function runFlagItem(input: {
+        root: string
+        flag: boolean
+        cliPath: string | null
+        cliRunner?: CliRunner
+        identitiesRoot: string
+        withLockVersion?: string
+      }) {
+        const worktree = makeGreenWorktree(input.root)
+        if (input.withLockVersion) {
+          mkdirSync(join(worktree, 'scripts'), { recursive: true })
+          writeFileSync(join(worktree, 'scripts', 'lark-cli-runtime-lock.json'), JSON.stringify({ version: input.withLockVersion }))
+        }
+        const report = await runPreflight({
+          ...baseOptions(input.root, worktree, input.root),
+          runner: stubRunner([], []),
+          connectorIdentitiesDir: input.identitiesRoot,
+          ...(input.cliPath !== undefined ? { connectorCliPath: input.cliPath } : {}),
+          ...(input.cliRunner ? { connectorCliRunner: input.cliRunner } : {}),
+          requireFeishuFullchain: input.flag,
+        })
+        return { report, item: report.items.find((entry) => entry.id === 'connector-identity') }
+      }
+
+      it('FF-00 纯门：CLI 缺失/版本不符/分区缺失或过期各自给 reason，齐备才放行', () => {
+        // CLI 缺失
+        const v1 = evaluateFeishuFullchainGates({ cliPath: null, cliVersion: null, lockedVersion: '1.0.101', partitionStatus: 'valid' })
+        expect(v1.blocked).toBe(true)
+        expect(v1.reasons.join('；')).toContain('lark-cli 未安装')
+        // 版本不符（探不到版本也判不符）
+        const v2 = evaluateFeishuFullchainGates({ cliPath: '/x', cliVersion: '9.9.9', lockedVersion: '1.0.101', partitionStatus: 'valid' })
+        expect(v2.blocked).toBe(true)
+        expect(v2.reasons.join('；')).toContain('9.9.9')
+        const v2b = evaluateFeishuFullchainGates({ cliPath: '/x', cliVersion: null, lockedVersion: '1.0.101', partitionStatus: 'valid' })
+        expect(v2b.blocked).toBe(true)
+        // 分区缺失 / 过期 / unknown
+        for (const status of ['missing', 'expired', 'unknown'] as const) {
+          const v3 = evaluateFeishuFullchainGates({ cliPath: '/x', cliVersion: '1.0.101', lockedVersion: '1.0.101', partitionStatus: status })
+          expect(v3.blocked).toBe(true)
+          expect(v3.reasons.join('；')).toContain('授权窗登录态夹具')
+        }
+        // 齐备：放行，requirement 文案固定
+        const ok = evaluateFeishuFullchainGates({ cliPath: '/x', cliVersion: '1.0.101', lockedVersion: '1.0.101', partitionStatus: 'valid' })
+        expect(ok.blocked).toBe(false)
+        expect(ok.reasons).toHaveLength(0)
+        expect(ok.requirement).toContain('随包 lark-cli 1.0.101')
+      })
+
+      it('FF-01 旗标关：行为逐字不变（既定两段拼接 detail、状态 pass、总数八项、退出 0）', async () => {
+        const root = tempRoot('ff01')
+        const { report, item } = await runFlagItem({ root, flag: false, cliPath: null, identitiesRoot: join(root, 'no-such-ff-identities') })
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).toBe('无连接器身份夹具，跳过保活；无授权窗登录态夹具（首次使用先登录一次采集）')
+        expect(report.items).toHaveLength(8)
+        expect(report.exitCode).toBe(0)
+      })
+
+      it('FF-02 旗标开 + 随包 CLI 缺失 → 第 7 项 blocked，detail 带固定 requirement', async () => {
+        const root = tempRoot('ff02')
+        const { report, item } = await runFlagItem({ root, flag: true, cliPath: null, identitiesRoot: join(root, 'no-such-ff-identities') })
+        expect(item?.status).toBe('blocked')
+        expect(item?.detail).toContain('lark-cli 未安装')
+        expect(item?.detail).toContain('飞书全链旅程新建路需要：随包 lark-cli')
+        expect(report.exitCode).toBe(2)
+      })
+
+      it('FF-03 旗标开 + 版本不符（实探 9.9.9 ≠ 锁定 1.0.101）→ blocked', async () => {
+        const root = tempRoot('ff03')
+        const fake = makeFakeCli(root, { version: 'lark-cli version 9.9.9' })
+        const identitiesRoot = makePartitionFixture(root, (Date.now() + 3600_000 + 11_644_473_600_000) * 1000)
+        const { item } = await runFlagItem({ root, flag: true, cliPath: fake.cliPath, cliRunner: fake.runner, identitiesRoot, withLockVersion: '1.0.101' })
+        expect(item?.status).toBe('blocked')
+        expect(item?.detail).toContain('9.9.9')
+        expect(item?.detail).toContain('1.0.101')
+      })
+
+      it('FF-04 旗标开 + 分区夹具过期 → blocked（分区过期文案）', async () => {
+        const root = tempRoot('ff04')
+        const fake = makeFakeCli(root)
+        // expires_utc 远小于「now+offset」（Chrome 纪元微秒）→ 全部过期。
+        const identitiesRoot = makePartitionFixture(root, 1_000_000)
+        const { item } = await runFlagItem({ root, flag: true, cliPath: fake.cliPath, cliRunner: fake.runner, identitiesRoot })
+        expect(item?.status).toBe('blocked')
+        expect(item?.detail).toContain('授权窗登录态夹具②已过期')
+      })
+
+      it('FF-05 旗标开 + CLI 版本一致 + 分区有效 → 不 blocked（状态 pass、退出 0）', async () => {
+        const root = tempRoot('ff05')
+        const fake = makeFakeCli(root) // FAKE_LARK_VERSION 缺省 1.0.101
+        const identitiesRoot = makePartitionFixture(root, (Date.now() + 3600_000 + 11_644_473_600_000) * 1000)
+        const { report, item } = await runFlagItem({ root, flag: true, cliPath: fake.cliPath, cliRunner: fake.runner, identitiesRoot, withLockVersion: '1.0.101' })
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).not.toContain('飞书全链旅程新建路需要')
+        expect(report.items).toHaveLength(8)
+        expect(report.exitCode).toBe(0)
       })
     })
   })

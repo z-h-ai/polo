@@ -1,0 +1,2 @@
+{"ts":"2026-12-31T15:00:10.000Z","event":"connector_connect_started","connector":"feishu"}
+{"ts":"2026-12-31T15:01:30.000Z","event":"connector_connect_finished","connector":"feishu","ok":true,"reason":"user_cancelled","durationMs":80000}

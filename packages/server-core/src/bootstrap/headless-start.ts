@@ -6,7 +6,7 @@ import { ensureConfigDir, initializeStoredConfigIfMissing } from '@polo-ai/share
 import type { StoredConfigInitOutcome } from '@polo-ai/shared/config'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { setBundledAssetsRoot } from '@polo-ai/shared/utils'
-import { WsRpcServer, type WsRpcTlsOptions } from '../transport/server'
+import { WsRpcServer, type WsRpcTlsOptions, type WsRpcServerOptions } from '../transport/server'
 import type { EventSink, RpcServer } from '../transport/types'
 import { createHeadlessPlatform } from '../runtime/platform-headless'
 import type { PlatformServices } from '../runtime/platform'
@@ -49,6 +49,24 @@ export interface ServerBootstrapOptions<TSessionManager, THandlerDeps> {
   tls?: WsRpcTlsOptions
   /** Cookie-based session validator for web UI auth on WebSocket upgrade. */
   validateSessionCookie?: (cookieHeader: string | null) => Promise<boolean>
+  /**
+   * POO-668 C1 (patch 16): the injected half of the DUAL-SOURCE token
+   * resolver. The bootstrap combines: server token hit → {kind:'server'};
+   * otherwise delegate to this hook (→ {kind:'pair', pairId} | null). Only
+   * the "is this an active pair secret" question belongs here. When this
+   * option is absent the transport keeps today's exact behavior
+   * (t === serverToken). NOT installed by default — the one-shot and
+   * standalone servers never gain pair auth (invariant 1).
+   */
+  resolveTokenIdentity?: (token: string) => Promise<import('../transport/types').TokenIdentity | null>
+  /** POO-668 C1 (patch 19): the caller policy table (Electron assembly only). */
+  authorizeRequest?: WsRpcServerOptions['authorizeRequest']
+  /**
+   * POO-668 C1 (patch 18): host hook fired from the transport's existing
+   * disconnect callback — the confirmation service uses it to settle a
+   * requester's pending high-risk confirms as confirm_unavailable.
+   */
+  onClientDisconnected?: (clientId: string) => void
   /**
    * Optional HTTP request handler for non-WebSocket requests on the RPC port.
    * When provided, the WsRpcServer serves HTTP (e.g. WebUI) on the same port.
@@ -343,7 +361,23 @@ export async function bootstrapServer<TSessionManager, THandlerDeps>(
     host: rpcHost,
     port: rpcPort,
     requireAuth: true,
-    validateToken: async (t) => t === serverToken,
+    // POO-668 C1 (patch 16): dual-source token identity. When the host
+    // injects resolveTokenIdentity the transport calls ONLY the combined
+    // resolver below — validateToken is never consulted in that mode
+    // (patch 38 ⑫), so the server-token branch MUST be combined here.
+    // Without the injected hook this is byte-identical to today's
+    // `t === serverToken` boolean.
+    ...(options.resolveTokenIdentity
+      ? {
+        resolveTokenIdentity: async (t: string): Promise<import('../transport/types').TokenIdentity | null> => {
+          if (t === serverToken) return { kind: 'server' }
+          return options.resolveTokenIdentity!(t)
+        },
+      }
+      : {
+        validateToken: async (t) => t === serverToken,
+      }),
+    authorizeRequest: options.authorizeRequest,
     validateSessionCookie: options.validateSessionCookie,
     serverId: options.serverId ?? 'headless',
     serverVersion: options.serverVersion,
@@ -352,6 +386,13 @@ export async function bootstrapServer<TSessionManager, THandlerDeps>(
     onClientConnected: options.onClientConnected,
     onClientDisconnected: (clientId) => {
       options.cleanupClientResources?.(clientId)
+      // POO-668 C1 (patch 18): the host's confirm-cleanup hook runs first so
+      // a requester disconnect settles its pending confirms immediately.
+      try {
+        options.onClientDisconnected?.(clientId)
+      } catch {
+        // Hook failures must not break the transport.
+      }
       // Best-effort: notify SM so it can drop browser-host pins for this client.
       // Duck-typed because TSessionManager is generic at the bootstrap layer.
       const smWithDisconnect = sessionManager as unknown as { onClientDisconnected?: (id: string) => void }

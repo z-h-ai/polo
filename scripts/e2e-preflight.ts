@@ -75,6 +75,9 @@
  *                   登录一次采集）」；有效 → pass 报最早过期时间；已过期 → pass 但明确提示
  *                   处置（重新登录一次采集，只影响需要授权窗登录态的旅程）；读不出 → pass 写明
  *                   可能原因。与 lark-cli 保活共用「永远不阻塞 + try/catch 兜底」。
+ *                   POO-666 例外：显式 --require-feishu-fullchain 时第 7 项追加两条可阻塞
+ *                   判定（随包 lark-cli 在场且版本=锁定、授权窗登录态夹具②有效），仅飞书
+ *                   全链旅程使用；不传旗标的调用方行为逐字不变。
  *   acceptance-browser（POO-547）
  *                   解析测试专用浏览器 Chrome for Testing（缺则自动装进
  *                   ~/Library/Caches/polo-acceptance/；装成功或缓存可用 = pass；失败且无
@@ -277,6 +280,14 @@ export interface PreflightOptions {
   acceptanceBrowser?: AcceptanceBrowserProbe
   /** 可注入的时钟（毫秒时间戳），缺省 Date.now；单测用它把自愈/检测计时定死，不依赖真实时间。 */
   now?: () => number
+  /**
+   * POO-666：飞书全链旅程显式旗标（缺省 false，行为逐字不变）。开启时第 7 项追加两条
+   * 可阻塞判定：随包 lark-cli 不在或版本≠锁定版本 → blocked；授权窗登录态夹具②缺失/
+   * 已过期 → blocked。身份夹具①存在性仍由 launch.ts 的 SEED_CONNECTORS_MISSING 兜。
+   * 只有飞书全链旅程（apps/electron/e2e/poo666-fullchain）用这个旗标；其余调用方
+   * 「第 7 项永不阻塞」的口径逐字不变。
+   */
+  requireFeishuFullchain?: boolean
 }
 
 export interface PreflightReport {
@@ -865,6 +876,51 @@ export function inspectConnectorIdentity(input: ConnectorIdentityInspectionInput
     status,
     detail: [...problemParts, ...okParts].join('；') + unsupportedNote,
     notes,
+  }
+}
+
+/**
+ * POO-666 — 飞书全链旅程的预检第 7 项追加门（--require-feishu-fullchain 显式开启才跑）：
+ * ①随包 lark-cli 在场且版本＝锁定版本；②授权窗登录态夹具②有效。任一不满足 → blocked。
+ * 纯函数（单测钉）：reasons 是给人读的短句，blocked 只看结构化输入。
+ */
+export interface FeishuFullchainGateInput {
+  /** 随包候选路径解析结果（null=未安装）。 */
+  cliPath: string | null
+  /** 实跑 --version 探到的版本（null=探不到）。 */
+  cliVersion: string | null
+  /** scripts/lark-cli-runtime-lock.json 的锁定版本（null=锁文件读不出）。 */
+  lockedVersion: string | null
+  partitionStatus: 'valid' | 'expired' | 'missing' | 'unknown'
+}
+
+export interface FeishuFullchainGateVerdict {
+  blocked: boolean
+  reasons: string[]
+  /** 给 detail 的固定后缀（说明这个旗标需要什么）。 */
+  requirement: string
+}
+
+export function evaluateFeishuFullchainGates(input: FeishuFullchainGateInput): FeishuFullchainGateVerdict {
+  const reasons: string[] = []
+  if (!input.cliPath) reasons.push('随包 lark-cli 未安装')
+  else if (input.lockedVersion !== null && input.cliVersion !== input.lockedVersion) {
+    reasons.push(`随包 lark-cli 版本不一致（实探 ${input.cliVersion ?? '探不到'} ≠ 锁定 ${input.lockedVersion}）`)
+  }
+  if (input.partitionStatus !== 'valid') {
+    reasons.push(
+      input.partitionStatus === 'missing'
+        ? '授权窗登录态夹具②缺失（先登录一次采集）'
+        : input.partitionStatus === 'expired'
+          ? '授权窗登录态夹具②已过期（重新登录一次采集）'
+          : '授权窗登录态夹具②读不出可判定登录态',
+    )
+  }
+  const locked = input.lockedVersion ?? '1.0.101'
+  return {
+    blocked: reasons.length > 0,
+    reasons,
+    requirement: `飞书全链旅程新建路需要：随包 lark-cli ${locked}、授权窗登录态夹具有效`,
   }
 }
 
@@ -1466,19 +1522,36 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   // 授权窗登录态夹具（POO-588）追加在同一项里（预检保持八项，D5）：只读验活、永不阻塞，
   // 状态不参与裁决——分区夹具任何状态都只改 detail，不把本项推离 pass/autofixed。
   let authPartitionDetail = ''
+  let authPartitionStatus: 'valid' | 'expired' | 'missing' | 'unknown' = 'unknown'
   try {
     const authPartition = inspectFixtureAuthPartition({ identitiesDir: options.connectorIdentitiesDir })
     for (const note of authPartition.notes) logLine(log, note)
     authPartitionDetail = authPartition.detail
+    authPartitionStatus = authPartition.status
   } catch (error) {
     const errName = error instanceof Error ? error.name : 'Unknown'
     logLine(log, `# auth-partition internal error: ${errName}`)
     authPartitionDetail = '授权窗登录态夹具检查未完成（内部错误）'
   }
+  let itemDetail = authPartitionDetail ? `${connectorIdentity.detail}；${authPartitionDetail}` : connectorIdentity.detail
+  let itemStatus: PreflightStatus = connectorIdentity.status
+  // POO-666：只有显式 --require-feishu-fullchain 时，第 7 项才可为 blocked（其余调用方逐字不变）。
+  if (options.requireFeishuFullchain === true) {
+    const cliResolution = options.connectorCliPath === undefined ? resolveLarkCli(worktree) : { path: options.connectorCliPath ?? '', installed: options.connectorCliPath !== null }
+    const cliPath = options.connectorCliPath === undefined ? (cliResolution.installed ? cliResolution.path : null) : options.connectorCliPath
+    const cliVersion = cliPath ? probeCliVersion(cliPath, options.connectorCliRunner ?? defaultCliRunner) : null
+    const lockedVersion = readLockedLarkCliVersion(worktree)
+    const gate = evaluateFeishuFullchainGates({ cliPath, cliVersion, lockedVersion, partitionStatus: authPartitionStatus })
+    logLine(log, `# require-feishu-fullchain: blocked=${gate.blocked} reasons=${gate.reasons.join('；') || '-'}`)
+    if (gate.blocked) {
+      itemStatus = 'blocked'
+      itemDetail = `${itemDetail}；${gate.reasons.join('；')}——${gate.requirement}`
+    }
+  }
   items.push({
     id: 'connector-identity',
-    status: connectorIdentity.status,
-    detail: authPartitionDetail ? `${connectorIdentity.detail}；${authPartitionDetail}` : connectorIdentity.detail,
+    status: itemStatus,
+    detail: itemDetail,
   })
 
   // ── 第 8 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
@@ -1675,12 +1748,13 @@ async function main(): Promise<void> {
       'log-dir': { type: 'string' },
       'staging-base-url': { type: 'string' },
       'fake-admin': { type: 'boolean' },
+      'require-feishu-fullchain': { type: 'boolean' },
     },
     strict: true,
   })
   if (!values['instance-root'] || !values.worktree) {
     console.error(
-      '用法：bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> [--require-model <id>]… [--port <n>]… [--space-id <uuid>] [--fake-admin]',
+      '用法：bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> [--require-model <id>]… [--port <n>]… [--space-id <uuid>] [--fake-admin] [--require-feishu-fullchain]',
     )
     process.exit(2)
   }
@@ -1702,6 +1776,7 @@ async function main(): Promise<void> {
       logDir: values['log-dir'],
       stagingBaseUrl: values['staging-base-url'],
       fakeAdmin: values['fake-admin'] ?? false,
+      requireFeishuFullchain: values['require-feishu-fullchain'] ?? false,
     })
     for (const item of report.items) {
       console.log(JSON.stringify(item))

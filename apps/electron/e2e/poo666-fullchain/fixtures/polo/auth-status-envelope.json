@@ -1,0 +1,1 @@
+{"ok":true,"appId":"cli_poo666sample","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"openId":"ou_owner_test","userId":"uid_owner_test","userName":"Polo 测试用户"}},"identity":"user","accessToken":"SHOULD_NEVER_APPEAR","refresh_token":"ALSO_NEVER"}

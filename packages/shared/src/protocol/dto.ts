@@ -635,6 +635,17 @@ export interface SendMessageOptions {
    */
   invocationSource?: InvocationSource
   /**
+   * POO-668 C1 (patch 13): pairing fact carried PER TURN — stamped by the
+   * sessions:sendMessage handler from ctx.caller (host-consumed; a
+   * client-supplied value is ALWAYS dropped), queued with the message and
+   * bound to the turn's processing generation (ManagedSession.
+   * activeTurnPairedCaller). Only meaningful when invocationSource is
+   * 'headless': true = a PAIRED CLI caller (the 13 capability tools arm),
+   * false = legacy-cli (no tools). Renderer/browser/remote sends are never
+   * stamped (今日行为不钳制).
+   */
+  pairedCaller?: boolean
+  /**
    * Picked web element reference snapshots carried by this send (POO-135).
    * The composer's draft references ride the SEND_MESSAGE chain and are
    * persisted verbatim on the user message — a point-in-time snapshot that

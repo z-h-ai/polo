@@ -2,6 +2,12 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 
 import { registerCliManagedHandlers } from '../../runtime/cli-managed-broker'
+// POO-668 C1 (patch 09): the server-core capability-executor aggregator —
+// C4 appends its two registration lines INSIDE the aggregator; this call
+// site stays one line. (The extAccess RPC handlers are NOT registered here —
+// they register iff the Electron assembly provides the external-access
+// service, patch 21: a standalone server answers CHANNEL_NOT_FOUND.)
+import { registerServerCoreCapabilityExecutors } from '../../external-access/executors/index'
 import { registerAdminHandlers } from './admin'
 import { registerAuthHandlers } from './auth'
 import { registerAutomationsHandlers } from './automations'
@@ -55,6 +61,7 @@ export function registerCoreRpcHandlers(
   registerProjectSkillsHandlers(server, deps)
   registerProjectPromptsHandlers(server, deps)
   registerProjectMembersHandlers(server)
+  registerServerCoreCapabilityExecutors(deps, server)
   registerMyAppsHandlers(server, deps)
   registerMemberCircleHandlers(server, deps)
   registerOAuthHandlers(server, deps)
