@@ -21,15 +21,16 @@
  * 内部记录 kind 'search_tool'（D13）。
  */
 
+import { normalizeSuppressionStripped } from '@polo-ai/shared/memory/matcher';
+import { MEMORY_ENTRY_TITLE_MAX_CHARS } from '@polo-ai/shared/memory/limits';
 import type { MemoryAdminClient } from '@polo-ai/shared/admin/memory-admin-client';
 import type { PersonalMemoryChannelFacade, MemoryRememberItem, MemoryRememberOutcome, MemoryRememberItemResult, MemoryForgetOutcome, MemorySearchToolOutcome, MemorySearchToolHit } from '@polo-ai/session-tools-core';
 import type { MemoryLogEntry, MemoryLogSpaceKey } from './internal-log';
+import { truncateAtSentence } from './extractor';
 
 /** 工具可声明的类目（裁决②：remember 项可选 category，缺省 facade 推断）。 */
 const REMEMBER_CATEGORIES: ReadonlySet<string> = new Set(['preference', 'ongoing', 'lesson', 'background']);
 
-/** 条目标题上限（契约 200）。 */
-const ENTRY_TITLE_MAX_CHARS = 200;
 /** forget 单条长度上限（契约 500）。 */
 const FORGET_ITEM_MAX_CHARS = 500;
 /** 抑制匹配最短长度（账本创建侧口径；预校验同门槛）。 */
@@ -37,31 +38,24 @@ const FORGET_ITEM_MIN_NORMALIZED_CHARS = 4;
 
 /**
  * 修-A：createSchema strict `title: min(1)`——不发 title 每次必 400。生成
- * 规则与 extractor 兜底同法：正文首行、句界截断 ≤200。
+ * 规则与 extractor 兜底同法（单一实现：truncateAtSentence）：先 trim 再取
+ * 首行——以空行开头的正文不再回退到含换行的全文（title 无内嵌换行），
+ * 首行超 200 句界截断 ≤MEMORY_ENTRY_TITLE_MAX_CHARS。
  */
 function buildEntryTitle(body: string): string {
-  const firstLine = (body.split('\n')[0] ?? body).trim() || body.trim();
-  if (firstLine.length <= ENTRY_TITLE_MAX_CHARS) return firstLine;
-  const slice = firstLine.slice(0, ENTRY_TITLE_MAX_CHARS);
-  const lastStop = Math.max(
-    slice.lastIndexOf('。'), slice.lastIndexOf('！'), slice.lastIndexOf('？'),
-    slice.lastIndexOf('.'), slice.lastIndexOf('!'), slice.lastIndexOf('?'),
-    slice.lastIndexOf(';'),
-  );
-  const cut = lastStop >= Math.floor(ENTRY_TITLE_MAX_CHARS * 0.5) ? lastStop + 1 : ENTRY_TITLE_MAX_CHARS;
-  return slice.slice(0, cut).trimEnd();
+  const trimmed = body.trim();
+  const firstLine = trimmed.split('\n')[0] ?? trimmed;
+  return truncateAtSentence(firstLine, MEMORY_ENTRY_TITLE_MAX_CHARS).text;
 }
 
-/** forget 预校验（顺带④）：归一化 ≥4 且原文 ≤500 才入批；否则剔除并说明。 */
+/**
+ * forget 预校验（顺带④）：归一化 ≥4 且原文 ≤500 才入批；否则剔除并说明。
+ * 归一化单一来源＝共享匹配器的去空白形态（带空格短文本如 "a b c" 归一化
+ * 后只有 3 字符，照拒——不再用本地内联副本漏过）。
+ */
 function isValidForgetText(text: string): boolean {
   if (text.length > FORGET_ITEM_MAX_CHARS) return false;
-  const normalized = text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[^ a-z0-9\u3400-\u4dbf\u4e00-\u9fff]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return normalized.length >= FORGET_ITEM_MIN_NORMALIZED_CHARS;
+  return normalizeSuppressionStripped(text).length >= FORGET_ITEM_MIN_NORMALIZED_CHARS;
 }
 
 /**
@@ -108,6 +102,16 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
           text: item.text,
           outcome: 'error',
           detail: '本会话未绑定项目，scope:"project" 无效；请去掉 scope 或先绑定项目',
+        };
+        continue;
+      }
+      // P2 复查（修-3 同源）：createSchema strict `body: min(1)`——纯空白
+      // 正文显式报错不写，绝不发空 title/空 body 给服务端（真 admin 必 400）。
+      if (item.text.trim().length === 0) {
+        results[index] = {
+          text: item.text,
+          outcome: 'error',
+          detail: '记忆内容为空（纯空白），未写入',
         };
         continue;
       }
@@ -159,20 +163,23 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
   };
 
   const forget = async (texts: string[]): Promise<MemoryForgetOutcome> => {
-    // 顺带④：逐条预校验——归一化 <4 或原文 >500 的条目剔除并在结果说明，
-    // 绝不让单条坏文本拖垮整批（契约 forget items 1..20、每条 ≤500）。
+    // 顺带④：逐条预校验——归一化 <4 或原文 >500 的条目剔除并在结果说明
+    // （droppedTexts 逐条带回原文，结果里可见），绝不让单条坏文本拖垮整批
+    // （契约 forget items 1..20、每条 ≤500）。
     const validTexts: string[] = [];
-    let dropped = 0;
+    const droppedTexts: string[] = [];
     for (const text of texts) {
       if (isValidForgetText(text)) validTexts.push(text);
-      else dropped++;
+      else droppedTexts.push(text);
     }
     if (validTexts.length === 0) {
       return {
         ok: true,
         matchedCount: 0,
         suppressedWithoutMatch: 0,
-        ...(dropped > 0 ? { error: `${dropped} 条未提交：每条需归一化后 ≥4 字符且 ≤500 字符` } : {}),
+        ...(droppedTexts.length > 0
+          ? { dropped: droppedTexts.length, droppedTexts, error: `${droppedTexts.length} 条未提交：每条需归一化后 ≥4 字符且 ≤500 字符` }
+          : {}),
       };
     }
     let client: MemoryAdminClient | null;
@@ -190,7 +197,12 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
       const response = await client.forget(spaceKey.productSpaceId, validTexts);
       const matchedCount = response.items.reduce((sum, item) => sum + (Array.isArray(item.matchedEntryIds) ? item.matchedEntryIds.length : 0), 0);
       const suppressedWithoutMatch = response.items.filter(item => !Array.isArray(item.matchedEntryIds) || item.matchedEntryIds.length === 0).length;
-      return { ok: true, matchedCount, suppressedWithoutMatch, ...(dropped > 0 ? { dropped } : {}) };
+      return {
+        ok: true,
+        matchedCount,
+        suppressedWithoutMatch,
+        ...(droppedTexts.length > 0 ? { dropped: droppedTexts.length, droppedTexts } : {}),
+      };
     } catch (error) {
       return { ok: false, matchedCount: 0, suppressedWithoutMatch: 0, error: error instanceof Error ? error.message : String(error) };
     }
@@ -228,9 +240,6 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
       return { ok: outcome === 'ok', hits, ...(error ? { error } : {}) };
     };
     try {
-      // 修-D：admin searchSchema limit `.max(50)`——query 模式钳到 50（模型
-      // 要 51+ 会整次 400）；list 模式走 listEntries（上限 100）不变。
-      const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
       const scope = args.scope ?? 'global';
       // P1-3 契约：scope=project 必须带 projectId——会话未绑定项目时该层
       // 没有锚，按校验错误答（不静默降级）。
@@ -244,6 +253,9 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
         if (scope === 'history') {
           return finish('failed', [], '历史记忆列表路由尚未交付（批 3）；可用 query 检索历史');
         }
+        // 修-D：admin listQuerySchema limit `.max(100)`——list 模式在本分支
+        // 钳到 100（模型要 101+ 会整次 400）。
+        const limit = Math.min(Math.max(args.limit ?? 10, 1), 100);
         const list = await client.listEntries(spaceKey.productSpaceId, {
           status: 'active',
           limit,
@@ -261,6 +273,10 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
         return finish('ok', hits);
       }
       // 检索：query 模式（工具）；history 走提炼检索（契约批 2 已交付）。
+      // 修-D：admin searchSchema limit `.max(50)`——query 模式在本分支钳到
+      // 50（模型要 51+ 会整次 400）；list 模式上限 100 只在上面的 listEntries
+      // 分支（两分支各自钳制，不再共用单点 50）。
+      const limit = Math.min(Math.max(args.limit ?? 10, 1), 50);
       const response = await client.searchMemory(spaceKey.productSpaceId, {
         query: args.query ?? '',
         scope,

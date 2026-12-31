@@ -70,6 +70,22 @@ describe('抑制匹配器两臂（契约 V-D2-13～17 镜像）', () => {
     ])).toBe(true);
   });
 
+  it('⑥空针守卫：displayText 归一化为空 → 该条跳过、不抑制', () => {
+    // 纯标点/纯空白 displayText 归一化为空串——没有守卫时子串臂
+    // includes('') 对任意候选恒真，会把整条记忆误判成抑制。
+    expect(isMemorySuppressed('任意正常内容', [
+      { matchKind: 'text', fingerprint: 'f-empty', displayText: '！！！' },
+    ])).toBe(false);
+    expect(isMemorySuppressed('任意正常内容', [
+      { matchKind: 'text', fingerprint: 'f-empty', displayText: '   ' },
+    ])).toBe(false);
+    // 同候选配一条正常抑制值仍照常命中（守卫只跳过空针那条）。
+    expect(isMemorySuppressed('任意正常内容', [
+      { matchKind: 'text', fingerprint: 'f-empty', displayText: '   ' },
+      { matchKind: 'text', fingerprint: 'f-ok', displayText: '任意正常内容' },
+    ])).toBe(true);
+  });
+
   it('exact_fingerprint 精确相等；空清单恒 false', () => {
     expect(isMemorySuppressed('任意内容', [
       { matchKind: 'exact_fingerprint', fingerprint: 'fp-1', displayText: '' },

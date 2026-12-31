@@ -216,7 +216,8 @@ export interface MemoryExtractionClient {
     created: Array<{ id: string; sourceKey?: string; revision?: number }>
     updated: Array<{ id: string; revision?: number; contentVersion?: number }>
     unchanged: Array<{ entryId: string; reason?: string }>
-    suppressed: Array<{ entryId?: string; sourceKey?: string }>
+    /** admin 实响形状（POL-430 P2-4/MEM-23）：抑制跳过的条目只带 sourceKey/reason。 */
+    suppressed: Array<{ sourceKey: string | null; reason: 'suppression_match' }>
     digest: { id: string; unchanged?: boolean } | null
   }>
 }

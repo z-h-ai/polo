@@ -47,6 +47,8 @@ export interface MemoryForgetOutcome {
   suppressedWithoutMatch: number
   /** 顺带④：预校验剔除的条数（归一化 <4 或原文 >500），结果里说明。 */
   dropped?: number
+  /** 剔除条目的原文（与 dropped 同序同长；结果说明里逐条可见）。 */
+  droppedTexts?: string[]
   error?: string
 }
 

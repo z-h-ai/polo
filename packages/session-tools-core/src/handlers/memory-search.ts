@@ -46,8 +46,14 @@ export async function handleMemorySearch(ctx: SessionToolContext, args: MemorySe
   if (args.sinceDays !== undefined && (!Number.isFinite(args.sinceDays) || args.sinceDays <= 0)) {
     return errorResponse('sinceDays 必须是正数（天）。');
   }
-  if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit <= 0 || args.limit > 100)) {
-    return errorResponse('limit 必须是 1～100 的整数。');
+  // 修-D 统一口径（与 tool-defs/facade 同源）：query 模式上限 50（admin
+  // searchSchema max(50)）、list 模式上限 100（admin listQuerySchema max(100)）。
+  const isListMode = args.list === true && !hasQuery;
+  const maxLimit = isListMode ? 100 : 50;
+  if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit <= 0 || args.limit > maxLimit)) {
+    return errorResponse(isListMode
+      ? 'list 模式 limit 必须是 1～100 的整数。'
+      : 'limit 必须是 1～50 的整数（list 模式上限 100）。');
   }
 
   try {

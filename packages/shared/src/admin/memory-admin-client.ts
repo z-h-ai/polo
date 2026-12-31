@@ -273,7 +273,8 @@ export interface MemoryBatchApplyResponse {
   created: Array<{ id: string; sourceKey?: string; revision?: number }>
   updated: Array<{ id: string; revision?: number; contentVersion?: number }>
   unchanged: Array<{ entryId: string; sourceKey?: string; reason?: 'source_key_exists' | 'duplicate_text' }>
-  suppressed: Array<{ entryId?: string; displayText?: string; sourceKey?: string }>
+  /** admin 实响形状（POL-430 P2-4/MEM-23）：系统来源条目被抑制匹配跳过。 */
+  suppressed: Array<{ sourceKey: string | null; reason: 'suppression_match' }>
   digest: { id: string; unchanged?: boolean } | null
   searchable?: boolean
   searchableAt?: string

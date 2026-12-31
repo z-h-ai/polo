@@ -101,6 +101,15 @@ async function textOf(promise: Promise<{ content?: Array<{ text?: string }>; isE
   return { ok: result.isError !== true, text: (result.content ?? []).map(part => part.text ?? '').join('') };
 }
 
+/** 修-A 回归：POST /entries 请求体的 title 必为非空字符串且 ≤200（契约 strict min(1)/max(200)）。 */
+function expectContractTitle(body: unknown): string {
+  const title = (body as { title?: unknown }).title;
+  expect(typeof title).toBe('string');
+  expect((title as string).length).toBeGreaterThan(0);
+  expect((title as string).length).toBeLessThanOrEqual(200);
+  return title as string;
+}
+
 describe('P1-6 tool-facade × handler 全链（契约实响形状）', () => {
   it('P0-3 回归：[A, B(share), C] 三结果各归其位，不错位不丢弃', async () => {
     const { facade, seenBodies } = makeFacade({});
@@ -123,6 +132,10 @@ describe('P1-6 tool-facade × handler 全链（契约实响形状）', () => {
     expect(createBodies).toHaveLength(2);
     expect((createBodies[0] as Record<string, unknown>).body).toBe('全局偏好甲');
     expect((createBodies[1] as Record<string, unknown>).body).toBe('全局偏好丙');
+    // 修-A 回归：每个 POST /entries 请求体的 title 都必发且合规（去掉
+    // tool-facade 的 title 生成，本断言必红）。
+    expectContractTitle(createBodies[0]);
+    expectContractTitle(createBodies[1]);
   });
 
   it('P0-3 回归：[A, B(project 无锚)] —— 校验错误上报（不再被下标错位吞掉）', async () => {
@@ -298,5 +311,172 @@ describe('P1-6 tool-facade × handler 全链（契约实响形状）', () => {
     expect(result.ok).toBe(true);
     expect(result.text).not.toContain('PC_DISTILL_SUGGESTIONS_V1');
     expect(result.text).toContain('项目层私有');
+  });
+
+  it('修-A 回归：多行长正文（含以空行开头）——title 非空、≤200、无内嵌换行', async () => {
+    const seenBodies: Array<unknown> = [];
+    const client = new MemoryAdminClient({
+      adminUrl: 'https://admin.test',
+      accountId: SPACE_KEY.accountId,
+      productSpaceId: SPACE_KEY.productSpaceId,
+      transport: {
+        async request(request) {
+          if (request.path.endsWith('/entries') && request.method === 'POST') {
+            seenBodies.push(request.body);
+            return {
+              status: 201,
+              json: { id: 'e1', body: 'b', status: 'active', revision: 1, updatedAt: '2026-12-31T00:00:00.000Z', category: 'preference', layer: 'global', origin: 'user', signals: {} },
+            };
+          }
+          return { status: 200, json: {} };
+        },
+      },
+    });
+    const facade = createPersonalMemoryChannelFacade({
+      spaceKey: SPACE_KEY,
+      resolveClient: async () => client,
+      appendLog: () => {},
+    });
+    // 以空行开头的多行长正文：旧内联实现会回退到含换行的全文，生成内嵌换行
+    // title（如 "- 偏好甲\n- 偏好乙"）——修后必须只取首个非空行。
+    const longBody = [
+      '',
+      '',
+      '- 偏好甲：回复排版相关的第一条偏好描述',
+      '- 偏好乙：第二条偏好描述',
+      '',
+      ...Array.from({ length: 30 }, (_, i) => `- 补充偏好${i}：这一行让正文远超 200 字符，验证 title 只取首行`),
+    ].join('\n');
+    const outcome = await facade.remember([{ text: longBody }]);
+    expect(outcome.items[0]!.outcome).toBe('saved');
+    expect(seenBodies).toHaveLength(1);
+    expect((seenBodies[0] as Record<string, unknown>).body).toBe(longBody);
+    const title = expectContractTitle(seenBodies[0]);
+    expect(title.includes('\n')).toBe(false);
+    expect(title.startsWith('- 偏好甲')).toBe(true);
+  });
+
+  it('修-A 回归：首行超 200 的输入——title 句界截断 ≤200', async () => {
+    const seenBodies: Array<unknown> = [];
+    const client = new MemoryAdminClient({
+      adminUrl: 'https://admin.test',
+      accountId: SPACE_KEY.accountId,
+      productSpaceId: SPACE_KEY.productSpaceId,
+      transport: {
+        async request(request) {
+          if (request.path.endsWith('/entries') && request.method === 'POST') {
+            seenBodies.push(request.body);
+            return {
+              status: 201,
+              json: { id: 'e1', body: 'b', status: 'active', revision: 1, updatedAt: '2026-12-31T00:00:00.000Z', category: 'preference', layer: 'global', origin: 'user', signals: {} },
+            };
+          }
+          return { status: 200, json: {} };
+        },
+      },
+    });
+    const facade = createPersonalMemoryChannelFacade({
+      spaceKey: SPACE_KEY,
+      resolveClient: async () => client,
+      appendLog: () => {},
+    });
+    const firstLine = '这是一句测试用偏好描述。'.repeat(25); // 300 字符
+    const outcome = await facade.remember([{ text: `${firstLine}\n第二行内容` }]);
+    expect(outcome.items[0]!.outcome).toBe('saved');
+    expect(seenBodies).toHaveLength(1);
+    const title = expectContractTitle(seenBodies[0]);
+    expect(title.length).toBeLessThanOrEqual(200);
+    // 句界截断：在句号处收尾（且不早于一半），不是对 200 硬切。
+    expect(title.endsWith('。')).toBe(true);
+    expect(firstLine.startsWith(title)).toBe(true);
+  });
+
+  it('P2 复查：纯空白正文被显式拒绝，不发空 title/空 body（零请求）', async () => {
+    const { facade, seenPaths } = makeFacade({});
+    const outcome = await facade.remember([{ text: '   \n\t ' }]);
+    expect(outcome.ok).toBe(true);
+    expect(outcome.items[0]!.outcome).toBe('error');
+    expect(outcome.items[0]!.detail).toContain('为空');
+    expect(seenPaths).toHaveLength(0);
+  });
+
+  it('顺带④门槛形态："a b c" 归一化后 <4 被剔除，原文出现在结果说明中', async () => {
+    const { facade } = makeFacade({
+      forget: {
+        items: [{ displayText: '忘掉排期表', suppressionId: 's1', matchedEntryIds: ['e1'] }],
+        trashedCount: 1,
+      },
+    });
+    const ctx = makeCtx(facade);
+    const result = await textOf(handleUpdatePreferences(ctx, { forget: ['忘掉排期表', 'a b c'] }));
+    expect(result.ok).toBe(true);
+    expect(result.text).toContain('已忘掉 1 条匹配记忆');
+    expect(result.text).toContain('1 条未提交');
+    // 剔除条目的原文出现在结果说明里（模型看得见哪条没提交、为什么）。
+    expect(result.text).toContain('a b c');
+  });
+
+  it('修-D：query 模式 limit=100 → POST /search 请求体 limit 钳到 50', async () => {
+    const seen: Array<{ path: string; body: unknown }> = [];
+    const client = new MemoryAdminClient({
+      adminUrl: 'https://admin.test',
+      accountId: SPACE_KEY.accountId,
+      productSpaceId: SPACE_KEY.productSpaceId,
+      transport: {
+        async request(request) {
+          seen.push({ path: request.path, body: request.body });
+          if (request.path.endsWith('/search') && request.method === 'POST') {
+            return { status: 200, json: { items: [{ id: 'h1', kind: 'entry', body: '命中正文', matchScore: 2 }] } };
+          }
+          return { status: 200, json: {} };
+        },
+      },
+    });
+    const facade = createPersonalMemoryChannelFacade({
+      spaceKey: SPACE_KEY,
+      resolveClient: async () => client,
+      appendLog: () => {},
+    });
+    const outcome = await facade.search({ query: '偏好', limit: 100 });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.hits).toHaveLength(1);
+    const search = seen.find(item => item.path.endsWith('/search') && typeof item.body === 'object' && item.body !== null);
+    expect(search).toBeDefined();
+    expect((search!.body as { limit?: number }).limit).toBe(50);
+    expect((search!.body as { query?: string }).query).toBe('偏好');
+  });
+
+  it('修-D：list 模式 limit=200 → listEntries 请求 limit 钳到 100（URL query）', async () => {
+    const seenPaths: string[] = [];
+    const client = new MemoryAdminClient({
+      adminUrl: 'https://admin.test',
+      accountId: SPACE_KEY.accountId,
+      productSpaceId: SPACE_KEY.productSpaceId,
+      transport: {
+        async request(request) {
+          seenPaths.push(request.path);
+          // listEntries 的路径带 URL query（…/entries?status=active&limit=…）。
+          if (request.path.includes('/entries?') && request.method === 'GET') {
+            return {
+              status: 200,
+              json: { items: [{ id: 'e1', category: 'preference', title: 't', body: '正文', updatedAt: '2026-12-31T00:00:00.000Z', status: 'active', revision: 1 }], total: 1, nextCursor: null },
+            };
+          }
+          return { status: 200, json: {} };
+        },
+      },
+    });
+    const facade = createPersonalMemoryChannelFacade({
+      spaceKey: SPACE_KEY,
+      resolveClient: async () => client,
+      appendLog: () => {},
+    });
+    const outcome = await facade.search({ list: true, limit: 200 });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.hits).toHaveLength(1);
+    const listPath = seenPaths.find(path => path.includes('/entries?'));
+    expect(listPath).toBeDefined();
+    expect(listPath).toContain('limit=100');
+    expect(listPath).not.toContain('limit=200');
   });
 });

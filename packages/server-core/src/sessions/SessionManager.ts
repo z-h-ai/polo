@@ -24,7 +24,7 @@ import { appendPendingRecord, type MemoryTurnExit } from '../memory/pending-queu
 import { MemoryExtractor, type MemoryExtractionClient, type MemoryExtractorHost } from '../memory/extractor'
 import { PreRecallEngine, type PreRecallResult } from '../memory/recall'
 import type { MemoryCaptureState, MemoryRound, NoteTurnBoundaryInput } from '../memory/turn-boundary'
-import { noteTurnBoundary, nextBoundarySeq } from '../memory/turn-boundary'
+import { noteTurnBoundary, nextBoundarySeq, excludeInterruptionProducts } from '../memory/turn-boundary'
 import { getMemoryAdminSessionFactory } from '../memory/session-funnel'
 import { createPersonalMemoryChannelFacade } from '../memory/tool-facade'
 import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
@@ -23649,17 +23649,13 @@ export class SessionManager implements ISessionManager {
           })
           return
         }
-        const startedAt = managed.memoryRound?.startedAt ?? Number.MAX_SAFE_INTEGER
-        const excludedIds = managed.messages
-          .filter(message => message.timestamp >= startedAt && (message.role === 'assistant' || message.role === 'tool'))
-          .map(message => message.id)
         const capture = managed.memoryCapture
           ? { initialized: managed.memoryCapture.initialized, settled: { ...managed.memoryCapture.settled }, excluded: [...managed.memoryCapture.excluded] }
           : { initialized: false, settled: { msgId: null, ts: 0 }, excluded: [] }
-        for (const id of excludedIds) {
-          if (!capture.excluded.includes(id)) capture.excluded.push(id)
-        }
-        if (capture.excluded.length > 500) capture.excluded.splice(0, capture.excluded.length - 500)
+        // 中断排除段与 turn-boundary 的中断分支同源共用（excludeInterruption
+        // Products：本轮起始后的 assistant/工具产物，去重追加＋
+        // MEMORY_EXCLUDED_CAP 先入先出上限）——两处永不各自演化。
+        excludeInterruptionProducts(capture, managed.memoryRound, managed.messages)
         managed.memoryCapture = capture
         appendMemoryLog({
           v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,

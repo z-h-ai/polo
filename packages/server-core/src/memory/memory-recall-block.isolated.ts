@@ -135,8 +135,10 @@ describe('故障语义（U-C7）', () => {
     });
     const result = await engine.run(BASE);
     expect(result.outcome).toBe('injected');
-    // 缺 kind 的命中按条目参与；digest 被排除在关键词补满段之外。
+    // 缺 kind 的命中按条目参与；kind:'digest' 的命中不进关键词补满段（历史
+    // 提炼只走 memory_search 工具通道）——d1（matchScore 5 最高）不得注入。
     expect(result.injectedIds).toContain('e1');
+    expect(result.injectedIds).not.toContain('d1');
   });
 
   it('P0-1：引擎单例＋按会话绑定 client——并发两会话不串块', async () => {

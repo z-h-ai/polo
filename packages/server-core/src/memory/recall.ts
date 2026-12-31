@@ -406,8 +406,9 @@ export function composeSegments(
     ];
     projectFirst.slice(0, MEMORY_RECALL_CONTINUITY_ITEMS).forEach(admit);
   }
-  // ③ 关键词相关项按分值补满（准入线）。
-  hits.filter(meetsFloor).sort(byScore).forEach(hit => {
+  // ③ 关键词相关项按分值补满（准入线；digest 不进预召回块——历史提炼只走
+  // memory_search 工具通道，与前两段同口径）。
+  hits.filter(hit => hit.kind !== 'digest' && meetsFloor(hit)).sort(byScore).forEach(hit => {
     if (selected.length < MEMORY_RECALL_MAX_ITEMS && chars < MEMORY_RECALL_ITEMS_BUDGET_CHARS) admit(hit);
   });
   return selected;

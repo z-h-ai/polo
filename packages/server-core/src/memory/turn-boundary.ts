@@ -147,6 +147,24 @@ function pushExcluded(capture: MemoryCaptureState, ids: Iterable<string>): void 
   }
 }
 
+/**
+ * 中断出口的排除段（同源共用：noteTurnBoundary 的中断分支与 SessionManager
+ * 的 space-fence 中断分支必须保持同一规则）。排除本轮起始（round startedAt）
+ * 之后的 assistant／工具产物 id——去重追加＋MEMORY_EXCLUDED_CAP 先入先出
+ * 上限；round 缺省时以 MAX_SAFE_INTEGER 起算（绝不误排除历史消息）。
+ */
+export function excludeInterruptionProducts(
+  capture: MemoryCaptureState,
+  round: { startedAt: number } | null | undefined,
+  messages: ReadonlyArray<{ id: string; role: string; timestamp: number }>,
+): void {
+  const startedAt = round?.startedAt ?? Number.MAX_SAFE_INTEGER;
+  const ids = messages
+    .filter(message => message.timestamp >= startedAt && (message.role === 'assistant' || message.role === 'tool'))
+    .map(message => message.id);
+  pushExcluded(capture, ids);
+}
+
 /** 拼装快照文本（保尾部、丢头部；droppedChars 供 snapshot_truncated 记录）。 */
 function buildSnapshotText(
   included: BoundaryMessageView[],
@@ -215,11 +233,7 @@ export function noteTurnBoundary(input: NoteTurnBoundaryInput): NoteTurnBoundary
 
   // ── 中断出口：任意资格；排除本轮 assistant／工具产物；水位不推进 ──────
   if (isInterruptionExit(input.exit)) {
-    const startedAt = input.round?.startedAt ?? Number.MAX_SAFE_INTEGER;
-    const ids = input.messages
-      .filter(message => message.timestamp >= startedAt && (message.role === 'assistant' || message.role === 'tool'))
-      .map(message => message.id);
-    pushExcluded(capture, ids);
+    excludeInterruptionProducts(capture, input.round, input.messages);
     skipLog(input.exit);
     return { capture, logEntries };
   }
