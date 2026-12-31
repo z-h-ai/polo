@@ -22,6 +22,8 @@ import * as projectMembersCodes from '../project-members-codes'
 import * as myApps from '../my-apps'
 import * as myAppsCodes from '../my-apps-codes'
 import * as subAgentCodes from '../sub-agent-codes'
+import * as externalAccessCodes from '../external-access-codes'
+import * as cliFrozenChannels from '../cli-frozen-channels'
 import * as protocolTypes from '../types'
 
 /**
@@ -58,6 +60,10 @@ const ZOD_FREE_LEAF_SOURCES = [
   'protocol/project-members-codes.ts',
   'protocol/my-apps-codes.ts',
   'protocol/sub-agent-codes.ts',
+  // POO-667 C0: the extAccess codes leaf and the CLI frozen-channel list —
+  // both ride the preload graph with the rest of the leaves.
+  'protocol/external-access-codes.ts',
+  'protocol/cli-frozen-channels.ts',
   'admin/contract-codes.ts',
 ]
 
@@ -152,6 +158,20 @@ describe('POO-422 zod-free protocol code leaves', () => {
     // smoke import + whitelist assertion pins it zod-free as well.
     expect(subAgentCodes.SUB_AGENTS_ERROR_CODES.length).toBeGreaterThan(0)
     expect(protocolTypes.isErrorCode(subAgentCodes.SUB_AGENTS_ERROR_CODES[0])).toBe(true)
+    // POO-667 C0 (AC-C0-5/7): the extAccess codes leaf — all 16 codes must
+    // pass the whitelist (a missing member would be rewritten to
+    // HANDLER_ERROR on the wire), and the kebab i18n key derivation must
+    // round-trip deterministically (键面与码面大小写纪律的单一换算点).
+    expect(externalAccessCodes.EXT_ACCESS_ERROR_CODES).toHaveLength(16)
+    for (const code of externalAccessCodes.EXT_ACCESS_ERROR_CODES) {
+      expect(protocolTypes.isErrorCode(code), `${code} must stay whitelisted`).toBe(true)
+      expect(externalAccessCodes.extAccessErrorI18nKey(code)).toMatch(/^externalAccess\.error\.[a-z0-9-]+$/)
+    }
+    expect(externalAccessCodes.EXT_ACCESS_ERROR_CODES).toContain('EXT_ACCESS_CONFLICT')
+    // POO-667 C0: the CLI frozen-channel list — 34 entries, unique, zero zod
+    // (the textual check above covers the leaf; here the CONTENT is pinned).
+    expect(cliFrozenChannels.CLI_FROZEN_CHANNELS).toHaveLength(34)
+    expect(new Set(cliFrozenChannels.CLI_FROZEN_CHANNELS).size).toBe(34)
   })
 
   it('esbuild metafile over the REAL preload entry pulls in no zod and no barrel', async () => {
@@ -178,6 +198,18 @@ describe('POO-422 zod-free protocol code leaves', () => {
     expect(inputs.length).toBeGreaterThan(0)
     for (const input of inputs) {
       expect(input.includes('node_modules/zod/'), `zod reached the preload graph: ${input}`).toBe(false)
+    }
+    // POO-667 C0 (AC-C0-7): the capability manifest (zod-carrying) must never
+    // reach the preload graph — channels.ts / routing.ts / types.ts are
+    // forbidden from importing it (it ships only via the
+    // `@polo-ai/shared/capabilities` subpath). A stray import would drag zod
+    // back onto the preload startup path, so assert the module itself is
+    // absent, not just its zod dependency.
+    for (const input of inputs) {
+      expect(
+        input.endsWith('packages/shared/src/capabilities/manifest.ts'),
+        `capability manifest reached the preload graph: ${input}`,
+      ).toBe(false)
     }
     for (const barrel of [
       'apps/electron/src/shared/types.ts',

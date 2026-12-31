@@ -34,6 +34,15 @@ import type {
 import type { ProjectSkillDraftProposedEvent } from './project-skills'
 import type { ProjectPromptDraftProposedEvent } from './project-prompts'
 import type { PcUploadProgressEvent } from './project-context'
+// 能力直通 (POO-667 C0): the extAccess push payloads + projectMembers:changed
+// (patch 36) — defined beside the wire error codes in protocol/types.ts.
+import type {
+  PairRequestedEvent,
+  PairResolvedEvent,
+  CapabilityConfirmRequest,
+  CapabilityConfirmResolvedEvent,
+  ProjectMembersChangedEvent,
+} from './types'
 
 /**
  * POO-576/579 (review 2): payload of the `workspaces:recoveryTake` PULL —
@@ -92,6 +101,24 @@ export interface BroadcastEventMap {
   // payload carries the scope so renderer windows of OTHER account+space
   // combinations can ignore it).
   [RPC_CHANNELS.connectors.CHANGED]: [update: ConnectorInstancesChanged]
+
+  // 能力直通 (POO-667 C0): the extAccess pushes (Main → renderer). Same
+  // shape as connectors:changed — the payload carries what the consuming
+  // overlay/page needs and nothing about the transport. pairRequested /
+  // confirmRequested / changed go to 'all'; pairResolved / confirmResolved
+  // also go to 'all' (裁决 5: every overlay self-closes on the corresponding
+  // resolved event, first answer wins).
+  [RPC_CHANNELS.extAccess.PAIR_REQUESTED]: [event: PairRequestedEvent]
+  [RPC_CHANNELS.extAccess.PAIR_RESOLVED]: [event: PairResolvedEvent]
+  [RPC_CHANNELS.extAccess.CONFIRM_REQUESTED]: [event: CapabilityConfirmRequest]
+  [RPC_CHANNELS.extAccess.CONFIRM_RESOLVED]: [event: CapabilityConfirmResolvedEvent]
+  /** No payload — any pair-store mutation nudge; the page re-reads listPairs. */
+  [RPC_CHANNELS.extAccess.CHANGED]: []
+
+  // 能力直通 (POO-667 C0): the project-directory refresh push (patch 32) —
+  // C4's change executors send one after every successful mutation; C3's
+  // bridge filters on the payload scope.
+  [RPC_CHANNELS.projectMembers.CHANGED]: [event: ProjectMembersChangedEvent]
 
   // POO-516 V2: first-insight progress (per-window push from the local main
   // process while the 认识 engine of V13 reads sources and synthesizes).

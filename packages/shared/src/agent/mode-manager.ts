@@ -2277,6 +2277,14 @@ export function shouldAllowToolInMode(
         // invocable under the plan overlay itself (a model asking to ENTER
         // plan mode can never be a session "configuration change").
         allowPlanModeRequest: true,
+        // POO-667 C0: the 13 capability tools classify here so an invoked
+        // tool is judged by its REAL safeMode metadata regardless of its
+        // per-turn visibility verdict (classification is PERMISSION, not
+        // visibility — reads are 'allow', project/member writes are 'block'
+        // and still hit the generic card, and the two high-risk connector
+        // lifecycle tools are 'allow' because their confirmation is the
+        // dedicated high-risk card, never the generic session-config block).
+        allowPoloCapabilities: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

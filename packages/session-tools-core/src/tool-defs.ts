@@ -113,6 +113,54 @@ import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectCo
 // mirrored there; see the module header for the drift rule).
 import { handleEditFileAt, handleOpenFileInSidebar } from './handlers/file-edit.ts';
 import { EditFileAtArgsSchema, OpenFileInSidebarArgsSchema, EDIT_FILE_AT_TOOL_NAME, OPEN_FILE_IN_SIDEBAR_TOOL_NAME, FILE_EDIT_AT_TOOL_NAME_SET } from './file-edit-types.ts';
+// 能力直通 (POO-667 C0): the 13 capability session tools — schemas from the
+// shared leaf (CLI/handler/executor share ONE copy), handlers from the
+// fail-closed capabilities handler module. Visibility rides
+// SessionToolFilterOptions.allowPoloCapabilities (default false).
+import {
+  CAPABILITY_TOOL_NAME_SET,
+  CONNECTOR_FEISHU_CONNECT_TOOL_NAME,
+  CONNECTOR_FEISHU_DISCONNECT_TOOL_NAME,
+  CONNECTOR_FEISHU_STATUS_TOOL_NAME,
+  PROJECT_COLLEAGUE_SEARCH_TOOL_NAME,
+  PROJECT_LIST_TOOL_NAME,
+  PROJECT_CREATE_TOOL_NAME,
+  PROJECT_MEMBER_ADD_TOOL_NAME,
+  PROJECT_MEMBER_LIST_TOOL_NAME,
+  PROJECT_MEMBER_REMOVE_TOOL_NAME,
+  PROJECT_MEMBER_UPDATE_ROLE_TOOL_NAME,
+  PROJECT_RESTORE_TOOL_NAME,
+  PROJECT_ARCHIVE_TOOL_NAME,
+  PROJECT_UPDATE_TOOL_NAME,
+  ConnectorFeishuConnectArgsSchema,
+  ConnectorFeishuDisconnectArgsSchema,
+  ConnectorFeishuStatusArgsSchema,
+  ProjectColleagueSearchArgsSchema,
+  ProjectCreateArgsSchema,
+  ProjectListArgsSchema,
+  ProjectArchiveArgsSchema,
+  ProjectMemberAddArgsSchema,
+  ProjectMemberListArgsSchema,
+  ProjectMemberRemoveArgsSchema,
+  ProjectMemberUpdateRoleArgsSchema,
+  ProjectRestoreArgsSchema,
+  ProjectUpdateArgsSchema,
+} from './capability-types.ts';
+import {
+  handleConnectorFeishuConnect,
+  handleConnectorFeishuDisconnect,
+  handleConnectorFeishuStatus,
+  handleProjectColleagueSearch,
+  handleProjectCreate,
+  handleProjectList,
+  handleProjectArchive,
+  handleProjectMemberAdd,
+  handleProjectMemberList,
+  handleProjectMemberRemove,
+  handleProjectMemberUpdateRole,
+  handleProjectRestore,
+  handleProjectUpdate,
+} from './handlers/capabilities.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -1641,6 +1689,42 @@ KNOWN BOUNDARY: today the member-created robot channel has NO company-wide docum
 
 KNOWN BOUNDARY: the robot can read only what it was authorized for in the WeCom client (documents/sheets the member granted the robot; the authorization lasts 7 days per grant) — reading the company's existing docs needs an admin-configured app, which is out of this tool's reach. When a read is refused the tool answers with that explanation in plain words; relay it honestly and NEVER fabricate content.`,
 
+  // ============================================================
+  // 能力直通 (POO-667 C0): the 13 capability tools. Visibility rides
+  // SessionToolFilterOptions.allowPoloCapabilities (default false — armed
+  // only for desktop main-session turns bound to the active space, or
+  // paired headless turns). Every call is re-authorized behind the
+  // per-call facade (ctx.getCapabilityTools) — a stale registration fails
+  // closed with plain words. Results are one sentence + JSON; refusals
+  // carry the error code and the service text verbatim (field paths +
+  // allowed values) so the model can self-correct.
+  // ============================================================
+  project_list: `List the caller's projects in the current space, newest context first. Optional \`includeArchived\` (boolean) also returns the archived list. Use before any project write to resolve a project id, and when the user asks what projects exist.`,
+
+  project_create: `Create ONE project in the current space. Required: \`name\` (1..256 chars). Optional: \`purpose\` and \`instructions\`. Members/purpose can be refined afterwards with project_update. Creating is confirmed by the user through the normal permission card; a refused call has no side effects.`,
+
+  project_update: `Update ONE project's metadata. Required: \`projectId\`. Optional: \`name\` (1..256), \`purpose\`, \`instructions\`, \`fileEditPolicy\` ('everyone'|'managers' — enterprise spaces ONLY; passing it in a personal space is rejected with the field path). Resolve the id with project_list first.`,
+
+  project_archive: `Archive ONE project (id required). Archived = offline but reversible: restore with project_restore, list with project_list {includeArchived:true}. Deletion does not exist in batch 1 — never promise it.`,
+
+  project_restore: `Restore ONE archived project (id required) back to the active list. List archived candidates with project_list {includeArchived:true} first.`,
+
+  project_member_list: `List ONE project's members (id required): account id, display name and role (owner/manager/member). Use before member writes to confirm who is already in and which roles are held.`,
+
+  project_colleague_search: `Search the organization roster to find colleagues that can be added to a project. Required: \`projectId\`. Optional: \`q\` (≤128 chars, matches display names), \`limit\` (1..50, default 20), \`cursor\` for the next page. Member management is enterprise-only — a personal-space call is refused with that explanation.`,
+
+  project_member_add: `Add 1..20 organization members to ONE project with role \`manager\` or \`member\` (owner cannot be granted). Required: \`projectId\`, \`accountIds\`, \`role\`. Resolve account ids with project_colleague_search first; the last remaining owner cannot be demoted or removed afterwards.`,
+
+  project_member_update_role: `Change ONE project member's role (\`projectId\`, \`targetAccountId\`, \`role\`: 'manager'|'member'). Demoting or removing the last remaining owner is refused — report that honestly instead of retrying.`,
+
+  project_member_remove: `Remove ONE member (\`targetAccountId\`) from ONE project (\`projectId\`). Organization membership itself is untouched. The last remaining owner cannot be removed.`,
+
+  connector_feishu_status: `Report the Feishu connector state for the current space: \`disconnected\` / \`connecting\` / \`connected\` (plus the instance row when connected). Use to check feasibility before connector_feishu_connect, or as the completion probe after a connect flow.`,
+
+  connector_feishu_connect: `Start the Feishu connection flow for the current space: a high-risk action — the user ALWAYS gets a confirmation card first (denied = zero side effects). On approval the dedicated authorization window opens and the user scans the QR code; the call resolves once the flow has STARTED (state \`connecting\`), not when the scan completes. Poll connector_feishu_status until \`connected\`. When the window cannot be opened the call fails closed.`,
+
+  connector_feishu_disconnect: `Disconnect Feishu for the current space and delete its credentials: a high-risk action — the user ALWAYS gets a confirmation card first (denied = zero side effects). After a successful disconnect connector_feishu_status reports \`disconnected\`.`,
+
 } as const;
 
 // ============================================================
@@ -1664,6 +1748,15 @@ interface SessionToolDefBase {
   safeMode: SessionToolSafeMode;
   /** Whether this tool only reads data (no side effects). Enables parallel execution in backends that support it. */
   readOnly?: boolean;
+  /**
+   * 能力直通 (POO-667 C0): the capability id in @polo-ai/shared/capabilities
+   * this tool is bound to. Present on exactly the 13 CAPABILITY_TOOL_NAMES
+   * members; scripts/check-capability-manifest.ts resolves BOTH directions
+   * (tool → manifest entry with exits.sessionTool === id's sessionTool, and
+   * every exposed manifest sessionTool → a def carrying the id). Every other
+   * tool must be listed in NON_CAPABILITY_SESSION_TOOLS (derived below).
+   */
+  capabilityId?: string;
 }
 
 /** Tool executed from the canonical registry (requires a concrete handler). */
@@ -1923,6 +2016,32 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
     readOnly: true,
     handler: null,
   },
+  // ============================================================
+  // 能力直通 (POO-667 C0): the 13 capability tools. Registered ONLY when
+  // SessionToolFilterOptions.allowPoloCapabilities is true (default false —
+  // fail-closed like the other per-turn gates; the session layer arms it per
+  // turn from the eligibility matrix: desktop main-session turns bound to
+  // the CURRENT space, or paired headless turns). Every handler fails
+  // closed behind ctx.getCapabilityTools — this flag is VISIBILITY only.
+  // safeMode/readOnly per the plan gate table: reads 'allow'/readOnly, the
+  // project+member writes 'block', and the two high-risk connector
+  // lifecycle tools 'allow' (POO-286 style — Ask mode must not stack a
+  // SECOND generic card on top of the dedicated high-risk confirmation;
+  // plan mode refuses writes at the facade before any card).
+  // ============================================================
+  { name: PROJECT_LIST_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_list, inputSchema: ProjectListArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectList, capabilityId: 'project.list' },
+  { name: PROJECT_CREATE_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_create, inputSchema: ProjectCreateArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectCreate, capabilityId: 'project.create' },
+  { name: PROJECT_UPDATE_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_update, inputSchema: ProjectUpdateArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectUpdate, capabilityId: 'project.update' },
+  { name: PROJECT_ARCHIVE_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_archive, inputSchema: ProjectArchiveArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectArchive, capabilityId: 'project.archive' },
+  { name: PROJECT_RESTORE_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_restore, inputSchema: ProjectRestoreArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectRestore, capabilityId: 'project.restore' },
+  { name: PROJECT_MEMBER_LIST_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_member_list, inputSchema: ProjectMemberListArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectMemberList, capabilityId: 'project.memberList' },
+  { name: PROJECT_COLLEAGUE_SEARCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_colleague_search, inputSchema: ProjectColleagueSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectColleagueSearch, capabilityId: 'project.colleagueSearch' },
+  { name: PROJECT_MEMBER_ADD_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_member_add, inputSchema: ProjectMemberAddArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectMemberAdd, capabilityId: 'project.memberAdd' },
+  { name: PROJECT_MEMBER_UPDATE_ROLE_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_member_update_role, inputSchema: ProjectMemberUpdateRoleArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectMemberUpdateRole, capabilityId: 'project.memberUpdateRole' },
+  { name: PROJECT_MEMBER_REMOVE_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_member_remove, inputSchema: ProjectMemberRemoveArgsSchema, executionMode: 'registry', safeMode: 'block', handler: handleProjectMemberRemove, capabilityId: 'project.memberRemove' },
+  { name: CONNECTOR_FEISHU_STATUS_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_status, inputSchema: ConnectorFeishuStatusArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuStatus, capabilityId: 'connector.feishu.status' },
+  { name: CONNECTOR_FEISHU_CONNECT_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_connect, inputSchema: ConnectorFeishuConnectArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: false, handler: handleConnectorFeishuConnect, capabilityId: 'connector.feishu.connect' },
+  { name: CONNECTOR_FEISHU_DISCONNECT_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_disconnect, inputSchema: ConnectorFeishuDisconnectArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: false, handler: handleConnectorFeishuDisconnect, capabilityId: 'connector.feishu.disconnect' },
 ];
 
 export interface SessionToolFilterOptions {
@@ -2102,6 +2221,20 @@ export interface SessionToolFilterOptions {
    * eligibility and backend support per call.
    */
   allowPlanModeRequest?: boolean;
+  /**
+   * 能力直通 (POO-667 C0): whether the 13 capability tools
+   * (project_* / connector_feishu_lifecycle) are visible this turn.
+   * Fail-closed by default — every consumer that does not know the flag
+   * keeps its exact previous tool set. The session layer arms it per turn
+   * ONLY from the eligibility matrix (desktop main-session turns bound to
+   * the CURRENT space; headless turns only when the caller is a PAIRED
+   * CLI-driven turn); messaging/automation/internal, edit-popover, mini,
+   * hidden and space-mismatched turns all fail closed. VISIBILITY only:
+   * every call is re-authorized behind the per-call facade
+   * (SessionToolContext.getCapabilityTools), and plan mode refuses writes
+   * at the facade before any confirmation.
+   */
+  allowPoloCapabilities?: boolean;
 }
 
 /**
@@ -2140,12 +2273,22 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   // POO-566 D4: request_plan_mode is fail-closed — the session layer arms it
   // only for desktop attended turns on a plan-capable backend.
   const allowPlanModeRequest = options?.allowPlanModeRequest ?? false;
+  // POO-667 C0: the 13 capability tools are fail-closed like the other
+  // per-turn gates — no flag, no tools.
+  const allowPoloCapabilities = options?.allowPoloCapabilities ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
     // POO-566 D4: the plan-mode request only registers on an armed turn —
     // no flag (unattended entry / plan-incapable backend) → not in the tool
     // set at all.
     if (!allowPlanModeRequest && def.name === REQUEST_PLAN_MODE_TOOL_NAME) {
+      return false;
+    }
+    // POO-667 C0: the 13 capability tools exist only on a turn the session
+    // layer armed (desktop main-session turns bound to the current space, or
+    // paired headless turns). No flag → not in the tool set at all; each
+    // call re-judges authorization behind the facade regardless.
+    if (!allowPoloCapabilities && CAPABILITY_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     // POO-533: delegate only registers on a turn the session layer armed
@@ -2332,6 +2475,19 @@ export const SESSION_SAFE_BLOCKED_TOOL_NAMES = new Set(
 /** Map from tool name → definition for O(1) lookup. */
 export const SESSION_TOOL_REGISTRY = new Map(SESSION_TOOL_DEFS.map(d => [d.name, d]));
 
+/**
+ * 能力直通 (POO-667 C0): every session tool WITHOUT a capabilityId — the
+ * closed complement of the 13 CAPABILITY_TOOL_NAMES. CI
+ * (scripts/check-capability-manifest.ts) enforces that every
+ * SESSION_TOOL_DEFS member either carries a capabilityId resolvable in the
+ * manifest or appears here; a NEW tool added without either fails the
+ * guard (the AC-C0-6 "未登记的新工具" mutation). Derived from the registry
+ * so it cannot drift from it.
+ */
+export const NON_CAPABILITY_SESSION_TOOLS: readonly string[] = SESSION_TOOL_DEFS
+  .filter(def => !def.capabilityId)
+  .map(def => def.name);
+
 // ============================================================
 // JSON Schema Converter (for MCP / Pi consumers)
 // ============================================================
@@ -2379,6 +2535,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowChatFileSend?: boolean;
   /** POO-566 D4: request_plan_mode's per-turn gate (default false, fail closed). */
   allowPlanModeRequest?: boolean;
+  /** POO-667 C0: the 13 capability tools' per-turn gate (default false, fail closed). */
+  allowPoloCapabilities?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2401,6 +2559,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowDelegate: opts?.allowDelegate,
     allowChatFileSend: opts?.allowChatFileSend,
     allowPlanModeRequest: opts?.allowPlanModeRequest,
+    allowPoloCapabilities: opts?.allowPoloCapabilities,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 

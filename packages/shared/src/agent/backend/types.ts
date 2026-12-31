@@ -1013,6 +1013,18 @@ export interface AgentBackend {
   allowPlanModeRequest?: boolean;
 
   /**
+   * POO-667 C0: per-turn capability flag — whether the 13 Polo capability
+   * tools (project_list/create/update/archive/restore, member list/search/
+   * add/update_role/remove, connector_feishu status/connect/disconnect) are
+   * visible. OPTIONAL: C0 ships the pass-through only — the session layer's
+   * stamping (computeCapabilityToolsEligibility) arrives with C1, so every
+   * backend that does not know the flag keeps its exact previous tool set
+   * (the canonical filter defaults false, fail closed). Both backends
+   * forward it into their toolset builder (drift-detected on Pi).
+   */
+  allowPoloCapabilities?: boolean;
+
+  /**
    * POO-533 (B1): the delegate sub-activity seam — brain tool events enter
    * the agent event queue (processEvent persists them). Null = not wired.
    */

@@ -493,6 +493,18 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowPlanModeRequest = false;
   /**
+   * POO-667 C0: per-turn capability flag — whether this turn exposes the 13
+   * Polo capability tools (project lifecycle, member management, Feishu
+   * connector lifecycle). C0 ships the pass-through plumbing ONLY — the
+   * SessionManager arms it per turn with computeCapabilityToolsEligibility
+   * in C1, so the default false (fail closed) keeps every existing
+   * consumer's tool set byte-for-byte unchanged. Visibility only: every
+   * call is re-authorized behind the per-call facade
+   * (ctx.getCapabilityTools), and plan mode refuses writes there before any
+   * confirmation card.
+   */
+  allowPoloCapabilities = false;
+  /**
    * POO-533 (B1): the sub-activity event seam. The delegate coordinator
    * emits the brain's tool_start/tool_result events ONLY through this hook;
    * it MUST NOT call SessionManager.sendEvent directly (that pushes the

@@ -417,6 +417,18 @@ export interface SessionToolContext {
   getProjectAutomations?: () => import('./project-automations-types.ts').ProjectAutomationsFacade | null;
 
   /**
+   * POO-667 C0: per-call capability facade — the ONE audited entry into the
+   * capability registry (invokeCapability, C1). Null/absent = the turn has
+   * no capability authorization (non-desktop / unbound / unpaired headless
+   * turn, or the host has no registry bridge) — all 13 capability tool
+   * handlers fail closed with plain words. Same shape as getConnectorTools:
+   * read AT TOOL-CALL TIME so a mid-turn demotion (pair revoked, space
+   * switched, plan mode armed) stops resolving immediately. C0 ships the
+   * contract only — production injection arrives with C1.
+   */
+  getCapabilityTools?: () => import('./capability-types.ts').CapabilityToolsFacade | null;
+
+  /**
    * POO-361: invoked when a session tool rejects its arguments (strict
    * validation after UI-metadata stripping). Observability only — the
    * handler still returns the readable error to the model itself, and a

@@ -365,8 +365,13 @@ describe('channel closure (POO-205 + retained R3)', () => {
     }
     // The manifest IS the projectMembers channel namespace — nothing added
     // to RPC_CHANNELS may silently skip the handler/gate layer.
+    // POO-667 C0: `projectMembers:changed` (patch 32) is the directory
+    // refresh PUSH (Main → renderer, fired by C4's change executors) — a
+    // push has no invoke handler, so it is accounted for explicitly here
+    // instead of appearing in the handled-channel equality.
     expect([...PROJECT_MEMBERS_HANDLED_CHANNELS].sort())
-      .toEqual(Object.values(RPC_CHANNELS.projectMembers).slice().sort())
+      .toEqual(Object.values(RPC_CHANNELS.projectMembers).filter((channel) => channel !== RPC_CHANNELS.projectMembers.CHANGED).slice().sort())
+    expect(handlers.has(RPC_CHANNELS.projectMembers.CHANGED)).toBe(false)
   })
 })
 
