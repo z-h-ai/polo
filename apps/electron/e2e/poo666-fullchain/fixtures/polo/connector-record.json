@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "spaces": {
+    "sp_fixture_space": [
+      {
+        "connectorId": "feishu",
+        "status": "connected",
+        "connectedAt": "2026-12-30T10:00:00.000Z",
+        "owner": {
+          "ids": ["ou_owner_test"],
+          "source": "connect_identity",
+          "claimedAt": "2026-12-30T10:00:00.000Z"
+        },
+        "messaging": { "state": "ready" }
+      }
+    ]
+  }
+}

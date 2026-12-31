@@ -65,6 +65,11 @@ import { executeChatFileSendFromSession, makeChatFileSendFn } from './chat-file-
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
 import { createConnectorToolsFacade } from '../project-context/connector-tools'
+// POO-668 C1: the capability-tools facade factory + the per-turn eligibility
+// leaf (shared with the facade's per-call re-check; no import cycle).
+import { createCapabilityToolsFacade } from '../external-access/capability-facade'
+import { computeCapabilityToolsEligibility } from './capability-eligibility'
+import { CAPABILITY_BY_ID } from '@polo-ai/shared/capabilities'
 // POO-450 (U6): the file-editor session tools — per-turn named-file grant,
 // the tool facade, the file-edit target reminder builder and the courtesy
 // queue (deferred edits) runner.
@@ -1600,13 +1605,23 @@ interface ManagedSession {
    * last-send session field.
    */
    activeTurnSource?: InvocationSource
-  /**
+   /**
    * POO-565 U5 (D17): the CURRENT turn's messaging plan-review capability —
    * SendMessageOptions.planReviewCapable bound to the same processing
    * generation as activeTurnSource (Telegram/Lark true, WeChat etc. false).
    * Only consulted when the active turn's source is 'messaging'.
    */
    activeTurnPlanReviewCapable?: boolean
+  /**
+   * POO-668 C1 (patch 13): the CURRENT turn's pairing fact —
+   * SendMessageOptions.pairedCaller (host-stamped from ctx.caller by the
+   * sessions:sendMessage handler) bound to the SAME processing generation
+   * as activeTurnSource and cleaned with it. Only meaningful when
+   * activeTurnSource is 'headless': the capability-tools eligibility matrix
+   * reads THIS (never a session-level "last caller" — a desktop turn in
+   * flight with a queued paired CLI message must not gain or lose tools).
+   */
+   activeTurnPairedCaller?: boolean
   /**
    * Question-lifecycle TOMBSTONE. Set AFTER a
    * durable stop/archive clear of the pending question; cleared when a NEW
@@ -4435,6 +4450,75 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-668 C1 (patch 18, row 1): the DESKTOP-TURN high-risk capability
+   * confirmation — reuses the SAME per-session gate as first-publish
+   * (assistantPublishConfirmations; a steered turn denies its pending
+   * confirms, session destroy cancels it) and rides the permission_request
+   * pipeline with a `capability_confirm` marker. respondToPermission's
+   * capability_confirm branch settles it and rejects alwaysAllow /
+   * remember / persistent outright. NOT a module-level singleton gate
+   * (patch 38 ⑮). Paired headless turns never get here — the eligibility
+   * matrix refuses and CLI-direct calls use the app-level service.
+   */
+  private presentCapabilityConfirmOnDesktopTurn(
+    managed: ManagedSession,
+    request: import('../external-access/types').CapabilityConfirmRequestCore,
+  ): Promise<boolean> {
+    const sid = managed.id
+    const workspaceId = managed.workspace.id
+    if (managed.activeTurnSource !== 'desktop' || managed.hidden) {
+      throw new PublishConfirmationUnavailableError('Capability confirmation requires an interactive desktop turn; paired headless and CLI-direct calls confirm through the app-level card.')
+    }
+    const gate = this.assistantPublishConfirmations.get(sid)
+    if (!gate) {
+      throw new PublishConfirmationUnavailableError('No confirmation gate for this session (agent not attached)')
+    }
+    const requestId = generateMessageId()
+    // The card renders toolName + description + the monospace detail box;
+    // canRememberForSession is deliberately NOT set — no 「始终允许」 for
+    // high-risk capability calls (AC-C1-22).
+    const toolName = CAPABILITY_BY_ID.get(request.capabilityId)?.exits.sessionTool ?? request.capabilityId
+    const description = `${request.capabilityId}：${request.summary}`
+    return gate.request({ requestId, description, detail: request.summary }, presented => {
+      this.pendingPermissionRequests.set(presented.requestId, { sessionId: sid, type: 'capability_confirm' })
+      // 复审 P2-7：结构化摘要键随卡透传（summaryKey/summaryParams 为
+      // CapabilityConfirmRequestCore 的可选字段；wire 的 PermissionRequest
+      // 尚无这两个槽位——交交集承载，旧渲染端忽略，C3 消费时零服务端改动）。
+      const cardRequest: import('@polo-ai/shared/protocol').PermissionRequest & {
+        summaryKey?: string
+        summaryParams?: Record<string, string | number>
+      } = {
+        requestId: presented.requestId,
+        sessionId: sid,
+        toolName,
+        type: 'mcp_mutation',
+        description: presented.description,
+        command: presented.detail,
+        ...(request.summaryKey ? { summaryKey: request.summaryKey } : {}),
+        ...(request.summaryParams ? { summaryParams: request.summaryParams } : {}),
+      }
+      this.sendEvent({
+        type: 'permission_request',
+        sessionId: sid,
+        request: cardRequest,
+      }, workspaceId)
+      // POO-467: the card went out — the bell waits on the user too.
+      void this.setNeedsAttention(managed, 'permission', presented.description).catch(() => {})
+    }).finally(() => {
+      this.pendingPermissionRequests.delete(requestId)
+    })
+  }
+
+  /**
+   * POO-668 C1: the session's project binding for CapabilityExecutorContext
+   * .projectId (chat callers). Read live off the managed record — no
+   * persistence, no cache.
+   */
+  capabilityChatProjectId(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.projectId ?? null
+  }
+
+  /**
    * R35-1/R36-1: resolves a self-management tool TARGET session through the
    * managed session's CURRENT complete Main-owned scope. The managed
    * session and the target — including a SELF target — must both match the
@@ -4500,7 +4584,7 @@ export class SessionManager implements ISessionManager {
   private readonly browserAuthorizationGrants = new BrowserAuthorizationGrants()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access' | 'computer_search' | 'catastrophic_command'
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'capability_confirm' | 'local_folder_access' | 'computer_search' | 'catastrophic_command'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
@@ -11615,6 +11699,26 @@ export class SessionManager implements ISessionManager {
                   projectId: managed.projectId ?? null,
                 }),
               }),
+            // POO-668 C1: the capability tools facade — same wiring style,
+            // same per-call re-derivation. The facade reads the two
+            // activeTurn values (source + pairedCaller) and the plan-mode
+            // overlay at TOOL-CALL TIME (patch 13: no session-level pairing
+            // state), then hands off to the invokeCapability choke point.
+            // High-risk confirms ride the per-session publish gate.
+            getCapabilityTools: (): import('@polo-ai/session-tools-core').CapabilityToolsFacade | null =>
+              createCapabilityToolsFacade({
+                sessionId: managed.id,
+                resolveTurnFacts: () => ({
+                  invocationSource: managed.activeTurnSource,
+                  hidden: managed.hidden,
+                  isMini: managed.systemPromptPreset === 'mini',
+                  sessionProductSpaceId: managed.productSpaceId,
+                  activeProductSpaceId: getRuntimeActiveProductSpace(),
+                  pairedCaller: managed.activeTurnPairedCaller === true,
+                  planMode: getPlanMode(managed.id),
+                }),
+                presentConfirm: request => this.presentCapabilityConfirmOnDesktopTurn(managed, request),
+              }),
           }
           : {}),
         // POO-450 (U6): the file-edit facade factory + the two transient
@@ -14106,7 +14210,11 @@ export class SessionManager implements ISessionManager {
   private clearGenericPermissionRequestsForSession(sessionId: string): void {
     for (const [requestId, metadata] of this.pendingPermissionRequests.entries()) {
       if (metadata.sessionId !== sessionId) continue
-      if (metadata.type === 'publish_confirm' || metadata.type === 'browser_action') continue
+      // POO-668 C1 (patch 18 ⑭): capability_confirm joins the skip table —
+      // it resolves through the per-session gate (a stop settles it as a
+      // denial there); the generic sweep deleting the entry would leave the
+      // gate hanging for its full 120s window.
+      if (metadata.type === 'publish_confirm' || metadata.type === 'browser_action' || metadata.type === 'capability_confirm') continue
       this.pendingPermissionRequests.delete(requestId)
     }
   }
@@ -16045,9 +16153,18 @@ export class SessionManager implements ISessionManager {
           holdsReservation = true
         }
         if (managed.isProcessing || !holdsReservation) {
+          // POO-668 C1 (patch 15, J1 adopted): a turn armed with the capability
+          // tools never accepts a headless message as a mid-stream steer — it
+          // queues into its own turn instead (tools must not be injected into
+          // a turn they were never armed for, and unpaired CLI text must not
+          // reach project-write capabilities through a desktop turn under
+          // allow-all). One-shot servers read allowPoloCapabilities===false
+          // here forever (invariant 1); turns WITHOUT capability tools keep
+          // today's steer behavior unchanged.
           await this.steerOrQueueMidStreamSend({
             managed, sessionId, message, attachments, storedAttachments, options, existingMessageId, onAck,
-            forceQueue: rpcContext?.forceQueue,
+            forceQueue: rpcContext?.forceQueue
+              || (options?.invocationSource === 'headless' && managed.agent?.allowPoloCapabilities === true),
           })
           queuedMidStream = true
           return
@@ -16778,6 +16895,22 @@ export class SessionManager implements ISessionManager {
       }
       if (agent.allowWecomConnectorTools !== connectorEligibility.wecom) {
         agent.allowWecomConnectorTools = connectorEligibility.wecom
+      }
+      // POO-668 C1 (patch 13): the 13 capability tools' per-turn verdict —
+      // same eligibility matrix as applyTurnInvocationSource, recomputed
+      // HERE because a freshly created agent defaults the flag to false
+      // (the source + pairing fact come from the CURRENT turn's generation,
+      // captured at the claim boundary — never a message queued behind it).
+      const allowPoloCapabilitiesNow = computeCapabilityToolsEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        sessionProductSpaceId: managed.productSpaceId,
+        activeProductSpaceId: getRuntimeActiveProductSpace(),
+        pairedCaller: managed.activeTurnPairedCaller === true,
+      })
+      if (agent.allowPoloCapabilities !== allowPoloCapabilitiesNow) {
+        agent.allowPoloCapabilities = allowPoloCapabilitiesNow
       }
       // POO-533: the delegate tool's per-turn verdict — armed when at least
       // one delegate tier is configured (deployed delegatePolicy) and the
@@ -19603,6 +19736,18 @@ export class SessionManager implements ISessionManager {
       void this.recomputeNeedsAttentionAfterResponse(sessionId).catch(() => {})
       return resolved
     }
+    // POO-668 C1 (patch 18): capability high-risk confirmations ride the SAME
+    // per-session gate and NEVER fall through to the generic permission path;
+    // alwaysAllow / remember windows / persistent are rejected outright —
+    // every high-risk capability call confirms separately (AC-C1-22).
+    const capabilityMeta = this.pendingPermissionRequests.get(requestId)
+    if (capabilityMeta?.type === 'capability_confirm') {
+      if (capabilityMeta.sessionId !== sessionId || alwaysAllow || options?.rememberForMinutes !== undefined || options?.persistent === true) return false
+      const resolved = this.assistantPublishConfirmations.get(sessionId)?.resolve(requestId, allowed) ?? false
+      if (resolved) this.pendingPermissionRequests.delete(requestId)
+      void this.recomputeNeedsAttentionAfterResponse(sessionId).catch(() => {})
+      return resolved
+    }
     const browserMeta = this.pendingPermissionRequests.get(requestId)
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
       // POO-472 (GRANT-02 两道闸之一): a `persistent` response is honored
@@ -19721,7 +19866,7 @@ export class SessionManager implements ISessionManager {
   private applyTurnInvocationSource(
     managed: ManagedSession,
     invocationSource: InvocationSource,
-    turnOptions?: { planReviewCapable?: boolean },
+    turnOptions?: { planReviewCapable?: boolean; pairedCaller?: boolean },
   ): void {
     managed.invocationSource = invocationSource
     managed.activeTurnSource = invocationSource
@@ -19729,6 +19874,27 @@ export class SessionManager implements ISessionManager {
     // processing generation as the source — queued/steered messages keep
     // their own options for their own future turn.
     managed.activeTurnPlanReviewCapable = turnOptions?.planReviewCapable === true
+    // POO-668 C1 (patch 13): the pairing fact rides the SAME generation —
+    // true only for a PAIRED CLI send (host-stamped), cleared otherwise, so
+    // a later desktop turn can never inherit it.
+    managed.activeTurnPairedCaller = invocationSource === 'headless' && turnOptions?.pairedCaller === true
+    // POO-667/C1: the 13 capability tools ride the per-turn eligibility
+    // matrix (desktop main-session turns bound to the current space, or
+    // PAIRED headless turns — VISIBILITY only; the facade re-judges every
+    // call).
+    if (managed.agent) {
+      const allowPoloCapabilities = computeCapabilityToolsEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        sessionProductSpaceId: managed.productSpaceId,
+        activeProductSpaceId: getRuntimeActiveProductSpace(),
+        pairedCaller: managed.activeTurnPairedCaller,
+      })
+      if (managed.agent.allowPoloCapabilities !== allowPoloCapabilities) {
+        managed.agent.allowPoloCapabilities = allowPoloCapabilities
+      }
+    }
     const allowRequestUserInput = computeRequestUserInputEligibility(
       invocationSource,
       managed.hidden,
@@ -19822,6 +19988,10 @@ export class SessionManager implements ISessionManager {
     managed.turnStartReserved = false
     managed.activeTurnSource = undefined
     managed.invocationSource = undefined
+    // POO-668 C1 (patch 13): the pairing fact is bound to the same
+    // generation as activeTurnSource — a reserved turn that never started
+    // must not leave it behind (fail closed for the next turn).
+    managed.activeTurnPairedCaller = undefined
     if (hadFollowers) {
       sessionLog.warn(`Turn start failed for session ${sessionId} with ${managed.messageQueue.length} queued follower(s) — draining`)
       setImmediate(() => {

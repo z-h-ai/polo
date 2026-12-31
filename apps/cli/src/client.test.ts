@@ -296,6 +296,13 @@ describe('CliRpcClient', () => {
     const client = new CliRpcClient(`ws://127.0.0.1:${silentServer.port}`, { requestTimeout: 200 })
     await client.connect()
     await expect(client.invoke('system:homeDir')).rejects.toThrow('Request timeout')
+    // 审查 P2-2：超时错误带 REQUEST_TIMEOUT 码（extAccess 映射退 5，不再
+    // 无码落 INTERNAL_ERROR 退 1）。
+    const timeoutError = await client.invoke('system:homeDir').then(
+      () => { throw new Error('expected a timeout rejection') },
+      (error) => error,
+    )
+    expect((timeoutError as Error & { code?: string }).code).toBe('REQUEST_TIMEOUT')
     client.destroy()
     silentServer.stop(true)
   })
@@ -303,6 +310,57 @@ describe('CliRpcClient', () => {
   it('invoke throws when not connected', async () => {
     const client = new CliRpcClient('ws://127.0.0.1:1')
     await expect(client.invoke('system:homeDir')).rejects.toThrow('Not connected')
+    client.destroy()
+  })
+
+  it('invokeWithTimeout honors a per-call timeout without changing invoke (POO-669 patch 23)', async () => {
+    // Handshake acks, but never answers requests — the per-call timeout
+    // decides how long one request may wait; the connect timeout is separate.
+    const slowServer = Bun.serve({
+      port: 0,
+      fetch(req, svr) {
+        if (svr.upgrade(req)) return undefined
+        return new Response('Not found', { status: 404 })
+      },
+      websocket: {
+        message(ws, message) {
+          const raw = typeof message === 'string' ? message : new TextDecoder().decode(message)
+          const envelope = deserializeEnvelope(raw)
+          if (envelope.type === 'handshake') {
+            ws.send(serializeEnvelope({
+              id: crypto.randomUUID(),
+              type: 'handshake_ack',
+              clientId: 'slow-client',
+              protocolVersion: '1.0',
+            }))
+          }
+          // Never respond to requests.
+        },
+      },
+    })
+    try {
+      const client = new CliRpcClient(`ws://127.0.0.1:${slowServer.port}`, { requestTimeout: 30_000 })
+      await client.connect()
+      const started = Date.now()
+      await expect(client.invokeWithTimeout(150, 'extAccess:invoke', {}))
+        .rejects.toThrow('Request timeout: extAccess:invoke (150ms)')
+      const elapsed = Date.now() - started
+      expect(elapsed).toBeLessThan(10_000)
+      // invoke still uses its constructor timeout (30s here — must not inherit 150ms).
+      const slow = client.invoke('system:homeDir')
+      client.destroy()
+      await expect(slow).rejects.toThrow('Client destroyed')
+    } finally {
+      slowServer.stop(true)
+    }
+  })
+
+  it('invokeWithTimeout resolves like invoke on a normal response', async () => {
+    server = createMockServer()
+    const client = new CliRpcClient(server.url)
+    await client.connect()
+    const result = await client.invokeWithTimeout(5_000, 'sessions:get', 'workspace-9')
+    expect(result).toEqual(['workspace-9'])
     client.destroy()
   })
 

@@ -46,9 +46,11 @@ import {
   activeProjectRefOf,
   clearActiveProjectIfStale,
   getActiveProjectRaw,
+  publishProjectUpdated,
   setActiveProject,
   subscribeProjectDirectory,
 } from '@/components/projects/projects-bus'
+import { toLightweightProjectInput } from '@/components/projects/projects-api'
 import { closeProjectTabForLostProject } from '@/components/projects/reconcile'
 import { TAB_REACTIVATED_EVENT } from '@/lib/navigate'
 
@@ -598,7 +600,15 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     <TabShellContext.Provider value={value}>
       {liveProductSpace && <ProductSpaceAppLaunchBridge />}
       {liveProductSpace && <ProjectTabActiveProjectBridge scope={{ accountId: liveProductSpace.accountId, productSpaceId: liveProductSpace.activeProductSpaceId }} />}
-      {liveProductSpace && <ProjectDirectoryTabSyncBridge scope={{ accountId: liveProductSpace.accountId, productSpaceId: liveProductSpace.activeProductSpaceId }} />}
+      {/* POO-670 C3 (r2.1): the tab-sync bridge's directory re-read needs the
+          org envelope — the enterprise id rides the mount point scope. */}
+      {liveProductSpace && <ProjectDirectoryTabSyncBridge scope={{
+        accountId: liveProductSpace.accountId,
+        productSpaceId: liveProductSpace.activeProductSpaceId,
+        ...(liveProductSpace.activeProductSpace?.kind === 'enterprise' && liveProductSpace.activeProductSpace.enterpriseId
+          ? { organizationEnterpriseId: liveProductSpace.activeProductSpace.enterpriseId }
+          : {}),
+      }} />}
       <GenUiAppPinBridge />
       <GenUiAppPublishBridge />
       <GenUiAppSpaceSyncBridge />
@@ -666,11 +676,18 @@ function ProjectTabActiveProjectBridge({ scope }: { scope: { accountId: string; 
  * - `removed`: the lost-project closing move (close + toast + last-selected
  *   cleanup). The list reconciliation closes tabs itself; this branch backs
  *   any direct publisher of the event.
+ * - POO-670 C3 (patch 34 + r2.1): `directory_changed` (a server-side
+ *   projectMembers:changed mutation, CLI/chat driven) names projectIds —
+ *   ONE pmListProjects re-read, then a `publishProjectUpdated` per id HIT,
+ *   so already-open tab titles / purposes / policies follow a CLI rename.
+ *   The read needs the org envelope (r2.1: this bridge's scope carries
+ *   organizationEnterpriseId from the mount point); a failed read is silent
+ *   — the home grid's own re-read stays the directory authority.
  *
  * Scope-stamped like ProjectTabActiveProjectBridge: the swap publishes under
  * THIS account + committed space only.
  */
-function ProjectDirectoryTabSyncBridge({ scope }: { scope: { accountId: string; productSpaceId: string } }) {
+function ProjectDirectoryTabSyncBridge({ scope }: { scope: { accountId: string; productSpaceId: string; organizationEnterpriseId?: string } }) {
   const store = useStore()
   useEffect(() => subscribeProjectDirectory((event) => {
     if (event.type === 'updated') {
@@ -698,13 +715,42 @@ function ProjectDirectoryTabSyncBridge({ scope }: { scope: { accountId: string; 
       }
       return
     }
+    if (event.type === 'directory_changed') {
+      // Nothing to reconcile without ids (a member-only push still named
+      // rows; an empty id list has no tab to refresh) — the home grid's own
+      // re-read covers the rest.
+      if (event.projectIds.length === 0) return
+      // POO-269 U7a: the strict wire union — the org branch MUST carry the
+      // enterprise id and the personal branch must NOT carry the key. A
+      // personal-space bridge has no enterprise id, so it reads the personal
+      // branch; a member-roster push can only exist in an enterprise space,
+      // so a personal read simply won't hit those rows.
+      const listInput = 'organizationEnterpriseId' in scope && scope.organizationEnterpriseId
+        ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId }
+        : { accountId: scope.accountId, productSpaceId: scope.productSpaceId }
+      const wanted = new Set(event.projectIds)
+      window.electronAPI.pmListProjects(listInput)
+        .then((response) => {
+          for (const row of response.projects) {
+            if (!wanted.has(row.id)) continue
+            // publishProjectUpdated runs the same tab-snapshot + active-ref
+            // swap as the `updated` branch above (re-entry through the bus).
+            publishProjectUpdated(toLightweightProjectInput(row, scope.productSpaceId))
+          }
+        })
+        .catch(() => {
+          // The re-read failed — leave the tabs as they are; the next
+          // directory event or remount re-reads.
+        })
+      return
+    }
     closeProjectTabForLostProject(store, {
       projectId: event.projectId,
       // The last-selected cleanup is workspace-keyed and the event carries no
       // workspace; the list reconciliation (which knows the workspace) is the
       // path that normally fires. Tab close + toast stay correct here.
     })
-  }), [store, scope.accountId, scope.productSpaceId])
+  }), [store, scope.accountId, scope.productSpaceId, scope.organizationEnterpriseId])
   return null
 }
 

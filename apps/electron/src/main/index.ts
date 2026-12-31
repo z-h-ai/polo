@@ -95,6 +95,8 @@ import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@polo-a
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { initModelRefreshService, getModelRefreshService, setFetcherPlatform } from '@polo-ai/server-core/model-fetchers'
 import { setSearchPlatform, setImageProcessor } from '@polo-ai/server-core/services'
+import { getRuntimeActiveProductSpaceScope } from '@polo-ai/server-core/runtime/product-space-executions'
+import { installExternalAccess } from './external-access'
 import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGuestShortcutWiring } from './menu'
 import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
@@ -1160,6 +1162,32 @@ app.whenReady().then(async () => {
         ? parseInt(process.env.POLO_AI_RPC_PORT, 10)
         : (serverModeEnabled ? embeddedServerConfig.port : 0)
 
+      // POO-668 C1: the external-access service (pairing store, audit,
+      // app-level confirmations, caller policy table) — installed BEFORE the
+      // bootstrap so its three hooks ride the options; handlers attach to the
+      // server after the bootstrap resolves. Headless Electron runs (isHeadless
+      // — CI/E2E instances) skip the install entirely so the extAccess
+      // channels stay unregistered (CHANNEL_NOT_FOUND) and no pairing UI is
+      // expected (patch 21).
+      const externalAccess = isHeadless
+        ? null
+        : installExternalAccess({
+          windowManager,
+          getRuntimeScope: () => getRuntimeActiveProductSpaceScope(),
+          hasVisibleWindow: () => (windowManager?.getAllWindows().length ?? 0) > 0,
+          ensureMainWindow: async () => {
+            if (!windowManager) return
+            if (windowManager.getAllWindows().length > 0) return
+            recreateMainWindowFromSavedState()
+            // 有界等待该窗口的渲染方连上 RPC（clientMap 由 onClientConnected
+            // 回填）——推送不到=无人回应=超时拒绝，安全侧。
+            for (let i = 0; i < 40; i++) {
+              if (clientMap.size > 0) return
+              await new Promise(resolve => setTimeout(resolve, 200))
+            }
+          },
+        })
+
       // Load TLS certificates if configured
       let tls: import('@polo-ai/server-core/transport').WsRpcTlsOptions | undefined
       if (serverModeEnabled && embeddedServerConfig.tlsCertPath && embeddedServerConfig.tlsKeyPath) {
@@ -1187,6 +1215,17 @@ app.whenReady().then(async () => {
         bundledAssetsRoot: __dirname,
         serverId: 'local',
         serverVersion: app.getVersion(),
+        // POO-668 C1: the external-access hooks (pair-secret identity half —
+        // the bootstrap combines the server-token half; caller policy table;
+        // confirm cleanup on requester disconnect). Absent for headless runs
+        // → the transport keeps today's exact behavior.
+        ...(externalAccess
+          ? {
+            resolveTokenIdentity: externalAccess.resolveTokenIdentity,
+            authorizeRequest: externalAccess.authorizeRequest,
+            onClientDisconnected: externalAccess.onClientDisconnected,
+          }
+          : {}),
         platformFactory: () => platform,
         applyPlatformToSubsystems: (p) => {
           setFetcherPlatform(p)
@@ -1523,6 +1562,14 @@ app.whenReady().then(async () => {
       oauthFlowStore = instance.oauthFlowStore
       moduleSink = instance.wsServer.push.bind(instance.wsServer)
       moduleClientResolver = resolveClientId
+
+      // POO-668 C1: attach the extAccess handlers + capability gate facts now
+      // that the server (push sink) and the handler deps exist. Skipped for
+      // headless runs — the extAccess channels stay unregistered there
+      // (CHANNEL_NOT_FOUND, patch 21) and invokeCapability stays fail-closed.
+      if (externalAccess && fileEditPublishDeps) {
+        externalAccess.attachToServer(instance.wsServer, fileEditPublishDeps, instance.sessionManager)
+      }
       // POO-579 U2 (review 1): the bootstrap's config-init outcome feeds the
       // createInitialWindows decision below (recovery source + prior-data
       // probe taken BEFORE the config was initialized).
