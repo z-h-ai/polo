@@ -1034,20 +1034,31 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
   it('a slow revalidation shows the 2px line past the threshold; the result swaps it out', async () => {
     const harness = makeHarness({ listDelayMs: 450 })
     renderLibrary(harness)
+    // POO-628 终轮诊断（run cnb-71u-1kb4oeqeb 实录本用例 70094ms、cnb-fbk
+    // 68218ms 两轮近等值＝确定性慢段而非抖动）：分段 stderr 计时随泳道日志
+    // 落盘，CNB 重跑据此定位 68-70s 落在哪一段（渲染 swap／内层 timeout 是否
+    // 生效）。诊断面，收官验证后移除。
+    const diagT0 = Date.now()
+    const step = (label: string): void => console.error(`[2px-line-diag] ${label} @${Date.now() - diagT0}ms`)
     await screen.findByTestId('pc-asset-row-a-1')
+    step('first-rows-visible')
     // The first (parallel) load validated too fast to ever owe a line.
     expect(screen.queryByTestId('pc-list-progress-line')).toBeNull()
+    step('no-line-before-search')
 
     // The debounced search revalidates a NEW key: the fetch outlives 300ms →
     // the line appears, then the answer replaces it.
     fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'spec' } })
-    await screen.findByTestId('pc-list-progress-line', {}, { timeout: 3000 })
-    await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 3000 })
+    step('search-fired')
+    await screen.findByTestId('pc-list-progress-line', {}, { timeout: 15000 })
+    step('line-appeared')
+    await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 15000 })
+    step('line-swapped-out')
     expect(harness.listCalls.at(-1)).toMatchObject({ q: 'spec' })
-    // 负载预算：listDelayMs 450 真实定时器 + 三段 3s 等待链。CNB runner 渲染
-    // 环境慢于开发机：run cnb-71u-1kb4oeqeb 实录本用例 70s 完成（run cnb-fbk-
-    // 1kb4lfttp 同位 ~68s，此前 30s 用例预算在 runner 上两次红；本机与专项
-    // 低负载 sweep 恒绿秒级）——放宽到 120s，断言与等待语义不变。
+    // 负载预算：listDelayMs 450 真实定时器 + 等待链。CNB runner 渲染环境慢于
+    // 开发机（run cnb-71u 实录 70094ms 完成＝确定性慢段）：内层等待 3s→15s
+    // 分层放宽（覆盖单核容器实测 4.4s 的数倍余量），外层用例预算 120s 不变，
+    // 断言与等待语义不变。
   }, 120000)
 
   it('a cache miss borrows the previous rows DEGRADED (half-transparent, inert) until the truth lands', async () => {
