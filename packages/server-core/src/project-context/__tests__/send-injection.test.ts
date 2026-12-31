@@ -318,7 +318,14 @@ describe('resolveSessionProjectContext — first-turn header from the digest (PO
   })
 
   it('on first-turn header timeout the @ references still persist (refs never blocked by the header)', async () => {
-    setProjectContextSendResolveTimeoutForTests(0)
+    // The budget must be a positive value the refs can win: 0 expires the
+    // shared deadline before the refs race even starts (the D7 fallback in
+    // service.ts fires), leaving "refs ok" a scheduling coin flip between
+    // the 0ms timer and the microtask-settled fake admin — CNB r10
+    // (2026-12-31) lost that flip on the Linux runner while macOS always
+    // won. What this test proves is "a hung digest loses to the budget
+    // while fast refs win it"; 100ms makes both outcomes deterministic.
+    setProjectContextSendResolveTimeoutForTests(100)
     installAdmin({ hangDigest: true })
     const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
     expect(resolved).toBeDefined()
