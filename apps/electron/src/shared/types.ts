@@ -1074,9 +1074,12 @@ export interface ElectronAPI {
   // CHANGED channel). START_TOOL_OAUTH resolves when the authorization
   // completed and validation may run (评审修订 8); a user cancel / chain
   // failure rejects. All are LOCAL_ONLY like the rest of the connectors.
-  connectorsConnectTool(request: { connectorId: string; fields?: Record<string, string> }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
-  connectorsStartToolOAuth(connectorId: string): Promise<void>
-  connectorsCancelToolOAuth(connectorId: string): Promise<void>
+  // POO-637 评审修复 (P3-6): the three signatures narrow string →
+  // ToolConnectorId — the wizard can only address DECLARED tool seats, and
+  // the renderer typecheck now proves it.
+  connectorsConnectTool(request: { connectorId: import('@polo-ai/shared/connectors').ToolConnectorId; fields?: Record<string, string> }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  connectorsStartToolOAuth(connectorId: import('@polo-ai/shared/connectors').ToolConnectorId): Promise<void>
+  connectorsCancelToolOAuth(connectorId: import('@polo-ai/shared/connectors').ToolConnectorId): Promise<void>
 
   // POO-576/579 (review 2): a broken workspace config was recovered — the
   // renderer PULLS the parked notice once per window mount. One-shot: the

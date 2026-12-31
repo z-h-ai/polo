@@ -6806,7 +6806,14 @@ export class SessionManager implements ISessionManager {
           sessionLog.info(`Skipping source reload for session ${managed.id} (processing)`)
           continue
         }
-        await this.reloadSessionSources(managed)
+        // POO-637 评审修复 (P3-5): per-session try/catch — ONE broken session
+        // must not abort the reload for its siblings (the scope's remaining
+        // live sessions would keep the stale MCP source set).
+        try {
+          await this.reloadSessionSources(managed)
+        } catch (error) {
+          sessionLog.warn(`Source reload failed for session ${managed.id}; continuing with the rest of the scope`, error)
+        }
       }
     }
   }

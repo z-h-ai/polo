@@ -8,7 +8,10 @@
  *
  * - connectTool        校验 → materialize → 真连 probe → 写凭据 → 写
  *                      connected 行 → push → reload。连接成功才写凭据与行
- *                      (卡文五): a failed probe leaves NO row and NO key.
+ *                      (卡文五): a failed probe leaves NO row and NO key —
+ *                      POO-637 评审修复 P1-2: a seat that was ALREADY
+ *                      connected keeps its row (a failed reconnect never
+ *                      deletes the good line).
  * - startToolOAuth     the oauth-seat sub-flow: PoloOAuth drives metadata
  *                      discovery → (dynamic | declared) client → browser →
  *                      localhost callback → exchange. resolve = 授权完成进入
@@ -44,7 +47,7 @@ import {
   type ToolConnectorPackage,
   type ToolConnectorRequest,
 } from '@polo-ai/shared/connectors'
-import { removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
+import { readConnectorInstances, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { PoloOAuth, type OAuthCallbacks, type OAuthTokens } from '@polo-ai/shared/auth'
 import { validateMcpConnection, validateStdioMcpConnection } from '@polo-ai/shared/mcp'
@@ -163,8 +166,14 @@ function pushToolInstancesChanged(
   })
 }
 
-/** Fail the connect honestly: no row, no key (the caller never wrote any),
- * one CHANGED push carrying the mapped bucket for the renderer toast. */
+/** Fail the connect honestly: clear what THIS connect wrote and nothing
+ * else, then one CHANGED push carrying the mapped bucket for the renderer
+ * toast. POO-637 评审修复 P1-2: `hadConnectedRow` marks a seat that was
+ * ALREADY connected when this attempt started — a failed reconnect (置换密钥
+ * 手误、网络抖动、OAuth 重新授权失败) must NOT delete the good row: the old
+ * row stays and the old credential was never overwritten (persist only runs
+ * after a successful probe), so the seat keeps working. Only a connect with
+ * no pre-existing connected row cleans the key slot. */
 function failToolConnect(
   server: RpcServer,
   accountId: string,
@@ -172,9 +181,12 @@ function failToolConnect(
   connectorId: ToolConnectorPackage['id'],
   reason: ConnectorConnectFailureReason,
   detail?: ConnectorFailureDetail,
+  options?: { hadConnectedRow?: boolean },
 ): void {
   try {
-    const instances = removeConnectorInstance(accountId, productSpaceId, connectorId)
+    const instances = options?.hadConnectedRow
+      ? readConnectorInstances(accountId, productSpaceId)
+      : removeConnectorInstance(accountId, productSpaceId, connectorId)
     pushToolInstancesChanged(server, accountId, productSpaceId, instances, {
       connectorId,
       reason,
@@ -210,9 +222,10 @@ export interface ConnectToolInput {
 /**
  * Connect ONE tool seat end to end. Throws (fail closed, coded errors) when
  * the seat id is foreign, a required field is missing, the package has no
- * endpoint, the probe fails, or the credential write fails — in EVERY
- * failure case the store stays clean (no half-connected row, no orphan key).
- * Resolves with the connected row.
+ * endpoint, the probe fails, or the credential write fails — in EVERY failure
+ * case the store keeps only what was there before this attempt (评审修复
+ * P1-2: a pre-existing connected row survives; P2-1: a failed row-write rolls
+ * the just-written credential back). Resolves with the connected row.
  */
 export async function connectTool(input: ConnectToolInput): Promise<ConnectionInstance | null> {
   const { server, accountId, productSpaceId, connectorId, fields } = input
@@ -221,6 +234,11 @@ export async function connectTool(input: ConnectToolInput): Promise<ConnectionIn
   if (!isToolConnectorId(connectorId)) throw new Error('CONNECTORS_ID_INVALID')
   const pkg = getToolConnectorPackage(connectorId)!
   const key = instanceKey(accountId, productSpaceId, connectorId)
+  // POO-637 评审修复 P1-2: snapshot whether a connected row ALREADY exists
+  // for this key — a failed attempt on such a seat must not delete it.
+  const hadConnectedRow = readConnectorInstances(accountId, productSpaceId)
+    .some(row => row.connectorId === connectorId && row.status === 'connected')
+  const failOptions = { hadConnectedRow }
 
   // 校验 2 (required fields) + materialize (card A's pure function — shared
   // with card D). Both throw before anything is probed or written.
@@ -246,9 +264,10 @@ export async function connectTool(input: ConnectToolInput): Promise<ConnectionIn
     : await probeSeam.probeStdio({ command: request.command, args: request.args, env: request.env })
   if (!outcome.ok) {
     // 失败桶映射 (评审修订 7): needs-auth→key_invalid、failed→network、
-    // invalid-schema→tool_error. No half-connect residue (TCB-04).
+    // invalid-schema→tool_error. No residue from THIS attempt (评审修复
+    // P1-2: an existing connected row survives a failed reconnect).
     const failure = mapProbeFailure(outcome)
-    failToolConnect(server, accountId, productSpaceId, connectorId, failure.reason, failure.detail)
+    failToolConnect(server, accountId, productSpaceId, connectorId, failure.reason, failure.detail, failOptions)
     throw new Error('CONNECTORS_TOOL_CONNECT_FAILED')
   }
 
@@ -257,18 +276,34 @@ export async function connectTool(input: ConnectToolInput): Promise<ConnectionIn
   try {
     await persistToolCredential(accountId, productSpaceId, pkg, values, oauthTokens)
   } catch {
-    failToolConnect(server, accountId, productSpaceId, connectorId, 'network_error')
+    failToolConnect(server, accountId, productSpaceId, connectorId, 'network_error', undefined, failOptions)
     throw new Error('CONNECTORS_TOOL_CONNECT_FAILED')
   }
   // The handoff is consumed by THIS connect — a later reconnect re-reads the
   // stored credential (or runs a fresh oauth), never a stale memory token.
   pendingToolOAuthTokens.delete(key)
 
-  const instances = upsertConnectorInstance(accountId, productSpaceId, {
-    connectorId,
-    status: 'connected',
-    connectedAt: new Date().toISOString(),
-  })
+  let instances: ConnectionInstance[]
+  try {
+    instances = upsertConnectorInstance(accountId, productSpaceId, {
+      connectorId,
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+    })
+  } catch {
+    // POO-637 评审修复 P2-1: the credential write succeeded but the row
+    // write failed — roll the JUST-WRITTEN credential back, or it strands
+    // as an orphan key with no row. (A pre-existing connected row survives
+    // untouched, per P1-2.)
+    await getCredentialManager().delete({
+      type: 'connector',
+      accountId,
+      spaceId: productSpaceId,
+      connectorId,
+    }).catch(() => {})
+    failToolConnect(server, accountId, productSpaceId, connectorId, 'network_error', undefined, failOptions)
+    throw new Error('CONNECTORS_TOOL_CONNECT_FAILED')
+  }
   pushToolInstancesChanged(server, accountId, productSpaceId, instances)
   writeDiagEvent({ event: 'connector_connect_finished', connector: connectorId, ok: true })
 
@@ -465,6 +500,10 @@ export async function startToolOAuth(input: StartToolOAuthInput): Promise<void> 
   if (pkg.endpoint?.kind !== 'http') throw new Error('CONNECTORS_TOOL_ENDPOINT_MISSING')
 
   const key = instanceKey(accountId, productSpaceId, connectorId)
+  // POO-637 评审修复 P1-2: same reconnect discipline as connectTool — a
+  // chain failure on an ALREADY-connected seat must not delete its row.
+  const hadConnectedRow = readConnectorInstances(accountId, productSpaceId)
+    .some(row => row.connectorId === connectorId && row.status === 'connected')
   // One live flow per seat: a re-start cancels the previous one (the driver
   // whitelist discipline, module-local here).
   pendingToolOAuth.get(key)?.cancel()
@@ -483,14 +522,22 @@ export async function startToolOAuth(input: StartToolOAuthInput): Promise<void> 
     const { tokens, clientId } = await oauth.authenticate(
       pkg.auth.clientId ? { clientId: pkg.auth.clientId } : undefined,
     )
+    // POO-637 评审修复 P1-1 (写 handoff 前查一次): a cancel/re-start slipped
+    // in while authenticate was resolving — this flow no longer owns the
+    // seat key, so the granted tokens must NOT ride the handoff into the
+    // next connectTool call. Throwing the canonical message keeps the
+    // user-cancel semantics (no failure push).
+    if (pendingToolOAuth.get(key) !== oauth) {
+      throw new Error('OAuth flow cancelled')
+    }
     pendingToolOAuthTokens.set(key, { tokens, clientId })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (message !== 'OAuth flow cancelled') {
       // 链路失败 (metadata/registration/browser/exchange) — the honest
-      // tool_oauth_failed push; the wizard's waiting step ALSO sees the
-      // reject (评审修订 8).
-      failToolConnect(server, accountId, productSpaceId, connectorId, 'tool_oauth_failed')
+      // tool_oauth_failed push (评审修复 P1-2: an existing connected row
+      // survives); the wizard's waiting step ALSO sees the reject (评审修订 8).
+      failToolConnect(server, accountId, productSpaceId, connectorId, 'tool_oauth_failed', undefined, { hadConnectedRow })
     }
     throw error instanceof Error ? error : new Error(message)
   } finally {

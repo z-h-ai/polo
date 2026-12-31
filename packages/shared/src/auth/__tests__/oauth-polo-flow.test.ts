@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, mock, afterEach } from 'bun:test';
+import { connect as netConnect } from 'node:net';
 import { PoloOAuth } from '../oauth';
 import type { OAuthMetadata } from '../oauth';
 
@@ -144,7 +145,65 @@ describe('PoloOAuth client identity (POO-635 card B)', () => {
   });
 });
 
+/** True when nothing is listening on the port (connect refused/timed out). */
+function isPortClosed(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = netConnect(port, '127.0.0.1');
+    const done = (closed: boolean) => {
+      socket.destroy();
+      resolve(closed);
+    };
+    socket.setTimeout(500);
+    socket.once('timeout', () => done(true));
+    socket.once('connect', () => done(false));
+    socket.once('error', () => done(true));
+  });
+}
+
 describe('PoloOAuth cancel (评审修订 5 / 易错④)', () => {
+  it('cancel() during SLOW DISCOVERY rejects fast — no browser, no port bound (评审修复 P1-1)', async () => {
+    // The RFC 8414 metadata leg is held OPEN until the test releases it, so
+    // the cancel lands mid-discovery — the phase where rejectPendingCode/
+    // callbackTimeout do not exist yet (the P1-1 blind spot).
+    let releaseDiscovery: (() => void) | null = null;
+    let discoveryEntered = false;
+    globalThis.fetch = (async (url: unknown) => {
+      const urlText = String(url);
+      fetchCalls.push({ url: urlText });
+      if (urlText === MCP_URL) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (urlText === 'https://tool-mcp.example.com/.well-known/oauth-authorization-server') {
+        discoveryEntered = true;
+        await new Promise<void>((resolve) => {
+          releaseDiscovery = resolve;
+        });
+        return new Response(JSON.stringify(METADATA), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const oauth = new PoloOAuth({ mcpUrl: MCP_URL, clientName: 'Polo AI' }, noopCallbacks);
+    const pending = oauth.authenticate().catch((error: Error) => error);
+    for (let i = 0; i < 200 && !discoveryEntered; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(discoveryEntered).toBe(true);
+
+    oauth.cancel();
+    releaseDiscovery!();
+    const error = await pending;
+    // The checkpoint right after discovery honors the cancel.
+    expect(error instanceof Error && error.message).toBe('OAuth flow cancelled');
+    // The browser never opened, registration never ran.
+    expect(openedUrls).toHaveLength(0);
+    expect(fetchCalls.some(c => c.url === METADATA.registration_endpoint)).toBe(false);
+    // No callback port is listening anywhere in the range.
+    for (let port = 8914; port <= 8924; port++) {
+      expect(await isPortClosed(port)).toBe(true);
+    }
+  });
+
   it('cancel() rejects the PENDING flow — authenticate fails fast, never hangs', async () => {
     installFetchMock();
     const oauth = new PoloOAuth({ mcpUrl: MCP_URL, clientName: 'Polo AI' }, noopCallbacks);

@@ -1961,9 +1961,15 @@ function makeFakeOAuthFactory(record: FakeOAuthDouble[], script: Partial<FakeOAu
         if (double.resolveWith) return double.resolveWith
         // Neither scripted → park until cancel() rejects (the user-cancel
         // lane mirrors the REAL class's cancel contract: reject, never hang).
-        return await new Promise<never>((_resolve, reject) => {
+        // POO-637 评审修复 P1-1: the REAL PoloOAuth swallows the no-handler
+        // window (codePromise.catch) — the double mirrors it, so a cancel
+        // landing before the awaiting chain attached (DISCONNECT mid-START)
+        // cannot trip the unhandledRejection lane.
+        const parked = new Promise<never>((_resolve, reject) => {
           rejectPending = reject
         })
+        parked.catch(() => {})
+        return await parked
       },
       cancel: () => {
         double.cancelCalls += 1
@@ -2341,23 +2347,142 @@ describe('POO-635 card B (评审修订 2/3 + 防御): reload / 过期摘除 / ba
     expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED)).toHaveLength(0)
   })
 
-  test('DISCONNECT 工具席调用 reloadSourcesForScope（fake sessionManager 记录调用）', async () => {
+  test('DISCONNECT 工具席调用 reloadSourcesForScope（fake 记录调用时的行状态；评审修复 P2-3 顺序断言）', async () => {
     setToolConnectorProbesForTests({ probeHttp: async () => ({ ok: true }) })
-    const reloadCalls: Array<{ accountId: string; productSpaceId: string }> = []
+    const reloadCalls: Array<{ accountId: string; productSpaceId: string; rowPresent: boolean }> = []
+    // The DISCONNECT leg is made SLOW (200ms) to prove the RPC does NOT wait
+    // for it (评审修复 P2-3: fire-and-forget after the row/push).
+    let slowNextReload = false
     const sessionManager = {
       reloadSourcesForScope: async (scope: { accountId: string; productSpaceId: string }) => {
-        reloadCalls.push(scope)
+        const slow = slowNextReload
+        slowNextReload = false
+        if (slow) await new Promise((resolve) => setTimeout(resolve, 200))
+        reloadCalls.push({
+          ...scope,
+          rowPresent: readConnectorInstances(scope.accountId, scope.productSpaceId)
+            .some(row => row.connectorId === 'tianyancha'),
+        })
       },
     }
     const h = await freshHarness({ sessionManager })
     await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'k' } })
-    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
-    // 评审修订 2: BOTH legs reload the scope — connectTool after the row
-    // lands, DISCONNECT after the row/credential go.
+    // 评审修订 2 + 评审修复 P2-3: BOTH legs reload the scope — connectTool
+    // after the row lands (row PRESENT at reload time)…
     expect(reloadCalls).toEqual([
-      { accountId: ACCOUNT, productSpaceId: SPACE },
-      { accountId: ACCOUNT, productSpaceId: SPACE },
+      { accountId: ACCOUNT, productSpaceId: SPACE, rowPresent: true },
+    ])
+    // …DISCONNECT after the row/credential go (row GONE at reload time).
+    slowNextReload = true
+    const startedAt = Date.now()
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+    // The RPC returned WITHOUT waiting on the slow reload.
+    expect(Date.now() - startedAt).toBeLessThan(200)
+    // Fire-and-forget still landed — wait it out, then judge the order.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(reloadCalls).toEqual([
+      { accountId: ACCOUNT, productSpaceId: SPACE, rowPresent: true },
+      { accountId: ACCOUNT, productSpaceId: SPACE, rowPresent: false },
     ])
     setToolConnectorProbesForTests(null)
+  })
+
+  // -- POO-637 评审修复（review round additions） ---------------------------
+
+  test('P1-2: 已连接席重连失败 → 行仍在、凭据仍在，失败推送仍解释本次（instances 带着活行）', async () => {
+    setToolConnectorProbesForTests({ probeHttp: async () => ({ ok: true }) })
+    const h = await freshHarness()
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'good-key' } })
+      // Reconnect with the WRONG key → the probe rejects (needs-auth bucket).
+      setToolConnectorProbesForTests({
+        probeHttp: async () => ({ ok: false, errorType: 'needs-auth', error: '401 unauthorized' }),
+      })
+      let thrown: unknown = null
+      try {
+        await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'wrong-key' } })
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_CONNECT_FAILED')
+      // The GOOD row + the OLD credential both survive the failed reconnect.
+      const rows = readConnectorInstances(ACCOUNT, SPACE).filter(r => r.connectorId === 'tianyancha')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]!.status).toBe('connected')
+      const stored = await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))
+      expect(stored?.value).toBe('good-key')
+      // The failure push still explains THIS attempt — and its instances
+      // payload carries the SURVIVING connected row (not a wiped list).
+      const failures = h.failurePushes()
+      expect(failures).toHaveLength(1)
+      expect((failures[0]!.payload.lastConnectFailure as { connectorId: string; reason: string }).reason).toBe('auth_failed')
+      expect((failures[0]!.payload.instances as Array<{ connectorId: string; status: string }>)
+        .some(i => i.connectorId === 'tianyancha' && i.status === 'connected')).toBe(true)
+    } finally {
+      setToolConnectorProbesForTests(null)
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+    }
+  })
+
+  test('P3-2: DISCONNECT 工具席取消在途 START_TOOL_OAUTH（pending reject，无失败推送）', async () => {
+    const records: FakeOAuthDouble[] = []
+    setToolConnectorOAuthFactoryForTests(makeFakeOAuthFactory(records) as never)
+    const h = await freshHarness()
+    try {
+      const pending = h.call(RPC_CHANNELS.connectors.START_TOOL_OAUTH, 'github') as Promise<unknown>
+      // The WS transport attaches its rejection handler the moment the RPC is
+      // in flight; the direct h.call mirror does the same, otherwise the
+      // reject would sit unhandled for the turns DISCONNECT awaits.
+      pending.catch(() => {})
+      // 让 authenticate 的 parked promise 先挂上。
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'github')
+      let rejected: unknown = null
+      try {
+        await pending
+      } catch (error) {
+        rejected = error
+      }
+      expect(rejected instanceof Error && rejected.message).toBe('OAuth flow cancelled')
+      expect(records[0]!.cancelCalls).toBe(1)
+      // 用户取消不是失败：无失败推送、无行。
+      expect(h.failurePushes()).toHaveLength(0)
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'github')).toBe(false)
+    } finally {
+      setToolConnectorOAuthFactoryForTests(null)
+    }
+  })
+
+  test('P3-3: fields 非 string 值 → CONNECTORS_TOOL_FIELD_INVALID（probe 前拒绝，无行无键）', async () => {
+    let probed = false
+    setToolConnectorProbesForTests({
+      probeHttp: async () => {
+        probed = true
+        return { ok: true }
+      },
+    })
+    const h = await freshHarness()
+    try {
+      const badPayloads: Array<unknown> = [
+        { apiKey: 123 },
+        { apiKey: null },
+        'nope',
+        ['x'],
+      ]
+      for (const badFields of badPayloads) {
+        let thrown: unknown = null
+        try {
+          await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: badFields })
+        } catch (error) {
+          thrown = error
+        }
+        expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_FIELD_INVALID')
+      }
+      expect(probed).toBe(false)
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha')).toBe(false)
+      expect(await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))).toBeNull()
+    } finally {
+      setToolConnectorProbesForTests(null)
+    }
   })
 })

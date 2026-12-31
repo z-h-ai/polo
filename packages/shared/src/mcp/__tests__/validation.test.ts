@@ -118,4 +118,35 @@ describe('validateStdioMcpConnection', () => {
     },
     15000,
   )
+
+  it(
+    'classifies an auth rejection on stderr as needs-auth (POO-637 评审修复 P2-2)',
+    async () => {
+      const result = await validateStdioMcpConnection({
+        command: 'node',
+        args: ['-e', "process.stderr.write('Error: 401 unauthorized - invalid token\\n'); process.exit(1);"],
+        timeout: 5000,
+      })
+      expect(result.success).toBe(false)
+      // The SAME heuristic as the HTTP classifier — a stdio server refusing
+      // the presented credential lands in needs-auth (→ key_invalid bucket),
+      // not in the network bucket.
+      expect(result.errorType).toBe('needs-auth')
+    },
+    15000,
+  )
+
+  it(
+    'keeps plain startup failures in the failed bucket (POO-637 评审修复 P2-2)',
+    async () => {
+      const result = await validateStdioMcpConnection({
+        command: 'node',
+        args: ['-e', "process.stderr.write('boom from test server\\n'); process.exit(1);"],
+        timeout: 5000,
+      })
+      expect(result.success).toBe(false)
+      expect(result.errorType).toBe('failed')
+    },
+    15000,
+  )
 })

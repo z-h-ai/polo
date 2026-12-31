@@ -14,7 +14,7 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 // Catalog guards come from the renderer-safe barrel; the node-only instance
 // storage rides its own subpath (never pulled into the renderer bundle).
-import { CONNECTOR_PACKAGES, getConnectorCatalogEntry, isAnyConnectorId, isConnectorId, isMessagingConnectorId, isToolConnectorId, type AnyConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorFailureDetail, type ConnectorId } from '@polo-ai/shared/connectors'
+import { CONNECTOR_PACKAGES, getConnectorCatalogEntry, isAnyConnectorId, isConnectorId, isMessagingConnectorId, isToolConnectorId, type AnyConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorFailureDetail, type ConnectorId, type ToolConnectorId } from '@polo-ai/shared/connectors'
 import { readConnectorInstances, readConnectorSpaces, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { cancelToolOAuth, connectTool, startToolOAuth } from '../connectors/tool-connector-flow'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
@@ -1120,6 +1120,13 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
     if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
     clearPendingConnect(`${triple.accountId}::${triple.productSpaceId}::${rawConnectorId}`)
+    // POO-637 评审修复 (P3-2): a tool seat's DISCONNECT also cancels its
+    // in-flight oauth sub-flow — a teardown must not leave a parked
+    // START_TOOL_OAUTH awaiting an authorization nobody will grant.
+    // Idempotent: no live flow is a no-op.
+    if (isToolConnectorId(rawConnectorId)) {
+      cancelToolOAuth(triple.accountId, triple.productSpaceId, rawConnectorId)
+    }
     if (rawConnectorId === 'feishu') {
       // POO-513 U7 (FCHAT-09 / 易错清单): the channel stop sequence runs
       // FIRST and in the fixed order — consumer stdin → event stop daemon →
@@ -1176,19 +1183,23 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         // A missing key must not fail the disconnect.
       }
     }
+    const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
+    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
     // POO-635 card B: tool seats ride MCP sources inside LIVE sessions —
     // reload the scope so running sessions drop the disconnected seat at
-    // once. Messaging bundles keep their own channel teardown above; this is
-    // best-effort (the row/push below still land if the reload fails).
+    // once. POO-637 评审修复 P2-3: this runs AFTER the row delete + push and
+    // fire-and-forget (never blocking the RPC return) — the reload READS the
+    // store, and running it before the delete raced a fresh read of
+    // "row still present, credential already gone". Messaging bundles keep
+    // their own channel teardown above; a reload hiccup never fails the
+    // disconnect.
     const sessionManager = deps.sessionManager
     if (isToolConnectorId(rawConnectorId) && sessionManager
       && typeof sessionManager.reloadSourcesForScope === 'function') {
-      await sessionManager
+      void sessionManager
         .reloadSourcesForScope({ accountId: triple.accountId, productSpaceId: triple.productSpaceId })
         .catch(() => {})
     }
-    const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
-    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
   })
 
   // ---------------------------------------------------------------------------
@@ -1204,6 +1215,16 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const payload = (typeof request === 'object' && request !== null ? request : {}) as {
       connectorId?: string
       fields?: Record<string, string>
+    }
+    // POO-637 评审修复 (P3-3): the wire shape is checked BEFORE the flow —
+    // a non-string field value used to slip through to `.trim()` inside the
+    // flow and surface as a misleading TypeError-driven error. A non-object
+    // fields or any non-string value is a coded, honest rejection.
+    if (payload.fields !== undefined) {
+      const shapeOk = typeof payload.fields === 'object' && payload.fields !== null
+        && !Array.isArray(payload.fields)
+        && Object.values(payload.fields).every(value => typeof value === 'string')
+      if (!shapeOk) throw new Error('CONNECTORS_TOOL_FIELD_INVALID')
     }
     return connectTool({
       server,
@@ -1257,13 +1278,18 @@ export function notifyToolConnectorExpired(
   server: RpcServer,
   accountId: string,
   productSpaceId: string,
-  connectorId: AnyConnectorId,
+  // POO-637 评审修复 (P3-4): the expiry hook is TOOL-SEAT only (card D's
+  // onExpired wiring) — the signature narrows from AnyConnectorId so a
+  // messaging id cannot pass by accident.
+  connectorId: ToolConnectorId,
 ): void {
   try {
     // wechat never holds a connector-slot credential (the pairing grant rides
     // the gateway's workspace key) — the unified disconnect rule inverted:
     // everything else burns its connector credential on the way out.
-    if (connectorId !== 'wechat') {
+    // (评审修复 P3-4: unreachable for the narrowed ToolConnectorId signature —
+    // kept as out-of-contract defense, compared on the widened union.)
+    if ((connectorId as AnyConnectorId) !== 'wechat') {
       void getCredentialManager().delete({
         type: 'connector',
         accountId,

@@ -121,13 +121,35 @@ export interface McpValidationConfig {
 }
 
 /**
+ * The needs-auth keyword heuristic shared by BOTH transports (POO-637 评审修复
+ * P2-2: the stdio catch now runs the SAME pattern over the error text + the
+ * stderr tail, so a stdio server answering "unauthorized" on stderr lands in
+ * the needs-auth bucket instead of the network bucket).
+ */
+const NEEDS_AUTH_ERROR_PATTERN = /\b401\b|\b403\b|unauthorized|forbidden|authentication/i;
+
+/**
+ * POO-637 评审修复 P2-4: the query string of an MCP URL can carry the seat
+ * credential (?key=...) — debug logs only ever see the query-stripped URL.
+ */
+function stripUrlForDebug(urlString: string): string {
+  try {
+    const url = new URL(urlString);
+    url.search = '';
+    return url.toString();
+  } catch {
+    return urlString;
+  }
+}
+
+/**
  * Map a low-level connection error to a user-actionable result.
  * Heuristic — keep simple, the underlying message is preserved as the source of truth.
  */
 function classifyConnectionError(err: unknown): McpValidationResult {
   const message = err instanceof Error ? err.message : String(err);
   let errorType: McpValidationResult['errorType'] = 'failed';
-  if (/\b401\b|\b403\b|unauthorized|forbidden|authentication/i.test(message)) {
+  if (NEEDS_AUTH_ERROR_PATTERN.test(message)) {
     errorType = 'needs-auth';
   }
   return {
@@ -145,7 +167,10 @@ function classifyConnectionError(err: unknown): McpValidationResult {
 export async function validateMcpConnection(
   config: McpValidationConfig
 ): Promise<McpValidationResult> {
-  debug('Validating MCP connection to', config.mcpUrl);
+  // POO-637 评审修复 P2-4: the URL may carry the seat credential in its query
+  // string — the debug line must never echo it, so only the query-stripped
+  // URL is logged.
+  debug('Validating MCP connection to', stripUrlForDebug(config.mcpUrl));
 
   const mcpUrl = normalizeMcpUrl(config.mcpUrl);
 
@@ -477,7 +502,16 @@ export async function validateStdioMcpConnection(
     debug(`[stdio-validation] Error in phase=${phase}: ${error.message}`);
 
     const stderrSnippet = stderrOutput.trim().slice(-500);
-    const errorType: McpValidationResult['errorType'] = 'failed';
+    // POO-637 评审修复 P2-2: run classifyConnectionError's SAME heuristic over
+    // the error text AND the stderr tail — a stdio MCP server that rejects the
+    // presented credential ("401"/"unauthorized"/...) must surface as
+    // needs-auth (the tool-connector flow maps it to key_invalid), not as a
+    // network failure.
+    const errorType: McpValidationResult['errorType'] = NEEDS_AUTH_ERROR_PATTERN.test(
+      `${error.message}\n${stderrSnippet}`,
+    )
+      ? 'needs-auth'
+      : 'failed';
     let errorMessage: string;
 
     // Hint for any failure during the `initialize` handshake — by far the most

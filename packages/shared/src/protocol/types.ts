@@ -304,9 +304,25 @@ export const ATTACHMENT_STORE_RPC_TIMEOUT_MS = 10 * 60 * 1000
 export const PROJECT_FILE_UPLOAD_RPC_TIMEOUT_MS = 10 * 60 * 1000
 
 /**
+ * POO-637 card B (评审修复 P0): the 应用连接 wizard's two long RPCs ride the
+ * WS transport's per-channel ceiling (client.ts and server.ts both consult
+ * getRpcRequestTimeoutMs), so the ceiling must exceed the SLOWEST step the
+ * main-process handler legitimately awaits:
+ * - `connectors:startToolOAuth` awaits the USER's authorization in the opened
+ *   browser — PoloOAuth's own watchdog gives the flow 5 minutes (300s), so the
+ *   transport ceiling must be strictly larger or the renderer sees a 30s
+ *   "Request timeout" while the handler is still waiting for the grant.
+ * - `connectors:connectTool` runs the real-connect probe: a cold
+ *   `npx`/`uvx`/`pipx` stdio install routinely runs past 30s, and an HTTP
+ *   probe's worst case stacks to ~120s.
+ * 10 minutes = the 5-minute OAuth watchdog + generous margin on both legs.
+ */
+export const TOOL_CONNECTOR_RPC_TIMEOUT_MS = 10 * 60 * 1000
+
+/**
  * Per-channel MINIMUM RPC timeouts. Only channels whose work is unboundedly
- * long (local installs, large local file copies) appear here; every other
- * channel keeps the caller's default.
+ * long (local installs, large local file copies, user-driven OAuth flows)
+ * appear here; every other channel keeps the caller's default.
  */
 const LONG_RPC_CHANNELS: Record<string, number> = {
   // Runtime installation may include a large download and dependency preparation.
@@ -315,6 +331,10 @@ const LONG_RPC_CHANNELS: Record<string, number> = {
   'file:storeAttachmentByPath': ATTACHMENT_STORE_RPC_TIMEOUT_MS,
   // POO-329: project-file upload (create/replace/batch all ride this one RPC).
   'pc:uploadFile': PROJECT_FILE_UPLOAD_RPC_TIMEOUT_MS,
+  // POO-637 (评审修复 P0): the tool-connector wizard's OAuth wait and the
+  // real-connect probe — see TOOL_CONNECTOR_RPC_TIMEOUT_MS above.
+  'connectors:startToolOAuth': TOOL_CONNECTOR_RPC_TIMEOUT_MS,
+  'connectors:connectTool': TOOL_CONNECTOR_RPC_TIMEOUT_MS,
 }
 
 export function getRpcRequestTimeoutMs(channel: string, defaultTimeoutMs: number): number {
