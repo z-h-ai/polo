@@ -1,7 +1,7 @@
 // POO-391 设置改版集中验收 — 旅程 CLI（真实实例，只连接不启动；启动/登录由 launch.ts + login.ts 负责）。
 // 子命令：
 //   run  连一个已登录的隔离客户端，按 --section 跑对应验收段（场景 USET-01…20）：
-//        nav          — 头像菜单 →「设置」→ 设置页签落在「个人信息」，9 个导航行（图标+说明，文案对照语言包）；
+//        nav          — 头像菜单 →「设置」→ 设置页签落在「个人信息」，11 个导航行（图标+说明，文案对照语言包；POO-613 起 +子智能体、POO-670 起 +外部访问）；
 //        profile      — 账号卡只读；称呼/城市/备注自动保存（preferences.json 对账）；时区跟随系统 ⇄ 具体时区；
 //        real-profile — 真实会话（第 1 次模型调用）：新会话问称呼，回答含「王工」；只发一次、失败不重试；
 //        conversation — 发送方式 Enter/⌘Enter、快捷键页两种显示（USET-17）、六开关与 config.json 对账（USET-06）、
@@ -13,7 +13,7 @@
 //        appearance   — 分组只有 语言/模式/颜色主题/字体/界面大小（USET-12）、四档界面大小与 uiZoomLevel 对账、
 //                       menuZoomIn/Reset 的自定义百分比（USET-11）；
 //        about        — 四节顺序、自动更新默认开、诊断信息折叠展开、旧 diagnostics 深链落在「关于与帮助」（USET-16）；
-//        i18n         — 界面语言切 English / 日本語，9 个分类名对照语言包，最后切回简体中文（USET-19）；
+//        i18n         — 界面语言切 English / 日本語，11 个分类名对照语言包，最后切回简体中文（USET-19）；
 //        compact      — 窗口宽度 <768 时单列：列表 → 通知详情 → 返回（USET-20）；
 //        general      — 代理未保存离开确认（USET-13）、恢复默认设置（USET-14）、开发构建无开机自启（USET-15）。
 //
@@ -76,14 +76,19 @@ const LOG_PREFIX = '[user-settings-journey]'
 const STAGING_HOSTNAME = 'staging.admin.z-h-ai.com'
 const STEP_SCHEMA_VERSION = 1
 
-/** Polo scope 导航的 9 个分类 id（settings-registry 顺序；server 是 feature-flag 页，验收构建不出现）。 */
+/** Polo scope 导航的 11 个分类 id（settings-registry 顺序；server 是 feature-flag 页，验收构建不出现；
+ * 非绑定空间时导航末尾还有一个「助手设置」捷径行——本清单只钉分类行）。
+ * POO-673 C6 对账：补 POO-613 起缺失的 sub-agents 行，并按 POO-670 C3 把
+ * 「外部访问」插在「权限授予」之后。 */
 export const POLO_NAV_IDS = [
   'profile',
   'account-security',
   'notifications',
   'appearance',
   'conversation',
+  'sub-agents',
   'permission-grants',
+  'external-access',
   'app',
   'shortcuts',
   'about',
@@ -98,7 +103,9 @@ export const NAV_LOCALE_KEYS: Record<PoloNavId, { labelKey: string; descKey: str
   notifications: { labelKey: 'settings.notifications.title', descKey: 'settings.notifications.description' },
   appearance: { labelKey: 'settings.appearance.title', descKey: 'settings.appearance.description' },
   conversation: { labelKey: 'settings.conversation.title', descKey: 'settings.conversation.description' },
+  'sub-agents': { labelKey: 'settings.subAgents.title', descKey: 'settings.subAgents.description' },
   'permission-grants': { labelKey: 'settings.permissionGrants.title', descKey: 'settings.permissionGrants.description' },
+  'external-access': { labelKey: 'settings.externalAccess.title', descKey: 'settings.externalAccess.description' },
   app: { labelKey: 'settings.app.title', descKey: 'settings.app.description' },
   shortcuts: { labelKey: 'settings.shortcuts.title', descKey: 'settings.shortcuts.description' },
   about: { labelKey: 'settings.about.title', descKey: 'settings.about.description' },
@@ -113,7 +120,11 @@ export const PAGE_ANCHOR_SELECTOR: Record<string, string> = {
   notifications: '[data-testid="settings-tab-surface"] [data-testid="notifications-desktop-toggle"]',
   appearance: '[data-testid="settings-tab-surface"] [data-testid="appearance-ui-size"]',
   conversation: '[data-testid="settings-tab-surface"] [data-testid="conversation-send-key"]',
+  'sub-agents': '[data-testid="settings-tab-surface"] [data-testid="sub-agents-page"]',
   'permission-grants': '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]',
+  // POO-670 C3：外部访问页锚点用总开关（页面根部 ext-access-page 在
+  // ScrollArea 内，开关行随首节渲染，出现即页面就绪）。
+  'external-access': '[data-testid="settings-tab-surface"] [data-testid="ext-access-enabled-toggle"]',
   app: '[data-testid="settings-tab-surface"] [data-testid="general-reset-defaults"]',
   about: '[data-testid="settings-tab-surface"] [data-testid="about-section-update"]',
 }
@@ -2343,7 +2354,7 @@ async function runI18n(ctx: RunContext): Promise<void> {
         ui_language: switched.ui_language,
         rows_observed: judge.rows,
         labels_expected: judge.expected,
-        note: `9 个分类名对照 ${item.code} 语言包 settings.<id>.title`,
+        note: `11 个分类名对照 ${item.code} 语言包 settings.<id>.title`,
       }
     })
   }
