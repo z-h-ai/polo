@@ -361,24 +361,43 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const { cdp } = await runtime()
     const paths = evidencePaths(opts.evidenceDir)
     const exclude = await mainTargetId()
-    const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 30_000 })
     const checks: CheckRecord[] = []
-    const read = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
-    const prefill = read?.prefill ?? ''
+    const marker = state.marker
+    // U8 活页实证（run1b 两轮）：CLI 的 create 页等用户点「创建」，超时后驱动换窗
+    // 到 device-code 页、稍后重发 create——步骤 04 与 05 之间随时可能换窗。这里
+    // 「附着 → 专等 create → 读预填 → 稳定观察」整块重试（最多 4 轮）；读不到
+    // （undefined）＝页面不在 create，重试；读到了但不等＝代改竞争真发生了，
+    // 记 BOT_NAME_MARKER_REJECTED 硬拒（绝不带错名点创建）。
+    let prefill = ''
+    let auth: CdpSession | null = null
+    let stable = false
+    for (let attempt = 1; attempt <= 4 && !stable; attempt++) {
+      auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 30_000 })
+      const deadline = Date.now() + 120_000
+      let page: ReturnType<typeof classifyAuthPage> = null
+      while (Date.now() < deadline) {
+        page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
+        if (page?.page === 'create') break
+        if (page?.page === 'login') {
+          return fail(3, '授权窗出现二维码/登录页——请用户登录一次后重跑 next', 'auth_window_login', checks)
+        }
+        await sleep(1_000)
+      }
+      if (page?.page !== 'create') continue
+      prefill = page.prefill ?? ''
+      const read1 = await evalOn(auth, authPageFn('readCreateName'))
+      await sleep(1_000)
+      const read2 = await evalOn(auth, authPageFn('readCreateName'))
+      stable = typeof read1.value === 'string' && typeof read2.value === 'string' && read1.value === read2.value
+    }
     checks.push(makeCheck('05', 'prefill_is_polo_ai', prefillLooksLikePoloAi(prefill),
       prefill
         ? `创建页预填值「${prefill}」${prefillLooksLikePoloAi(prefill) ? '（663 前提成立）' : '（不以「的Polo AI」结尾——663 前提不成立，如实记录后继续）'}`
-        : '读不到预填值'))
-    const marker = state.marker
-    const fullName = botName(prefill, marker)
-    // 写入前观察预填值稳定（间隔 ≥1s 两次读数相同——避开 663 代改的写入窗口）。
-    const read1 = await evalOn(auth, authPageFn('readCreateName'))
-    await sleep(1_000)
-    const read2 = await evalOn(auth, authPageFn('readCreateName'))
-    const stable = typeof read1.value === 'string' && read1.value === read2.value
-    if (!stable) {
-      return fail(1, `创建页预填值 1s 内变化（${JSON.stringify(read1.value)} → ${JSON.stringify(read2.value)}）——663 代改竞争未平息，不写入`, undefined, checks)
+        : '读不到预填值（4 轮重试后仍未在 create 页稳定读到名称框）'))
+    if (!stable || !auth) {
+      return fail(1, '创建页预填值读取不稳定（换窗竞争 4 轮未平息）——不写入', undefined, checks)
     }
+    const fullName = botName(prefill, marker)
     const written = await evalOn(auth, authPageFn('writeCreateName', { value: fullName }))
     const valueAfter = typeof written.valueAfter === 'string' ? written.valueAfter : null
     // 双读回：写入后读回逐字相等，点「创建」前再读回一次；任一不等绝不点创建。
@@ -394,12 +413,20 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     checks.push(makeCheck('05', 'create_clicked', clicked.ok === true,
       clicked.ok === true ? `已点创建（${String(clicked.clicked)}）` : `创建按钮点不到：${String(clicked.failedAt)}`))
     if (clicked.ok !== true) return fail(1, '创建按钮点击失败', undefined, checks)
-    // 记录创建后授权窗 URL 中的 appId（三源之二；真实形状属 U8 实测，取不到如实记 null）。
+    // 记录创建后授权窗 URL 中的 appId（三源之二；真实形状属 U8 实测，取不到如实记 null；
+    // 663 换窗后旧 target 失效——重新按 URL 附着，短时间内取不到就不硬等）。
     await sleep(2_000)
-    const auth2 = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 20_000 }).catch(() => null)
-    const appIdFromUrl = auth2 ? appIdFromAuthUrl(auth2.target.url) : null
+    let appIdFromUrl: string | null = null
+    let authUrl: string | null = null
+    for (let i = 0; i < 5 && appIdFromUrl === null; i++) {
+      await sleep(2_000)
+      const auth2 = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 8_000 }).catch(() => null)
+      if (!auth2) continue
+      authUrl = auth2.target.url
+      appIdFromUrl = appIdFromAuthUrl(authUrl)
+    }
     writeFileSync(join(paths.feishuDir, 'auth-window-appid.json'),
-      `${JSON.stringify({ url: auth2?.target.url ?? null, appId: appIdFromUrl, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 })
+      `${JSON.stringify({ url: authUrl, appId: appIdFromUrl, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 })
     // 实际全名写回 state（H02 的 findFeedCard、created-app.json 都用它——占位名不能外泄）。
     recordChecks(checks)
     return { checks: [], statePatch: { botName: fullName } }
