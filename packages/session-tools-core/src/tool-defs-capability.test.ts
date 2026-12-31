@@ -37,7 +37,10 @@ describe('POO-667 capability tools registration (AC-C0-1)', () => {
       expect(def.capabilityId).toMatch(/^(project|library|connector|system)\.[a-z]/);
     }
     // 双向完备：capabilityId 集合之外没有别的工具带 id；无 id 的恰为
-    // NON_CAPABILITY_SESSION_TOOLS（CI 脚本对 manifest 再做跨包双向解析）。
+    // NON_CAPABILITY_SESSION_TOOLS——自复审 P1-2 起它是**冻结字面量**
+    // 白名单，本断言即「字面量 == 派生集」的包内钉：往工具表新增无
+    // capabilityId 的工具而不同步白名单，这里与 CI 脚本（规则 4 相等
+    // 断言）同时红。
     expect(SESSION_TOOL_DEFS.filter((def) => !def.capabilityId).map((def) => def.name).sort()).toEqual(
       [...NON_CAPABILITY_SESSION_TOOLS].sort(),
     );

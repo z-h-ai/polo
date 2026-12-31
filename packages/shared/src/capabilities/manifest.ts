@@ -20,6 +20,12 @@
  * - `titleKey`：i18n 键 `capability.<id>.title` / `.summary`（17×2 七语
  *   齐且有序，scripts/check-capability-manifest.ts 校验；not_exposed/
  *   ui_action 占位也带键，随其批次落地时补文案）。
+ * - `summarizeArgs`（合并后复审 P2-7 裁决）：返回结构化
+ *   `{ summaryKey, params }`——i18n 键族 `capability.<id>.summary.*`（七语
+ *   齐，规则 8b 把守）+ 插值参数；渲染侧 `t(summaryKey, params)`，中文
+ *   回退由服务端渲染进 wire 的 `summary` 字段（AuditLine /
+ *   CapabilityConfirmRequest 保留 summary 并另带可选 summaryKey /
+ *   summaryParams）。
  *
  * 多词 id 一律小驼峰（先例 extAccess.setTier）：project.memberList 等。
  */
@@ -87,6 +93,21 @@ export interface CapabilityWait {
   failed: string[]
 }
 
+/**
+ * 结构化参数摘要（复审 P2-7 裁决）：summarizeArgs 的返回——i18n 键 +
+ * 插值参数。渲染侧 `t(summaryKey, params)` 按当前语言出文案；中文回退
+ * 仍由服务端渲染进 wire 的 `summary` 字段（协议侧 AuditLine /
+ * CapabilityConfirmRequest 保留 summary 并另带可选 summaryKey /
+ * summaryParams）。键族 `capability.<id>.summary.<leaf>` 七语齐
+ * （check-capability-manifest.ts 规则 8b + locale parity 门禁把守）。
+ */
+export interface CapabilitySummary {
+  /** i18n 叶键（`capability.<id>.summary.<leaf>` 形，七语齐）。 */
+  summaryKey: string
+  /** 插值参数；值仅 string|number，字符串参数已截平（≤120 字、压空白）。 */
+  params?: Record<string, string | number>
+}
+
 /** 一个能力在清单里的一行。 */
 export interface CapabilityDefinition {
   id: string
@@ -102,8 +123,8 @@ export interface CapabilityDefinition {
   executor: CapabilityExecutor
   /** i18n 键族：capability.<id>.title / capability.<id>.summary。 */
   titleKey: string
-  /** 审计/确认卡用的一行参数摘要（≤200 字，不落原始入参与凭据）。 */
-  summarizeArgs: (args: unknown) => string
+  /** 审计/确认卡用的一行参数摘要（结构化键 + 参数；不落原始入参与凭据）。 */
+  summarizeArgs: (args: unknown) => CapabilitySummary
   /** 完成态探针（第一批仅 connector.feishu.connect）。 */
   wait?: CapabilityWait
 }
@@ -136,7 +157,7 @@ const CapabilityDefinitionSchema = z
     exits: z.object({ sessionTool: z.string().min(1).nullable(), cli: z.boolean() }),
     executor: z.enum(['server-core', 'electron-main']).nullable(),
     titleKey: z.string().min(1),
-    summarizeArgs: z.custom<(args: unknown) => string>((fn) => typeof fn === 'function'),
+    summarizeArgs: z.custom<(args: unknown) => CapabilitySummary>((fn) => typeof fn === 'function'),
     wait: z
       .object({
         probe: z.string().min(1),
@@ -152,10 +173,14 @@ const CapabilityDefinitionSchema = z
 const CAPABILITY_MANIFEST_SCHEMA = z.array(CapabilityDefinitionSchema)
 
 // ============================================================
-// 参数摘要（≤200 字，不落原始入参与凭据；audit/确认卡共用口径）
+// 参数摘要（结构化：i18n 叶键 + 插值参数；不落原始入参与凭据；
+// audit/确认卡共用口径。复审 P2-7 裁决：summarizeArgs 返回
+// { summaryKey, params }，中文文案进七语键 capability.<id>.summary.*）
 // ============================================================
 
-const SUMMARY_MAX_CHARS = 200
+/** 字符串参数的截断上限：让渲染行（本地化文案 + 参数）保持一行短摘要；
+ * 消费端渲染后仍可按自己的 200 字上限兜底 clip。 */
+const SUMMARY_PARAM_MAX_CHARS = 120
 
 function readString(args: unknown, key: string): string | undefined {
   if (typeof args !== 'object' || args === null) return undefined
@@ -169,18 +194,38 @@ function readBoolean(args: unknown, key: string): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined
 }
 
-/** 截断到上限并省略敏感值——摘要只露「做了什么」，不露凭据内容。 */
-function clip(text: string): string {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length <= SUMMARY_MAX_CHARS ? flat : `${flat.slice(0, SUMMARY_MAX_CHARS - 1)}…`
+function readArrayLength(args: unknown, key: string): number | undefined {
+  if (typeof args !== 'object' || args === null) return undefined
+  const value = (args as Record<string, unknown>)[key]
+  return Array.isArray(value) ? value.length : undefined
 }
 
-function summarizeNamed(action: string, args: unknown): string {
-  return clip(`${action}「${readString(args, 'name') ?? ''}」`)
+/** 压空白并截断——摘要只露「做了什么」，不露凭据内容、不破一行渲染。 */
+function clipParam(value: string): string {
+  const flat = value.replace(/\s+/g, ' ').trim()
+  return flat.length <= SUMMARY_PARAM_MAX_CHARS ? flat : `${flat.slice(0, SUMMARY_PARAM_MAX_CHARS - 1)}…`
 }
 
-function summarizeProjectId(action: string, args: unknown): string {
-  return clip(`${action}（项目 ${readString(args, 'projectId') ?? ''}）`)
+/** 路径只留 basename——完整本地路径不进审计与确认卡（复审 P3）。 */
+function baseName(path: string): string {
+  const segments = path.replace(/\\/g, '/').split('/').filter((segment) => segment.length > 0)
+  return segments.at(-1) ?? path
+}
+
+function summary(summaryKey: string, params?: Record<string, string | number>): CapabilitySummary {
+  return params === undefined ? { summaryKey } : { summaryKey, params }
+}
+
+function summarizeNamed(summaryKey: string, args: unknown): CapabilitySummary {
+  return summary(summaryKey, { name: clipParam(readString(args, 'name') ?? '') })
+}
+
+function summarizeProjectId(summaryKey: string, args: unknown): CapabilitySummary {
+  return summary(summaryKey, { projectId: clipParam(readString(args, 'projectId') ?? '') })
+}
+
+function summarizeAssetId(summaryKey: string, args: unknown): CapabilitySummary {
+  return summary(summaryKey, { assetId: clipParam(readString(args, 'assetId') ?? '') })
 }
 
 // ============================================================
@@ -204,7 +249,12 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_list', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.list.title',
-    summarizeArgs: (args) => clip(`列出项目${readBoolean(args, 'includeArchived') ? '（含归档）' : ''}`),
+    summarizeArgs: (args) =>
+      summary(
+        readBoolean(args, 'includeArchived')
+          ? 'capability.project.list.summary.withArchived'
+          : 'capability.project.list.summary.default',
+      ),
   },
   {
     id: 'project.create',
@@ -215,7 +265,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_create', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.create.title',
-    summarizeArgs: (args) => summarizeNamed('创建项目', args),
+    summarizeArgs: (args) => summarizeNamed('capability.project.create.summary.default', args),
   },
   {
     id: 'project.update',
@@ -226,7 +276,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_update', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.update.title',
-    summarizeArgs: (args) => summarizeProjectId('更新项目', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.project.update.summary.default', args),
   },
   {
     id: 'project.archive',
@@ -237,7 +287,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_archive', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.archive.title',
-    summarizeArgs: (args) => summarizeProjectId('归档项目', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.project.archive.summary.default', args),
   },
   {
     id: 'project.restore',
@@ -248,7 +298,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_restore', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.restore.title',
-    summarizeArgs: (args) => summarizeProjectId('恢复项目', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.project.restore.summary.default', args),
   },
   {
     id: 'project.memberList',
@@ -259,7 +309,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_member_list', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.memberList.title',
-    summarizeArgs: (args) => summarizeProjectId('查看项目成员', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.project.memberList.summary.default', args),
   },
   {
     id: 'project.colleagueSearch',
@@ -270,7 +320,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_colleague_search', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.colleagueSearch.title',
-    summarizeArgs: (args) => clip(`搜索组织花名册（q=${readString(args, 'q') ?? ''}）`),
+    summarizeArgs: (args) => summary('capability.project.colleagueSearch.summary.default', { q: clipParam(readString(args, 'q') ?? '') }),
   },
   {
     id: 'project.memberAdd',
@@ -281,7 +331,14 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_member_add', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.memberAdd.title',
-    summarizeArgs: (args) => summarizeProjectId('添加项目成员', args),
+    // 复审 P3（审计完整性）：member 三摘要补目标账号数与角色——审计要能
+    // 回答「把几名成员设成了什么角色」。
+    summarizeArgs: (args) =>
+      summary('capability.project.memberAdd.summary.default', {
+        members: readArrayLength(args, 'accountIds') ?? 0,
+        role: readString(args, 'role') ?? '',
+        projectId: clipParam(readString(args, 'projectId') ?? ''),
+      }),
   },
   {
     id: 'project.memberUpdateRole',
@@ -292,7 +349,12 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_member_update_role', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.memberUpdateRole.title',
-    summarizeArgs: (args) => summarizeProjectId('调整项目成员角色', args),
+    summarizeArgs: (args) =>
+      summary('capability.project.memberUpdateRole.summary.default', {
+        members: 1,
+        role: readString(args, 'role') ?? '',
+        projectId: clipParam(readString(args, 'projectId') ?? ''),
+      }),
   },
   {
     id: 'project.memberRemove',
@@ -303,7 +365,11 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'project_member_remove', cli: true },
     executor: 'server-core',
     titleKey: 'capability.project.memberRemove.title',
-    summarizeArgs: (args) => summarizeProjectId('移出项目成员', args),
+    summarizeArgs: (args) =>
+      summary('capability.project.memberRemove.summary.default', {
+        members: 1,
+        projectId: clipParam(readString(args, 'projectId') ?? ''),
+      }),
   },
 
   // ---------- 域 C：飞书薄层（会话工具 + CLI，executor electron-main） ----------
@@ -316,7 +382,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'connector_feishu_status', cli: true },
     executor: 'electron-main',
     titleKey: 'capability.connector.feishu.status.title',
-    summarizeArgs: () => '查询飞书连接状态',
+    summarizeArgs: () => summary('capability.connector.feishu.status.summary.default'),
   },
   {
     id: 'connector.feishu.connect',
@@ -328,7 +394,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'connector_feishu_connect', cli: true },
     executor: 'electron-main',
     titleKey: 'capability.connector.feishu.connect.title',
-    summarizeArgs: () => '发起飞书连接（授权窗扫码）',
+    summarizeArgs: () => summary('capability.connector.feishu.connect.summary.default'),
     wait: {
       probe: 'connector.feishu.status',
       intervalMs: 2000,
@@ -347,7 +413,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: 'connector_feishu_disconnect', cli: true },
     executor: 'electron-main',
     titleKey: 'capability.connector.feishu.disconnect.title',
-    summarizeArgs: () => '断开飞书连接（删除凭据）',
+    summarizeArgs: () => summary('capability.connector.feishu.disconnect.summary.default'),
   },
 
   // ---------- 域 B：资料库（CLI 直出，无会话工具，executor server-core） ----------
@@ -360,7 +426,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: true },
     executor: 'server-core',
     titleKey: 'capability.library.search.title',
-    summarizeArgs: (args) => clip(`资料库检索（q=${readString(args, 'q') ?? ''}）`),
+    summarizeArgs: (args) => summary('capability.library.search.summary.default', { q: clipParam(readString(args, 'q') ?? '') }),
   },
   {
     id: 'library.read',
@@ -371,7 +437,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: true },
     executor: 'server-core',
     titleKey: 'capability.library.read.title',
-    summarizeArgs: (args) => clip(`读取资料库条目（${readString(args, 'assetId') ?? ''}）`),
+    summarizeArgs: (args) => summarizeAssetId('capability.library.read.summary.default', args),
   },
   {
     id: 'library.list',
@@ -382,7 +448,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: true },
     executor: 'server-core',
     titleKey: 'capability.library.list.title',
-    summarizeArgs: (args) => summarizeProjectId('列出资料库', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.library.list.summary.default', args),
   },
   {
     id: 'library.upload',
@@ -393,7 +459,12 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: true },
     executor: 'server-core',
     titleKey: 'capability.library.upload.title',
-    summarizeArgs: (args) => clip(`上传本地文件到资料库（${readString(args, 'name') ?? readString(args, 'filePath') ?? ''}）`),
+    // 复审 P3（审计完整性）：无 name 时只留 filePath 的 basename——完整
+    // 本地路径不进审计与确认卡。
+    summarizeArgs: (args) =>
+      summary('capability.library.upload.summary.default', {
+        name: clipParam(readString(args, 'name') ?? baseName(readString(args, 'filePath') ?? '')),
+      }),
   },
 
   // ---------- 明确缺口（not_exposed / ui_action 占位） ----------
@@ -408,7 +479,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.project.delete.title',
-    summarizeArgs: (args) => summarizeProjectId('删除项目', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.project.delete.summary.default', args),
   },
   {
     id: 'project.open',
@@ -420,7 +491,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.project.open.title',
-    summarizeArgs: (args) => summarizeProjectId('打开项目', args),
+    summarizeArgs: (args) => summarizeProjectId('capability.project.open.summary.default', args),
   },
   {
     id: 'library.delete',
@@ -433,7 +504,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.library.delete.title',
-    summarizeArgs: (args) => clip(`删除资料库条目（${readString(args, 'assetId') ?? ''}）`),
+    summarizeArgs: (args) => summarizeAssetId('capability.library.delete.summary.default', args),
   },
   {
     id: 'connector.feishu.configure',
@@ -446,7 +517,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.connector.feishu.configure.title',
-    summarizeArgs: () => '修改飞书连接配置',
+    summarizeArgs: () => summary('capability.connector.feishu.configure.summary.default'),
   },
   {
     id: 'extAccess.setTier',
@@ -459,7 +530,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.extAccess.setTier.title',
-    summarizeArgs: () => '调整外部访问档位',
+    summarizeArgs: () => summary('capability.extAccess.setTier.summary.default'),
   },
 
   // ---------- 缺口域 8 行（第一批未覆盖的产品域，not_exposed 占位） ----------
@@ -474,7 +545,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.sources.manage.title',
-    summarizeArgs: (args) => summarizeNamed('管理源', args),
+    summarizeArgs: (args) => summarizeNamed('capability.sources.manage.summary.default', args),
   },
   {
     id: 'skills.manage',
@@ -486,7 +557,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.skills.manage.title',
-    summarizeArgs: (args) => summarizeNamed('管理技能', args),
+    summarizeArgs: (args) => summarizeNamed('capability.skills.manage.summary.default', args),
   },
   {
     id: 'automations.run',
@@ -498,7 +569,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.automations.run.title',
-    summarizeArgs: (args) => summarizeNamed('运行自动任务', args),
+    summarizeArgs: (args) => summarizeNamed('capability.automations.run.summary.default', args),
   },
   {
     id: 'messaging.connect',
@@ -511,7 +582,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.messaging.connect.title',
-    summarizeArgs: (args) => summarizeNamed('连接消息通道', args),
+    summarizeArgs: (args) => summarizeNamed('capability.messaging.connect.summary.default', args),
   },
   {
     id: 'browser.use',
@@ -523,7 +594,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.browser.use.title',
-    summarizeArgs: () => '使用托管浏览器',
+    summarizeArgs: () => summary('capability.browser.use.summary.default'),
   },
   {
     id: 'llmConnection.configure',
@@ -536,7 +607,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.llmConnection.configure.title',
-    summarizeArgs: (args) => summarizeNamed('配置模型连接', args),
+    summarizeArgs: (args) => summarizeNamed('capability.llmConnection.configure.summary.default', args),
   },
   {
     id: 'session.manage',
@@ -549,7 +620,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.session.manage.title',
-    summarizeArgs: (args) => clip(`管理会话（${readString(args, 'sessionId') ?? ''}）`),
+    summarizeArgs: (args) => summary('capability.session.manage.summary.default', { sessionId: clipParam(readString(args, 'sessionId') ?? '') }),
   },
   {
     id: 'workspace.manage',
@@ -562,7 +633,7 @@ const CAPABILITY_MANIFEST_RAW: CapabilityDefinition[] = [
     exits: { sessionTool: null, cli: false },
     executor: null,
     titleKey: 'capability.workspace.manage.title',
-    summarizeArgs: (args) => summarizeNamed('管理工作区', args),
+    summarizeArgs: (args) => summarizeNamed('capability.workspace.manage.summary.default', args),
   },
 ]
 
@@ -595,10 +666,9 @@ export const CAPABILITY_MANIFEST: readonly CapabilityDefinition[] = (() => {
     if (entry.status === 'ui_action' && entry.surface !== 'ui') {
       throw new Error(`capability manifest: ui_action capability "${entry.id}" must have surface 'ui'`)
     }
-    if (entry.wait && entry.wait.probe !== 'connector.feishu.status') {
-      // 探针必须指向一个真实能力（第一批只有 status 可作探针）。
-      throw new Error(`capability manifest: wait probe "${entry.wait.probe}" of "${entry.id}" is not a manifest capability`)
-    }
+    // wait.probe 的真实性由下方 :603 的「probe 必须是清单能力」检查把守
+    // （复审 P3：原先额外硬编码 probe === 'connector.feishu.status'，与
+    // 存在性检查重复且过约束——以后任何能力配别的探针，模块加载即抛）。
   }
   const ids = new Set(parsed.map((entry) => entry.id))
   for (const entry of parsed) {
