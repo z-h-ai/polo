@@ -77,7 +77,14 @@ describe('capability_confirm（POO-668 C1 补丁 18）', () => {
     return { sid, gate, managed }
   }
 
-  const REQUEST = { capabilityId: 'connector.feishu.connect', titleKey: 'capability.connector.feishu.connect.title', summary: '发起飞书连接（授权窗扫码）' }
+  // 形状=CapabilityConfirmRequestCore（registry 构造后经 confirm.request
+  // 传入——直调夹具带同样的 summaryKey/summaryParams）。
+  const REQUEST = {
+    capabilityId: 'connector.feishu.connect',
+    titleKey: 'capability.connector.feishu.connect.title',
+    summary: '发起飞书连接（授权窗扫码）',
+    summaryKey: 'capability.connector.feishu.connect.summary.default',
+  }
 
   async function present(seed: Seeded): Promise<{ requestId: string; promise: Promise<boolean> }> {
     const fn = (sm as unknown as { presentCapabilityConfirmOnDesktopTurn: (managed: unknown, request: typeof REQUEST) => Promise<boolean> }).presentCapabilityConfirmOnDesktopTurn.bind(sm)
@@ -97,6 +104,8 @@ describe('capability_confirm（POO-668 C1 补丁 18）', () => {
     expect(requestId).not.toBe('')
     const card = events.find(e => e.type === 'permission_request') as { request?: { requestId: string; toolName?: string; type?: string } }
     expect(card.request).toMatchObject({ requestId, toolName: 'connector_feishu_connect', type: 'mcp_mutation' })
+    // 复审 P2-7：结构化摘要键+插值参数随卡透传（桌面 permission_request 卡）。
+    expect((card.request as Record<string, unknown>).summaryKey).toBe('capability.connector.feishu.connect.summary.default')
     // pendingPermissionRequests 里是 capability_confirm 类型。
     const pending = (sm as unknown as { pendingPermissionRequests: Map<string, { type?: string }> }).pendingPermissionRequests.get(requestId)
     expect(pending?.type).toBe('capability_confirm')

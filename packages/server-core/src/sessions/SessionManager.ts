@@ -4462,7 +4462,7 @@ export class SessionManager implements ISessionManager {
    */
   private presentCapabilityConfirmOnDesktopTurn(
     managed: ManagedSession,
-    request: { capabilityId: string; titleKey: string; summary: string },
+    request: import('../external-access/types').CapabilityConfirmRequestCore,
   ): Promise<boolean> {
     const sid = managed.id
     const workspaceId = managed.workspace.id
@@ -4481,17 +4481,26 @@ export class SessionManager implements ISessionManager {
     const description = `${request.capabilityId}：${request.summary}`
     return gate.request({ requestId, description, detail: request.summary }, presented => {
       this.pendingPermissionRequests.set(presented.requestId, { sessionId: sid, type: 'capability_confirm' })
+      // 复审 P2-7：结构化摘要键随卡透传（summaryKey/summaryParams 为
+      // CapabilityConfirmRequestCore 的可选字段；wire 的 PermissionRequest
+      // 尚无这两个槽位——交交集承载，旧渲染端忽略，C3 消费时零服务端改动）。
+      const cardRequest: import('@polo-ai/shared/protocol').PermissionRequest & {
+        summaryKey?: string
+        summaryParams?: Record<string, string | number>
+      } = {
+        requestId: presented.requestId,
+        sessionId: sid,
+        toolName,
+        type: 'mcp_mutation',
+        description: presented.description,
+        command: presented.detail,
+        ...(request.summaryKey ? { summaryKey: request.summaryKey } : {}),
+        ...(request.summaryParams ? { summaryParams: request.summaryParams } : {}),
+      }
       this.sendEvent({
         type: 'permission_request',
         sessionId: sid,
-        request: {
-          requestId: presented.requestId,
-          sessionId: sid,
-          toolName,
-          type: 'mcp_mutation',
-          description: presented.description,
-          command: presented.detail,
-        },
+        request: cardRequest,
       }, workspaceId)
       // POO-467: the card went out — the bell waits on the user too.
       void this.setNeedsAttention(managed, 'permission', presented.description).catch(() => {})

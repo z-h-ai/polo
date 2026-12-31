@@ -56,11 +56,30 @@ describe('AuditLog — AC-C1-5', () => {
     // 落盘内容不含未摘要的原始入参（探针字符串绝不出现）。
     const raw = readFileSync(path, 'utf8')
     expect(raw).not.toContain(PROBE_SECRET)
-    // summary 是 manifest.summarizeArgs 的一行摘要（name 是「做了什么」的
-    // 设计内成分）。
-    expect(line!.summary).toContain('创建项目')
-    expect(line!.summary).toContain('项目甲')
+    // 复审 P2-7：行带结构化摘要键+插值参数（manifest.summarizeArgs 现读）。
+    expect(line!.summaryKey).toBe('capability.project.create.summary.default')
+    expect(line!.summaryParams).toEqual({ name: '项目甲' })
+    // summary 是服务端渲染的回退文案（非空、≤200、不含未摘要入参）。
+    expect(line!.summary.length).toBeGreaterThan(0)
     expect(line!.summary.length).toBeLessThanOrEqual(200)
+  })
+
+  it('summaryKey 在七语 locale 都存在（现读 manifest 键 + locale 文件）', () => {
+    const line = log.append({
+      source: 'cli-direct',
+      capability: 'project.create',
+      args: { name: '项目甲' },
+      outcome: 'allowed',
+      durationMs: 1,
+    })
+    const summaryKey = line!.summaryKey!
+    expect(summaryKey).toBe('capability.project.create.summary.default')
+    const localesDir = join(import.meta.dir, '../../../../shared/src/i18n/locales')
+    for (const lang of ['de', 'en', 'es', 'hu', 'ja', 'pl', 'zh-Hans']) {
+      const messages = JSON.parse(readFileSync(join(localesDir, `${lang}.json`), 'utf8')) as Record<string, string>
+      expect(`${lang}:${summaryKey}`).toBe(`${lang}:${summaryKey in messages ? summaryKey : 'MISSING'}`)
+      expect(messages[summaryKey]).toBeTruthy()
+    }
   })
 
   it('未知能力 id 的行不落原始入参；seq 单调递增', () => {

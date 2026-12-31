@@ -157,6 +157,36 @@ describe('invokeCapability 总闸', () => {
     expect(READ_ONLY_CAPABILITY_IDS.has('project.list')).toBe(true)
   })
 
+  it('AC-C1-9 附加：计划模式下两个高危连接器工具被拒且不弹卡（mode-manager :2287 放行集的纵深兜底）', async () => {
+    // 纵深核查（reviewer 点名）：mode-manager.ts:2287 的计划覆盖层允许集按
+    // 各工具自身 safeMode 分类，connector.feishu.connect/disconnect 是
+    // safeMode:'allow'（确认归专属高危卡，不吃计划层的通用 block）——
+    // 因此这两个工具会穿过计划层到派发处。第二道门就是这里的计划模式
+    // 拒写：两工具都不在 READ_ONLY 表 → 确认回调（弹卡）从未触发即拒。
+    let confirmCalls = 0
+    registerEcho('connector.feishu.connect')
+    registerEcho('connector.feishu.disconnect')
+    for (const id of ['connector.feishu.connect', 'connector.feishu.disconnect']) {
+      const refused = await invoke({
+        id,
+        caller: chatCaller({ planMode: true }),
+        confirm: desktopConfirm(async () => { confirmCalls++; return true }),
+      })
+      expect(refused).toMatchObject({ ok: false, error: 'plan_mode_read_only' })
+      expect(auditLines.at(-1)).toMatchObject({ outcome: 'denied', errorCode: 'plan_mode_read_only', capability: id })
+    }
+    // 「不弹卡」：确认回调零次（拒写先于高危确认）。
+    expect(confirmCalls).toBe(0)
+    // 对照：同一调用方退出计划模式后照常走确认卡。
+    const allowed = await invoke({
+      id: 'connector.feishu.connect',
+      caller: chatCaller({ planMode: false }),
+      confirm: desktopConfirm(async () => { confirmCalls++; return true }),
+    })
+    expect(allowed.ok).toBe(true)
+    expect(confirmCalls).toBe(1)
+  })
+
   it('非计划模式 high 工具照常走确认（AC-C1-9 allow-all 弹卡）', async () => {
     registerEcho('connector.feishu.connect')
     let confirmCalls = 0
@@ -189,7 +219,7 @@ describe('invokeCapability 总闸', () => {
 
   it('desktop-turn：request 载荷带能力 id/标题键/摘要（卡面素材）', async () => {
     registerEcho('connector.feishu.connect')
-    let captured: { capabilityId: string; titleKey: string; summary: string } | null = null
+    let captured: import('../types').CapabilityConfirmRequestCore | null = null
     await invoke({
       id: 'connector.feishu.connect',
       confirm: desktopConfirm(async req => {
@@ -199,7 +229,10 @@ describe('invokeCapability 总闸', () => {
     })
     expect(captured!.capabilityId).toBe('connector.feishu.connect')
     expect(captured!.titleKey).toBe('capability.connector.feishu.connect.title')
-    expect(captured!.summary).toContain('飞书')
+    // 复审 P2-7：结构化摘要键+参数随卡透传；summary 为服务端回退文案。
+    expect(captured!.summaryKey).toBe('capability.connector.feishu.connect.summary.default')
+    expect(captured!.summary!.length).toBeGreaterThan(0)
+    expect(captured!.summary!.length).toBeLessThanOrEqual(200)
   })
 
   // ---- app-level 确认（AC-C1-5 三路径）------------------------------------

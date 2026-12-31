@@ -409,6 +409,8 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
     const capped = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
       ? Math.min(Math.trunc(limit), 200)
       : undefined
-    return { lines: deps.auditLog.tail(capped) }
+    // 复审 P2-4：filePath 由服务端回填真实绝对路径（CONFIG_DIR 派生，
+    // 尊重 POLO_AI_CONFIG_DIR）——渲染端不自己拼 ~/.polo-ai。
+    return { lines: deps.auditLog.tail(capped), filePath: deps.auditLog.filePath }
   })
 }

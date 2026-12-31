@@ -26,12 +26,15 @@ import { HostActionConfirmationGate } from '@polo-ai/shared/agent/assistant-host
 import type { CapabilityConfirmOutcome } from './types'
 
 /** 应用级确认卡的完整呈现载荷（protocol/types.ts CapabilityConfirmRequest
- *  的服务端侧形状——推送时由宿主组装）。 */
+ *  的服务端侧形状——推送时由宿主组装；summaryKey/summaryParams 为复审
+ *  P2-7 的结构化摘要透传，渲染端按当前语言出文案）。 */
 export interface AppLevelConfirmPresentation {
   requestId: string
   capabilityId: string
   titleKey: string
   summary: string
+  summaryKey?: string
+  summaryParams?: Record<string, string | number>
   source: 'cli-direct' | 'cli-turn'
   pairId: string
   pairName?: string
@@ -96,6 +99,8 @@ export class AppLevelConfirmationService {
     capabilityId: string
     titleKey: string
     summary: string
+    summaryKey?: string
+    summaryParams?: Record<string, string | number>
     source: 'cli-direct' | 'cli-turn'
     pairId: string
     pairName?: string
@@ -116,6 +121,8 @@ export class AppLevelConfirmationService {
       capabilityId: input.capabilityId,
       titleKey: input.titleKey,
       summary: input.summary,
+      ...(input.summaryKey ? { summaryKey: input.summaryKey } : {}),
+      ...(input.summaryParams ? { summaryParams: input.summaryParams } : {}),
       source: input.source,
       pairId: input.pairId,
       pairName: input.pairName,

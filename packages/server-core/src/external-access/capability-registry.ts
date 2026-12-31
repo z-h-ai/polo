@@ -22,6 +22,7 @@ import { CAPABILITY_BY_ID } from '@polo-ai/shared/capabilities'
 import type { CapabilityExecutor, CapabilityInvokeInput, CapabilityConfirmRequestCore } from './types'
 import type { CapabilityInvokeResult } from './types'
 import type { PairStore } from './pair-store'
+import { renderCapabilitySummary } from './audit'
 import type { AuditLog, AuditAppendInput } from './audit'
 import type { AppLevelConfirmationService } from './confirmation'
 
@@ -208,10 +209,16 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
 
   // ---- 5. 高危确认 -----------------------------------------------------------
   if (definition.risk === 'high') {
+    // 复审 P2-7：summarizeArgs 返回结构化 {summaryKey, params}——摘要键与
+    // 插值参数随卡透传（渲染端按当前语言出文案），summary 保持服务端渲染
+    // 的回退文案（i18n.t，≤200 字钳平，永不落原始入参）。
+    const structuredSummary = definition.summarizeArgs(input.args)
     const confirmCore: CapabilityConfirmRequestCore = {
       capabilityId: input.id,
       titleKey: definition.titleKey,
-      summary: definition.summarizeArgs(input.args),
+      summary: renderCapabilitySummary(structuredSummary),
+      summaryKey: structuredSummary.summaryKey,
+      ...(structuredSummary.params ? { summaryParams: structuredSummary.params } : {}),
     }
     if (input.confirm.kind === 'desktop-turn') {
       let approved: boolean
@@ -241,6 +248,8 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
           capabilityId: input.id,
           titleKey: definition.titleKey,
           summary: confirmCore.summary,
+          ...(confirmCore.summaryKey ? { summaryKey: confirmCore.summaryKey } : {}),
+          ...(confirmCore.summaryParams ? { summaryParams: confirmCore.summaryParams } : {}),
           source: input.caller.kind === 'chat' ? 'cli-turn' : 'cli-direct',
           pairId,
           pairName: pairRow.name,

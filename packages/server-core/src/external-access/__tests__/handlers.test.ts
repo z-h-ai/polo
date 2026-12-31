@@ -172,6 +172,19 @@ describe('extAccess handlers — 补丁 21 自查 / AC-C1-15 / AC-C1-20', () => 
     await expect(handlers.get(CH.AUDIT_TAIL)!(paired)).rejects.toMatchObject({ code: 'EXT_ACCESS_RENDERER_REQUIRED' })
   })
 
+  it('auditTail 响应回填 filePath=审计文件真实绝对路径（复审 P2-4；渲染端不猜路径）', async () => {
+    const renderer = makeCtx({ caller: { kind: 'renderer' }, webContentsId: 42 })
+    const result = await handlers.get(CH.AUDIT_TAIL)!(renderer, 5) as { lines: unknown[]; filePath?: string }
+    // filePath 是服务端解析的绝对路径（CONFIG_DIR 派生；测试根是 tmpdir 绝对路径）。
+    expect(result.filePath).toBe(deps.auditLog.filePath)
+    expect(result.filePath!.startsWith(tmpdir())).toBe(true)
+    // 落一行审计后再 tail：行与路径同源。
+    deps.auditLog.append({ source: 'cli-direct', capability: 'project.list', args: {}, outcome: 'allowed', durationMs: 1 })
+    const after = await handlers.get(CH.AUDIT_TAIL)!(renderer) as { lines: unknown[]; filePath?: string }
+    expect(after.lines).toHaveLength(1)
+    expect(after.filePath).toBe(result.filePath)
+  })
+
   it('pairRequest：成功推 presentPairRequested+changed；RATE_LIMITED 与 DISABLED 错误码（AC-C1-21 handler 侧）', async () => {
     const presented: Array<Record<string, unknown>> = []
     deps.presentPairRequested = event => { presented.push(event as unknown as Record<string, unknown>) }

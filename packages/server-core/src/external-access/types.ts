@@ -28,8 +28,15 @@ export interface CapabilityConfirmRequestCore {
   capabilityId: string
   /** i18n 键 capability.<id>.title（manifest.titleKey）。 */
   titleKey: string
-  /** summarizeArgs 生成的 ≤200 字摘要（不落原始入参）。 */
+  /** summarizeArgs 渲染的一行摘要 ≤200 字（服务端回退文案，不落原始入参）。 */
   summary: string
+  /**
+   * 复审 P2-7：结构化摘要键（`capability.<id>.summary.<leaf>`，七语齐）——
+   * 随卡透传给渲染端按当前语言出文案；summary 保持服务端回退，旧端不受影响。
+   */
+  summaryKey?: string
+  /** summaryKey 的插值参数（值仅 string|number）。 */
+  summaryParams?: Record<string, string | number>
 }
 
 /** 高危确认的最终裁决（审计 outcome 与 confirmResolved 推送的并集口径）。 */
