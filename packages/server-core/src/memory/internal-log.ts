@@ -21,7 +21,7 @@
  * 本模块永不抛错：记录失败静默（记忆观测不得影响回合收尾，U-C3 Proof）。
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths';
 
@@ -85,17 +85,21 @@ export function memoryLogFilePath(rotation?: number): string {
 /**
  * 花费不变量（D13）：取不到用量时必须显式 `cost:null, costSource:'unavailable'`，
  * 禁止字段缺失。调用方只在拿到用量时传 cost——缺省由本帮手补齐。
+ * `Number.isFinite` 判定：NaN/∞ 也取不到用量，不得以 `cost:NaN`（落盘折成
+ * null）的形态骗过不变量。
  */
 export function withMemoryLogCost(entry: MemoryLogEntry): MemoryLogEntry {
-  if (entry.cost === undefined || entry.cost === null) {
-    return { ...entry, cost: null, pricingEstimated: undefined, costSource: 'unavailable' };
+  if (typeof entry.cost === 'number' && Number.isFinite(entry.cost)) {
+    return { ...entry, costSource: undefined };
   }
-  return { ...entry, costSource: undefined };
+  return { ...entry, cost: null, pricingEstimated: undefined, costSource: 'unavailable' };
 }
 
 /**
  * 追加一条内部记录。append-only；超过 5MB 先轮转再写。任何失败静默——
  * 观测不得反噬业务路径（记忆模块抛错不影响回合收尾）。
+ * 崩溃可能留下无换行符的半行：追加前若文件末字节不是 `\n`，先补一个换行，
+ * 否则下一条完整记录会拼进残行被整体吞掉（readMemoryLogForFeedback 少报）。
  * `maxBytes` 仅供测试注入轮转阈值；产品路径不得传。
  */
 export function appendMemoryLog(entry: MemoryLogEntry, options?: { maxBytes?: number }): void {
@@ -107,7 +111,23 @@ export function appendMemoryLog(entry: MemoryLogEntry, options?: { maxBytes?: nu
     if (existsSync(mainPath) && statSync(mainPath).size >= maxBytes) {
       rotateMemoryLogFiles();
     }
-    appendFileSync(mainPath, `${JSON.stringify(withMemoryLogCost(entry))}\n`, { encoding: 'utf8' });
+    let leader = '';
+    if (existsSync(mainPath) && statSync(mainPath).size > 0) {
+      try {
+        const size = statSync(mainPath).size;
+        const handle = openSync(mainPath, 'r');
+        try {
+          const tail = Buffer.alloc(1);
+          const read = readSync(handle, tail, 0, 1, size - 1);
+          if (read === 1 && tail[0] !== 0x0a) leader = '\n';
+        } finally {
+          closeSync(handle);
+        }
+      } catch {
+        // 末字节探测失败按「无半行」处理：追加路径自身仍有静默兜底。
+      }
+    }
+    appendFileSync(mainPath, `${leader}${JSON.stringify(withMemoryLogCost(entry))}\n`, { encoding: 'utf8' });
   } catch {
     // 静默：记录失败不得影响调用方。
   }

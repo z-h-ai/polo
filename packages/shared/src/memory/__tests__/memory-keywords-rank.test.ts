@@ -151,6 +151,44 @@ describe('V-D2 契约向量（两仓同组）', () => {
     expect(now / old).toBeLessThanOrEqual(2 + 1e-9);
   });
 
+  it('I1 性质：年龄不淘汰（0～3650 天扫描采样，命中条目一律返回）', () => {
+    for (let ageDays = 0; ageDays <= 3650; ageDays += 37) {
+      const matchScore = memoryMatchScore(['接口设计方案'], '老系统的接口设计方案与回滚步骤');
+      expect(matchScore).toBeGreaterThan(0); // 资格只看命中，与年龄无关
+      const finalScore = memoryFinalScore({
+        matchScore,
+        category: 'lesson',
+        origin: 'system',
+        updatedAt: 0,
+        now: ageDays * DAY_MS,
+      });
+      expect(finalScore).toBeGreaterThan(0); // 任一采样年龄都仍被返回（I1）
+    }
+  });
+
+  it('I3 性质：相关压过时近（多组对照：4 类目 × 2 来源）', () => {
+    for (const category of ['ongoing', 'preference', 'lesson', 'background'] as const) {
+      for (const origin of ['system', 'user'] as const) {
+        const oldRelevant = scoreEntry({
+          keywords: ['接口设计方案'],
+          haystack: '接口设计方案评审记录',
+          category,
+          origin,
+          ageDays: 60,
+        });
+        const newCoarse = scoreEntry({
+          keywords: ['接口'],
+          haystack: '接口联调联系人',
+          category,
+          origin,
+          ageDays: 0,
+        });
+        expect(oldRelevant.matchScore).toBeGreaterThan(newCoarse.matchScore);
+        expect(oldRelevant.finalScore).toBeGreaterThan(newCoarse.finalScore);
+      }
+    }
+  });
+
   it('V-D2-07：历史单独排序（matchScore DESC, occurredAt DESC；sinceDays 过滤后仅 D1）', () => {
     const now = Date.now();
     const d1 = { matchScore: 2.0, occurredAt: now - 2 * DAY_MS };
@@ -167,20 +205,22 @@ describe('V-D2 契约向量（两仓同组）', () => {
   });
 
   it('V-D2-08：候选截断按相关（旧而相关的条目在候选内且排第一）', () => {
-    // 服务端 SQL 以 (CASE ILIKE THEN w ELSE 0 END) DESC 截 200；TS 侧同序。
+    // 服务端 SQL 以 (CASE ILIKE THEN w ELSE 0 END) DESC 截 200；TS 侧同序
+    // ——排序用被测实现 compareMemoryHistoryDigests（matchScore DESC,
+    // occurredAt DESC），测试内不再内联排序键（review fix P2-③）。
+    const now = Date.now();
     const recent = Array.from({ length: 299 }, (_, i) => ({
       id: `recent-${i}`,
       matchScore: memoryMatchScore(['周报'], '周报提交节奏'),
-      ageDays: 1,
+      occurredAt: now - 1 * DAY_MS,
     }));
     const oldRelevant = {
       id: 'old-relevant',
       matchScore: memoryMatchScore(['季度总结报告'], '去年季度总结报告归档位置'),
-      ageDays: 400,
+      occurredAt: now - 400 * DAY_MS,
     };
-    const all = [...recent, oldRelevant];
-    const candidates = [...all]
-      .sort((a, b) => b.matchScore - a.matchScore)
+    const candidates = [...recent, oldRelevant]
+      .sort(compareMemoryHistoryDigests)
       .slice(0, 200);
     expect(candidates.length).toBe(200);
     expect(candidates[0]?.id).toBe('old-relevant');

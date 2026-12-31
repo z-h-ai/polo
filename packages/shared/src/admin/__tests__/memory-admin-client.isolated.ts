@@ -2,14 +2,17 @@
  * POO-260 U-C2 — 记忆 API 类型化客户端（打桩）：
  * - `pm_unavailable` / 网络错误 → 抛 `MemoryUnavailable`，绝不映射为空结果；
  * - `pm_disabled` → 抛 `MemoryDisabledError` 且回写空间开关缓存为关；
- * - 成功响应回写缓存（capabilities 带 enabled；其余成功调用写开）；
+ * - 回写缓存只发生在「服务端裁决了开关」的响应上：capabilities/settings 带
+ *   响应值；2xx 必须带约定形状（畸形体 → pm_unknown 且不写缓存）；关闭态
+ *   允许的操作（读单条、入回收站、删历史提炼）成功不翻缓存；
  * - `pm_feature_disabled` / 404 / 409 带码失败 → 语义错误；
  * - 真实 fetch 传输把网络故障折为 `MemoryUnavailable`。
  *
  * isolated：本文件自管 POLO_AI_CONFIG_DIR（仓库根 bunfig preload 已隔离；
- * 显式再设一次以防非根目录起跑）。
+ * 显式再设一次以防非根目录起跑）。每个用例前重写 config.json——开关缓存
+ * 键回到「未知」，消除用例间状态泄漏。
  */
-import { describe, expect, it } from 'bun:test';
+import { beforeEach, describe, expect, it } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,13 +36,20 @@ import { createProductSpaceContextKey } from '../../product-spaces/context-key.t
 
 // updateStoredConfig 需要一份可读的 config.json（隔离目录只预置 defaults）。
 mkdirSync(CONFIG_DIR, { recursive: true });
+const BASE_CONFIG = JSON.stringify({
+  workspaces: [],
+  activeWorkspaceId: null,
+  activeSessionId: null,
+});
 if (!existsSync(join(CONFIG_DIR, 'config.json'))) {
-  writeFileSync(join(CONFIG_DIR, 'config.json'), JSON.stringify({
-    workspaces: [],
-    activeWorkspaceId: null,
-    activeSessionId: null,
-  }), 'utf8');
+  writeFileSync(join(CONFIG_DIR, 'config.json'), BASE_CONFIG, 'utf8');
 }
+
+// 每个用例前重置开关缓存键（config.json 每次从磁盘重读）：上一用例写下的
+// 缓存不得泄漏进下一用例——空转/泄漏的断言都是假绿。
+beforeEach(() => {
+  writeFileSync(join(CONFIG_DIR, 'config.json'), BASE_CONFIG, 'utf8');
+});
 
 const ACCOUNT = 'acc-mem-test';
 const SPACE = 'space-mem-test';
@@ -101,7 +111,7 @@ describe('成功路径与缓存回写（D8：任何成功响应即回写）', ()
     expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(true);
   });
 
-  it('listEntries 透传查询参数并返回 entries；成功即写缓存 enabled=true', async () => {
+  it('listEntries 透传查询参数并返回 entries（列表不回写缓存：关闭态读取同样成功）', async () => {
     const transport = stubTransport(req => {
       expect(req.path).toBe(`/api/memory/${SPACE}/entries?category=ongoing&limit=50`);
       return { status: 200, json: { entries: [{ id: 'e1', body: '在办', status: 'active', revision: 3 }], cursor: 'c2', total: 1 } };
@@ -109,7 +119,7 @@ describe('成功路径与缓存回写（D8：任何成功响应即回写）', ()
     const list = await makeClient(transport).listEntries(SPACE, { category: 'ongoing', limit: 50 });
     expect(list.entries.map(e => e.id)).toEqual(['e1']);
     expect(list.cursor).toBe('c2');
-    expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(true);
+    expect(getMemorySpaceSwitch(CACHE_KEY)).toBeUndefined();
   });
 });
 
@@ -154,6 +164,64 @@ describe('pm_disabled / pm_feature_disabled（D7/D8）', () => {
     const transport = stubTransport(() => ({ status: 403, json: { code: 'pm_feature_disabled' } }));
     await expect(makeClient(transport).getCapabilities(SPACE)).rejects.toBeInstanceOf(MemoryFeatureDisabledError);
     expect(getMemorySpaceSwitch(CACHE_KEY)).toEqual(before);
+  });
+
+  it('pm_disabled → 关闭态允许的操作（getEntry/trashEntry/trashHistoryItem）成功后缓存仍为 false', async () => {
+    // 先让服务端裁决写为关（pm_disabled 回写）。
+    const off = stubTransport(() => ({ status: 403, json: { code: 'pm_disabled' } }));
+    await expect(makeClient(off).getEntry(SPACE, 'e1')).rejects.toBeInstanceOf(MemoryDisabledError);
+    expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
+    // 关闭态允许：读单条——成功不得把缓存翻成开（缓存绝不覆盖服务端裁决）。
+    const read = stubTransport(() => ({ status: 200, json: { id: 'e1', body: 'b', status: 'active', revision: 1 } }));
+    await makeClient(read).getEntry(SPACE, 'e1');
+    expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
+    // 关闭态允许：删（入回收站）。
+    const trash = stubTransport(() => ({ status: 200, json: {} }));
+    await makeClient(trash).trashEntry(SPACE, 'e1');
+    expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
+    // 关闭态允许：删历史提炼（移出检索范围）。
+    const trashDigest = stubTransport(() => ({ status: 200, json: {} }));
+    await makeClient(trashDigest).trashHistoryItem(SPACE, 'd1');
+    expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
+  });
+});
+
+describe('2xx 畸形体（形状损坏 → pm_unknown；绝不折成空结果或开关裁决，不写缓存）', () => {
+  it('capabilities 200 无体 → pm_unknown(status 200)，缓存不动（不得折成 enabled:false）', async () => {
+    const transport = stubTransport(() => ({ status: 200 }));
+    const error = await makeClient(transport).getCapabilities(SPACE).catch(e => e);
+    expect(error).toBeInstanceOf(MemoryApiError);
+    expect((error as MemoryApiError).code).toBe('pm_unknown');
+    expect((error as MemoryApiError).status).toBe(200);
+    expect(getMemorySpaceSwitch(CACHE_KEY)).toBeUndefined();
+  });
+
+  it('listEntries 200 无体 → pm_unknown（绝不返回空数组）', async () => {
+    const transport = stubTransport(() => ({ status: 200 }));
+    const error = await makeClient(transport).listEntries(SPACE).catch(e => e);
+    expect(error).toBeInstanceOf(MemoryApiError);
+    expect((error as MemoryApiError).code).toBe('pm_unknown');
+    expect((error as MemoryApiError).status).toBe(200);
+  });
+
+  it('searchMemory 200 键错（results 而非 hits）→ pm_unknown 且缓存不写', async () => {
+    const transport = stubTransport(() => ({ status: 200, json: { results: [] } }));
+    const error = await makeClient(transport).searchMemory(SPACE, { query: '周报' }).catch(e => e);
+    expect(error).toBeInstanceOf(MemoryApiError);
+    expect((error as MemoryApiError).code).toBe('pm_unknown');
+    expect(getMemorySpaceSwitch(CACHE_KEY)).toBeUndefined();
+  });
+
+  it('updateSettings 200 {ok:true}（无布尔 enabled）→ pm_unknown 且缓存不写（不得折成请求值）', async () => {
+    const transport = stubTransport(req => {
+      expect(req.method).toBe('PATCH');
+      return { status: 200, json: { ok: true } };
+    });
+    const error = await makeClient(transport).updateSettings(SPACE, true).catch(e => e);
+    expect(error).toBeInstanceOf(MemoryApiError);
+    expect((error as MemoryApiError).code).toBe('pm_unknown');
+    expect((error as MemoryApiError).status).toBe(200);
+    expect(getMemorySpaceSwitch(CACHE_KEY)).toBeUndefined();
   });
 });
 

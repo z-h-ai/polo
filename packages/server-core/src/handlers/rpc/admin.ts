@@ -119,7 +119,12 @@ import {
   refreshMemorySpaceSwitchCache,
   setMemoryCapabilitiesFetcher,
 } from '../../memory/switch-cache'
-import { MemoryAdminClient } from '@polo-ai/shared/admin/memory-admin-client'
+import {
+  MemoryAdminClient,
+  MemoryDisabledError,
+  MemoryFeatureDisabledError,
+  MemoryUnavailable,
+} from '@polo-ai/shared/admin/memory-admin-client'
 import { CredentialStorageError, getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
 import { machineWordDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import {
@@ -1445,9 +1450,11 @@ export function registerAdminHandlers(
 
   // POO-260 U-C13: the memory user-switch cache fetcher — same shape as the
   // trusted product-space list fetcher (adminUrl + current-session token
-  // resolved here, per call). Any failure inside resolves to the structured
-  // "not fetched" result; refreshMemorySpaceSwitchCache owns the outcome
-  // vocabulary and never lets it escape.
+  // resolved here, per call). Typed memory outcomes (pm_disabled /
+  // pm_feature_disabled / pm_unavailable) are rethrown so
+  // refreshMemorySpaceSwitchCache owns them (D7/D8: cache write-off, ops-flag
+  // clear, cache untouched); every other local failure resolves to the
+  // structured "not fetched" result and never escapes.
   setMemoryCapabilitiesFetcher(async scope => {
     try {
       const adminUrl = requireAdminUrl()
@@ -1462,7 +1469,14 @@ export function registerAdminHandlers(
       })
       const capabilities = await client.getCapabilities(scope.productSpaceId)
       return { ok: true as const, capabilities }
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof MemoryDisabledError
+        || error instanceof MemoryFeatureDisabledError
+        || error instanceof MemoryUnavailable
+      ) {
+        throw error
+      }
       return { ok: false as const, reason: 'fetcher_error' as const }
     }
   })

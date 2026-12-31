@@ -125,6 +125,47 @@ describe('花费不变量（D13：cost 或 costSource 必居其一）', () => {
     expect(line.cost).toBeNull();
     expect(line.costSource).toBe('unavailable');
   });
+
+  it('review fix P2-②：NaN/∞ cost 与「取不到用量」同途——cost:null ＋ costSource:"unavailable"', () => {
+    const nan = withMemoryLogCost(baseEntry({ cost: NaN }));
+    expect(nan.cost).toBeNull();
+    expect(nan.costSource).toBe('unavailable');
+    const infinite = withMemoryLogCost(baseEntry({ cost: Number.POSITIVE_INFINITY }));
+    expect(infinite.cost).toBeNull();
+    expect(infinite.costSource).toBe('unavailable');
+    // 落盘行不得出现「cost:null 却无 costSource」的破格形态。
+    rmSync(memoryLogDir(), { recursive: true, force: true });
+    appendMemoryLog(baseEntry({ cost: NaN }));
+    const raw = readFileSync(memoryLogFilePath(), 'utf8').trim();
+    expect(raw).toContain('"costSource":"unavailable"');
+    const line = JSON.parse(raw) as MemoryLogEntry;
+    expect(line.cost).toBeNull();
+    expect(line.costSource).toBe('unavailable');
+  });
+});
+
+describe('崩溃残行不吞下一条（review fix P2-①）', () => {
+  it('末字节非 \\n 的半行之后追加：先补换行，下一条完整记录可读', () => {
+    rmSync(memoryLogDir(), { recursive: true, force: true });
+    mkdirSync(memoryLogDir(), { recursive: true });
+    // 模拟崩溃中断：半行、无换行符（旧行为会把 good-1 拼进残行被整体吞掉）。
+    writeFileSync(memoryLogFilePath(), '{"v":1,"ts":1,"kind":"recall","outcome":"inj', 'utf8');
+    appendMemoryLog(baseEntry({ kind: 'recall', outcome: 'good-1' }));
+    appendMemoryLog(baseEntry({ kind: 'recall', outcome: 'good-2' }));
+    const outcomes = readMemoryLogEntries().map(e => e.outcome);
+    expect(outcomes).toContain('good-1');
+    expect(outcomes).toContain('good-2');
+    // 残行本身仍被解析层静默跳过，不产出伪条目。
+    expect(outcomes).not.toContain('inj');
+  });
+
+  it('空文件（0 字节）直接追加：首条记录不带头部换行且可读', () => {
+    rmSync(memoryLogDir(), { recursive: true, force: true });
+    appendMemoryLog(baseEntry({ outcome: 'first' }));
+    const raw = readFileSync(memoryLogFilePath(), 'utf8');
+    expect(raw.startsWith('\n')).toBe(false);
+    expect(readMemoryLogEntries().map(e => e.outcome)).toEqual(['first']);
+  });
 });
 
 describe('永不抛错（记忆模块抛错不影响回合收尾）', () => {

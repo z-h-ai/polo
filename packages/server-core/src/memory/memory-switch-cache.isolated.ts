@@ -33,7 +33,7 @@ import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
 } from '../runtime/product-space-executions';
-import { MemoryUnavailable } from '@polo-ai/shared/admin/memory-admin-client';
+import { MemoryAdminClient, MemoryUnavailable } from '@polo-ai/shared/admin/memory-admin-client';
 
 // updateStoredConfig 需要一份可读的 config.json（paths 在模块加载时已定目录）。
 mkdirSync(CONFIG_DIR, { recursive: true });
@@ -149,6 +149,30 @@ describe('缓存读写（成功 / pm_disabled / 故障）', () => {
     setMemoryCapabilitiesFetcher(fetcherScripting(async () => {
       throw new (await import('@polo-ai/shared/admin/memory-admin-client')).MemoryFeatureDisabledError('not configured');
     }));
+    const result = await refreshMemorySpaceSwitchCache('sync_connections');
+    expect(result.outcome).toBe('feature_disabled');
+    expect(getAdminPersonalMemory()).toBe(false);
+    setAdminPersonalMemory(true); // 还原，避免污染后续用例
+  });
+
+  it('生产取数器形状：MemoryAdminClient 收 403 pm_feature_disabled → D7 清运营缓存（review fix P1-1）', async () => {
+    resetMemorySwitchCacheForTests();
+    setMemoryOperationsFlagReaderForTests(() => true);
+    commitFence();
+    setAdminPersonalMemory(true);
+    const client = new MemoryAdminClient({
+      adminUrl: 'https://admin.test',
+      accountId: ACCOUNT,
+      productSpaceId: SPACE_ID,
+      transport: { async request() { return { status: 403, json: { code: 'pm_feature_disabled' } }; } },
+    });
+    // admin.ts 生产取数器的形状：调 client.getCapabilities，类型化记忆错误
+    // 原样 rethrow 交 runRefresh 裁决。裸 catch 会把它折成 fetcher_error →
+    // 「unavailable」——D7 清运营缓存分支在生产不可达（审查 P1-1 证伪点）。
+    setMemoryCapabilitiesFetcher(async scope => {
+      const capabilities = await client.getCapabilities(scope.productSpaceId);
+      return { ok: true as const, capabilities };
+    });
     const result = await refreshMemorySpaceSwitchCache('sync_connections');
     expect(result.outcome).toBe('feature_disabled');
     expect(getAdminPersonalMemory()).toBe(false);

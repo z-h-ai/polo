@@ -14,8 +14,13 @@
  *   `pm_body_too_long` / `pm_validation_error` …）→ `MemoryApiError`。
  *
  * 铁律：任何 catch 都不得把故障映射为空结果——列表/检索方法遇故障一律抛错，
- * 绝不返回空数组代替故障。任何成功响应也回写开关缓存（D8：缓存只用于界面
- * 显示与省掉无用调用，服务端是唯一权威，缓存绝不覆盖服务端裁决）。
+ * 绝不返回空数组代替故障。2xx 也必须带约定形状：capabilities/settings 必须有
+ * 布尔 `enabled`、列表/检索必须有数组字段，畸形体一律抛 `pm_unknown` 且不回写
+ * 缓存（形状损坏是故障，不是「用户已关」或「空结果」）。成功回写开关缓存
+ * （D8：缓存只用于界面显示与省掉无用调用，服务端是唯一权威，缓存绝不覆盖
+ * 服务端裁决）只发生在「服务端裁决了开关」的响应上：capabilities/settings 带
+ * 响应值；关闭态也允许的操作（读单条、入回收站、删历史提炼）在关闭态同样
+ * 会成功——它们成功不得把缓存翻成开。
  */
 
 import { createProductSpaceContextKey } from '../product-spaces/context-key.ts';
@@ -257,6 +262,33 @@ export interface MemoryOrganizeRunDto {
   reminders?: Array<{ id: string; kind: 'possible_duplicate' | 'possibly_stale'; entryIds: string[]; note?: string; status?: 'open' | 'dismissed' }>
 }
 
+// ── 2xx 形状校验（§4；畸形体一律 pm_unknown 且不回写缓存）─────────────────
+
+/** 2xx 体必须是对象（无体/数组/标量＝形状损坏）。 */
+function requireObjectBody(json: unknown, status: number): Record<string, unknown> {
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+    throw new MemoryApiError('memory API response shape invalid', 'pm_unknown', status);
+  }
+  return json as Record<string, unknown>;
+}
+
+/** 2xx 体必须带布尔字段（缺失/非布尔＝形状损坏，绝不折叠成 false/请求值）。 */
+function requireBooleanField(record: Record<string, unknown>, key: string, status: number): boolean {
+  if (typeof record[key] !== 'boolean') {
+    throw new MemoryApiError('memory API response shape invalid', 'pm_unknown', status);
+  }
+  return record[key] as boolean;
+}
+
+/** 2xx 体必须带数组字段（缺失/非数组＝形状损坏，绝不折叠成空数组）。 */
+function requireArrayField(record: Record<string, unknown>, key: string, status: number): unknown[] {
+  const value = record[key];
+  if (!Array.isArray(value)) {
+    throw new MemoryApiError('memory API response shape invalid', 'pm_unknown', status);
+  }
+  return value;
+}
+
 // ── 客户端 ───────────────────────────────────────────────────────────────
 
 export interface MemoryAdminClientOptions {
@@ -333,9 +365,13 @@ export class MemoryAdminClient {
 
   /**
    * 唯一的故障路由：非 2xx → 按体码分类抛错；网络/超时已由传输层折为
-   * `MemoryUnavailable`。绝不把故障折叠成空结果。
+   * `MemoryUnavailable`。绝不把故障折叠成空结果。传入 `shape` 时，2xx 体先过
+   * 形状校验（畸形体 → `pm_unknown`，见 require* 帮手）。
    */
-  private async request<T>(request: Omit<MemoryTransportRequest, 'path'> & { path: string }): Promise<T> {
+  private async request<T>(
+    request: Omit<MemoryTransportRequest, 'path'> & { path: string },
+    shape?: (json: unknown, status: number) => T,
+  ): Promise<T> {
     let response: MemoryTransportResponse;
     try {
       response = await this.transport.request({
@@ -349,7 +385,7 @@ export class MemoryAdminClient {
       );
     }
     if (response.status >= 200 && response.status < 300) {
-      return response.json as T;
+      return shape ? shape(response.json, response.status) : response.json as T;
     }
     const body = (response.json ?? {}) as { code?: unknown; message?: unknown };
     const code = typeof body.code === 'string' ? body.code : undefined;
@@ -367,17 +403,20 @@ export class MemoryAdminClient {
     throw new MemoryApiError(message, typed, response.status);
   }
 
-  private readEnabled(value: unknown): boolean {
-    return (value as { enabled?: unknown } | undefined)?.enabled === true;
-  }
-
   /** GET …/capabilities — 页头与入口判定。 */
   async getCapabilities(productSpaceId: string): Promise<MemoryCapabilities> {
-    const raw = await this.request<unknown>({ method: 'GET', path: `${this.prefix(productSpaceId)}/capabilities` });
-    const record = (raw ?? {}) as Record<string, unknown>;
+    const record = await this.request<Record<string, unknown>>(
+      { method: 'GET', path: `${this.prefix(productSpaceId)}/capabilities` },
+      (json, status) => {
+        const body = requireObjectBody(json, status);
+        // enabled 必须是显式布尔：缺体/缺键绝不折叠成「用户已关」。
+        requireBooleanField(body, 'enabled', status);
+        return body;
+      },
+    );
     const counts = (record.counts ?? {}) as MemoryCapabilities['counts'];
     const enabled = record.enabled === true;
-    // 成功响应回写缓存（D8）。
+    // 形状有效的成功响应回写缓存（D8）。
     this.writeSwitchCache(enabled);
     return {
       featureEnabled: record.featureEnabled === true,
@@ -392,27 +431,31 @@ export class MemoryAdminClient {
 
   /** GET …/settings — 服务端权威开关。 */
   async getSettings(productSpaceId: string): Promise<MemorySpaceSettings> {
-    const raw = await this.request<unknown>({ method: 'GET', path: `${this.prefix(productSpaceId)}/settings` });
-    const enabled = this.readEnabled(raw);
+    const enabled = await this.request<boolean>(
+      { method: 'GET', path: `${this.prefix(productSpaceId)}/settings` },
+      (json, status) => requireBooleanField(requireObjectBody(json, status), 'enabled', status),
+    );
     this.writeSwitchCache(enabled);
     return { enabled };
   }
 
-  /** PATCH …/settings — 写开关（服务端为准）。 */
+  /** PATCH …/settings — 写开关（服务端为准；响应体即裁决，缺布尔＝形状损坏）。 */
   async updateSettings(productSpaceId: string, enabled: boolean): Promise<MemorySpaceSettings> {
-    const raw = await this.request<unknown>({
-      method: 'PATCH',
-      path: `${this.prefix(productSpaceId)}/settings`,
-      body: { enabled },
-    });
-    const applied = raw === undefined || raw === null ? enabled : this.readEnabled(raw);
+    const applied = await this.request<boolean>(
+      {
+        method: 'PATCH',
+        path: `${this.prefix(productSpaceId)}/settings`,
+        body: { enabled },
+      },
+      (json, status) => requireBooleanField(requireObjectBody(json, status), 'enabled', status),
+    );
     this.writeSwitchCache(applied);
     return { enabled: applied };
   }
 
   /** GET …/entries — 管理面列表（游标分页，total＝筛选后总数，带健康信号）。 */
   async listEntries(productSpaceId: string, params?: MemoryListEntriesParams): Promise<MemoryEntryListResponse> {
-    const raw = await this.request<unknown>({
+    const record = await this.request<{ body: Record<string, unknown>; entries: MemoryEntryDto[] }>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries${encodeQuery({
         q: params?.q,
@@ -424,13 +467,16 @@ export class MemoryAdminClient {
         limit: params?.limit,
       })}`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      // 列表必须有数组字段：畸形体绝不折叠成空列表。
+      const entries = requireArrayField(body, 'entries', status);
+      return { body, entries: entries as MemoryEntryDto[] };
     });
-    const record = (raw ?? {}) as Record<string, unknown>;
-    const entries = Array.isArray(record.entries) ? record.entries as MemoryEntryDto[] : [];
     return {
-      entries,
-      cursor: typeof record.cursor === 'string' ? record.cursor : undefined,
-      total: typeof record.total === 'number' ? record.total : undefined,
+      entries: record.entries,
+      cursor: typeof record.body.cursor === 'string' ? record.body.cursor : undefined,
+      total: typeof record.body.total === 'number' ? record.body.total : undefined,
     };
   }
 
@@ -452,14 +498,15 @@ export class MemoryAdminClient {
     return created;
   }
 
-  /** GET …/entries/{id}。 */
+  /**
+   * GET …/entries/{id}。关闭态允许的操作（管理面「可看」）：关闭态同样会
+   * 成功——成功不得把缓存翻成开（缓存绝不覆盖服务端裁决），故不回写缓存。
+   */
   async getEntry(productSpaceId: string, entryId: string): Promise<MemoryEntryDto> {
-    const entry = await this.request<MemoryEntryDto>({
+    return await this.request<MemoryEntryDto>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}`,
     });
-    this.writeSwitchCache(true);
-    return entry;
   }
 
   /** PATCH …/entries/{id} — `expectedRevision` 不符 → 409 `pm_revision_conflict`。 */
@@ -477,13 +524,15 @@ export class MemoryAdminClient {
     return updated;
   }
 
-  /** DELETE …/entries/{id} — 入回收站（关闭态允许的动作：读、删）。 */
+  /**
+   * DELETE …/entries/{id} — 入回收站（关闭态允许的动作：读、删）。关闭态同样
+   * 会成功——成功不得把缓存翻成开（缓存绝不覆盖服务端裁决），故不回写缓存。
+   */
   async trashEntry(productSpaceId: string, entryId: string): Promise<void> {
     await this.request<unknown>({
       method: 'DELETE',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}`,
     });
-    this.writeSwitchCache(true);
   }
 
   /** POST …/entries/{id}/restore — 从回收站恢复。 */
@@ -498,13 +547,14 @@ export class MemoryAdminClient {
 
   /** GET …/entries/{id}/versions。 */
   async listEntryVersions(productSpaceId: string, entryId: string): Promise<Array<Record<string, unknown>>> {
-    const raw = await this.request<unknown>({
+    return await this.request<Array<Record<string, unknown>>>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}/versions`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      return requireArrayField(body, 'versions', status) as Array<Record<string, unknown>>;
     });
-    const versions = (raw as { versions?: unknown } | undefined)?.versions;
-    return Array.isArray(versions) ? versions as Array<Record<string, unknown>> : [];
   }
 
   /** GET …/entries/{id}/versions/{v}（关闭态允许版本读取）。 */
@@ -528,13 +578,14 @@ export class MemoryAdminClient {
 
   /** GET …/entries/{id}/related — 相关 ≤10。 */
   async listRelatedEntries(productSpaceId: string, entryId: string): Promise<MemoryEntryDto[]> {
-    const raw = await this.request<unknown>({
+    return await this.request<MemoryEntryDto[]>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}/related`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      return requireArrayField(body, 'related', status) as MemoryEntryDto[];
     });
-    const related = (raw as { related?: unknown } | undefined)?.related;
-    return Array.isArray(related) ? related as MemoryEntryDto[] : [];
   }
 
   /**
@@ -567,20 +618,23 @@ export class MemoryAdminClient {
     scope?: 'global' | 'project' | 'history'
     sinceDays?: number
   }): Promise<MemorySearchResponse> {
-    const raw = await this.request<unknown>({
+    const hits = await this.request<MemorySearchHit[]>({
       method: 'POST',
       path: `${this.prefix(productSpaceId)}/search`,
       body: input,
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      // 检索必须有数组字段：畸形体绝不折叠成空 hits（更不得先写缓存）。
+      return requireArrayField(body, 'hits', status) as MemorySearchHit[];
     });
+    // 形状有效的成功响应才回写缓存（D8）。
     this.writeSwitchCache(true);
-    const record = (raw ?? {}) as Record<string, unknown>;
-    const hits = Array.isArray(record.hits) ? record.hits as MemorySearchHit[] : [];
     return { hits };
   }
 
   /** GET …/history — 提炼内容检索。 */
   async listHistory(productSpaceId: string, params?: MemoryListHistoryParams): Promise<MemoryHistoryListResponse> {
-    const raw = await this.request<unknown>({
+    const record = await this.request<{ body: Record<string, unknown>; digests: MemoryHistoryDigestDto[] }>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/history${encodeQuery({
         q: params?.q,
@@ -590,23 +644,29 @@ export class MemoryAdminClient {
         limit: params?.limit,
       })}`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      // 列表必须有数组字段：畸形体绝不折叠成空列表。
+      const digests = requireArrayField(body, 'digests', status);
+      return { body, digests: digests as MemoryHistoryDigestDto[] };
     });
-    const record = (raw ?? {}) as Record<string, unknown>;
-    const digests = Array.isArray(record.digests) ? record.digests as MemoryHistoryDigestDto[] : [];
     return {
-      digests,
-      cursor: typeof record.cursor === 'string' ? record.cursor : undefined,
-      total: typeof record.total === 'number' ? record.total : undefined,
+      digests: record.digests,
+      cursor: typeof record.body.cursor === 'string' ? record.body.cursor : undefined,
+      total: typeof record.body.total === 'number' ? record.body.total : undefined,
     };
   }
 
-  /** DELETE …/history/{id} — 移出检索范围（不可编辑；删允许）。 */
+  /**
+   * DELETE …/history/{id} — 移出检索范围（不可编辑；删允许）。关闭态允许的
+   * 操作：关闭态同样会成功——成功不得把缓存翻成开（缓存绝不覆盖服务端裁决），
+   * 故不回写缓存。
+   */
   async trashHistoryItem(productSpaceId: string, digestId: string): Promise<void> {
     await this.request<unknown>({
       method: 'DELETE',
       path: `${this.prefix(productSpaceId)}/history/${encodeURIComponent(digestId)}`,
     });
-    this.writeSwitchCache(true);
   }
 
   /** POST …/history/{id}/restore。 */
@@ -621,13 +681,14 @@ export class MemoryAdminClient {
 
   /** GET …/suppressions — 抑制清单查询。 */
   async listSuppressions(productSpaceId: string): Promise<MemorySuppressionDto[]> {
-    const raw = await this.request<unknown>({
+    return await this.request<MemorySuppressionDto[]>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/suppressions`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      return requireArrayField(body, 'suppressions', status) as MemorySuppressionDto[];
     });
-    const suppressions = (raw as { suppressions?: unknown } | undefined)?.suppressions;
-    return Array.isArray(suppressions) ? suppressions as MemorySuppressionDto[] : [];
   }
 
   /** POST …/suppressions — 手工登记抑制。 */
@@ -682,24 +743,26 @@ export class MemoryAdminClient {
 
   /** GET …/organize/runs — 整理记录与提醒。 */
   async listOrganizeRuns(productSpaceId: string): Promise<MemoryOrganizeRunDto[]> {
-    const raw = await this.request<unknown>({
+    return await this.request<MemoryOrganizeRunDto[]>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/organize/runs`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      return requireArrayField(body, 'runs', status) as MemoryOrganizeRunDto[];
     });
-    const runs = (raw as { runs?: unknown } | undefined)?.runs;
-    return Array.isArray(runs) ? runs as MemoryOrganizeRunDto[] : [];
   }
 
   /** GET …/trash — 回收站。 */
   async listTrash(productSpaceId: string): Promise<MemoryEntryDto[]> {
-    const raw = await this.request<unknown>({
+    return await this.request<MemoryEntryDto[]>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/trash`,
       timeoutMs: this.manageTimeout(),
+    }, (json, status) => {
+      const body = requireObjectBody(json, status);
+      return requireArrayField(body, 'entries', status) as MemoryEntryDto[];
     });
-    const entries = (raw as { entries?: unknown } | undefined)?.entries;
-    return Array.isArray(entries) ? entries as MemoryEntryDto[] : [];
   }
 
   /** 管理面列表时限（§4：10000ms）。 */
