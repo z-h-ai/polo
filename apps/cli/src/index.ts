@@ -25,6 +25,10 @@ import {
 import { runExecutionCommand } from './one-shot.ts'
 import { PROVIDER_ENV_KEYS } from './provider-env.ts'
 import { colorModeFromArgv, stderrErrorLine } from './terminal-output.ts'
+import { runExternalAccessCommand } from './external-access/commands.ts'
+import { isAuthFailedError } from './external-access/exit-codes.ts'
+import { readCliPairFile, removeCliPairFile } from './external-access/pair-store.ts'
+import { writeProgress } from './external-access/polo-launch.ts'
 import { version as cliVersion } from '../package.json'
 
 setupI18n()
@@ -63,6 +67,15 @@ export interface CliArgs {
   model: string
   apiKey: string
   baseUrl: string
+  // external access (pair/unpair/cap) flags
+  quiet: boolean
+  noLaunch: boolean
+  approveTimeout?: number
+  confirmTimeout?: number
+  wait: boolean
+  waitTimeout?: number
+  capArgsJson?: string
+  capArgPairs: string[]
 }
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -90,6 +103,14 @@ export function parseArgs(argv: string[]): CliArgs {
   let model = ''
   let apiKey = ''
   let baseUrl = ''
+  let quiet = false
+  let noLaunch = false
+  let approveTimeout: number | undefined
+  let confirmTimeout: number | undefined
+  let wait = false
+  let waitTimeout: number | undefined
+  let capArgsJson: string | undefined
+  const capArgPairs: string[] = []
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -155,6 +176,30 @@ export function parseArgs(argv: string[]): CliArgs {
       case '--base-url':
         baseUrl = args[++i] ?? ''
         break
+      case '--quiet':
+        quiet = true
+        break
+      case '--no-launch':
+        noLaunch = true
+        break
+      case '--approve-timeout':
+        approveTimeout = parseInt(args[++i] ?? '', 10)
+        break
+      case '--confirm-timeout':
+        confirmTimeout = parseInt(args[++i] ?? '', 10)
+        break
+      case '--wait':
+        wait = true
+        break
+      case '--wait-timeout':
+        waitTimeout = parseInt(args[++i] ?? '', 10)
+        break
+      case '--args':
+        capArgsJson = args[++i] ?? ''
+        break
+      case '-a':
+        capArgPairs.push(args[++i] ?? '')
+        break
       case '--help':
       case '-h':
         command = 'help'
@@ -183,7 +228,7 @@ export function parseArgs(argv: string[]): CliArgs {
   if (!apiKey) apiKey = process.env.LLM_API_KEY ?? ''
   if (!baseUrl) baseUrl = process.env.LLM_BASE_URL ?? ''
 
-  return { url, token, explicitUrl, explicitToken, workspace, timeout, json, tlsCa, sendTimeout, command, rest, sources, mode, outputFormat, noCleanup, noSpinner, verbose, serverEntry, workspaceDir, provider, model, apiKey, baseUrl }
+  return { url, token, explicitUrl, explicitToken, workspace, timeout, json, tlsCa, sendTimeout, command, rest, sources, mode, outputFormat, noCleanup, noSpinner, verbose, serverEntry, workspaceDir, provider, model, apiKey, baseUrl, quiet, noLaunch, approveTimeout, confirmTimeout, wait, waitTimeout, capArgsJson, capArgPairs }
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +762,44 @@ export async function connectForCommand(args: CliArgs): Promise<CliRpcClient> {
     return client
   } catch (error) {
     client.destroy()
+    throw new Error(handshakeFailureMessage(error, discovery))
+  }
+}
+
+/**
+ * send 的逐命令 token 规则（POO-669 补丁 25 + r2.1 修正 3）：有本地配对
+ * 用 pair secret（paired 类），否则走既有 discovery 路径（legacy-cli）。
+ * 握手 AUTH_FAILED（pair）→ 删本地 pair 文件 → 回退 discovery 重连一次
+ * （stderr 提示一次）→ 按回退结果退出；discovery 的握手 AUTH_FAILED 保持
+ * 今日行为。workspaceId 顺序：--workspace → pair 文件 → resolveWorkspace
+ * （后者仅 discovery 回退路径里既有逻辑使用）。
+ */
+export async function connectSendClient(args: CliArgs): Promise<CliRpcClient> {
+  if (args.explicitToken) return connectForCommand(args)
+  const { pair, warning } = readCliPairFile()
+  if (warning) process.stderr.write(`Warning: ${warning}\n`)
+  if (!pair) return connectForCommand(args)
+
+  const discovery = applyRuntimeDiscovery(args)
+  if (!args.url) return connectForCommand(args)
+
+  const client = new CliRpcClient(args.url, {
+    token: pair.secret,
+    workspaceId: args.workspace ?? (pair.workspaceId || undefined),
+    requestTimeout: args.timeout,
+    connectTimeout: args.timeout,
+    expectedServerVersion: discovery ? cliVersion : undefined,
+  })
+  try {
+    await client.connect()
+    return client
+  } catch (error) {
+    client.destroy()
+    if (isAuthFailedError(error)) {
+      removeCliPairFile()
+      writeProgress(i18n.t('cli.externalAccess.hint.sendFallback'), { quiet: args.quiet })
+      return connectForCommand(args)
+    }
     throw new Error(handshakeFailureMessage(error, discovery))
   }
 }
@@ -2054,6 +2137,25 @@ Remote RPC commands:
   --validate-server      Multi-step test of the App or an explicit --url server
                          --verbose, -v       Show server stderr output
 
+External access (Polo capabilities; POO-669):
+  pair                   Pair this terminal with the running Polo App
+                         --name <n>            Self-reported pairing name
+                         --no-launch           Do not launch the Polo App
+                         --approve-timeout <s> Approval window (default 300)
+  unpair                 Revoke the pairing server-side and remove local credentials
+  cap list               List capabilities (--all includes not-exposed; --json)
+  cap <id>               Invoke a capability
+                         --args <json>         Arguments as one JSON object
+                         -a key=value          Argument (repeatable; JSON values)
+                         --workspace <id>      Target workspace
+                         --confirm-timeout <s> High-risk approval window 1..600 (default 150)
+                         --wait                Poll to a terminal state (supported capabilities)
+                         --wait-timeout <s>    --wait deadline (default 180)
+                         --json                Pretty JSON output
+                         Exit codes: 0 ok / 2 usage / 3 pair / 4 Polo unavailable
+                                     / 5 denied or policy / 6 business failure
+  Errors print one JSON line to stderr; progress text never enters stdout.
+
 Examples:
   polo exec --yolo --json "hello"
   polo exec -C ./my-project "Summarize this repo"
@@ -2128,11 +2230,21 @@ export async function main(argv: string[] = process.argv): Promise<void> {
     return
   }
 
+  // External access (POO-669 C2): pair/unpair/cap own their connection and
+  // exit-code mapping (patches 07/22/24/25); they never share the legacy
+  // discovery handshake below.
+  if (args.command === 'pair' || args.command === 'unpair' || args.command === 'cap') {
+    const exitCode = await runExternalAccessCommand(args)
+    process.exit(exitCode)
+  }
+
   // Explicit --url/--token wins. Otherwise discover and handshake with the
   // private local Electron endpoint. Only this phase may clean stale discovery.
   let client: CliRpcClient
   try {
-    client = await connectForCommand(args)
+    client = args.command === 'send'
+      ? await connectSendClient(args)
+      : await connectForCommand(args)
   } catch (error) {
     err(error instanceof Error ? error.message : String(error))
     process.exit(1)

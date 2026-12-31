@@ -169,6 +169,20 @@ export class CliRpcClient {
 
   /** Send an RPC request and await the response. */
   async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
+    return this.invokeWithRequestTimeout(this.requestTimeout, channel, args)
+  }
+
+  /**
+   * Send an RPC request with a per-call request timeout (POO-669 C2, patch
+   * 23). `invoke` keeps its signature and behavior; only the pending
+   * request's timeout differs. The global `--timeout` stays the CONNECT
+   * timeout — this method decides how long one request may wait.
+   */
+  async invokeWithTimeout(timeoutMs: number, channel: string, ...args: unknown[]): Promise<unknown> {
+    return this.invokeWithRequestTimeout(timeoutMs, channel, args)
+  }
+
+  private invokeWithRequestTimeout(timeoutMs: number, channel: string, args: unknown[]): Promise<unknown> {
     if (!this._connected || !this.ws) {
       throw new Error(`Not connected (channel: ${channel})`)
     }
@@ -177,8 +191,8 @@ export class CliRpcClient {
       const id = crypto.randomUUID()
       const timeout = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Request timeout: ${channel} (${this.requestTimeout}ms)`))
-      }, this.requestTimeout)
+        reject(new Error(`Request timeout: ${channel} (${timeoutMs}ms)`))
+      }, timeoutMs)
 
       this.pending.set(id, { resolve, reject, timeout })
 
