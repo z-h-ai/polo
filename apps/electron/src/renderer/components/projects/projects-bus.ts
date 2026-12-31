@@ -116,13 +116,15 @@ export function getActiveProjectRaw(): ActiveProjectRef | null {
 /**
  * POO-562 (脑库卡 G): the LAST project the user was in, kept across tab
  * switches. The live binding above is DRIVEN BY THE ACTIVE TAB — activating
- * any non-project tab (including the brain library tab itself) clears it,
- * so a management surface mounted on a non-project tab can never see it.
- * This memory records every non-null write and survives the clearing, so
- *「当前项目」(the project the user was last working in) stays available.
- * Memory only — never persisted, reset by nothing except an app restart.
- * Consumers MUST scope-check against the current account + committed space
- * before use (getLastActiveProjectFor) — the memory can outlive the scope.
+ * any non-project tab clears it, so a management surface mounted on a
+ * non-project tab can never see it. This memory records every non-null write
+ * and survives the clearing, so「当前项目」(the project the user was last
+ * working in) stays available. POO-582: the brain library view — this
+ * memory's only reader — is retired, so the memory is currently write-only,
+ * kept until its retirement card retires the mechanism. Memory only — never
+ * persisted, reset by nothing except an app restart. Consumers MUST
+ * scope-check against the current account + committed space before use
+ * (getLastActiveProjectFor) — the memory can outlive the scope.
  */
 let lastActiveProject: ActiveProjectRef | null = null
 
@@ -188,8 +190,10 @@ export function subscribeProjectDirectory(listener: (event: ProjectDirectoryEven
  *
  * POO-562 S1 (复查): the last-active memory rides the same directory facts —
  * when the event names the remembered project, the memory swaps to the fresh
- * ref (the brain library's 「当前项目」 group title follows the rename) and
- * the listeners fire so a mounted consumer re-reads immediately. Guarded by
+ * ref and the listeners fire so a mounted consumer re-reads immediately.
+ * POO-582: the brain library view (the only consumer — its「当前项目」group
+ * title was what followed the rename) is retired, so the refresh currently
+ * has no reader, kept until the mechanism's retirement card. Guarded by
  * id AND space stamp: an event for a same-id project of another space never
  * touches this scope's memory. */
 export function publishProjectUpdated(project: LightweightProjectInput): void {

@@ -77,6 +77,12 @@ mock.module('@polo-ai/ui', () => {
     loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
     pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
+    // POO-585 (U8): the pane's chrome wiring — this suite stays OUTSIDE any
+    // tabbed host, so the null-registry stubs keep every path unchanged.
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => {},
+    ViewerChromePortal: ({ children }: { children?: React.ReactNode }) => children ?? null,
   }
 })
 

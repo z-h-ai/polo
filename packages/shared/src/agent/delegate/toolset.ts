@@ -78,8 +78,10 @@ export const DELEGATE_TOOL_WHITELIST: ReadonlySet<string> = new Set<string>([
  * - bash：write 全集 ＋ bash（cwd 钉在工作区内；命令不受文件围栏——围栏
  *   只约束文件工具，owner 裁决——可联网）。
  * 数据源代理工具（delegate_proxy_*）与档位无关，三个档位一致。
+ *
+ * POO-608：返回值恒为 {@link SUB_AGENT_TOOL_NAMES} 的子集（ BrainToolKind）。
  */
-export function capabilityBuiltinTools(capability: 'read' | 'write' | 'bash'): readonly string[] {
+export function capabilityBuiltinTools(capability: 'read' | 'write' | 'bash'): readonly BrainToolKind[] {
   switch (capability) {
     case 'write':
       return [...DELEGATE_BUILTIN_READ_TOOLS, ...DELEGATE_BUILTIN_WRITE_TOOLS];
@@ -89,6 +91,46 @@ export function capabilityBuiltinTools(capability: 'read' | 'write' | 'bash'): r
     default:
       return [...DELEGATE_BUILTIN_READ_TOOLS];
   }
+}
+
+// ============================================================
+// POO-608：七种内建工具名单（定义面 tools 与声明句枚举的单一来源）
+// ============================================================
+
+/**
+ * 七种内建工具（read/grep/find/ls/edit/write/bash），由上面三个既有数组按
+ * 规范序拼出（读、写、命令三族，族内既有顺序）。library/types.ts 再导出
+ * 本名单与 {@link BrainToolKind}（渲染层只能走 exports 的
+ * `./agent/delegate/library/*`）；数据源工具照旧恒有，不在此列。
+ */
+export const SUB_AGENT_TOOL_NAMES: readonly BrainToolKind[] = [
+  ...DELEGATE_BUILTIN_READ_TOOLS,
+  ...DELEGATE_BUILTIN_WRITE_TOOLS,
+  ...DELEGATE_BUILTIN_SHELL_TOOLS,
+];
+
+/** 七种内建工具的裸逻辑名（BrainToolKind）。 */
+export type BrainToolKind =
+  | (typeof DELEGATE_BUILTIN_READ_TOOLS)[number]
+  | (typeof DELEGATE_BUILTIN_WRITE_TOOLS)[number]
+  | (typeof DELEGATE_BUILTIN_SHELL_TOOLS)[number];
+
+/** 七种内建名的集合视图（成员判定用，避免每次现建）。 */
+export const SUB_AGENT_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(SUB_AGENT_TOOL_NAMES);
+
+/**
+ * POO-608：worker 运行请求 → 生效内建清单（按 {@link SUB_AGENT_TOOL_NAMES}
+ * 规范序）。`tools` 在列的取值才生效（未知名剔除——fail-closed，协议外名
+ * 绝不因出现在 request.tools 就变成脑子工具）；缺省按
+ * {@link capabilityBuiltinTools} 展开——旧主进程配新 worker 照旧。
+ * 参数用结构类型（DelegateRunRequest 的最小投影），保持本模块零依赖。
+ */
+export function builtinToolKinds(request: {
+  capability: 'read' | 'write' | 'bash';
+  tools?: readonly string[];
+}): BrainToolKind[] {
+  const requested = request.tools ?? capabilityBuiltinTools(request.capability);
+  return SUB_AGENT_TOOL_NAMES.filter(kind => requested.includes(kind));
 }
 
 /** 显式排除名单（M9：防回归的断言用，也是主进程复判的deny清单）。 */
@@ -153,16 +195,20 @@ export function delegateLogicalToolName(proxyName: string): string | undefined {
 
 /**
  * 主进程复判（防御纵深）：收到 `delegate_tool_request` 时按同一白名单
- * 复判一次。Pi 内建名（read/grep/find/ls + write/bash 档的 edit/write/
- * bash）走裸名转发（worker 代理层定义的同名工具在 H9 意义上是安全的——
+ * 复判一次。Pi 内建名（read/grep/find/ls + 生效清单里的 edit/write/bash）
+ * 走裸名转发（worker 代理层定义的同名工具在 H9 意义上是安全的——
  * 它们不在主会话的 registered 列表）；数据源工具走 `delegate_proxy_`
  * 前缀。复判不接受任何显式排除名单里的名字（含 `mcp__session__delegate`
  * 等一切拼装形式）。
  *
- * POO-553 第二裁定：`capability` 决定裸内建名集合（缺省 'read'——
- * edit/write/bash 对只读档不存在）。
+ * POO-608：第二参改为**本 run 允许的内建名集合**（清单驱动，C2 传生效清
+ * 单；缺省＝只读四件，与旧 'read' 档缺省语义一致）。集合外的裸内建名一律
+ * 拒——复判不再感知档位枚举，只认清单。
  */
-export function judgeDelegateToolRequest(toolName: string, capability: 'read' | 'write' | 'bash' = 'read'): { allowed: true; logicalName: string } | { allowed: false; reason: string } {
+export function judgeDelegateToolRequest(
+  toolName: string,
+  allowedBuiltins: ReadonlySet<string> | readonly string[] = DELEGATE_BUILTIN_READ_TOOLS,
+): { allowed: true; logicalName: string } | { allowed: false; reason: string } {
   if (DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has(toolName)) {
     return { allowed: false, reason: `tool ${toolName} is not available to a delegate brain` };
   }
@@ -173,10 +219,11 @@ export function judgeDelegateToolRequest(toolName: string, capability: 'read' | 
     }
     return { allowed: true, logicalName: fromProxy };
   }
-  // 裸内建名（按档位）。
-  const builtins = capabilityBuiltinTools(capability);
-  if (builtins.includes(toolName)) {
+  // 裸内建名（按本 run 生效清单）——统一拷成 Set（≤7 项，代价可忽略；
+  // ReadonlySet 与数组都可迭代）。
+  const allowedSet = new Set<string>(allowedBuiltins);
+  if (allowedSet.has(toolName)) {
     return { allowed: true, logicalName: toolName };
   }
-  return { allowed: false, reason: `tool ${toolName} is not in the delegate whitelist for capability "${capability}"` };
+  return { allowed: false, reason: `tool ${toolName} is not in the allowed delegate tool set for this run` };
 }

@@ -70,23 +70,3 @@ for (const language of LANGUAGES) {
     expect(t('productSpace.switcher.createEnterprise')).not.toContain('productSpace.')
   })
 }
-
-// ── POO-562 (脑库卡 G): the brain library built-in resolves at render time ──
-for (const language of LANGUAGES) {
-  it(`POO-562 brain library title resolves per language, stale literal overridden (${language})`, () => {
-    const t = i18n.getFixedT(language)
-
-    // A tab restored from an old snapshot carries the zh-Hans literal「脑库」
-    // — the id override replaces it in EVERY language.
-    expect(localizedTabTitle({
-      appId: 'brain-library', title: '脑库', type: 'webapp', id: 'brain-library',
-    }, t)).toBe(t('brainLibrary.tabTitle'))
-    // Match by constant tab id alone too (strip items identify via id).
-    expect(localizedTabTitle({
-      appId: 'third-party', title: 'Whatever', type: 'webapp', id: 'brain-library',
-    }, t)).toBe(t('brainLibrary.tabTitle'))
-    expect(localizedAppName({ id: 'brain-library', name: '脑库' }, t)).toBe(t('brainLibrary.tabTitle'))
-    // The resolved strings are real translations, never raw keys.
-    expect(t('brainLibrary.tabTitle')).not.toContain('brainLibrary.')
-  })
-}

@@ -31,9 +31,10 @@ describe('settings-registry: scope split (POO-103)', () => {
     ])
   })
 
-  it('lists the Polo categories in registry order (POO-391 nine categories + hidden diagnostics)', () => {
+  it('lists the Polo categories in registry order (POO-391 nine categories + sub-agents POO-613 + hidden diagnostics)', () => {
+    // POO-613 (interface workbench U1-B): 「子智能体」sits right after「对话」.
     expect(scopeIds('polo')).toEqual([
-      'profile', 'account-security', 'notifications', 'appearance', 'conversation', 'permission-grants', 'app', 'shortcuts', 'server', 'about', 'diagnostics',
+      'profile', 'account-security', 'notifications', 'appearance', 'conversation', 'sub-agents', 'permission-grants', 'app', 'shortcuts', 'server', 'about', 'diagnostics',
     ])
     // POO-226: the diagnostics page must stay reachable without an account —
     // it is where a user who cannot log in reports the problem.

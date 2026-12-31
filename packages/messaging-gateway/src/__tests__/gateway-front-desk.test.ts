@@ -519,4 +519,71 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
     await handle(makeMsg({ messageId: 'in-lb', text: '普通消息' }))
     expect(sessionManager.sendMessage.mock.calls[1]?.[0]).toBe('sess-bound')
   })
+
+  // ── POO-578 ①A (2026-12-29 用户裁决) 的兜底网：零目标 complete 的引导句 ──
+  // 根因修复（onLanded 决策时登记路由）之后生产难自然触达这个分支——路由丢
+  // 失而聊天回合标记仍在（TTL 边界歪斜 / 旁路清理）——这里用真实 Gateway 钉住
+  // 兜底语义本身：标记在 → 引导句恰一次；标记缺失（桌面回合形态）→ 永远静默。
+
+  /** Poke the EPHEMERAL delivery routes of one session away, keeping the
+   * chat-turn bookkeeping (lastChatOrigins / sessionsInChatTurn) intact —
+   * the deterministic stand-in for the production zero-target shape. */
+  function pokeDeliveryRoutesAway(gateway: MessagingGateway, sessionId: string): void {
+    const routes = (gateway as unknown as { deliveryRoutes: Map<string, { sessionId: string }> }).deliveryRoutes
+    for (const key of [...routes.keys()]) {
+      if (key.startsWith(`${sessionId}|`)) routes.delete(key)
+    }
+  }
+
+  const UNBOUND_GUIDANCE = '这条回复还没落到具体会话。请先回复上面的数字选择放哪儿，再继续对话。'
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30))
+
+  test('①A 兜底: 落会话登记过标记的零目标 complete → 引导句恰一次（路由重新登记即重新武装）', async () => {
+    const deps = makeManagedDeps({
+      frontDesk: async () => ({ kind: 'replied', landedSessionId: 'sess-lost' }),
+    })
+    const { gateway, adapter, handle } = await makeGateway(deps)
+    await handle(makeMsg({ messageId: 'in-1', text: '帮我看看这个' }))
+    expect(gateway.deliveryRoutesFor('sess-lost')).toHaveLength(1)
+
+    // The route is gone (the deterministic zero-target shape above), the
+    // chat-turn marker still armed → the complete may vanish silently →
+    // the ONE fixed guidance line goes to the chat origin instead.
+    pokeDeliveryRoutesAway(gateway, 'sess-lost')
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-lost' } as never)
+    await settle()
+    const guidance = adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)
+    expect(guidance).toHaveLength(1)
+    expect(guidance[0]!.channelId).toBe('ENCRYPTED::owner')
+
+    // 每条丢失的回复提示一次 — a repeat stays silent (marker consumed).
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-lost' } as never)
+    await settle()
+    expect(adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)).toHaveLength(1)
+  })
+
+  test('①A 兜底: 标记缺失（桌面回合形态）→ 零目标 complete 不发引导句', async () => {
+    const deps = makeManagedDeps({
+      frontDesk: async () => ({ kind: 'replied', landedSessionId: 'sess-chat' }),
+    })
+    const { gateway, adapter, handle } = await makeGateway(deps)
+    await handle(makeMsg({ messageId: 'in-1', text: '继续部署清单核对' }))
+    expect(gateway.deliveryRoutesFor('sess-chat')).toHaveLength(1)
+
+    // The chat turn is CANCELLED: interrupted clears the route AND consumes
+    // the in-chat-turn marker (the turn died — nothing may speak for it).
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'interrupted', sessionId: 'sess-chat' } as never)
+    await settle()
+    expect(gateway.deliveryRoutesFor('sess-chat')).toHaveLength(0)
+
+    // The desktop continuation completes with zero targets → silent (P1-2).
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-chat' } as never)
+    await settle()
+    expect(adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)).toHaveLength(0)
+
+    // A session the gateway never landed (no marker, no origin) → silent too.
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-unknown' } as never)
+    await settle()
+    expect(adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)).toHaveLength(0)
+  })
 })

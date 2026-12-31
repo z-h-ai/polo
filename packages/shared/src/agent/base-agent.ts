@@ -521,8 +521,10 @@ export abstract class BaseAgent implements AgentBackend {
   /**
    * POO-533（审查阻塞 8）：迟到的 delegate_result（run 已超时/取消结算）
    * 补记账钩子——会话层把它 stamp 到协调器的 recordLateResult，用量不丢。
+   * POO-609（C2 审查 R1）：迟到的 toolCalls（按尝试计数）同样带出——取消/
+   * 超时先结算的 run 不丢工具留痕。
    */
-  onDelegateLateResult: ((runId: string, result: { usage?: import('./delegate/contract.ts').DelegateUsage; model?: string }) => void) | null = null;
+  onDelegateLateResult: ((runId: string, result: { usage?: import('./delegate/contract.ts').DelegateUsage; model?: string; toolCalls?: import('./delegate/contract.ts').DelegateToolCallCounts }) => void) | null = null;
   /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns

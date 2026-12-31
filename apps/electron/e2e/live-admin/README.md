@@ -65,8 +65,11 @@ stub 复用生产分享服务的路由实现（`apps/public-api`）加进程内�
 | `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
 | `--viewer-url <回环 origin>` | POO-432：分享服务地址覆盖，写入子进程环境 `POLO_AI_VIEWER_URL`。只接受 `http://127.0.0.1:<端口>`、`http://localhost:<端口>` 或 `http://[::1]:<端口>`（必带显式端口，不带路径/查询/锚点；非法值解析期即拒，退出 2）。仅未打包运行生效——打包客户端恒用生产常量 `app.polo.z-h-ai.com`，环境变量被忽略。`stop` 不接受该参数 |
-| `--seed-connectors` | POO-546：启动前把连接器身份夹具（`~/.polo-acceptance/connector-identities/`，可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖）合并播种进实例 `config/connectors/`，连接器「已连接」状态免扫码（夹具绑定验收账号与空间）。清空实例目录之前先完成预检与夹具账号记录解析（G4）：夹具目录缺失或没有平台带 `config/connectors` 报 `SEED_CONNECTORS_MISSING`、账号记录损坏报 `SEED_CONNECTORS_INVALID`，都退出 2 且实例目录原样保留。播种只带本平台的连接记录（记录里混着的其他平台行不进实例），多个平台提供同名账号记录时按 `space + connectorId` 并集合并，不后写覆盖先写。结果 JSON 带 `seeded_connectors` 字段。`stop` 不接受该参数 |
-| `stop --purge` | 收尾时删除整个实例目录 |
+| `--seed-connectors` | POO-546：启动前把连接器身份夹具（`~/.polo-acceptance/connector-identities/`，可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖）合并播种进实例 `config/connectors/`，连接器「已连接」状态免扫码（夹具绑定验收账号与空间）。清空实例目录之前先完成预检与夹具账号记录解析（G4）：夹具目录缺失或没有平台带 `config/connectors` 报 `SEED_CONNECTORS_MISSING`、账号记录损坏报 `SEED_CONNECTORS_INVALID`，都退出 2 且实例目录原样保留。播种只带本平台的连接记录（记录里混着的其他平台行不进实例），多个平台提供同名账号记录时按 `space + connectorId` 并集合并，不后写覆盖先写。结果 JSON 带 `seeded_connectors` 字段。POO-588：同一个旗标随后把授权窗登录态夹具分区（`<夹具根>/feishu/auth-partition/`）整目录拷进实例 `user-data/session/Partitions/connector-auth`，逐平台结果在 `seeded_auth_partitions`——分区夹具缺失不阻塞，记 `seeded:false` 与原因（先登录一次采集）。`stop` 不接受该参数 |
+| `stop --purge` | 收尾时删除整个实例目录。POO-588：删除之前先做收尾回采（与是否 `--purge` 无关）——随包 `lark-cli` 验活实例身份后采回夹具（`recaptured_connectors`）、离线验活实例分区后采回授权窗登录态夹具（`recaptured_auth_partition`），字段都是 `{status: recaptured\|skipped\|kept-fixture, detail}`；实例里没有可采物或验活不过就不碰夹具，只写原因 |
+| `stop --all` | 发现式收尾（POO-596）：按 ps 全表扫描发现客户端形态进程并按归属处置，默认只收**本工作树归属**的 `launch-wrapper` 实例（台账 `run/instance.json` 优先，无台账看 Electron 二进制路径），其他工作树与归属不明只报。与 `--instance` / `--instance-root` / `--purge` 互斥（退出 2）——`--all` 只收进程，不删任何实例目录（并行会话保留登录态的实例目录是资产） |
+| `stop --all --dry-run` | 只读：列出发现清单与计划（`action:'stop-planned'`），不发任何信号、不删任何东西。真机收尾前固定先跑这一步看清单 |
+| `stop --all --include-other-worktrees` | 显式放行其他工作树归属的 `launch-wrapper` 实例（并行会话机器上先核归属再放行） |
 
 退出码：0 成功；1 启动或登录失败（进程已清理）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。
 

@@ -4,6 +4,11 @@
  * copy writes the FULL content and flips the visible 「已复制」 feedback
  * (aria-live); a rejected write surfaces the unified clipboard toast.
  *
+ * POO-585 (U8, plan §1-⑩): inside a tabbed host (ViewerChrome registry) the
+ * embedded header is suppressed and the copy PUBLISHES into the merged 「⋯」
+ * menu ({id:'copy-all'}) with the same clipboard semantics; outside a host
+ * (null) the header button path is unchanged.
+ *
  * Run per-file: `bun test ./packages/ui/src/components/overlay/__tests__/CodePreviewOverlay.copy.isolated.tsx`
  */
 
@@ -17,11 +22,12 @@ mock.module('sonner', () => ({
   toast: { error: toastError, success: mock(() => {}) },
 }))
 
-const { render, screen, fireEvent, cleanup, waitFor } = await import('@testing-library/react')
+const { render, screen, fireEvent, cleanup, waitFor, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { setupI18n, i18n } = await import('@polo-ai/shared/i18n')
 const { I18nextProvider } = await import('react-i18next')
 const { CodePreviewOverlay } = await import('../CodePreviewOverlay')
+const { createViewerChromeRegistry, ViewerChromeProvider, ViewerChromeOutlet } = await import('../viewer-chrome')
 
 const CONTENT = ['line one', 'line two', 'const x = { deep: true }', 'line four'].join('\n')
 
@@ -114,5 +120,125 @@ describe('CodePreviewOverlay copy (POO-449 U8)', () => {
     const [title, options] = toastError.mock.calls[0] as [string, { description?: string }]
     expect(title).toBe('Copy failed')
     expect(options?.description).toContain('clipboard')
+  })
+})
+
+describe('CodePreviewOverlay copy in a tabbed host (POO-585 U8)', () => {
+  it('the embedded header is suppressed; the copy publishes as the copy-all menu action', async () => {
+    const calls = stubClipboard(async () => {})
+    const registry = createViewerChromeRegistry()
+    const view = render(
+      createElement(I18nextProvider, { i18n },
+        createElement(ViewerChromeProvider, { registry },
+          createElement(ViewerChromeOutlet, { registry }),
+          createElement(CodePreviewOverlay, {
+            isOpen: true,
+            embedded: true,
+            onClose: () => {},
+            content: CONTENT,
+            filePath: '/tmp/project/sample.ts',
+          }),
+        ),
+      ),
+    )
+
+    // The header button is gone with the header…
+    expect(screen.queryByTestId('code-preview-copy')).toBeNull()
+    // …and the copy-all action is published for the host's merged menu.
+    const actions = registry.getMenuActions()
+    expect(actions).toHaveLength(1)
+    expect(actions[0]!.id).toBe('copy-all')
+    expect(actions[0]!.i18nKey).toBe('common.copyAll')
+    expect(actions[0]!.icon).toBe('copy')
+    // The row itself carries no controls (read-only embedded code viewer).
+    expect(registry.getCaps()).toEqual({
+      marker: false,
+      toggleCount: 0,
+      toggleLabeled: false,
+      pageNav: false,
+      zoom: false,
+      editChips: false,
+      editToggle: false,
+    })
+
+    // The published action copies the FULL content through the same unified
+    // clipboard helper (same feedback semantics as the header button).
+    await waitFor(() => {
+      actions[0]!.run()
+      expect(calls).toEqual([CONTENT])
+    })
+
+    view.unmount()
+    // Unmount clears the published action — no stale menu entry. 复查 #185
+    // fix: the clear is DEFERRED one microtask (a synchronous emit inside the
+    // unmount's passive phase re-renders the registry subscribers in the same
+    // nested-update window and ping-pongs to the nested-update limit), so the
+    // assertion flushes the microtask queue first.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(registry.getMenuActions()).toEqual([])
+  })
+
+  it('content change republishes the same id: the menu stays and run copies the NEW content (复查 P1-A)', async () => {
+    const calls = stubClipboard(async () => {})
+    const registry = createViewerChromeRegistry()
+    const view = render(
+      createElement(I18nextProvider, { i18n },
+        createElement(ViewerChromeProvider, { registry },
+          createElement(ViewerChromeOutlet, { registry }),
+          createElement(CodePreviewOverlay, {
+            isOpen: true,
+            embedded: true,
+            onClose: () => {},
+            content: CONTENT,
+            filePath: '/tmp/project/sample.ts',
+          }),
+        ),
+      ),
+    )
+    const firstAction = registry.getMenuActions()[0]!
+    expect(firstAction.id).toBe('copy-all')
+
+    // The action memo keys on [content] — a refresh produces a fresh element
+    // with the SAME id. 复查 P1-A: the superseded cleanup's deferred clear
+    // must NOT wipe the re-publish (the menu entry used to vanish until
+    // remount) — flush the microtask before asserting.
+    const NEW_CONTENT = `${CONTENT}\nline five`
+    act(() => {
+      view.rerender(
+        createElement(I18nextProvider, { i18n },
+          createElement(ViewerChromeProvider, { registry },
+            createElement(ViewerChromeOutlet, { registry }),
+            createElement(CodePreviewOverlay, {
+              isOpen: true,
+              embedded: true,
+              onClose: () => {},
+              content: NEW_CONTENT,
+              filePath: '/tmp/project/sample.ts',
+            }),
+          ),
+        ),
+      )
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const actions = registry.getMenuActions()
+    expect(actions).toHaveLength(1)
+    expect(actions[0]!.id).toBe('copy-all')
+    // The surviving element is the FRESH publication (new run closure), not
+    // the stale one the cleanup tried to clear.
+    expect(actions[0]).not.toBe(firstAction)
+
+    // run() closes over the new content — the copy carries the refreshed file.
+    await waitFor(() => {
+      actions[0]!.run()
+      expect(calls).toEqual([NEW_CONTENT])
+    })
+
+    view.unmount()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(registry.getMenuActions()).toEqual([])
   })
 })

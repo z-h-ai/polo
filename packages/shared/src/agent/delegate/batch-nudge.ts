@@ -21,7 +21,7 @@ export const BATCH_DELEGATE_NUDGE_TEXT = [
   'When a task amounts to a countable batch (one item per source/file), use the `delegate` tool instead of reading every item yourself:',
   'define the rule once (tier "gatekeeper"), then dispatch ONE `delegate` call per item (tier "runner", with the `item` field: index/total of the batch) asking for the relevant content WITH verbatim evidence and the uncertain items marked.',
   'Re-check uncertain or sampled items with the gatekeeper tier, then write the final synthesis yourself.',
-  'If some items come back missing or incomplete, dispatch the missing ones (the per-turn budget gate may refuse) or do them yourself.',
+  'If some items come back missing or incomplete, dispatch the missing ones or do them yourself.',
   '</system-reminder>',
 ].join('\n');
 

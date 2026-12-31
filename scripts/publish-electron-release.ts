@@ -335,9 +335,29 @@ async function inventory(path: string): Promise<Record<string, string>> {
   return result
 }
 
-async function sameContents(left: string, right: string): Promise<boolean> {
+/** POO-628 终轮（授权修）：键序无关比较。inventory 键序＝readdir 序（卷相关）
+ *  ——runner 卷上同目录两次 readdir 的序不保证一致，此前 JSON.stringify 直比
+ *  曾把幂等重试随机判成「contents differ」（run cnb-71u-1kb4oeqeb 实录 4 用例
+ *  红；本机 APFS/容器 overlay 的名字 hash 序恒同故不可复现）。按键排序后比较：
+ *  内容差异（缺键/多键/哈希不同）照旧判 false，安全性质不变。导出供回归钉。 */
+export async function sameContents(left: string, right: string): Promise<boolean> {
   const [leftInventory, rightInventory] = await Promise.all([inventory(left), inventory(right)])
-  return JSON.stringify(leftInventory) === JSON.stringify(rightInventory)
+  const serialized = (inv: Record<string, string>): string =>
+    JSON.stringify(Object.keys(inv).sort().map((key) => [key, inv[key]]))
+  return serialized(leftInventory) === serialized(rightInventory)
+}
+
+/** POO-628 终轮诊断增强（授权）：sameContents 判 false 时把两侧 inventory 的
+ *  差异键拼进拒绝消息，CNB 重跑拿 ground truth（只读，不改判定语义）。各栏
+ *  最多列 5 键防消息爆炸。 */
+export async function describeContentsDifference(left: string, right: string): Promise<string> {
+  const [leftInventory, rightInventory] = await Promise.all([inventory(left), inventory(right)])
+  const clip = (keys: string[]): string =>
+    keys.length === 0 ? '∅' : `${keys.slice(0, 5).join(',')}${keys.length > 5 ? ` +${keys.length - 5} more` : ''}`
+  const onlyInSource = Object.keys(leftInventory).filter((key) => !(key in rightInventory))
+  const onlyInDestination = Object.keys(rightInventory).filter((key) => !(key in leftInventory))
+  const hashDiffers = Object.keys(leftInventory).filter((key) => key in rightInventory && leftInventory[key] !== rightInventory[key])
+  return `only-in-source=[${clip(onlyInSource)}] only-in-destination=[${clip(onlyInDestination)}] hash-differs=[${clip(hashDiffers)}]`
 }
 
 async function readLatestContract(electronRoot: string): Promise<ParsedReleaseContract | undefined> {
@@ -700,7 +720,8 @@ export async function publish(
     try {
       await lstat(destination)
       if (!(await sameContents(source, destination))) {
-        throw new Error(`Release ${args.version} already exists with different contents`)
+        // POO-628 终轮诊断增强（授权）：差异键进消息——CNB 重跑的 ground truth。
+        throw new Error(`Release ${args.version} already exists with different contents (${await describeContentsDifference(source, destination)})`)
       }
       // A runner may resume after confirm but before GitHub publication. In
       // that state .confirmed records the only exact predecessor; recreating

@@ -36,6 +36,11 @@ jobs:
       previous_commit_sha: ${{ steps.release.outputs.previous_commit_sha }}
       previous_macos_name: ${{ steps.release.outputs.previous_macos_name }}
       previous_macos_sha256: ${{ steps.release.outputs.previous_macos_sha256 }}
+      # POO-597: schema-3 online predecessors carry the arm64 updater ZIP;
+      # these two outputs are absent on a schema <=2 predecessor (the arm64
+      # leg's build input then stays empty and fails closed).
+      previous_macos_arm64_name: ${{ steps.release.outputs.previous_macos_arm64_name }}
+      previous_macos_arm64_sha256: ${{ steps.release.outputs.previous_macos_arm64_sha256 }}
       previous_linux_name: ${{ steps.release.outputs.previous_linux_name }}
       previous_linux_sha256: ${{ steps.release.outputs.previous_linux_sha256 }}
       previous_installer_sha256: ${{ steps.release.outputs.previous_installer_sha256 }}
@@ -54,10 +59,28 @@ jobs:
       # workflow — refs/release/lane must exist and point at this tag's commit.
       - name: Verify the tag was issued by the release lane issuer
         shell: bash
+        env:
+          # POO-628（r3.2）：仅当 .release-lane.json 的 cloud_gate_backend=cnb 时
+          # 本步骤经 CNB OpenAPI 查构建历史（repo-cnb-history:r 只读 PAT）；
+          # backend=github（缺省）时本变量不被消费，零影响。CNB env 只出现在
+          # preflight 与 recover-draft 两处 check 步骤（钉测见
+          # scripts/electron-release-workflow.test.ts），不新增任何步骤。
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
           bun scripts/release-lane-check.ts check \
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA"
+      # POO-593 (U4): cloud-side fallback for the pre-tag final content
+      # checks. The same guard runs on the release machine (release gate and
+      # the issuer's post-merge repository check) and in the backup lane's
+      # self-check; this step re-runs its read-only static phase against THIS
+      # checkout, so a content defect the guard exists for cannot ride past a
+      # machine whose local gate is older or was skipped. checkout above is
+      # fetch-depth: 0 and bun is already set up; the static phase needs no
+      # extra env and takes seconds.
+      - name: Re-run the pre-tag content guard against the tagged tree
+        shell: bash
+        run: bun scripts/release-content-guard.ts check
       # POO-492 (M2 second half): the reconciliation runs AFTER this preflight
       # because its baseline is the online predecessor tag (previous_tag):
       # legitimate release content can have landed on main through earlier
@@ -114,6 +137,8 @@ jobs:
       previous_release_commit_sha: ${{ needs.preflight.outputs.previous_commit_sha }}
       previous_macos_name: ${{ needs.preflight.outputs.previous_macos_name }}
       previous_macos_sha256: ${{ needs.preflight.outputs.previous_macos_sha256 }}
+      previous_macos_arm64_name: ${{ needs.preflight.outputs.previous_macos_arm64_name }}
+      previous_macos_arm64_sha256: ${{ needs.preflight.outputs.previous_macos_arm64_sha256 }}
       previous_linux_name: ${{ needs.preflight.outputs.previous_linux_name }}
       previous_linux_sha256: ${{ needs.preflight.outputs.previous_linux_sha256 }}
       previous_installer_sha256: ${{ needs.preflight.outputs.previous_installer_sha256 }}
@@ -251,6 +276,10 @@ jobs:
       # lane must still point at the input recover_commit.
       - name: Verify the recovery target was issued by the release lane issuer
         shell: bash
+        env:
+          # POO-628：与 preflight 的 lane 校验步骤同款——CNB_TOKEN 只在这两处
+          # check 步骤注入（backend=cnb 时消费；github 时零影响）。
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
           bun scripts/release-lane-check.ts check \
             --tag "$RELEASE_TAG" \

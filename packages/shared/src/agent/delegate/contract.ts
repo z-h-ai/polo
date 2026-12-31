@@ -24,6 +24,19 @@
 // session-tools-core 的 tool-defs.ts 里（那里 zod 是 dependencies），
 // 两处必须保持一致（delegate-registration.test 钉住）。
 
+// POO-609（C2）：工具调用计数的键词表复用七种内建工具名（toolset 是叶子
+// 模块零依赖，type-only 引用不成环）；'proxy' 是全部数据源代理工具调用的
+// 聚合桶（不按逻辑名分桶——附件与日志只发次数，不发名字）。
+import type { BrainToolKind } from './toolset.ts';
+
+/**
+ * POO-609（C2）：一次运行按工具种类的调用次数（按**尝试**计数——在执行或
+ * 拒绝之前就加一，所以被拒的 `sed -i` 也留痕）。`proxy` 桶聚合全部数据源
+ * 代理工具（delegate_proxy_*）的调用。局限照实：`bash` 的次数说明不了那
+ * 条命令有没有写东西。
+ */
+export type DelegateToolCallCounts = Partial<Record<BrainToolKind | 'proxy', number>>;
+
 // ============================================================
 // 工具输入 schema
 // ============================================================
@@ -74,8 +87,19 @@ export function pinDelegateCapabilityToMode(
   gate: import('../mode-types.ts').PermissionGate | undefined,
 ): DelegateCapability {
   if (gate === undefined) return capability;
-  if (gate.planMode === true || gate.permissionMode === 'ask') return 'read';
+  if (isDelegateReadOnlyGate(gate)) return 'read';
   return capability;
+}
+
+/**
+ * POO-608：只读门谓词（钉档判定的判定式抽出，钉档谓词本身不动）：计划
+ * 模式开或权限模式为 ask → 只读门生效。目录尾块的只读小尾块
+ * （formatSubAgentCatalog 的 readOnlyNote）与协调器共用这一个谓词，保证
+ * 「提示词钉档」与「目录说明」读到同一个门。
+ */
+export function isDelegateReadOnlyGate(gate: import('../mode-types.ts').PermissionGate | undefined): boolean {
+  if (gate === undefined) return false;
+  return gate.planMode === true || gate.permissionMode === 'ask';
 }
 
 /** 短标签（条目名），专供步骤行显示；界面不截长描述。 */
@@ -319,8 +343,17 @@ export interface DelegateRunRequest {
   systemPrompt: string;
   /** 解析后的档位（用于网关私有头 X-Polo-Model-Tier）。 */
   tier: DelegateTier;
-  /** 工具面档位（POO-553 第二裁定）：协调器按输入装配（核对脑子强制 read）。 */
+  /** 工具面档位（POO-553 第二裁定）：协调器按输入装配（核对脑子强制 read）。
+   * POO-608：保留继续用于日志与兜底——生效面优先看 {@link tools}。 */
   capability: DelegateCapability;
+  /**
+   * POO-608（契约③-C）：生效内建工具清单（取值为七个内建工具名 read/
+   * grep/find/ls/edit/write/bash）。缺省时 worker 按
+   * capabilityBuiltinTools(capability) 装配——旧主进程配新 worker、新主进
+   * 程配旧 worker 都照旧。本卡只加形状与 builtinToolKinds 归一；装配接线
+   * 在 C2。
+   */
+  tools?: readonly string[];
   /** 解析后的具体型号（严格使用，不回退）。 */
   modelId: string;
   outputSchema?: Record<string, unknown>;
@@ -383,6 +416,12 @@ export interface DelegateResultMessage {
     usage?: DelegateUsage;
     /** 实际服务的型号（BD-17：与请求的型号可能不同，如实记录）。 */
     model?: string;
+    /**
+     * POO-609（C2）：本 run 按工具种类的调用次数（{@link DelegateToolCallCounts}
+     * ——按尝试计数，被拒的调用也留痕）。无任何工具调用时缺省（协议增量
+     * 可选字段，旧 worker 不带照旧）。
+     */
+    toolCalls?: DelegateToolCallCounts;
     failure?: { code: DelegateFailureCode; message: string };
   };
 }

@@ -14,12 +14,15 @@
  * run fails unless it strictly increased (the fixture overflows the scroller
  * of the fixed 900px window, so reaching the last heading has to move it).
  *
- * UEV-09: 示例代码.ts shows the unified copy button (code-preview-copy, the
- * shared CopyButton); a REAL click copies the FULL file text into the REAL
- * clipboard (read back through navigator.clipboard) and surfaces the REAL
- * success signal (复查口径修正 P1-2 ④: CopyButton has NO overlay-header-copied
- * testid — its aria-live span flips to the localized 「已复制」 and the
- * button title follows).
+ * UEV-09: 示例代码.ts copies the FULL file text into the REAL clipboard
+ * (read back through navigator.clipboard). POO-585 (plan §1-⑩): in the
+ * tabbed host the overlay's own header — and its CopyButton — is suppressed;
+ * the copy rides the ⋯ menu's published 「全部复制」 item, which KEEPS the
+ * code-preview-copy testid (plan §0 testid transfer). The item only exists
+ * while the ⋯ menu is open, so the REAL click is: open the menu → click the
+ * item (the old CopyButton aria-live 「已复制」 feedback assertion rode a
+ * control this host no longer mounts — the shared copy helper owns the
+ * feedback now).
  *
  * Run: POO449_SCENARIOS=UEV-08 bun apps/electron/e2e/poo449-pane-view/run.mjs
  */
@@ -30,7 +33,6 @@ import {
   FIXTURE_TS,
   clickVisibleReal,
   domCount,
-  domText,
   openFileTab,
   paneProbe,
   waitFor,
@@ -130,49 +132,39 @@ export const MARKDOWN_OUTLINE: Scenario = {
 
 export const CODE_COPY: Scenario = {
   id: 'UEV-09',
-  title: '代码复制：真实剪贴板等于全文 + 「已复制」可见反馈',
+  title: '代码复制：⋯ 菜单「全部复制」（code-preview-copy）→ 真实剪贴板等于全文',
   unit: 'U8',
   status: 'implemented',
   async run(ctx) {
     const path = `${ctx.workspace}/fixtures/${FIXTURE_TS}`
     await openFileTab(ctx, path)
     await ctx.until(async () => (await paneProbe(ctx)).contentFile)
-    await waitFor(ctx, '[data-testid="code-preview-copy"]')
+    await waitFor(ctx, '[data-testid="browser-area-file-menu"]')
     const expected = readFileSync(path, 'utf8')
 
     await ctx.capture('UEV-09-before-copy')
-    ctx.check('UEV-09 步骤：真实点击复制按钮', await clickVisibleReal(ctx, '[data-testid="code-preview-copy"]'), null)
-
-    // 复查口径修正（P1-2 ④）: the code viewer's copy rides the SHARED
-    // CopyButton — there is no overlay-header-copied testid here. The REAL
-    // success signal: the button's aria-live span flips to the localized
-    // 「已复制」(visible) and the button title follows.
-    const copyFeedback = () => ctx.js<{ found: boolean; expected: string; spanText: string | null; spanVisible: boolean; title: string | null } | null>(`(() => {
-      const btn = document.querySelector('[data-testid="code-preview-copy"]')
-      if (!btn) return null
-      const span = btn.parentElement?.querySelector('span[aria-live="polite"]') ?? null
-      const cs = span ? getComputedStyle(span) : null
-      return {
-        found: true,
-        expected: window.__harness.t('common.copied'),
-        spanText: span?.textContent ?? null,
-        spanVisible: Boolean(cs && cs.opacity === '1' && cs.width !== '0px'),
-        title: btn.getAttribute('title'),
-      }
-    })()`)
-    await ctx.until(async () => {
-      const fb = await copyFeedback()
-      return Boolean(fb && fb.found && fb.spanVisible && fb.spanText === fb.expected)
-    }, 8000)
-    const feedback = await copyFeedback()
-    ctx.check(
-      'UEV-09：出现「已复制」反馈（CopyButton aria-live 翻转可见）',
-      Boolean(feedback && feedback.spanVisible && feedback.spanText === feedback.expected),
-      feedback,
-    )
+    // POO-585 (plan §1-⑩): the header (and its CopyButton) is suppressed in
+    // the tabbed host; the published 「全部复制」 item — which KEEPS the
+    // code-preview-copy testid (plan §0 transfer) — exists only while the ⋯
+    // menu is open. REAL path: open the menu, wait the item up, click it (the
+    // click closes the menu and runs the copy).
+    ctx.check('UEV-09 步骤：真实点击页签 ⋯ 菜单', await clickVisibleReal(ctx, '[data-testid="browser-area-file-menu"]'), null)
+    await ctx.until(async () =>
+      (await domCount(ctx, '[data-testid="code-preview-copy"]')) === 1, 8000)
+    ctx.check('UEV-09 步骤：真实点击「全部复制」菜单项', await clickVisibleReal(ctx, '[data-testid="code-preview-copy"]'), null)
+    await ctx.until(async () =>
+      (await domCount(ctx, '[data-testid="code-preview-copy"]')) === 0, 8000)
+      .catch(() => {}) // menu-close timing is not the contract; the clipboard is
 
     // The REAL clipboard carries the FULL text (Electron host page grants
-    // navigator.clipboard to its own renderer).
+    // navigator.clipboard to its own renderer). This is the REAL success
+    // signal in the merged-menu reality — the old assertion (the CopyButton's
+    // aria-live span flipping to 「已复制」) rode a control this host no
+    // longer mounts; the shared copy helper owns the visible feedback.
+    await ctx.until(async () => {
+      const current = await ctx.js<string | null>(`navigator.clipboard.readText().then(t => t).catch(() => null)`)
+      return current === expected
+    }, 8000)
     const clip = await ctx.js<string | null>(`navigator.clipboard.readText().then(t => t).catch(() => null)`)
     ctx.check('UEV-09：剪贴板 = 文件全文', clip === expected, { clipLength: clip?.length, expectedLength: expected.length })
     await ctx.capture('UEV-09-after-copy')

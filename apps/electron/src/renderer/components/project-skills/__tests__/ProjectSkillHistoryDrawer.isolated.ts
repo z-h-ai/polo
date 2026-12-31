@@ -307,6 +307,8 @@ describe('ProjectSkillHistoryDrawer (POO-253 v2)', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
+  // 门禁负载下焦点管理串联 waitFor 真实定时器会超默认 5s（gate 实测 6649ms 假红；
+  // 单文件复跑恒绿）——纯预算放宽到 20s，断言与等待语义不变（1e59f2e7d 同款）。
   it('R1-9: opening focuses the close button; closing hands focus back to the prior holder', async () => {
     setupElectronApi()
     const outside = document.createElement('button')
@@ -330,5 +332,5 @@ describe('ProjectSkillHistoryDrawer (POO-253 v2)', () => {
     view.unmount()
     await waitFor(() => expect(document.activeElement).toBe(outside))
     outside.remove()
-  })
+  }, 20000)
 })

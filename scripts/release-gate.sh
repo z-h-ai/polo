@@ -8,15 +8,21 @@
 #
 # 内容=现行已知正确的检查入口的组合（不发明新测试集）：
 #
-#   1. validate-ci   bun run validate:ci
+#   1. content-guard bun scripts/release-content-guard.ts check
+#        POO-593 发车前守卫（读索引树＝只看已暂存内容）：冲突标记／
+#        JSON 重复键／验证档（能力表）／出口表静态条。未设
+#        GIT_FLOW_RELEASE_BRANCH 时为静态阶段（只做上述四查）；任一
+#        命中＝1，门禁不过。--only 支持 content-guard（单步复跑不算
+#        门禁过）。
+#   2. validate-ci   bun run validate:ci
 #        CI（validate.yml）同款验证：typecheck:all + shared 测试 +
 #        doc 工具冒烟 + guards + i18n parity/sorted/coverage。
-#   2. test-lanes    bash scripts/run-test-lanes.sh
+#   3. test-lanes    bash scripts/run-test-lanes.sh
 #        全量三层泳道（POO-344）：journeys 串行 isolate → 重集成文件
 #        串行 60s 超时 → 其余分块快跑带重试。环境敏感集成族按
 #        .agents/skills/polo-ai-client-test-gates/SKILL.md
 #        不进门禁（bun run test:integration 单独在安静机器跑）。
-#   3. isolated      bash scripts/run-isolated-tests.sh
+#   4. isolated      bash scripts/run-isolated-tests.sh
 #        *.isolated.ts / *.isolated.tsx 逐文件单独进程（POO-417 看门狗）。
 #
 # 本脚本不依赖 package.json 的 scripts 语义来跑测试门（test-lanes 与
@@ -35,7 +41,7 @@
 # --list 一旦出现就只列不跑（与参数顺序无关）；--only 结束时只报单步结果，
 # 不打印「门禁过」。
 #
-# POO-579 U1 机器闸（macOS）：三步门禁整体跑在 sandbox-exec 沙箱里——拒绝
+# POO-579 U1 机器闸（macOS）：四步门禁整体跑在 sandbox-exec 沙箱里——拒绝
 # 读写真实配置目录（`$HOME/.polo-ai` 的 realpath），门禁跑完后用 `log show`
 # 审计沙箱 deny 条目。审计按卡 WSID-08 的原意「真实配置目录零写入」分三类：
 #   1. 写触碰：deny 为 file-write* 且路径在真实配置目录内 → 门禁失败；
@@ -57,6 +63,18 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
+# POO-634 门禁树自钉 TMPDIR：ssh/CI 会话可能不带 TMPDIR（2026-12-30 wow2 实证——
+# 未设时 lanes 的 mktemp 泄漏桶落 /tmp（红门禁窗口实证），find 扫符号链接根不遍历
+# ＝stale 清理断言红；bun tmpdir() 回落 /tmp 而 colima VM 无 /tmp 视图＝
+# PoloCaddyfile 挂载空红。未设时钉到 confstr 原生目录（/var/folders 形态，
+# POO-535 依赖的非规范形态语义不变）；已设值零变化。getconf 空串输出也回退 /tmp。
+if [ -z "${TMPDIR:-}" ]; then
+  TMPDIR_CANDIDATE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || printf '/tmp')"
+  [ -n "$TMPDIR_CANDIDATE" ] || TMPDIR_CANDIDATE=/tmp
+  TMPDIR="$TMPDIR_CANDIDATE"
+  export TMPDIR
+fi
+
 IS_MACOS=0
 [ "$(uname -s)" = "Darwin" ] && IS_MACOS=1
 
@@ -74,17 +92,18 @@ allow_switch_note() {
 
 step_command() {
   case "$1" in
-    validate-ci) printf 'bun run validate:ci' ;;
-    test-lanes)  printf 'bash scripts/run-test-lanes.sh' ;;
-    isolated)    printf 'bash scripts/run-isolated-tests.sh' ;;
+    content-guard) printf 'bun scripts/release-content-guard.ts check' ;;
+    validate-ci)   printf 'bun run validate:ci' ;;
+    test-lanes)    printf 'bash scripts/run-test-lanes.sh' ;;
+    isolated)      printf 'bash scripts/run-isolated-tests.sh' ;;
     *) return 1 ;;
   esac
 }
 
-ALL_STEPS=(validate-ci test-lanes isolated)
+ALL_STEPS=(content-guard validate-ci test-lanes isolated)
 
 usage() {
-  echo "usage: bash scripts/release-gate.sh [--list|--dry-run|--only <validate-ci|test-lanes|isolated>]" >&2
+  echo "usage: bash scripts/release-gate.sh [--list|--dry-run|--only <content-guard|validate-ci|test-lanes|isolated>]" >&2
 }
 
 steps=()
@@ -143,7 +162,7 @@ if [ "$mode" = "list" ]; then
   exit 0
 fi
 
-# macOS 上给三步门禁套沙箱（POO-579 U1）：拒绝读写真实配置目录；/bin/ps 单独
+# macOS 上给四步门禁套沙箱（POO-579 U1）：拒绝读写真实配置目录；/bin/ps 单独
 # 放行（门禁里的进程/存活检查要用）。profile 里的路径不能含单引号（eval 单引号
 # 包裹），提前拒绝这种环境而不是产出会破语的 profile。
 SANDBOX_PROFILE=""
@@ -161,7 +180,7 @@ if [ "$IS_MACOS" -eq 1 ]; then
   SANDBOX_PROFILE="$(printf '(version 1)(allow default)(deny file-read* file-write* (subpath "%s"))(allow process-exec (with no-sandbox) (literal "/bin/ps"))' "$REAL_CONFIG_DIR")"
   echo "sandbox (POO-579 U1): sandbox-exec，deny file-read*/file-write* $REAL_CONFIG_DIR"
 
-  # 金丝雀（POO-579 U1 复审条目 7）：三步起跑前，用同一个 profile 故意读一次
+  # 金丝雀（POO-579 U1 复审条目 7）：全部步骤起跑前，用同一个 profile 故意读一次
   # 真实配置目录——必须被沙箱拦下（exit ≠ 0）。拦不住说明沙箱没在工作，
   # 直接 fail-closed；拦住了，这条 deny 就是审计的「可见性锚点」：审计阶段
   # 要求它在 log show 里找得到，找不到同样门禁失败（防「成功但看不见」）。

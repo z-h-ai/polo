@@ -16,8 +16,12 @@ import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-
 import { delegatePolicyMatches, getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
 import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
-// POO-560 脑库卡 E：主进程接线（活的读 resolver / 结算观察 / 每回合目录）。
-import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver, observeDelegateSettlement } from './brain-library-service'
+// POO-560 脑库卡 E：主进程接线（活的读 resolver / 每回合目录）。
+// POO-610（C3）：结算观察不再接线（一期整个关掉自动攒——不再喂引擎），
+// observeDelegateSettlement 保留导出但无生产调用方（R1 退役）。
+import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver } from './brain-library-service'
+// POO-610（C3）：目录只读小尾块的门（与派发处 delegate-coordinator 同一谓词）。
+import { isDelegateReadOnlyGate } from '@polo-ai/shared/agent/delegate/contract'
 // POO-534 出场② 的编排（pre-deliver-check.ts）。
 import {
   buildPreDeliverCheckPrompt,
@@ -5717,20 +5721,9 @@ export class SessionManager implements ISessionManager {
         // RC-02: feed the in-process feedback ring (the support package's
         // delegate-records attachment reads it without scanning session dirs).
         recordDelegateLogEntryForFeedback(entry)
-        // POO-560 卡 E：每个 delegate 出口恰好一次的这条终态记录喂脑库沉淀
-        // 引擎（按写入目标的引擎状态累计证据；触发后写前预判 + saveDeposit
-        // 整段 try/catch——三态静默、失败只 diag，绝不抛进结算路径）。observe
-        // 对 delegateId 幂等（进程内 Set），迟到的 correction 关联行同 id
-        // 天然被挡。
-        observeDelegateSettlement({
-          entry,
-          accountId: managed.accountId,
-          productSpaceId: managed.productSpaceId,
-          projectId: managed.projectId,
-          workspaceId: managed.workspace.id,
-          workspaceRoot: managed.workspace.rootPath,
-          depositEnabled: () => getAdminDelegatePolicy()?.brainLibrary?.deposit === true,
-        })
+        // POO-610（C3 来源解耦）：脑库沉淀引擎不再喂入——一期整个关掉自动
+        // 攒（POO-583 Q18＝A：不再自动存，已自动存的不再出现在主智能体面
+        // 前，文件保留给二期）。结算记录只落 delegate-log.jsonl 与反馈环。
       },
       emitDiagEvent: (fields) => {
         // delegate_run diag event: counts and machine codes only (never task
@@ -5744,19 +5737,17 @@ export class SessionManager implements ISessionManager {
           })
         } catch { /* diag must never break the turn */ }
       },
-      // POO-560 卡 E：脑库具名引用的活的读 resolver（缺省依赖恒空数组＝只
-      // 有内置可引用——卡 B 的缺省行为保留给不接库的调用方）。闭包每次调
-      // 用现读两层库文件（store 有 (路径,mtime,size) 读缓存）并现查生效开
-      // 关：沉淀落盘/开关翻转后无需重建协调器。开关门控、可信 scope 推导
-      // 与保留名/同名去重自过滤都在 resolver 内（见 brain-library-service）。
-      listLibraryAgents: createBrainLibraryAgentsResolver({
-        accountId: managed.accountId,
-        productSpaceId: managed.productSpaceId,
-        projectId: managed.projectId,
-        workspaceId: managed.workspace.id,
-        workspaceRoot: managed.workspace.rootPath,
-        depositEnabled: () => getAdminDelegatePolicy()?.brainLibrary?.deposit === true,
-      }),
+      // POO-560 卡 E：脑库具名引用的活的读 resolver。POO-610（C3）起无参：
+      // 闭包每次调用现查生效官方清单（C4 缓存活读）与自建存储（设备级文件
+      // 活读），返回「生效官方在前＋未被遮蔽的启用自建在后」——清单同步或
+      // 自建增删停后下一次 dispatch 即按新状态解析，协调器不重建（清单与
+      // 自建都不写 adminDelegatePolicy，重建条件只有 delegatePolicyMatches；
+      // 静态守卫钉住 setAdminDelegatePolicy 生产调用点唯一）。
+      listLibraryAgents: createBrainLibraryAgentsResolver(),
+      // POO-609（审查 R4）：出词表 source 条目的丢弃记录（只此一眼）。
+      debug: (message) => {
+        sessionLog.warn(message)
+      },
     })
     this.delegateCoordinators.set(managed.id, coordinator)
     this.stampDelegateExecutionHooks(managed, agent, coordinator)
@@ -16810,13 +16801,17 @@ export class SessionManager implements ISessionManager {
         // POO-553：花费闸已撤——每回合开始只剩回合级状态复位（失效标记与
         // 批次图景）；活读注入保留为签名兼容。
         delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.totalTokens ?? 0)
+        // POO-610（C3）：目录只装启用的自建条目；readOnlyNote（计划/询问模式
+        // 的只读小尾块）与派发处同源——isDelegateReadOnlyGate，输入
+        // agent.getPermissionMode()（公开访问器；permissionManager 是
+        // protected，不直接用）与 getPlanMode(managed.id)（复核修订第 4 条，
+        // 同 pi-agent/claude-agent 派发处的取法）。整体降级 undefined，绝不
+        // 打断回合 prep（见 brain-library-service）。
         turnSubAgentCatalog = buildSubAgentCatalogForTurn({
-          accountId: managed.accountId,
-          productSpaceId: managed.productSpaceId,
-          projectId: managed.projectId,
-          workspaceId: managed.workspace.id,
-          workspaceRoot: managed.workspace.rootPath,
-          depositEnabled: () => getAdminDelegatePolicy()?.brainLibrary?.deposit === true,
+          readOnlyNote: isDelegateReadOnlyGate({
+            permissionMode: agent.getPermissionMode(),
+            planMode: getPlanMode(managed.id),
+          }),
         })
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
@@ -24026,7 +24021,25 @@ export class SessionManager implements ISessionManager {
    */
   protected buildFrontDeskCoordinator(): FrontDeskCoordinator {
     if (this.frontDeskCoordinator) return this.frontDeskCoordinator
-    const workspace: Workspace = this.runtimeWorkspace ?? ({ id: 'front-desk', name: 'FrontDesk', rootPath: join(process.cwd(), '.polo-front-desk'), createdAt: Date.now() } as Workspace)
+    // POO-578 真机缺口④ (2026-12-29 实证): the desktop host constructs the
+    // SessionManager WITHOUT a runtime workspace, and the synthetic fallback
+    // below ({ id: 'front-desk' }) is never registered into the workspace
+    // registry — so the front desk's 新开一个 createSession threw
+    // `Workspace front-desk not found`, the gateway fell back to the legacy
+    // chain, and the user's deferred original message was LOST (a bare new
+    // session answered without context). Fall back to the FIRST CONFIGURED
+    // workspace (where every front-desk continue session already lives);
+    // keep the synthetic object only as the last resort.
+    const workspace: Workspace = this.runtimeWorkspace
+      ?? getWorkspaces()[0]
+      ?? ({ id: 'front-desk', name: 'FrontDesk', rootPath: join(process.cwd(), '.polo-front-desk'), createdAt: Date.now() } as Workspace)
+    if (!this.runtimeWorkspace && getWorkspaces().length === 0) {
+      // P2-6 (审查修复): the synthetic last resort is NOT registered in the
+      // workspace registry — the front desk's 新开一个 createSession will
+      // fail against it. Say so (the coordinator builds once, so this warn
+      // is once per process).
+      sessionLog.warn('front-desk fallback synthetic workspace; 新开会话将失败')
+    }
     const messagingDir = join(workspace.rootPath, 'messaging')
     const stateStore = createFrontDeskStateStore(messagingDir)
 

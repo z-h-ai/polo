@@ -683,7 +683,10 @@ describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
     fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
     // Esc must hit the dirty confirm — a silent close would drop the edits.
     expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
-  })
+    // 负载预算：共享开发机高负载（load≥5.7）下，本用例串联的多个 waitFor/act
+    // 真实定时器周期会超过默认 5s 用例预算（发版门禁三连红；单文件复跑与
+    // 专项低负载 isolated sweep 恒绿），放宽到 20s——断言与等待语义不变。
+  }, 20000)
 
   it('POO-393 review (C)：saving 中按 Esc —— 弹窗保持打开、不弹放弃确认（保存中冻结全部关闭路径）', async () => {
     const { harness } = await renderSidebar({}, { holdUpdate: true })
@@ -707,7 +710,7 @@ describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
     harness.releaseUpdate()
     await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
     expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
-  })
+  }, 20000)
 
   it('保存路径不弹确认：保存成功直接关（不经 onOpenChange）', async () => {
     const { harness } = await renderSidebar()

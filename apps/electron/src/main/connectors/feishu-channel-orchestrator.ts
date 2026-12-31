@@ -62,6 +62,7 @@ import { BridgedAdapter } from '@polo-ai/messaging-gateway'
 import {
   FeishuMessageConsumer,
   sendBotText,
+  startBusReconnectWatch,
   startChannelHealthProbe,
   stopFeishuEventDaemon,
   type ConsumerExitKind,
@@ -102,6 +103,12 @@ export interface FeishuChannelOrchestratorConfig {
     registerExternalAdapter(workspaceId: string, adapter: unknown): Promise<void>
     unregisterExternalAdapter(workspaceId: string, platform: PlatformType): Promise<void>
     restorePlatform(workspaceId: string, platform: PlatformType): Promise<void>
+    /**
+     * P2-A (复审修复): the adapter-slot reader for the bounce's identity
+     * gate — the concrete registry exposes it (handlers/connectors.ts reads
+     * it the same optional-structural way); doubles may omit it.
+     */
+    getAdapterFor?(workspaceId: string, platform: PlatformType): unknown | undefined
   }
   /** The Feishu driver (ctx resolution + owner identity). */
   driver: FeishuConnectorDriver
@@ -109,6 +116,11 @@ export interface FeishuChannelOrchestratorConfig {
   enableMessaging: boolean
   /** Health probe cadence (tests inject a fast tick; default 10 min). */
   healthProbeIntervalMs?: number
+  /**
+   * POO-578 真机缺口①: the bus reconnect watch cadence. Injectable so the
+   * reconnect verdicts are testable in seconds. Default 60s.
+   */
+  busReconnectWatchIntervalMs?: number
   /**
    * POO-576 review (P1): the boot-restore readiness wait budget (onReady or
    * this deadline). Injectable so the restore watch's verdicts are testable
@@ -122,6 +134,8 @@ interface LiveChannel {
   consumer: FeishuMessageConsumer
   adapter: BridgedAdapter
   health: HealthProbeHandle
+  /** POO-578 真机缺口①: tails the daemon's bus.log for reconnect sequences. */
+  reconnectWatch: HealthProbeHandle
   workspaceId: string
   scope: FeishuChannelScope
   /**
@@ -154,6 +168,15 @@ export class FeishuChannelOrchestrator {
   private offScopeChange: (() => void) | null = null
   /** POO-576 复审 (P1): one restore per instance key at a time (preflight await window). */
   private readonly restoreInFlight = new Map<string, Promise<void>>()
+  /** POO-578 审查修复 (P1-3): one bounce per instance key at a time — same
+   * restoreInFlight pattern; the bounce's consumer.stop + daemon stop awaits
+   * are a long window a second reconnect trigger must not double-run.
+   * P3-c (复审, 注释不改行为): the dedup's narrow window — after the run
+   * settles and the finally clears this entry — is benign: a further trigger
+   * still carries the PRE-bounce channel ref, which the doBounce stale-watch
+   * guard (`channels.get(key) !== channel`) no-ops; only the restarted
+   * channel's own watch may bounce again. */
+  private readonly bounceInFlight = new Map<string, Promise<void>>()
 
   /** POO-513 U6 交接: workspaceId → the space whose card owns the channel. */
   readonly workspaceScopeMap = new Map<string, FeishuChannelScope>()
@@ -359,6 +382,7 @@ export class FeishuChannelOrchestrator {
     if (channel) {
       this.channels.delete(key)
       channel.health.stop()
+      channel.reconnectWatch.stop()
       await channel.consumer.stop()
       await config?.registry.unregisterExternalAdapter(workspaceId, 'lark').catch(() => {})
       // POO-576 U3: the channel's home entry dies with the channel (the
@@ -390,9 +414,147 @@ export class FeishuChannelOrchestrator {
     if (!channel) return
     this.channels.delete(key)
     channel.health.stop()
+    channel.reconnectWatch.stop()
     await channel.consumer.stop()
     await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
     disposeLarkCliHome(channel.homePlan)
+  }
+
+  /**
+   * POO-578 真机缺口① — the bus-reconnect bounce. After the daemon's
+   * websocket reconnects, its delivery to the connected consumer is dead
+   * SILENTLY (events arrive upstream, never surface) — and a fresh consumer
+   * alone would re-subscribe to the same broken daemon. So the bounce is the
+   * full disconnect sequence MINUS the row/owner teardown (the user's
+   * connection must survive): stop the watch + probe + consumer, unregister
+   * the adapter, stop the daemon, then respawn the whole chain through
+   * startChannel. The home entry is intentionally NOT disposed — the channel
+   * continues on the same real home (startChannel re-resolves the entry).
+   */
+  private bounceChannelAfterBusReconnect(channel: LiveChannel): Promise<void> {
+    // POO-578 审查修复 (P1-3): one bounce per instance key at a time — the
+    // same restoreInFlight pattern as restoreChannelsForActiveSpace; a
+    // second reconnect trigger during the long stop-await window joins the
+    // in-flight bounce instead of double-running the chain teardown.
+    const key = instKey(channel.scope)
+    const inFlight = this.bounceInFlight.get(key)
+    if (inFlight) return inFlight
+    const run = this.doBounceChannelAfterBusReconnect(channel).finally(() => {
+      this.bounceInFlight.delete(key)
+    })
+    this.bounceInFlight.set(key, run)
+    return run
+  }
+
+  private async doBounceChannelAfterBusReconnect(channel: LiveChannel): Promise<void> {
+    const config = this.config
+    if (!config) return
+    const key = instKey(channel.scope)
+    // Re-entrancy: only the LIVE channel's bounce proceeds (a stale watch
+    // from a channel already torn down must be a no-op).
+    if (this.channels.get(key) !== channel) return
+    this.channels.delete(key)
+    channel.reconnectWatch.stop()
+    channel.health.stop()
+    config.logger?.warn('feishu bus websocket reconnected; bouncing the consumer chain', {
+      event: 'feishu_channel_bounce_started',
+      workspaceId: channel.workspaceId,
+    })
+    await channel.consumer.stop().catch(() => {})
+    // P2-A (复审修复): the consumer stop is a LONG await window (≥3s) during
+    // which doRestoreChannel may start a fresh channel — adoptChannel sets
+    // this key and registers a NEW adapter BEFORE the bounce resumes. The
+    // channel_present recheck therefore moved HERE, BEFORE the destructive
+    // teardown: the old post-teardown placement let this bounce's
+    // unconditional unregister rip the fresh channel's adapter out (outbound
+    // dead, row still 'connected').
+    if (this.channels.has(key)) {
+      config.logger?.warn('feishu bus bounce abandoned — a channel re-appeared mid-flight', {
+        event: 'feishu_channel_bounce_abandoned',
+        workspaceId: channel.workspaceId,
+        reason: 'channel_present',
+      })
+      return
+    }
+    // P2-A: the identity gate — the slot may only be torn down while it
+    // holds OUR adapter. An EMPTY slot is fine (the unregister is a no-op
+    // there; a concurrent teardown path already removed it); a DIFFERENT
+    // adapter means another chain (e.g. a manual restore after a user
+    // disconnect in the window) owns lark — the bounce neither unregisters
+    // it nor stops the daemon (`event stop` rides the shared home env and
+    // would kill the NEW registrant's daemon). Same recheck discipline as
+    // doRestoreChannel's post-preflight guard continues below: (b) the row
+    // is still connected AND the scope is still the ACTIVE space — a user
+    // disconnect or a scope switch inside the window would otherwise orphan
+    // the freshly started chain. Any miss abandons the bounce (logged, no
+    // start).
+    const slotAdapter = config.registry.getAdapterFor?.(channel.workspaceId, 'lark')
+    if (slotAdapter !== undefined && slotAdapter !== channel.adapter) {
+      config.logger?.warn('feishu bus bounce abandoned — the lark adapter slot is owned by another chain', {
+        event: 'feishu_channel_bounce_abandoned',
+        workspaceId: channel.workspaceId,
+        reason: 'adapter_superseded',
+      })
+      return
+    }
+    await config.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
+    // P2-A: the daemon stop rides the same gate — only while this channel is
+    // still the registrant of the slot it shares the home with.
+    await stopFeishuEventDaemon(channel.ctx).catch(() => {})
+    const activeSpace = getRuntimeActiveProductSpace()
+    if (!activeSpace || activeSpace !== channel.scope.productSpaceId) {
+      config.logger?.warn('feishu bus bounce abandoned — scope is no longer the active space', {
+        event: 'feishu_channel_bounce_abandoned',
+        workspaceId: channel.workspaceId,
+        reason: 'scope_inactive',
+      })
+      return
+    }
+    let stillConnected = false
+    try {
+      stillConnected = readConnectorInstances(channel.scope.accountId, channel.scope.productSpaceId)
+        .some(candidate => candidate.connectorId === 'feishu' && candidate.status === 'connected')
+    } catch {
+      stillConnected = false
+    }
+    if (!stillConnected) {
+      config.logger?.warn('feishu bus bounce abandoned — the row disconnected mid-flight', {
+        event: 'feishu_channel_bounce_abandoned',
+        workspaceId: channel.workspaceId,
+        reason: 'row_disconnected',
+      })
+      return
+    }
+    let restarted: LiveChannel | null = null
+    try {
+      restarted = await this.startChannel(channel.workspaceId, channel.scope, {})
+    } catch (err) {
+      config.logger?.error('feishu channel restart after bus reconnect threw', {
+        event: 'feishu_channel_bounce_restart_failed',
+        workspaceId: channel.workspaceId,
+        error: err,
+      })
+    }
+    if (restarted) {
+      // P3 (审查修复): the outcome diag lands AFTER the restart result — the
+      // old pre-announced ok:true lied about a failed restart.
+      writeDiagEvent({ event: 'connector_channel_bounce', connector: 'feishu', ok: true, reason: 'bus_reconnect' })
+      config.logger?.info('feishu channel restarted after bus reconnect', {
+        event: 'feishu_channel_bounced',
+        workspaceId: channel.workspaceId,
+      })
+    } else {
+      try {
+        this.writeChannelState(channel.scope, 'unavailable')
+      } catch {
+        // A store hiccup must not mask the failure log below.
+      }
+      writeDiagEvent({ event: 'connector_channel_bounce', connector: 'feishu', ok: false, reason: 'restart_failed' })
+      config.logger?.warn('feishu channel restart after bus reconnect failed to start', {
+        event: 'feishu_channel_bounce_restart_failed',
+        workspaceId: channel.workspaceId,
+      })
+    }
   }
 
   /** Stop every live channel (cancelAll + the quit chain). */
@@ -401,6 +563,7 @@ export class FeishuChannelOrchestrator {
     for (const [key, channel] of this.channels) {
       this.channels.delete(key)
       channel.health.stop()
+      channel.reconnectWatch.stop()
       // POO-576 review (P2): the entry's dispose is strictly AFTER the
       // consumer stop completed — the CLI's `event stop` one-shots must
       // never run against a deleted temp entry.
@@ -427,6 +590,7 @@ export class FeishuChannelOrchestrator {
     for (const [key, channel] of this.channels) {
       this.channels.delete(key)
       channel.health.stop()
+      channel.reconnectWatch.stop()
       stops.push((async () => {
         await channel.consumer.stop({ fast: true })
         await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
@@ -716,6 +880,7 @@ export class FeishuChannelOrchestrator {
     if (this.channels.get(key) !== channel) return
     this.channels.delete(key)
     channel.health.stop()
+    channel.reconnectWatch.stop()
     await channel.consumer.stop()
     await stopFeishuEventDaemon(channel.ctx)
     await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
@@ -916,6 +1081,17 @@ export class FeishuChannelOrchestrator {
       outboundLinks: true,
       logger: config.logger as never,
     })
+    // POO-578 真机缺口①: the bus reconnect watch rides every channel — a
+    // daemon websocket reconnect leaves the consumer silently deaf (events
+    // received upstream, never delivered), so the watch bounces the chain.
+    let liveChannelRef: LiveChannel | null = null
+    const reconnectWatch = startBusReconnectWatch({
+      home: homePlan.home,
+      onReconnect: () => {
+        if (liveChannelRef) return this.bounceChannelAfterBusReconnect(liveChannelRef)
+      },
+      intervalMs: config.busReconnectWatchIntervalMs,
+    })
     const channel: LiveChannel = {
       consumer,
       adapter,
@@ -948,7 +1124,9 @@ export class FeishuChannelOrchestrator {
       scope,
       homePlan,
       ctx: channelCtx,
+      reconnectWatch,
     }
+    liveChannelRef = channel
     this.channels.set(instKey(scope), channel)
     // The gateway wires its owner-gate chain onto the adapter at registration.
     await config.registry.registerExternalAdapter(workspaceId, adapter)
@@ -999,6 +1177,7 @@ export class FeishuChannelOrchestrator {
     if (this.channels.get(key) !== channel) return
     this.channels.delete(key)
     channel.health.stop()
+    channel.reconnectWatch.stop()
     await channel.consumer.stop()
     await stopFeishuEventDaemon(channel.ctx)
     await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
@@ -1055,6 +1234,7 @@ export class FeishuChannelOrchestrator {
       if (channel.scope.productSpaceId !== activeSpace) {
         this.channels.delete(key)
         channel.health.stop()
+        channel.reconnectWatch.stop()
         await channel.consumer.stop()
         await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
         disposeLarkCliHome(channel.homePlan)
@@ -1069,6 +1249,7 @@ export class FeishuChannelOrchestrator {
     this.channels.delete(key)
     if (channel) {
       channel.health.stop()
+      channel.reconnectWatch.stop()
       await channel.consumer.stop()
       disposeLarkCliHome(channel.homePlan)
     }

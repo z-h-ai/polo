@@ -5,7 +5,10 @@
  *   chrome — header + outline toggle — stays);
  * - a text state renders the PlainTextFileEditor face;
  * - WITHOUT the host context the same pane renders the read-only faces with
- *   ZERO editor DOM (UEE-33).
+ *   ZERO editor DOM (UEE-33);
+ * - POO-585 (U8/U9): under a tabbed host the pane drops its own header and
+ *   publishes the edit-face caps (marker/outline + editChips + editToggle);
+ *   the face's status row portals into the second row's outlet.
  *
  * Run per-file:
  * `bun test ./apps/electron/src/renderer/components/app-shell/__tests__/FilePreviewPane.direct-edit-face.isolated.ts`
@@ -130,11 +133,76 @@ describe('POO-450 U10 pane dispatch (接线)', () => {
     }
     expect(face).not.toBeNull()
     expect(view.container.querySelector('[data-testid="markdown-file-editor-loading"]')).toBeNull()
-    expect(view.container.querySelector('[data-testid="format-strip"]')).not.toBeNull()
+    // POO-585 (U9): the format strip is deleted (the selection bubble covers
+    // bold/headings) — the status row carries only chips + the mode toggle.
+    expect(view.container.querySelector('[data-testid="format-strip"]')).toBeNull()
+    expect(view.container.querySelector('[data-testid="markdown-mode-wysiwyg"]')).not.toBeNull()
     // The pane chrome stayed: the file preview pane testid + header badge.
     expect(view.container.querySelector('[data-testid="file-preview-pane"]')).not.toBeNull()
     // And the face is WYSIWYG: the ProseMirror prose carries the content.
     expect(view.container.querySelector('.tiptap-prose')?.textContent).toContain('bold')
+  })
+
+  it('POO-585: under a tabbed host the edit face portals into the second row', async () => {
+    const { createViewerChromeRegistry, ViewerChromeProvider, ViewerChromeOutlet } = await import('@polo-ai/ui')
+    const registry = createViewerChromeRegistry()
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    installElectronApi({ [MD_PATH]: MD_SOURCE })
+    const { FilePreviewPane } = await import('@/components/app-shell/FilePreviewPane')
+    const { FileEditorHost } = await import('@/components/file-editor/FileEditorHost')
+    const pane = createElement(FilePreviewPane as unknown as React.FC<Record<string, unknown>>, {
+      state: { type: 'markdown', filePath: MD_PATH, content: MD_SOURCE },
+      onClose: () => {},
+      onRetry: () => {},
+      loadDataUrl: async () => 'data:',
+      loadPdfData: async () => new Uint8Array(),
+      isDark: false,
+    })
+    const view = render(
+      createElement(
+        ViewerChromeProvider,
+        {
+          registry,
+          children: [
+            createElement(ViewerChromeOutlet, { registry }),
+            createElement(
+              FileEditorHost,
+              { options: { realPath: MD_PATH, fileName: 'notes.md', format: 'markdown' as const } },
+              pane,
+            ),
+          ],
+        },
+      ),
+    )
+    for (let i = 0; i < 100; i++) {
+      const face = view.container.querySelector('[data-testid="markdown-file-editor"]')
+      if (face) break
+      await act(async () => { await settleMicrotasks() })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const outlet = document.querySelector('[data-testid="browser-area-row2-controls"]')!
+    expect(outlet).not.toBeNull()
+
+    // The pane publishes the edit-face caps: quiet marker absent (no change
+    // records) but the outline toggle ('# Notes' is an h1) plus chips and the
+    // mode toggle ride the row.
+    expect(registry.getCaps()).toEqual({
+      marker: false,
+      toggleCount: 1,
+      toggleLabeled: false,
+      pageNav: false,
+      zoom: false,
+      editChips: true,
+      editToggle: true,
+    })
+    // The mode toggle lives in the OUTLET (portaled), not inside the pane.
+    expect(outlet.querySelector('[data-testid="markdown-mode-wysiwyg"]')).not.toBeNull()
+    const paneEl = view.container.querySelector('[data-testid="file-preview-pane"]')!
+    expect(paneEl.querySelector('[data-testid="markdown-mode-wysiwyg"]')).toBeNull()
+    // The outline toggle portaled from the pane's header path.
+    expect(outlet.querySelector('[data-testid="markdown-outline-toggle"]')).not.toBeNull()
+    view.unmount()
   })
 
   it('text pane inside the host renders the plain-text face', async () => {

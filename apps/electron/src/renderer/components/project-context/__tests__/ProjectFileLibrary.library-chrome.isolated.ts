@@ -56,6 +56,19 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker
+    // 等经 '@polo-ai/ui' 引用 useViewerChromeLayout——惰性 stub（组件 null 安全）。
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker 等
+    // 经 '@polo-ai/ui' 引用以下符号——惰性 stub（layout/capabilities 均 null 安全）。
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    ViewerChromeOutlet: () => null,
+    ViewerChromePortal: () => null,
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => null,
+    useViewerChromeMenuActions: () => null,
+    useViewerChromeZoom: () => null,
+    createViewerChromeRegistry: () => null,
     Tooltip: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
     TooltipTrigger: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),
     TooltipContent: ({ children }: { children?: ReactNode }) => createElement('div', null, children),

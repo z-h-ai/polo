@@ -415,6 +415,12 @@ interface ChatDisplayProps {
    * keep the current presentation untouched.
    */
   projectComposer?: boolean
+  /**
+   * POO-618 定案 Q3 — the @ 弹层三张脸的「查看全部资料」出口: switches to the
+   * project files view (ChatPage's existing projectTab entry). Absent → the
+   * faces render without the jump button.
+   */
+  onOpenProjectFilesView?: () => void
   /** POO-253: ephemeral project-skill draft cards — anchored into the
    * message stream at the chronological position where each draft was
    * proposed (chat-anchored-cards.ts), no longer pinned to the bottom. */
@@ -739,6 +745,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectAsset,
   onOpenProjectEntry,
   onOpenProjectFile,
+  onOpenProjectFilesView,
   projectComposer,
   projectSkillDraftCards,
   projectPromptDraftCards,
@@ -885,6 +892,15 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
           productSpaceId: sessionProductSpaceId!,
           projectId: sessionProjectIdForMention!,
           q,
+          limit: 20,
+        }),
+        // POO-618 定案 Q1: the bare-`@` 资料货架 — the same scope triple, the
+        // active view's recent-first order, shelf budget 20.
+        listDefault: () => window.electronAPI.pcListAssets({
+          workspaceId,
+          productSpaceId: sessionProductSpaceId!,
+          projectId: sessionProjectIdForMention!,
+          view: 'active',
           limit: 20,
         }),
       }
@@ -2638,6 +2654,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
     onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
     projectAssetMention,
+    // POO-618 定案 Q3: the @ 弹层空态脸的「查看全部资料」跳转。
+    onOpenProjectFilesView,
     // POO-205 C7b (P1-5): committed-scope PROJECT sessions
     // (enterprise space sessions and, POO-269 UI-2b, personal
     // project sessions) get NO personal scope surfaces — empty
@@ -2716,6 +2734,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     projectAssetRefsValue,
     onProjectAssetRefsChange,
     projectAssetMention,
+    onOpenProjectFilesView,
     isCommittedScopeSession,
     sources,
     session?.enabledSourceSlugs,

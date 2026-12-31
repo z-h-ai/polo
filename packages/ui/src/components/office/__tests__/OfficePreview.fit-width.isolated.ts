@@ -112,6 +112,7 @@ async function renderDocx(): Promise<{
   container: HTMLElement
   getByTitle: ReturnType<typeof import('@testing-library/react')['getByTitle']>
   getByTestId: ReturnType<typeof import('@testing-library/react')['getByTestId']>
+  queryByTestId: ReturnType<typeof import('@testing-library/react')['queryByTestId']>
 }> {
   const rendered = render(createElement(OfficePreview, baseProps))
   await waitFor(() => expect(rendered.getByTestId('office-docx-content')).toBeTruthy())
@@ -194,5 +195,16 @@ describe('OfficePreview 适合宽度', () => {
     clickFitWidth(getByTitle, getByTestId)
     expect(container.textContent ?? '').toContain('100%')
     expect(container.textContent ?? '').not.toContain('125%')
+  })
+
+  it('POO-585: the pill no longer carries a separate 适合宽度 button — the menu is the one entry', async () => {
+    // POO-585 §0: office-preview-fit-width is one of the three testids that
+    // DISAPPEAR — 适合宽度 stays reachable only through the merged ZoomControl
+    // menu (the helper above already drives that path for every behavior).
+    const { queryByTestId, getByTestId, getByTitle } = await renderDocx()
+    expect(queryByTestId('office-preview-fit-width')).toBeNull()
+    // The menu path still answers.
+    fireEvent.click(getByTitle('viewer.zoomOptions'))
+    expect(getByTestId('viewer-zoom-fit-width')).toBeTruthy()
   })
 })

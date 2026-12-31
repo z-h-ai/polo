@@ -21,6 +21,7 @@ import type {
   BrowserAreaFlashTabPayload,
   BrowserAreaControlChangedPayload,
   BrowserAreaShortcutNudgePayload,
+  BrowserAreaZoomNudgePayload,
   BrowserPaneFindResultPayload,
   BrowserAreaFileFallbackPayload,
   BrowserElementPickerEvent,
@@ -132,6 +133,9 @@ export interface BroadcastEventMap {
   // POO-265 U7: area shortcut nudges (find bar / address bar).
   [RPC_CHANNELS.browserArea.FIND_REQUESTED]: [payload: BrowserAreaShortcutNudgePayload]
   [RPC_CHANNELS.browserArea.FOCUS_ADDRESS]: [payload: BrowserAreaShortcutNudgePayload]
+  // POO-585 (plan §2.4): a zoom shortcut on a built-in-viewer file tab — the
+  // viewer host routes it through the viewer chrome registry (registry.requestZoom).
+  [RPC_CHANNELS.browserArea.ZOOM_REQUESTED]: [payload: BrowserAreaZoomNudgePayload]
   // POO-265 U7: findInPage results.
   [RPC_CHANNELS.browserPane.FIND_RESULT]: [payload: BrowserPaneFindResultPayload]
   // POO-265 U8: a file open fell back to the sandbox viewer (no file tab).

@@ -16,8 +16,13 @@ const { writeTextFile, readTextFile, describeFile, listHistoryFor, restoreHistor
 const { resetWriteGrantsForTests, checkWriteGrant: _unused } = await import('../grants')
 const { describe: bunDescribe, it, expect, beforeAll } = await import('bun:test')
 
-const WORK = join(configDir, 'workspace')
-const SESSION = join(configDir, 'sessions', 's1')
+// 工作区/会话领地必须与 POLO_AI_CONFIG_DIR 分离：POO-450 模型里 config 内部
+// 一律 blocked（除 sessionDir），夹具若把 workspace 放进 configDir，被测的
+// blocked 拒绝（write-pipeline 缺口修复）会把 own 写入一并拒掉。configDir
+// 只留作 config-internal 沙盒（『blocks ~/.polo-ai internals』用例用）。
+const workRoot = mkdtempSync(join(tmpdir(), 'polo450-work-'))
+const WORK = join(workRoot, 'workspace')
+const SESSION = join(workRoot, 'sessions', 's1')
 const FILE = join(WORK, 'plan.md')
 const ctx = { sessionDir: SESSION, workspaceDir: WORK, sessionId: 's1', workspaceId: 'w1' }
 
@@ -62,7 +67,8 @@ bunDescribe('write pipeline (POO-450 U2)', () => {
     expect(readFileSync(FILE, 'utf-8')).toBe('base\n')
   })
 
-  it('is atomic: a failing write leaves the target unchanged and history has the pre-change snapshot', async () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：chmod 制造的不可写/不可读在 root 下失效，本用例的失败语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-76e-1kb47pr8l）。
+  it.skipIf(process.getuid?.() === 0)('is atomic: a failing write leaves the target unchanged and history has the pre-change snapshot', async () => {
     const rev = await seed('before\n')
     // Make the target directory read-only so the temp write fails.
     chmodSync(WORK, 0o555)
@@ -102,16 +108,24 @@ bunDescribe('write pipeline (POO-450 U2)', () => {
     if (result.status === 'refused') expect(result.reason).toBe('too-large')
   })
 
+  // 真回归上报（POO-628 审查探针）：产品 write 管线缺 blocked 判定——
+  // resolveWriteScope 判出 config-internal 后 writeTextFile/writeBinaryFile
+  // 不再检查 scope，直接进 grant 门（POO-450 时代既有缺口，探针实证
+  // remembered-grants.json 被改写）。产品已补 blocked 拒绝（write-pipeline
+  // writeTextFile/writeBinaryFile），本用例全平台钉住该拒绝——不再依赖
+  // darwin 符号链接 TMPDIR 下 validateFilePath 的形状错位「碰巧拒绝」。
   it('blocks ~/.polo-ai internals outside the session dir', async () => {
     const internal = join(configDir, 'remembered-grants.json')
     writeFileSync(internal, '{"version":1,"scopes":{}}')
     const result = await writeTextFile({ path: internal, content: 'evil', reason: 'ai-edit' }, ctx)
     expect(result.status).toBe('refused')
     if (result.status === 'refused') expect(result.reason).toBe('out-of-scope')
+    // 拒绝必须落在写盘前：原内容原样，不得被 'evil' 覆盖。
+    expect(readFileSync(internal, 'utf-8')).toBe('{"version":1,"scopes":{}}')
   })
 
   it('history: list + read + restore round-trip', async () => {
-    const file = join(configDir, 'workspace', 'roundtrip.md')
+    const file = join(WORK, 'roundtrip.md')
     await writeTextFile({ path: file, content: 'one\n', reason: 'self-save', origin: { kind: 'user' } }, ctx)
     await writeTextFile({ path: file, content: 'two\n', reason: 'ai-edit', origin: { kind: 'assistant', toolUseId: 't1' } }, ctx)
     const history = listHistoryFor(file)

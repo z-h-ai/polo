@@ -95,19 +95,29 @@ const registryDouble = {
   registered: [] as Array<{ workspaceId: string; platform: string }>,
   unregistered: [] as Array<{ workspaceId: string; platform: string }>,
   restored: [] as Array<{ workspaceId: string; platform: string }>,
+  /** P2-A: the live adapter slot per workspace — the bounce's identity gate
+   * reads getAdapterFor; the double models the slot the way the real
+   * registry does (register installs the occupant, unregister clears it). */
+  slots: new Map<string, unknown>(),
   reset() {
     this.registered = []
     this.unregistered = []
     this.restored = []
+    this.slots.clear()
   },
   asRegistry() {
     return {
       registerExternalAdapter: async (workspaceId: string, adapter: unknown) => {
         this.registered.push({ workspaceId, platform: 'lark' })
-        void adapter
+        this.slots.set(workspaceId, adapter)
       },
       unregisterExternalAdapter: async (workspaceId: string, platform: string) => {
         this.unregistered.push({ workspaceId, platform })
+        this.slots.delete(workspaceId)
+      },
+      getAdapterFor: (workspaceId: string, platform: string) => {
+        void platform
+        return this.slots.get(workspaceId)
       },
       restorePlatform: async (workspaceId: string, platform: string) => {
         this.restored.push({ workspaceId, platform })
@@ -239,6 +249,10 @@ if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   fi
   echo '[event] ready event_key=im.message.receive_v1' >&2
   if read _; then :; fi
+  # P3-b (复审修复): an injectable stdin-EOF exit delay — a DETERMINISTIC
+  # bounce window (the consumer's stop awaits this exit; set
+  # U7_CONSUME_EOF_DELAY BEFORE the channel spawns so the env bakes in).
+  if [ -n "$U7_CONSUME_EOF_DELAY" ]; then sleep "$U7_CONSUME_EOF_DELAY"; fi
   echo "stdin-eof" >> "$U7_CALL_LOG"
   exit 0
 fi
@@ -270,6 +284,21 @@ async function eventuallyU7(check: () => boolean, timeoutMs = 10_000, stepMs = 2
 
 const readLog = (): string => readFileSync(process.env.U7_CALL_LOG!, 'utf-8')
 
+/** P3-b (复审修复): drive the bounce through its real entry (the reconnect
+ * watch's onReconnect hands the live channel here; journey C1 covers the
+ * bus.log trigger end to end) — the private method is reached the same way
+ * the restore-pair tests reach the restore path: deterministically. */
+const bounceOf = (
+  orchestrator: ReturnType<typeof getFeishuChannelOrchestrator>,
+  channel: unknown,
+): Promise<void> =>
+  (orchestrator as unknown as { bounceChannelAfterBusReconnect: (c: unknown) => Promise<void> })
+    .bounceChannelAfterBusReconnect(channel)
+
+/** Real consumer spawns only (the restore preflight's --dry-run excluded). */
+const realConsumeSpawns = (): number =>
+  readLog().split('\n').filter(l => l.startsWith('args: event consume') && !l.includes('--dry-run')).length
+
 beforeEach(() => {
   // Full connectors-state reset: the instance store (rows leak between
   // tests otherwise), the driver homes and the markers.
@@ -280,6 +309,7 @@ beforeEach(() => {
   rmSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'permanent-seen'), { force: true })
   delete process.env.U7_DRYRUN_DELAY
+  delete process.env.U7_CONSUME_EOF_DELAY
   diagRecords.length = 0
   currentPushes = []
 })
@@ -677,6 +707,66 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
     } finally {
       rmSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), { force: true })
       await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    }
+  }, 30_000)
+
+  test('复审 (P3-b): 同 key 并发 bounce → in-flight 去重，只换血一次', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
+    await eventuallyU7(() => realConsumeSpawns() >= 1)
+    const channel = orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })
+    expect(channel).toBeDefined()
+    const baseline = realConsumeSpawns()
+    const first = bounceOf(orchestrator, channel)
+    // The second trigger lands INSIDE the first's stop window; landing just
+    // after would be harmless too (the stale-watch guard no-ops an old ref).
+    await sleep(100)
+    const second = bounceOf(orchestrator, channel)
+    await Promise.all([first, second])
+    // Exactly ONE bounce ran → ONE chain teardown + ONE restart.
+    await eventuallyU7(() => realConsumeSpawns() >= baseline + 1)
+    expect(realConsumeSpawns()).toBe(baseline + 1)
+    expect(diagRecords.filter(r => r.event === 'connector_channel_bounce' && r.ok === true)).toHaveLength(1)
+    expect(registryDouble.unregistered).toHaveLength(1)
+    expect(orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeDefined()
+    await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+  }, 30_000)
+
+  test('复审 (P3-b): bounce 窗口内断开（行删除）→ 复核放弃，不起新消费者、不留孤儿 daemon', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    // A 2s stdin-EOF exit delay bakes into THIS channel's consumer (set
+    // BEFORE the spawn) — the deterministic bounce window, same discipline
+    // as the restore preflight's U7_DRYRUN_DELAY.
+    process.env.U7_CONSUME_EOF_DELAY = '2'
+    try {
+      connectedRow()
+      await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
+      await eventuallyU7(() => realConsumeSpawns() >= 1)
+      const channel = orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })
+      expect(channel).toBeDefined()
+      const bounceDone = bounceOf(orchestrator, channel)
+      // Mid-window (the consumer sleeps on its EOF delay): the row is
+      // removed the way a user disconnect leaves it.
+      await sleep(300)
+      removeConnectorInstance(ACCOUNT, SPACE, 'feishu')
+      await bounceDone
+      // The recheck caught it: NO restart (no orphan consumer)…
+      expect(realConsumeSpawns()).toBe(1)
+      // … no bounce outcome diag (abandoned before any restart attempt)…
+      expect(diagRecords.filter(r => r.event === 'connector_channel_bounce')).toHaveLength(0)
+      // … and NO orphan daemon: the teardown still ran (event-stop + the
+      // identity-gated unregister of OUR adapter).
+      await eventuallyU7(() => readLog().includes('event-stop:'))
+      expect(registryDouble.unregistered).toEqual([{ workspaceId: WORKSPACE_ID, platform: 'lark' }])
+      expect(orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeUndefined()
+      expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')).toBeUndefined()
+    } finally {
+      delete process.env.U7_CONSUME_EOF_DELAY
     }
   }, 30_000)
 

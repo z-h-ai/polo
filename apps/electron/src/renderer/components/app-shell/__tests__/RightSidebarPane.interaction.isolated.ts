@@ -110,6 +110,10 @@ mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  // POO-585 U10: the pane consumes the viewer chrome infra — the REAL
+  // registry/portal module by file path (pure react/react-dom); the factory
+  // wrapper RECORDS every registry the pane mints (per-area scoping assert).
+  const viewerChrome = require(`${new URL('../../../../../../../packages/ui/src/components/overlay/', import.meta.url).pathname}viewer-chrome.tsx`)
   const { createElement } = require('react')
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
@@ -168,8 +172,19 @@ mock.module('@polo-ai/ui', () => {
     isPreviewableFileName,
     legacyOfficeKind,
     usePlatform,
+    // POO-585 U10: the real viewer chrome, with the pane's registry factory
+    // wrapped so tests can observe the per-area instances.
+    ...viewerChrome,
+    createViewerChromeRegistry: () => {
+      const registry = viewerChrome.createViewerChromeRegistry()
+      createdViewerChromeRegistries.push(registry)
+      return registry
+    },
   }
 })
+
+/** POO-585 U10: every registry the pane/carrier minted, in mint order. */
+const createdViewerChromeRegistries: any[] = []
 
 // The pane imports dispatchGenUiAppPin / dispatchGenUiAppPublish from the
 // GenUiAppCard module path — capture the dispatched save events here (the ⋯
@@ -306,6 +321,8 @@ const { browserInstancesMapAtom } = await import('@/atoms/browser-pane')
 const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
 const { RightSidebarPane } = await import('../RightSidebarPane')
 const { PANEL_EDGE_INSET } = await import('../panel-constants')
+// POO-585 U10: the (mock-resolved) viewer chrome pieces the portal test renders.
+const { ViewerChromeProvider, ViewerChromePortal } = await import('@polo-ai/ui')
 
 const WS = 'ws-a'
 const SESSION = 'sess-1'
@@ -406,6 +423,7 @@ afterEach(() => {
   pinEvents.length = 0
   publishEvents.length = 0
   canvasReloadRejects = false
+  createdViewerChromeRegistries.length = 0
   window.localStorage.clear()
 })
 
@@ -472,6 +490,71 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(view.getByTestId('browser-area-canvas-version').textContent).toBe('v3')
     // ⋯ menu exists on the app tab (the POO-341 four items live in it).
     expect(view.getByTestId('browser-area-canvas-menu')).toBeTruthy()
+  })
+
+  // ---------------------------------------------------------------------------
+  // POO-585 U10 — the tabbed-host contract: the pane mints ONE viewer chrome
+  // registry per AREA, the file tab's row 2 carries the controls outlet, and
+  // a viewer-side portal (same registry) teleports INTO that outlet.
+  // ---------------------------------------------------------------------------
+
+  it('POO-585: a file tab renders the row-2 controls outlet; a web tab does not', () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: 'f1', kind: 'file-html', title: 'report.html', url: 'polo-file://local/tmp/report.html' },
+    ])
+    const view = mountPane(store)
+    expect(createdViewerChromeRegistries).toHaveLength(1)
+    const outlet = view.getByTestId('browser-area-row2-controls')
+    // the outlet lives INSIDE row 2 (the nav row), before the ⋯
+    expect(view.getByTestId('browser-area-nav-row').contains(outlet)).toBe(true)
+    view.unmount()
+
+    const webStore = createStore()
+    seedArea(webStore, [{ id: 'w1', title: 'Docs', url: 'https://example.com/docs' }])
+    const webView = mountPane(webStore)
+    expect(webView.getByTestId('browser-area-nav-row')).toBeTruthy()
+    expect(webView.queryByTestId('browser-area-row2-controls')).toBeNull()
+  })
+
+  it('POO-585: a viewer-side ViewerChromePortal with the pane\'s registry teleports INTO the row-2 outlet', () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: 'f1', kind: 'file-html', title: 'report.html', url: 'polo-file://local/tmp/report.html' },
+    ])
+    const view = mountPane(store)
+    const registry = createdViewerChromeRegistries[0]
+    expect(registry).toBeTruthy()
+    // The outlet registered itself on THIS registry (setOutlet ran).
+    // A standalone viewer tree sharing the registry portals into it — the
+    // same mechanism FileTabContent's viewers use under the Provider.
+    const probe = render(createElement(ViewerChromeProvider, {
+      registry,
+      children: createElement(ViewerChromePortal, null, createElement('div', { 'data-testid': 'poo585-portal-probe' }, 'controls')),
+    }))
+    const outlet = view.getByTestId('browser-area-row2-controls')
+    expect(outlet.querySelector('[data-testid="poo585-portal-probe"]')).toBeTruthy()
+    probe.unmount()
+    view.unmount()
+  })
+
+  it('POO-585: a conversation switch mints a NEW registry for the next area (stale caps cannot leak across)', async () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: 'f1', kind: 'file-html', title: 'report.html', url: 'polo-file://local/tmp/report.html' },
+    ])
+    const view = mountPane(store)
+    const firstRegistry = createdViewerChromeRegistries[0]
+    seedArea(store, [
+      { id: 'g1', kind: 'file-html', title: 'other.md', url: '/tmp/sess/other.md' },
+    ], {}, 'sess-2')
+    view.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
+      layoutKey: 'ws-a:sess-2', getLayoutRect: () => null,
+      currentSessionId: 'sess-2', activeWorkspaceId: WS, remoteWorkspaceId: null, visible: true,
+    } as never)))
+    await act(async () => {})
+    expect(createdViewerChromeRegistries.length).toBeGreaterThanOrEqual(2)
+    expect(createdViewerChromeRegistries[createdViewerChromeRegistries.length - 1]).not.toBe(firstRegistry)
   })
 
   it('POO-341: switching between two app tabs REMOUNTS the carrier host per tab and only unembeds (never destroys)', async () => {

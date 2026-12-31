@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { createCipheriv, hkdfSync } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -9,10 +9,16 @@ import type { AdminLlmConnection } from '@polo-ai/shared/admin'
 import type { HandlerFn, RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import * as realNativeInstallationContract from '../../../../shared/src/admin/native-installations-contract'
+// POO-611: the official sub-agents cache/roster modules are imported by admin.ts
+// through their package subpaths (NOT the mocked '@polo-ai/shared/admin'
+// barrel), so the real implementations run inside these harness tests — the
+// cache file lands in the per-test sandbox via POLO_AI_CONFIG_DIR.
+import { getOfficialSubAgentsCachePath, readOfficialSubAgentsCache, resetOfficialSubAgentsCacheForTests, writeOfficialSubAgentsCache } from '../../../../shared/src/admin/official-sub-agents-cache'
+import { listEffectiveOfficialSubAgents } from '../../../../shared/src/agent/delegate/library/official'
 import { LOCAL_ADMIN_ERROR_CODES as realLocalAdminErrorCodes, type AdminDesktopLoginInitInput, type AdminErrorCode } from '../../../../shared/src/admin/types'
 import { getSafeAdminErrorMessage as realGetSafeAdminErrorMessage } from '../../../../shared/src/admin/client'
 import { CredentialStorageError as realCredentialStorageError } from '../../../../shared/src/credentials/backends/secure-storage'
-import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
+import { disableDiagLog, enableDiagLog, onDiagEvent, readDiagTail } from '@polo-ai/shared/diagnostics'
 import {
   analyzeCreatorAppPayload as realAnalyzeCreatorAppPayload,
   createCanonicalCreatorAppBundle as realCreateCanonicalCreatorAppBundle,
@@ -2306,6 +2312,329 @@ describe('registerAdminHandlers', () => {
     await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
 
     expect(configState.compactionAutomation).toBe(false)
+  })
+
+  // ============================================================
+  // POO-611: official sub-agents sync wiring（官方清单客户端链路）
+  // ============================================================
+
+  /**
+   * 缓存文件沙箱（存储纪律同 brain-library-service.test.ts）：把
+   * POLO_AI_CONFIG_DIR 指到一次性目录（缓存模块按**调用时**的 env 解析），
+   * afterEach 恢复。绝不触碰真实 ~/.polo-ai。
+   */
+  const officialRosterSandbox = mkdtempSync(join(tmpdir(), 'polo-admin-official-roster-'))
+  let savedConfigDirBeforeRosterTests: string | undefined
+  let rosterSandboxActive = false
+  const savedRosterModuleState = () => {
+    resetOfficialSubAgentsCacheForTests()
+  }
+  function useRosterSandbox(): void {
+    if (!rosterSandboxActive) {
+      savedConfigDirBeforeRosterTests = process.env.POLO_AI_CONFIG_DIR
+      rosterSandboxActive = true
+    }
+    process.env.POLO_AI_CONFIG_DIR = officialRosterSandbox
+    savedRosterModuleState()
+  }
+
+  // POO-610（C4 移交⑤ 测试卫生）：沙箱目录随套件收尾清掉（此前只恢复 env
+  // 不清盘，临时目录会随测试进程残留）。
+  afterAll(() => {
+    restoreRosterSandbox()
+    rmSync(officialRosterSandbox, { recursive: true, force: true })
+  })
+  function restoreRosterSandbox(): void {
+    if (!rosterSandboxActive) return
+    rosterSandboxActive = false
+    if (savedConfigDirBeforeRosterTests === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = savedConfigDirBeforeRosterTests
+    savedRosterModuleState()
+  }
+  afterEach(restoreRosterSandbox)
+
+  /** 合法下发条目夹具（逐字段按需覆写）。 */
+  function rosterEntry(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: 'ag-3f2a9c1b7d',
+      name: '定方案',
+      description: '需求清楚后比较做法、拿定主意，给出别人照着做的结论',
+      tier: 'gatekeeper',
+      tools: { mode: 'custom', names: ['read', 'grep', 'find', 'ls', 'bash'] },
+      brief: 'Compare approaches once the requirement is clear and settle on one.',
+      ...overrides,
+    }
+  }
+
+  function rosterTokens(): void {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+  }
+
+  it('persists a valid officialSubAgents roster from the sync response into the device cache (POO-611)', async () => {
+    rosterTokens()
+    useRosterSandbox()
+    const roster = [
+      rosterEntry({ id: 'ag-aaaaaaaaaa1', name: '定方案' }),
+      rosterEntry({ id: 'ag-bbbbbbbbbb2', name: '跑腿', tier: 'runner', tools: { mode: 'custom', names: ['read'] } }),
+    ]
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      delegatePolicy: { version: 1, tiers: { gatekeeper: { defaultModel: 'gk-x', models: ['gk-x'] } } },
+      officialSubAgents: { version: 1, agents: roster },
+    })
+    // SA-C4-01 附带：全部合法（outcome ok）不落诊断。
+    const syncEvents: any[] = []
+    const off = onDiagEvent(record => {
+      if (record.event === 'sub_agents_sync') syncEvents.push(record)
+    })
+    enableDiagLog()
+    try {
+      const { syncConnections } = createHarness()
+
+      const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+      expect(result).toMatchObject({ success: true })
+      // 存储纪律：缓存文件落点在沙箱临时目录内（绝不触碰真实 ~/.polo-ai）。
+      expect(getOfficialSubAgentsCachePath().startsWith(officialRosterSandbox)).toBe(true)
+      // 缓存文件内容＝合法条目（顺序同下发）。
+      const cached = readOfficialSubAgentsCache()
+      expect(cached).toHaveLength(2)
+      expect(cached.map(entry => entry.name)).toEqual(['定方案', '跑腿'])
+      expect(cached[0]!.tools).toEqual({ mode: 'custom', names: ['read', 'grep', 'find', 'ls', 'bash'] })
+      // 生效清单（定义形状）已切到下发清单：source delivered、id 用下发 id。
+      const effective = listEffectiveOfficialSubAgents()
+      expect(effective.map(def => def.name)).toEqual(['定方案', '跑腿'])
+      expect(effective.map(def => def.source)).toEqual(['delivered', 'delivered'])
+      expect(effective.map(def => def.id)).toEqual(['ag-aaaaaaaaaa1', 'ag-bbbbbbbbbb2'])
+      // POO-610（C4 移交⑤ 三小用例之三）：夹具捕获的 setAdminDelegatePolicy
+      // 入参不含清单数据——同一响应同时带 delegatePolicy 与 roster，存下的
+      // policy 只有策略形状（version/tiers），绝无 officialSubAgents 键或任
+      // 何 roster id/条目名（清单走独立缓存文件，config.json 不沾）——清单
+      // 变化才不可能触发协调器重建。
+      const storedPolicy = configState.delegatePolicy as Record<string, unknown> | undefined
+      expect(storedPolicy).toBeDefined()
+      expect(storedPolicy).not.toHaveProperty('officialSubAgents')
+      expect(JSON.stringify(storedPolicy)).not.toContain('ag-aaaaaaaaaa1')
+      expect(JSON.stringify(storedPolicy)).not.toContain('定方案')
+      expect(JSON.stringify(storedPolicy)).not.toContain('agents')
+      // 全部合法＝ok，不落 sub_agents_sync 诊断。
+      expect(syncEvents).toEqual([])
+    } finally {
+      off()
+      disableDiagLog()
+    }
+  })
+
+  it('writes an empty cache and falls back to the built-ins when the roster field is absent (POO-611)', async () => {
+    rosterTokens()
+    useRosterSandbox()
+    // 上一轮同步留下的非空缓存。
+    writeOfficialSubAgentsCache([rosterEntry()] as any)
+    expect(readOfficialSubAgentsCache()).toHaveLength(1)
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic', // 无 officialSubAgents 字段
+    })
+    // POO-610（C4 移交⑤ 三小用例之二）：字段缺失不落诊断的接线层断言——
+    // parseOfficialSubAgents 返回 undefined ＝ 未配置，同步侧不写 sub_agents_sync。
+    const syncEvents: any[] = []
+    const off = onDiagEvent(record => {
+      if (record.event === 'sub_agents_sync') syncEvents.push(record)
+    })
+    enableDiagLog()
+    try {
+      const { syncConnections } = createHarness()
+
+      const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+      expect(result).toMatchObject({ success: true })
+      // 字段缺失＝未配置：缓存整体覆盖为空数组、生效清单回落兜底两条、不落诊断。
+      expect(readOfficialSubAgentsCache()).toEqual([])
+      expect(listEffectiveOfficialSubAgents().map(def => def.name)).toEqual(['探查', '通用'])
+      expect(syncEvents).toEqual([])
+    } finally {
+      off()
+      disableDiagLog()
+    }
+  })
+
+  it('drops invalid entries one by one and lands a sub_agents_sync diag (POO-611)', async () => {
+    rosterTokens()
+    useRosterSandbox()
+    // 名字用字母区分（保留名归一键剥数字——纯数字编号的名字会同键互撞）。
+    const agents = Array.from({ length: 8 }, (_, i) => rosterEntry({ id: `ag-roster${i}aaa`, name: `条目${'abcdefgh'[i]}` }))
+    agents[5] = rosterEntry({ id: 'BAD-ID', name: '坏条目' })
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      officialSubAgents: { version: 1, agents },
+    })
+    const syncEvents: any[] = []
+    const off = onDiagEvent(record => {
+      if (record.event === 'sub_agents_sync') syncEvents.push(record)
+    })
+    enableDiagLog()
+    try {
+      const { syncConnections } = createHarness()
+
+      const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+      expect(result).toMatchObject({ success: true })
+      // 坏条只丢坏条：其余 7 条生效（SA-C4-03）。
+      expect(readOfficialSubAgentsCache()).toHaveLength(7)
+      expect(syncEvents).toEqual([
+        expect.objectContaining({ event: 'sub_agents_sync', outcome: 'dropped_invalid', count: 1 }),
+      ])
+    } finally {
+      off()
+      disableDiagLog()
+    }
+  })
+
+  it('lands an unsupported_version diag for a wrong-versioned roster and falls back (POO-611)', async () => {
+    rosterTokens()
+    useRosterSandbox()
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      officialSubAgents: { version: 2, agents: [rosterEntry()] },
+    })
+    const syncEvents: any[] = []
+    const off = onDiagEvent(record => {
+      if (record.event === 'sub_agents_sync') syncEvents.push(record)
+    })
+    enableDiagLog()
+    try {
+      const { syncConnections } = createHarness()
+
+      const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+      expect(result).toMatchObject({ success: true })
+      // version≠1：清单作空、回落兜底、unsupported_version（SA-C4-05）。
+      expect(readOfficialSubAgentsCache()).toEqual([])
+      expect(listEffectiveOfficialSubAgents().map(def => def.name)).toEqual(['探查', '通用'])
+      expect(syncEvents).toEqual([
+        expect.objectContaining({ event: 'sub_agents_sync', outcome: 'unsupported_version', count: 0 }),
+      ])
+    } finally {
+      off()
+      disableDiagLog()
+    }
+  })
+
+  it('a cache-write failure only lands a diag and never fails the sync (POO-611)', async () => {
+    rosterTokens()
+    useRosterSandbox()
+    // 让缓存路径不可创建：以一个「文件」为父目录（mkdirSync ENOTDIR）。
+    const blocker = join(officialRosterSandbox, 'blocker')
+    writeFileSync(blocker, 'x', 'utf8')
+    process.env.POLO_AI_CONFIG_DIR = join(blocker, 'child')
+    savedRosterModuleState()
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      officialSubAgents: { version: 1, agents: [rosterEntry()] },
+    })
+    const syncEvents: any[] = []
+    const off = onDiagEvent(record => {
+      if (record.event === 'sub_agents_sync') syncEvents.push(record)
+    })
+    enableDiagLog()
+    try {
+      const { syncConnections } = createHarness()
+
+      const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+      // 写缓存抛错不影响 admin 同步本身，只落一条 write_failed 诊断（SA-C4-10）。
+      expect(result).toMatchObject({ success: true })
+      expect(syncEvents).toEqual([
+        expect.objectContaining({ event: 'sub_agents_sync', outcome: 'write_failed', count: 0 }),
+      ])
+      // POO-610（C4 移交③，审查 T5）：errorSummary = 固定机器词 + errno/
+      // syscall（machineWordDiagSummary，照 brain_library_write 先例——缓存
+      // 写错误消息内嵌本地路径，message 本体永不过网）。ENOTDIR 来自
+      // atomicWriteFileSync 的 mkdirSync（配置目录父级是一个文件）。
+      expect(String(syncEvents[0]!.errorSummary)).toBe('write_failed errno=ENOTDIR syscall=mkdir')
+      expect(String(syncEvents[0]!.errorSummary)).not.toContain(officialRosterSandbox)
+    } finally {
+      off()
+      disableDiagLog()
+    }
+  })
+
+  it('static guard: setAdminDelegatePolicy has exactly one production call site — admin.ts (POO-611)', () => {
+    // POO-611 P2-8 的静态半边：官方清单走独立缓存文件活读，绝不改写
+    // delegatePolicy（config.json）——生产源码里 setAdminDelegatePolicy 的
+    // 调用点必须只有 admin.ts 一处，清单变化才不可能触发协调器重建。
+    // 口径（POO-610 C2 复查移交④收紧）：只数**调用出现**且带词边界
+    // （`(?<![\w$])setAdminDelegatePolicy\s*\(`——`fooSetAdminDelegatePolicy(`
+    // 这类更长标识符不算）；注释提及与 `export function` 定义行不算；
+    // **import 别名**（`setAdminDelegatePolicy as …`）本身就是违规——改名
+    // 后的调用点会逃过调用扫描，一律列出。
+    const repoRoot = join(import.meta.dir, '..', '..', '..', '..', '..')
+    const sourceRoots = [
+      join(repoRoot, 'packages', 'shared', 'src'),
+      join(repoRoot, 'packages', 'server-core', 'src'),
+      join(repoRoot, 'packages', 'server', 'src'),
+      join(repoRoot, 'packages', 'pi-agent-server', 'src'),
+      join(repoRoot, 'apps', 'electron', 'src'),
+    ]
+    const offenders: string[] = []
+    const scan = (dir: string): void => {
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        const fullPath = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (entry.name === 'node_modules' || entry.name === '__tests__' || entry.name === 'dist') continue
+          scan(fullPath)
+          continue
+        }
+        if (!/\.(ts|tsx|cts|mts)$/.test(entry.name)) continue
+        if (/\.(test|isolated)\./.test(entry.name)) continue
+        let text: string
+        try {
+          text = readFileSync(fullPath, 'utf8')
+        } catch {
+          continue
+        }
+        const calls = text.split('\n').filter(line => {
+          const trimmed = line.trim()
+          if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return false
+          if (trimmed.includes('export function setAdminDelegatePolicy')) return false
+          // import 别名：`setAdminDelegatePolicy as X`（X 改名后的调用点会
+          // 逃过调用扫描）——本身就是违规，不数进 calls（下方单独计）。
+          if (/setAdminDelegatePolicy\s+as\s+/.test(line)) return false
+          return /(?<![\w$])setAdminDelegatePolicy\s*\(/.test(line)
+        })
+        const aliasImports = text.split('\n').filter(line => {
+          const trimmed = line.trim()
+          if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return false
+          return /setAdminDelegatePolicy\s+as\s+/.test(line)
+        })
+        const hits = calls.length + aliasImports.length
+        if (hits > 0) offenders.push(`${fullPath.replaceAll('\\', '/')} (${hits})`)
+      }
+    }
+    for (const root of sourceRoots) scan(root)
+    expect(offenders).toEqual([`${join(repoRoot, 'packages', 'server-core', 'src', 'handlers', 'rpc', 'admin.ts')} (1)`])
   })
 
   it('fires the session manager thinking-policy re-resolution only when the policy changed (POO-435)', async () => {

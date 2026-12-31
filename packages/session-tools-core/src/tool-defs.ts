@@ -256,13 +256,13 @@ export const DelegateSchema = z.object({
   // POO-556 brain library: named reference to a sub-agent (exact name match
   // against built-ins and deposited entries). MUST stay consistent with
   // DelegateToolInput.agent in the shared hand-rolled validator.
-  agent: z.string().min(1).max(60).optional().describe("Name a stored sub-agent to run this item (exact match). When given, omit 'tier' — the sub-agent's definition supplies tier and capability. Without it, dispatch is plain tier-based."),
+  agent: z.string().min(1).max(60).optional().describe("Name a sub-agent by EXACT name to run this item. When given, omit 'tier' — the sub-agent's definition supplies tier and capability. Without it, dispatch is plain tier-based."),
   // POO-553 第二裁定: the PARENT picks the brain's tool surface by task type.
   // Optional; the coordinator normalizes the default to 'read'. POO-553 审查
   // 修复: the FILE fence binds the FILE tools only — the bash tier's commands
   // are not path-fenced and can reach the network; restricted permission
   // modes (safe/ask) pin the capability to 'read'.
-  capability: z.enum(['read', 'write', 'bash']).optional().describe("Which tools the sub-brain gets — pick by the item's task type. 'read' (default): read/search/list only, for verification and research items. 'write': the read tools PLUS edit/write on files inside the working directory, for organizing material or drafting documents. 'bash': the write tools PLUS shell commands (cwd pinned to the working directory), for items that must run commands. The file fence binds the FILE tools at every tier (read/edit/write paths outside the working directory are denied and reported back, never retried); 'bash' commands themselves are NOT path-fenced — they run with full host reach, including the network. In restricted permission modes (safe/ask) the capability is pinned to 'read'. In unrestricted modes catastrophic commands (e.g. rm -rf on protected locations) are still denied without a confirmation card — the brain reports the denial and adjusts."),
+  capability: z.enum(['read', 'write', 'bash']).optional().describe("Which tools the sub-brain gets — pick by the item's task type. 'read' (default): read/search/list only, for verification and research items. 'write': the read tools PLUS edit/write on files inside the working directory, for organizing material or drafting documents. 'bash': the write tools PLUS shell commands (cwd pinned to the working directory), for items that must run commands. The file fence binds the FILE tools at every tier (read/edit/write paths outside the working directory are denied and reported back, never retried); 'bash' commands themselves are NOT path-fenced — they run with full host reach, including the network. In plan mode or ask mode the capability is pinned to 'read'. In unrestricted modes catastrophic commands (e.g. rm -rf on protected locations) are still denied without a confirmation card — the brain reports the denial and adjusts."),
   item: z.object({
     batchId: z.string().min(1),
     index: z.number().int().min(1),
@@ -1143,7 +1143,9 @@ The user will see a secure input UI with appropriate fields based on the auth mo
 
   request_user_input: `Ask the user 1-3 structured questions with selectable options when their answer changes the outcome of your work.
 
-Use this ONLY for product-level decisions that affect the user's results or permissions — never for internal implementation details or issues you can resolve yourself.
+Use this whenever the user must decide between options — product-level decisions that affect their results or permissions, or a choice only they can make. Never for internal implementation details or issues you can resolve yourself.
+
+**Boundaries:** progress and coordination questions ("is this done?", "are you still working on it?") go in plain text, not this tool. When inline cards are turned off for this session (\`render_ui\` is in neither your tool list nor \`<tool_catalog>\`), list the options as plain text — this tool never stands in for a \`render_ui\` card.
 
 **Rules:**
 - 1 to 3 questions per call; each question has 2 to 4 preset options.
@@ -1183,14 +1185,14 @@ Rules:
 - 'title' is a short item label for the step list — an item name, kept brief.
 - 'task' must be self-contained: the sub-brain sees ONLY this text, never your conversation.
 - 'tier': 'runner' for per-item reading/extraction, 'gatekeeper' for judgment, verification, or rule-setting.
-- 'capability' picks the sub-brain's tools BY TASK TYPE: 'read' (default) for verification/research items — read, search, list, connected data sources only; 'write' for organizing material or drafting documents — the read tools plus edit/write on files inside the working directory; 'bash' for items that must run commands — the write tools plus shell commands (cwd pinned to the working directory). The file fence binds the FILE tools: read/edit/write paths outside the working directory are denied and reported back. A 'bash' brain's commands themselves are NOT path-fenced — they run like the main session's own commands (full host reach, network included). Verification/judgment items must stay on 'read' — the referee holds no pen. In restricted permission modes (safe/ask) the capability is pinned to 'read' regardless of what you ask for.
+- 'capability' picks the sub-brain's tools BY TASK TYPE: 'read' (default) for verification/research items — read, search, list, connected data sources only; 'write' for organizing material or drafting documents — the read tools plus edit/write on files inside the working directory; 'bash' for items that must run commands — the write tools plus shell commands (cwd pinned to the working directory). The file fence binds the FILE tools: read/edit/write paths outside the working directory are denied and reported back. A 'bash' brain's commands themselves are NOT path-fenced — they run like the main session's own commands (full host reach, network included). A named sub-agent's tools and tier come from its definition, not from 'capability' — a judgment or review sub-agent may legitimately run read-only shell commands. In plan mode or ask mode every sub-brain is pinned to 'read' regardless of what you ask for.
 - For a batch, pass 'item' {batchId, index, total} and issue one call per item.
 - Only name 'model' when the tier default genuinely cannot do the job; a named model requires 'reason'.
 - The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read. If status is 'timed_out' or 'failed', treat that item as NOT done: either re-dispatch it (one fresh call per item) or do it yourself before assembling the deliverable — a batch is complete only when every item returned a usable result. EXCEPTION: failure code 'in_flight_limit' means the model gateway's in-flight ceiling refused to start the brain — do NOT re-dispatch immediately; finish or collect the results already in flight first, then re-dispatch.
 - The sub-brain cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
 - A 'bash' brain runs commands WITHOUT a default timeout: a long-lived command (a dev server, tail -f) occupies the brain until it is stopped — prefer finite commands for delegated items, or stop the delegation yourself.
 - Do NOT use this for trivial one-line lookups. When a 'write'/'bash' item produces files, the sub-brain works inside the working directory — you still assemble the FINAL deliverable yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.
-- 'agent' names a stored sub-agent by EXACT name: built-ins '探查' (scout — read tools for verification/research items) and '通用' (general — bash tools for items that must run commands), plus sub-agents your past delegations distilled into the brain library. When you pass 'agent', omit 'tier' — the sub-agent's definition supplies tier and capability, and an explicitly conflicting 'tier'/'capability' is rejected rather than silently replaced. 'title' and 'task' remain required. Omitting 'agent' changes nothing: dispatch stays plain tier-based.`,
+- 'agent' names a sub-agent by EXACT name. Official sub-agents are listed in the 'Named sub-agents' section at the end of this description; sub-agents the user created are listed in the <sub_agents> block at the end of the user message when present. When you pass 'agent', omit 'tier' — the sub-agent's definition supplies tier and capability, and an explicitly conflicting 'tier'/'capability' is rejected rather than silently replaced. 'title' and 'task' remain required. Omitting 'agent' changes nothing: dispatch stays plain tier-based.`,
 
 
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.
@@ -1225,7 +1227,7 @@ Use this tool when you need to transform large datasets (20+ rows) into structur
 
 **Security:** Runs in an isolated subprocess with no access to API keys or credentials. 30-second timeout.`,
 
-  render_ui: `Render 1-8 interactive UI cards inline in the chat with declarative JSON components.
+  render_ui: `Render 1-8 interactive UI cards inline in the chat with declarative JSON components, for moments when the user should decide, choose, confirm or act on data.
 
 Use this instead of plain text when the answer is actionable or data-dense. The component catalog below is the per-type guide — what each "type" is for and how it behaves.
 

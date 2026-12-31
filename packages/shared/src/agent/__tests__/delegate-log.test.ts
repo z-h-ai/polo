@@ -82,6 +82,67 @@ describe('delegate-log.jsonl 一条一字段（RC-01）', () => {
     expect(attachment.entries[0]!.capability).toBe('write');
     expect(attachment.ndjson).toContain('"capability":"write"');
   });
+
+  // POO-609（C2，SA-C2-10）：附件白名单加 agentSource（类别枚举）与
+  // toolCalls（整数计数）；`agent` 名、`agentId` 与 `tools` 清单不进附件
+  // ——外发内容边界：只发枚举与次数，不发名字与任何自由文本。
+  it('POO-609：agentSource 与 toolCalls 进附件；agent 名/agentId/tools 清单不进附件', () => {
+    const withSource: DelegateLogEntry = {
+      ...entry,
+      agent: '「探查」具名条目名',
+      agentId: 'usr_deadbeef01',
+      agentSource: 'user',
+      tools: ['read', 'grep', 'find', 'ls', 'bash'],
+      toolCalls: { bash: 1, read: 2, proxy: 3 },
+    };
+    const attachment = buildDelegateRecordsAttachment({ entries: [withSource], redact: (t) => t });
+    expect(attachment.entries[0]!.agentSource).toBe('user');
+    expect(attachment.entries[0]!.toolCalls).toEqual({ bash: 1, read: 2, proxy: 3 });
+    expect(attachment.ndjson).toContain('"agentSource":"user"');
+    expect(attachment.ndjson).toContain('"toolCalls":{"bash":1,"read":2,"proxy":3}');
+    // 名字与 id 不外发：序列化行里既无键也无值。
+    expect(attachment.ndjson).not.toContain('"agent"');
+    expect(attachment.ndjson).not.toContain('"agentId"');
+    expect(attachment.ndjson).not.toContain('usr_deadbeef01');
+    expect(attachment.ndjson).not.toContain('「探查」具名条目名');
+    expect(attachment.ndjson).not.toContain('"tools"');
+  });
+
+  it('POO-609：无 agentSource/toolCalls 的记录不产生空键（可选字段缺省即缺键）', () => {
+    const attachment = buildDelegateRecordsAttachment({ entries: [entry], redact: (t) => t });
+    expect(attachment.entries[0]!.agentSource).toBeUndefined();
+    expect(attachment.entries[0]!.toolCalls).toBeUndefined();
+    expect(attachment.ndjson).not.toContain('agentSource');
+    expect(attachment.ndjson).not.toContain('toolCalls');
+  });
+
+  // POO-609（审查 R4）：出站的 toolCalls 键过词表（七种内建名 + 'proxy'），
+  // 非法计数值一并剥掉——日志行可能来自磁盘（手改/旧版本），协议外键不出
+  // 附件；全部非法＝不带键（不产生空键）。
+  it('审查 R4：toolCalls 出附件前过键词表——协议外键与非有限计数剥掉', () => {
+    const dirty: DelegateLogEntry = {
+      ...entry,
+      toolCalls: {
+        bash: 2,
+        proxy: 1,
+        evil: 9,
+        read: Number.NaN,
+        write: -3,
+      } as unknown as DelegateLogEntry['toolCalls'],
+    };
+    const attachment = buildDelegateRecordsAttachment({ entries: [dirty], redact: (t) => t });
+    expect(attachment.entries[0]!.toolCalls).toEqual({ bash: 2, proxy: 1 });
+    expect(attachment.ndjson).toContain('"toolCalls":{"bash":2,"proxy":1}');
+    expect(attachment.ndjson).not.toContain('evil');
+    // 全部非法 → 不带键。
+    const allBad: DelegateLogEntry = {
+      ...entry,
+      toolCalls: { evil: 1 } as unknown as DelegateLogEntry['toolCalls'],
+    };
+    const empty = buildDelegateRecordsAttachment({ entries: [allBad], redact: (t) => t });
+    expect(empty.entries[0]!.toolCalls).toBeUndefined();
+    expect(empty.ndjson).not.toContain('toolCalls');
+  });
 });
 
 describe('诊断事件与反馈环（不带任务原文）', () => {

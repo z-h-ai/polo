@@ -5,10 +5,12 @@
  *   truth; ⌘Z inside the contentEditable (the editor's own undo — the U9
  *   file-level capture steps aside) reverts and re-saves; source ⇄ WYSIWYG
  *   toggle round-trips the content unchanged.
- * - UEE-13: a real double-click selects a word; the format strip's bold
- *   toggle writes **word** and autosaves; the heading <select> stepped via
- *   REAL keyboard (Esc closes the native popup, ArrowDown changes the level)
- *   writes the deeper heading level.
+ * - UEE-13 (POO-585 reality): a real double-click selects a word; the
+ *   selection bubble's Bold button writes **word** and autosaves (the
+ *   FormatStrip and its format-* testids are GONE — plan §1-⑪); a heading
+ *   level change rides the `#` SYNTAX only — a real `### ` typed at the
+ *   start of an H2 converts it to H3 (the heading <select> is gone with the
+ *   strip).
  * - UEE-14: the guard first — 表格附录.md (raw <table>) opens straight into
  *   SOURCE with the downgrade notice and the file bytes untouched; a REAL
  *   ⌘V paste of an HTML construct into the WYSIWYG face is intercepted and
@@ -113,7 +115,7 @@ export const MARKDOWN_DIRECT_EDIT: Scenario = {
 
 export const FORMAT_STRIP: Scenario = {
   id: 'UEE-13',
-  title: '格式条：加粗（真实双击选词）与标题级别（真实键盘步进 select）生效并自动保存',
+  title: 'POO-585 选词气泡加粗（真实双击选词 → 气泡 Bold）与 # 语法标题（真实键入 ### 将 H2 降为 H3）生效并自动保存',
   unit: 'U14',
   status: 'implemented',
   async run(ctx) {
@@ -121,12 +123,17 @@ export const FORMAT_STRIP: Scenario = {
     await openFileTab(ctx, path)
     await waitForFileTab(ctx, FIXTURE_MD)
     await waitFor(ctx, '[data-testid="markdown-file-editor"]')
-    await waitFor(ctx, '[data-testid="format-strip"]')
     await waitFor(ctx, '[data-testid="markdown-file-editor"] p')
     await settle(ctx, 500)
+    // POO-585 (plan §1-⑪): the FormatStrip is deleted — none of the format-*
+    // testids may exist any more. The designed exits this scenario now pins:
+    // the selection bubble for bold, the `#` syntax for headings.
+    ctx.check('POO-585：FormatStrip 已删除（format-strip 不存在）', (await domCount(ctx, '[data-testid="format-strip"]')) === 0, null)
+    ctx.check('POO-585：format-bold / format-heading 控件不存在', (await domCount(ctx, '[data-testid="format-bold"], [data-testid="format-heading"]')) === 0, null)
 
-    // 1. Bold: a REAL double-click selects the word "roadmap"; the strip's
-    //    bold button goes aria-pressed and the markdown gains **roadmap**.
+    // 1. Bold: a REAL double-click selects the word "roadmap"; the selection
+    //    bubble menu mounts; its Bold button (title = t('editor.bold')) is
+    //    `is-active` while the mark is on, and the markdown gains **roadmap**.
     const wordTarget = await ctx.js<{ x: number; y: number } | null>(`(() => {
       const nodes = Array.from(document.querySelectorAll('[data-testid="markdown-file-editor"] p'))
       const p = nodes.find(n => (n.textContent ?? '').includes('roadmap'))
@@ -156,25 +163,32 @@ export const FORMAT_STRIP: Scenario = {
     wc.sendInputEvent({ type: 'mouseDown', x: wordTarget.x, y: wordTarget.y, button: 0, clickCount: 2 } as unknown as Electron.MouseInputEvent)
     wc.sendInputEvent({ type: 'mouseUp', x: wordTarget.x, y: wordTarget.y, button: 0, clickCount: 2 } as unknown as Electron.MouseInputEvent)
     await settle(ctx, 400)
-    await clickSelectorReal(ctx, '[data-testid="format-bold"]')
+    // The bubble rides the selection (updateDelay 0) — wait it up, then REAL
+    // click its Bold button (the localized title is the assertion target —
+    // never a hardcoded string).
+    await ctx.until(async () => (await domCount(ctx, '.tiptap-bubble-menu')) === 1, 8000)
+    ctx.check('POO-585：选词后气泡菜单出现', (await domCount(ctx, '.tiptap-bubble-menu')) === 1, null)
+    const boldTitle = await translate(ctx, 'editor.bold')
+    const boldSelector = `.tiptap-bubble-menu button[title="${boldTitle}"]`
+    await clickSelectorReal(ctx, boldSelector)
     await settle(ctx, 400)
-    const boldPressed = await ctx.js<boolean>(`document.querySelector('[data-testid="format-bold"]')?.getAttribute('aria-pressed') === 'true'`)
-    ctx.check('bold button reflects the active mark', boldPressed)
+    // The mark is now ON the selected word — the bubble's Bold button carries
+    // the active face (the strip-era assertion was aria-pressed after the
+    // click; the bubble menu expresses it with the is-active class).
+    const boldActive = await ctx.js<boolean>(`(() => {
+      const btn = document.querySelector(${JSON.stringify(boldSelector)})
+      return Boolean(btn && btn.classList.contains('is-active'))
+    })()`)
+    ctx.check('bubble Bold button reflects the active mark (is-active)', boldActive, { boldTitle })
     await waitSaved(ctx, path, '**roadmap**')
     ctx.check('bold wrote **roadmap** and autosaved', (await readFileInPage(ctx, path)).includes('**roadmap**'))
 
-    // 2. Heading level: place the caret in the H2 "Follow ups", then change
-    //    the native <select> to H3. 首跑修正（输入口径）: on macOS the
-    //    native select's ArrowDown/Enter interactions open an OS-level popup
-    //    that sendInputEvent keys never reach (两种键序实测 value 停在 2)——
-    //    the same environment limit as CJK typing (UEV-07's bridge-setter
-    //    precedent). The heading change therefore rides the React-native
-    //    value setter + change event; the ASSERTED product behavior is the
-    //    real thing: the caret in the H2 turns it into an H3 document edit
-    //    and the same autosave pipeline writes it.
-    // 首跑修正: the fixture's h2 order is [Attendees, Decisions, Follow ups]
-    // — the hardcoded nth=1 clicked 「Decisions」 (UEV-06 同款偏移). Find the
-    // 'Follow ups' heading by text and click THAT one.
+    // 2. Heading level (POO-585): the strip's <select> is gone — the ONLY
+    //    heading exit is the `#` syntax. Place the caret at the START of the
+    //    H2 "Follow ups" (real click + real Home), then REAL-type "### " —
+    //    the heading input rule converts the block to H3 and autosave writes
+    //    it. 首跑修正: the fixture's h2 order is [Attendees, Decisions, Follow
+    //    ups] — find 'Follow ups' by text and click THAT one (UEV-06 同款偏移).
     const followUpsIndex = await ctx.js<number>(`(() => {
       const hs = Array.from(document.querySelectorAll('[data-testid="markdown-file-editor"] h2'))
       return hs.findIndex(h => (h.textContent ?? '').includes('Follow ups'))
@@ -182,63 +196,62 @@ export const FORMAT_STRIP: Scenario = {
     ctx.check('found the 「Follow ups」 heading', followUpsIndex >= 0, { followUpsIndex })
     await clickVisibleSelectorReal(ctx, '[data-testid="markdown-file-editor"] h2', followUpsIndex)
     await settle(ctx, 200)
-    await clickVisibleSelectorReal(ctx, '[data-testid="format-heading"]')
-    await settle(ctx, 300)
-    await ctx.js<boolean>(`(() => {
-      const select = document.querySelector('[data-testid="format-heading"]')
-      if (!select) return false
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set
-      setter.call(select, '3')
-      select.dispatchEvent(new Event('input', { bubbles: true }))
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-      return true
-    })()`)
-    // 首跑修正: the autosave debounce is 1s — the disk read must WAIT for the
-    // save (chip 'saved' + the H3 text on disk), not poll at +600ms when the
-    // phase is still 'dirty' (首跑实测 dirty 未落盘).
+    await pressChord(ctx, { key: 'Home' })
+    await settle(ctx, 150)
+    await typeRealText(ctx, '### ')
+    // The autosave debounce is 1s — the disk read must WAIT for the save
+    // (chip 'saved' + the H3 text on disk), not poll at +600ms.
     await ctx.until(async () => {
       const chip = await saveState(ctx)
       if (chip !== 'saved') return false
       return (await readFileInPage(ctx, path)).includes('### Follow ups')
     }, 8000)
     const afterHeading = await readFileInPage(ctx, path)
-    ctx.check('heading level stepped to H3 and autosaved', afterHeading.includes('### Follow ups'), { has: afterHeading.includes('### Follow ups') })
-    const selectValue = await ctx.js<string | null>(`document.querySelector('[data-testid="format-heading"]')?.value ?? null`)
-    ctx.check('strip reflects the active heading level (3)', selectValue === '3', { selectValue })
-    await ctx.capture('UEE-13-format-strip')
+    ctx.check('heading level stepped to H3 via # syntax and autosaved', afterHeading.includes('### Follow ups'), { has: afterHeading.includes('### Follow ups') })
+    const renderedH3 = await ctx.js<boolean>(`(() => {
+      const hs = Array.from(document.querySelectorAll('[data-testid="markdown-file-editor"] h3'))
+      return hs.some(h => (h.textContent ?? '').includes('Follow ups'))
+    })()`)
+    ctx.check('「Follow ups」 renders as an H3 in the WYSIWYG face', renderedH3, { renderedH3 })
+    await ctx.capture('UEE-13-bubble-and-heading-syntax')
   },
 }
 
 export const GUARD_SOURCE_DOWNGRADE: Scenario = {
   id: 'UEE-14',
-  title: '存不回去自动切源码：表格文件加载即降级；真实 ⌘V 贴 HTML 拦截降级原样插入；回切仍源码',
+  title: 'POO-585 rawHtmlBlock：raw <table> 文件 WYSIWYG 直开（惰性代码文本、字节不动）；真实 ⌘V 贴 HTML 仍拦截降级原样插入',
   unit: 'U14',
   status: 'implemented',
   async run(ctx) {
-    // 1. Load-time guard: the raw <table> file opens straight into SOURCE.
+    // 1. Load-time face (POO-585 U5 plan §1-⑨ supersede): the FILE-lane
+    //    construct scan no longer counts raw HTML — the raw <table> file now
+    //    opens in the WYSIWYG face with the html stored as a rawHtmlBlock
+    //    (rendered as INERT code text: a div[data-raw-html] text child, never
+    //    live markup). The old load-time downgrade to source is gone; the
+    //    PASTE guard still counts html (scanPasteConstructs), which leg 2
+    //    pins.
     const tablePath = join(ctx.workspace, 'fixtures', FIXTURE_TABLE_MD)
     const tableOriginal = readFileSync(join(ctx.workspace, 'fixtures', FIXTURE_TABLE_MD), 'utf8')
     await openFileTab(ctx, tablePath)
     await waitForFileTab(ctx, FIXTURE_TABLE_MD)
-    await waitFor(ctx, '[data-testid="markdown-source-editor"]')
-    // 首跑修正: the editor re-reads the NEW path asynchronously — interacting
-    // (or reading assertions) before the face switched showed the PREVIOUS
-    // document's content. Wait for THIS file's marker text first.
-    await ctx.until(async () => (await domText(ctx, '[data-testid="markdown-source-editor"]'))?.includes('Specs Appendix') === true, 15000)
-    const notice = await domText(ctx, '[data-testid="markdown-guard-notice"]')
-    const wantNotice = await translate(ctx, 'fileEditor.md.guardDowngraded')
-    ctx.check('guard downgrade notice rendered on load', notice === wantNotice, { notice, wantNotice })
-    ctx.check('no WYSIWYG face for the unstorage file (source face mounted)', (await domCount(ctx, '[data-testid="markdown-source-editor"]')) > 0 && (await domCount(ctx, '[data-testid="markdown-file-editor"] p')) === 0, { sourceFace: await domCount(ctx, '[data-testid="markdown-source-editor"]'), paragraphs: await domCount(ctx, '[data-testid="markdown-file-editor"] p') })
+    await waitFor(ctx, '[data-testid="markdown-file-editor"] p')
+    // 首跑修正: the editor re-reads the NEW path asynchronously — wait for
+    // THIS file's marker text before asserting the face.
+    await ctx.until(async () => (await domText(ctx, '[data-testid="markdown-file-editor"]'))?.includes('Specs Appendix') === true, 15000)
+    ctx.check('POO-585：raw <table> 文件 WYSIWYG 直开（无源码面、无降级提示）', (await domCount(ctx, '[data-testid="markdown-file-editor"] p')) > 0 && (await domCount(ctx, '[data-testid="markdown-source-editor"]')) === 0 && (await domCount(ctx, '[data-testid="markdown-guard-notice"]')) === 0, { wysiwygParagraphs: await domCount(ctx, '[data-testid="markdown-file-editor"] p'), sourceFace: await domCount(ctx, '[data-testid="markdown-source-editor"]'), notice: await domCount(ctx, '[data-testid="markdown-guard-notice"]') })
+    // The raw html is INERT: the block renders as a data-raw-html text node —
+    // no <table> element may exist in the live DOM (plan §1-⑨ security line).
+    const inertProbe = await ctx.js<{ rawHtmlNodes: number; liveTables: number; liveScripts: number }>(`(() => {
+      const editor = document.querySelector('[data-testid="markdown-file-editor"]')
+      return {
+        rawHtmlNodes: (editor?.querySelectorAll('[data-raw-html]') ?? []).length,
+        liveTables: (editor?.querySelectorAll('table') ?? []).length,
+        liveScripts: (editor?.querySelectorAll('script') ?? []).length,
+      }
+    })()`)
+    ctx.check('POO-585：raw html 块以惰性代码文本存在（data-raw-html 节点；无活 table/script）', inertProbe.rawHtmlNodes >= 1 && inertProbe.liveTables === 0 && inertProbe.liveScripts === 0, inertProbe)
     await settle(ctx, 1600)
-    ctx.check('the downgraded file was never written (bytes untouched)', ctx.fileWriteCalls().length === 0, { writes: ctx.fileWriteCalls().length })
-    // Toggle back to WYSIWYG re-runs the guard first and stays in source.
-    const wysiwygButton = await domCount(ctx, '[data-testid="markdown-mode-wysiwyg"]')
-    if (wysiwygButton > 0) {
-      await clickSelectorReal(ctx, '[data-testid="markdown-mode-wysiwyg"]')
-      await settle(ctx, 600)
-      ctx.check('toggle to WYSIWYG re-guards and stays in source', (await domCount(ctx, '[data-testid="markdown-source-editor"]')) > 0 && (await domCount(ctx, '[data-testid="markdown-file-editor"] p')) === 0, {})
-      ctx.check('toggle left the bytes untouched', (await readFileInPage(ctx, tablePath)) === tableOriginal)
-    }
+    ctx.check('the file was never written on load (bytes untouched)', ctx.fileWriteCalls().length === 0, { writes: ctx.fileWriteCalls().length })
     void ctx.evidence('UEE-14-table-file', { original: tableOriginal.slice(0, 200) })
 
     // 2. Paste guard: an HTML construct pasted into the WYSIWYG face is

@@ -19,6 +19,7 @@ import type { RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Loader2 } from 'lucide-react'
 import { LazyMarkdownDiffBlock } from '@polo-ai/ui/markdown'
+import { useViewerChromeLayout } from '@polo-ai/ui'
 import { AnchoredLayer, useAnchoredLayerRect } from './AnchoredLayer'
 import { ThreeOptionCard } from './ThreeOptionCard'
 import { formatChangeLocate, flattenActiveChangeRecords } from './ai-change-model'
@@ -168,11 +169,15 @@ function DiffPanel({ editor, snapshot }: { editor: Editor; snapshot: FileEditorR
 /**
  * 「未同步到项目 · 重试」 — the project sync header chip (Plan 接口 F), the
  * sibling of the save-status chip in the editor faces. Renders nothing while
- * the file is synced/uploading.
+ * the file is synced/uploading. POO-585 (U11, plan §2.3): inside a tabbed
+ * host the layout ladder's syncChipCompact flag swaps it to the compact
+ * 「未同步」 form (new key fileEditor.sync.notSyncedCompact) — still clickable.
  */
 export function SyncStatusChip({ realPath, className }: { realPath: string; className?: string }) {
   const { t } = useTranslation()
   const snapshot = useProjectFileSyncState(realPath)
+  const viewerChromeLayout = useViewerChromeLayout()
+  const compact = viewerChromeLayout?.syncChipCompact === true
   if (!snapshot?.hasProject) return null
   if (snapshot.phase !== 'failed' || snapshot.conflict || snapshot.incoming) return null
   return (
@@ -183,9 +188,15 @@ export function SyncStatusChip({ realPath, className }: { realPath: string; clas
       onClick={() => publishNow(realPath, 'self-save')}
       className={cn('text-[11px] text-destructive underline-offset-2 hover:underline', className)}
     >
-      {t('fileEditor.sync.notSynced')}
-      <span className="mx-1">·</span>
-      {t('fileEditor.sync.retry')}
+      {compact ? (
+        t('fileEditor.sync.notSyncedCompact')
+      ) : (
+        <>
+          {t('fileEditor.sync.notSynced')}
+          <span className="mx-1">·</span>
+          {t('fileEditor.sync.retry')}
+        </>
+      )}
     </button>
   )
 }

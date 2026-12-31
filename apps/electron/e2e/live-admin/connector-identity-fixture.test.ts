@@ -1,7 +1,7 @@
 // connector-identity-fixture.ts 单测：连接器身份夹具播种（POO-546，不起客户端）。
 // 运行：bun test apps/electron/e2e/live-admin/connector-identity-fixture.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 // 故意从 launch.ts 引 LiveAdminError：钉住审查修复 P3-5 的「launch.ts 原样再导出」承诺。
@@ -9,6 +9,7 @@ import { LiveAdminError } from './launch.ts'
 import {
   assertSeedableIdentities,
   CONNECTOR_IDENTITIES_DIR_ENV,
+  replaceIdentityTreeAtomically,
   resolveConnectorIdentitiesDir,
   seedConnectorIdentities,
 } from './connector-identity-fixture.ts'
@@ -183,6 +184,29 @@ describe('seedConnectorIdentities', () => {
     const copied = join(instanceDir, 'config', 'connectors', 'link.json')
     expect(lstatSync(copied).isSymbolicLink()).toBe(true)
     expect(readlinkSync(copied)).toBe(outside)
+    // 凭据目录权限钉（审查 P1-1）：无账号记录布局下 target 由入口 mkdir 建，
+    // 必须是 0700（0700→0755 曾是本修复的回归）。
+    expect(modeOf(join(instanceDir, 'config', 'connectors'))).toBe(0o700)
+  })
+
+  test('readdir 顺序无关：connectors 下只有 symlink 条目（无账号记录布局）也照样落且凭据目录 0700（POO-628：CNB run cnb-2bo-1kb41jlt4 上 Linux readdir 把链接排前，父目录未建即 ENOENT symlink；审查 P1-1 权限回归钉）', () => {
+    const root = rootOf('symlink-order')
+    const shared = join(root, 'connector-identities')
+    const connectorsDir = join(shared, 'feishu', 'config', 'connectors')
+    mkdirSync(connectorsDir, { recursive: true, mode: 0o700 })
+    const outside = join(root, 'outside-secret.txt')
+    writeFileSync(outside, 'outside\n', { mode: 0o600 })
+    symlinkSync(outside, join(connectorsDir, 'link.json'))
+    const instanceDir = instanceOf(root)
+
+    seedConnectorIdentities({ instanceDir, identitiesDir: shared })
+
+    const copied = join(instanceDir, 'config', 'connectors', 'link.json')
+    expect(lstatSync(copied).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(copied)).toBe(outside)
+    // 凭据目录权限钉（审查 P1-1）：无账号记录布局下 target 由入口 mkdir 建出，
+    // 固定 0700（recursive 的 mode 会被 umask 影响，产品侧显式 chmod 兜住）。
+    expect(statSync(join(instanceDir, 'config', 'connectors')).mode & 0o777).toBe(0o700)
   })
 
   test('多平台同名账号记录按 space+connectorId 并集合并（审查 P3-3），内容断言、不后写覆盖先写', () => {
@@ -330,5 +354,68 @@ describe('seedConnectorIdentities', () => {
     expect(readFileSync(join(target, 'existing.json'), 'utf8')).toBe('{"keep":true}\n')
     expect(existsSync(join(target, 'account-1.json'))).toBe(true)
     expect(modeOf(target)).toBe(0o700)
+  })
+})
+
+describe('replaceIdentityTreeAtomically（POO-588 回采用；任何失败路径都不留 .tmp、不破坏目标）', () => {
+  /** 目标目录（内容可断言：marker 文件）。 */
+  function makeDest(root: string, marker: string): string {
+    const dir = join(root, 'dest')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, 'marker.txt'), marker, { mode: 0o600 })
+    return dir
+  }
+
+  /** 目标同层没有任何临时目录残留。 */
+  function expectNoTmpResidue(parent: string): void {
+    for (const entry of readdirSync(parent)) {
+      expect(entry.includes('.tmp')).toBe(false)
+    }
+  }
+
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→仍可写/可读」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  test.skipIf(process.getuid?.() === 0)('copy 中途抛错：暂存目录清掉、目标内容不变、无 .tmp 残留（整份凭据副本不再遗在夹具同层）', () => {
+    const root = rootOf('replace-copy-fails')
+    const dest = makeDest(root, 'dest-original')
+    const src = join(root, 'src-tree')
+    const locked = join(src, 'locked')
+    mkdirSync(locked, { recursive: true, mode: 0o700 })
+    writeFileSync(join(locked, 'secret.json'), '{"k":"v"}', { mode: 0o600 })
+    // 源里放一个不可读目录：暂存目录已建出之后拷到一半失败（失败点在 copy 内部）。
+    chmodSync(locked, 0o000)
+    try {
+      try {
+        replaceIdentityTreeAtomically(src, dest)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(Error)
+      }
+      expect(readFileSync(join(dest, 'marker.txt'), 'utf8')).toBe('dest-original')
+      expectNoTmpResidue(root)
+    } finally {
+      chmodSync(locked, 0o700) // 还原权限，afterEach 才清得掉临时根
+    }
+  })
+
+  test('让位 rename 抛错：旧目标留在原位、暂存目录清掉、无 .tmp 残留', () => {
+    const root = rootOf('replace-aside-fails')
+    const dest = makeDest(root, 'dest-original')
+    const src = join(root, 'src-tree')
+    mkdirSync(src, { recursive: true, mode: 0o700 })
+    writeFileSync(join(src, 'marker.txt'), 'src-new', { mode: 0o600 })
+
+    // 只让「旧目标让位」这一步失败（让位的目标名带 -old-），补位与回退走真 renameSync。
+    const breakingRename = (from: string, to: string): void => {
+      if (to.includes('-old-')) throw new Error('move-aside failed on purpose')
+      renameSync(from, to)
+    }
+    try {
+      replaceIdentityTreeAtomically(src, dest, breakingRename)
+      expect.unreachable()
+    } catch (error) {
+      expect((error as Error).message).toBe('move-aside failed on purpose')
+    }
+    expect(readFileSync(join(dest, 'marker.txt'), 'utf8')).toBe('dest-original')
+    expectNoTmpResidue(root)
   })
 })

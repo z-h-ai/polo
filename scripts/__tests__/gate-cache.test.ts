@@ -25,6 +25,7 @@ import {
   fastLaneSet,
   loadLaneMap,
   needsSdkPreBuild,
+  parsePerFileResults,
   planDirectedRun,
   resolveMappedTests,
   testBinArgs,
@@ -50,6 +51,7 @@ const FAKE_BUN_BODY = [
   'case "$*" in',
   '  *journeys*) exit "${FAKE_JOURNEYS_EXIT:-0}" ;;',
   '  *secret.test.ts*) exit "${FAKE_HEAVY_EXIT:-0}" ;;',
+  '  *fast1.test.ts*) exit "${FAKE_FAST1_EXIT:-0}" ;;',
   '  *) exit "${FAKE_SWEEP_EXIT:-0}" ;;',
   'esac',
   '',
@@ -71,7 +73,7 @@ function makeSandbox(label: string): {
   const scripts = join(root, 'scripts')
   mkdirSync(scripts, { recursive: true })
   const repoScripts = join(import.meta.dir, '..')
-  for (const file of ['run-test-lanes.sh', 'gate-cache.ts', 'gate-summary.ts']) {
+  for (const file of ['run-test-lanes.sh', 'run-tests-per-file.sh', 'gate-cache.ts', 'gate-summary.ts', 'test-lane-platform-guard.sh']) {
     copyFileSync(join(repoScripts, file), join(scripts, file))
   }
   mkdirSync(join(root, 'apps', 'electron', 'e2e', 'live-admin', 'journeys'), { recursive: true })
@@ -98,6 +100,11 @@ function makeSandbox(label: string): {
   )
   writeFileSync(join(scripts, 'test-lane-heavy.txt'), '# sandbox heavy\napps/cli/secret.test.ts\n')
   writeFileSync(join(scripts, 'test-lane-integration.txt'), '# sandbox integration\napps/cli/none.integration.test.ts\n')
+  // POO-628 平台守卫清单夹具：只含注释＝空清单（filter 对零条目 passthrough），
+  // 接线覆盖保留（run-test-lanes.sh 在沙箱里真实引用守卫脚本与本清单）、过滤
+  // 语义的钉测归 test-lane-platform-guard.test.ts——夹具条目若指向沙箱真实
+  // 测试文件，Linux 上 sweep 会确定性少跑文件（评审 P1：实测 12 通过/9 失败）。
+  writeFileSync(join(scripts, 'test-lane-darwin-only.txt'), '# sandbox darwin-only（POO-628 夹具：只含注释＝空清单 passthrough）\n')
   git(root, ['init', '-b', 'main'])
   git(root, ['add', '-A'])
   git(root, ['-c', 'user.name=poogate', '-c', 'user.email=poogate@example.com', 'commit', '--no-gpg-sign', '-m', 'init'])
@@ -261,7 +268,8 @@ describe('POO-494 门禁分层与结果复用', () => {
     // 第一轮：heavy 红 → 退出码 1（与既有约定兼容），三泳道都真跑
     const run1 = runLanes(sandbox.root, sandbox.script, { heavy: 1 })
     expect(run1.status).toBe(1)
-    expect(run1.invocations).toHaveLength(3)
+    // POO-595：journeys 1 + heavy 1 + sweep 每文件独立进程 3 = 5
+    expect(run1.invocations).toHaveLength(5)
     const fp = computeFingerprint(sandbox.root)
     expect(laneRecord(sandbox.root, fp, 'journeys').status).toBe('green')
     expect(laneRecord(sandbox.root, fp, 'heavy').status).toBe('red')
@@ -288,7 +296,7 @@ describe('POO-494 门禁分层与结果复用', () => {
     const sandbox = makeSandbox('full-on-new-fp')
     const run1 = runLanes(sandbox.root, sandbox.script, {})
     expect(run1.status).toBe(0)
-    expect(run1.invocations).toHaveLength(3)
+    expect(run1.invocations).toHaveLength(5)
     const fpBefore = computeFingerprint(sandbox.root)
 
     // 改动被测树 → 新指纹 → 全量重跑，绝不复用旧指纹的绿缓存
@@ -298,7 +306,7 @@ describe('POO-494 门禁分层与结果复用', () => {
 
     const run2 = runLanes(sandbox.root, sandbox.script, {})
     expect(run2.status).toBe(0)
-    expect(run2.invocations).toHaveLength(3)
+    expect(run2.invocations).toHaveLength(5)
     expect(run2.stdout).not.toContain('SKIPPED')
     const newRecords = ['journeys', 'heavy', 'sweep'].map((lane) => laneRecord(sandbox.root, fpAfter, lane))
     for (const record of newRecords) expect(record.status).toBe('green')
@@ -310,7 +318,7 @@ describe('POO-494 门禁分层与结果复用', () => {
     writeFileSync(join(sandbox.root, 'apps/cli/fast1.test.ts'), 'it("v1", () => expect(1).toBe(1))\n')
     const run1 = runLanes(sandbox.root, sandbox.script, {})
     expect(run1.status).toBe(0)
-    expect(run1.invocations).toHaveLength(3)
+    expect(run1.invocations).toHaveLength(5)
     const fpA = computeFingerprint(sandbox.root)
 
     // 已脏文件再改内容：porcelain 名称+状态码不变（老指纹的假绿盲区），内容寻址必须换指纹 → 全跑
@@ -319,7 +327,7 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(fpB).not.toBe(fpA)
     const run2 = runLanes(sandbox.root, sandbox.script, {})
     expect(run2.status).toBe(0)
-    expect(run2.invocations).toHaveLength(3)
+    expect(run2.invocations).toHaveLength(5)
     expect(run2.stdout).not.toContain('SKIPPED')
     expect(laneRecord(sandbox.root, fpB, 'sweep').status).toBe('green')
 
@@ -337,7 +345,7 @@ describe('POO-494 门禁分层与结果复用', () => {
     const sandbox = makeSandbox('untracked-dir')
     const run1 = runLanes(sandbox.root, sandbox.script, {})
     expect(run1.status).toBe(0)
-    expect(run1.invocations).toHaveLength(3)
+    expect(run1.invocations).toHaveLength(5)
     const fpA = computeFingerprint(sandbox.root)
 
     mkdirSync(join(sandbox.root, 'apps/cli/newpkg'), { recursive: true })
@@ -346,26 +354,37 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(fpB).not.toBe(fpA)
     const run2 = runLanes(sandbox.root, sandbox.script, {})
     expect(run2.status).toBe(0)
-    expect(run2.invocations).toHaveLength(3)
+    expect(run2.invocations).toHaveLength(5)
     expect(run2.stdout).not.toContain('SKIPPED')
     expect(laneRecord(sandbox.root, fpB, 'journeys').status).toBe('green')
   })
 
-  it('GATE-08: 指纹不可用→缓存层禁用三泳道全跑（绝不假跳）；CLI 空/非法指纹 exit 2 拒绝查询与记录', { timeout: 90_000 }, () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  // 审查 P2-3 拆分：chmod（.git 不可读）半段在 root 下不可构造 → skipIf；
+  // CLI 平台中立断言（空/非法/陈旧指纹拒绝）独立保留。
+  it.skipIf(process.getuid?.() === 0)('GATE-08a: git 不可读→指纹不可用→缓存层禁用三泳道全跑（绝不假跳）', { timeout: 90_000 }, () => {
     const sandbox = makeSandbox('empty-fp')
     // git 不可用（.git 不可读）→ fingerprint 失败 → 缓存层禁用，全跑
     chmodSync(join(sandbox.root, '.git'), 0o000)
     try {
       const run = runLanes(sandbox.root, sandbox.script, {})
-      expect(run.status).toBe(0)
-      expect(run.invocations).toHaveLength(3)
+      // POO-595 R1：git 不可用 → lane 3 清单为空 → 执行器空清单红（失效显性），
+      // 不再是分块时代的偶然假绿。journeys 1 + heavy 1 + sweep 0（执行器空清单
+      // 未起任何解释器）= 2 次调用。
+      expect(run.status).toBe(1)
+      expect(run.invocations).toHaveLength(2)
       expect(run.stdout).not.toContain('SKIPPED')
       expect(run.stdout).toContain('指纹不可用')
+      expect(run.stdout).toContain('清单为空')
       // 缓存禁用时不落任何指纹桶（空指纹共享桶回归）
       expect(existsSync(join(sandbox.root, '.gate-cache'))).toBe(false)
     } finally {
       chmodSync(join(sandbox.root, '.git'), 0o755)
     }
+  })
+
+  it('GATE-08b: CLI 平台中立断言——非 git 目录指纹非零退出；空/非法/陈旧指纹 exit 2 拒绝查询与记录', { timeout: 90_000 }, () => {
+    const sandbox = makeSandbox('empty-fp-cli')
 
     // CLI：非 git 目录 fingerprint 非零退出且 stdout 为空
     const nonGit = mkdtempSync(join(tmpdir(), 'poo494-nongit-'))
@@ -427,14 +446,15 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(run3.stdout.match(/SKIPPED \(cached green/g)?.length).toBe(2)
   })
 
-  it('GATE-10: 缓存目录不可写→回落 mktemp 全跑，汇总行日志真实存在', { timeout: 90_000 }, () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('GATE-10: 缓存目录不可写→回落 mktemp 全跑，汇总行日志真实存在', { timeout: 90_000 }, () => {
     const sandbox = makeSandbox('unwritable-cache')
     mkdirSync(join(sandbox.root, '.gate-cache'))
     chmodSync(join(sandbox.root, '.gate-cache'), 0o555)
     try {
       const run = runLanes(sandbox.root, sandbox.script, {})
       expect(run.status).toBe(0)
-      expect(run.invocations).toHaveLength(3)
+      expect(run.invocations).toHaveLength(5)
       expect(run.stdout).not.toContain('SKIPPED')
       expect(run.stdout).toContain('缓存目录不可写')
       const summaryMatch = run.stdout.trim().match(/^总结论=green \| 泳道=3\/3 绿 \| 失败=无 \| 日志=(.+)$/m)
@@ -521,20 +541,22 @@ describe('POO-494 门禁分层与结果复用', () => {
         },
       },
     )
-    // a.test.ts 不在 heavy 清单 → fast 泳道；FAKE_SWEEP_EXIT=1 → 红（3 次重试同块）
+    // a.test.ts 不在 heavy 清单 → fast 泳道；FAKE_SWEEP_EXIT=1 → 红，执行器串行
+    // 重试一次后仍红 → 2 次调用（POO-595：不再是同块 3 次重试）
     expect(directed.status).toBe(1)
     const invocations = existsSync(fakeLog)
       ? readFileSync(fakeLog, 'utf8').trim().split('\n').filter(Boolean)
       : []
-    expect(invocations.length).toBe(3)
+    expect(invocations.length).toBe(2)
     for (const invocation of invocations) {
       expect(invocation).toContain('packages/server-core/src/sessions/a.test.ts')
       expect(invocation).not.toContain('fast1')
       expect(invocation).not.toContain('secret.test.ts')
       expect(invocation).not.toContain('journey.test.ts')
     }
-    // empty 泳道不计入绿数字：只有 fast 真跑 → 0/1 泳道绿
-    const directedSummary = (directed.stdout ?? '').trim().match(/^总结论=red \| 泳道=(\d)\/(\d) 泳道绿 \| 失败=fast \| 日志=(.+)$/m)
+    // empty 泳道不计入绿数字：只有 fast 真跑 → 0/1 泳道绿；失败清单来自
+    // parsePerFileResults 的精确路径（POO-595：不再是泳道名 fast）
+    const directedSummary = (directed.stdout ?? '').trim().match(/^总结论=red \| 泳道=(\d)\/(\d) 泳道绿 \| 失败=packages\/server-core\/src\/sessions\/a\.test\.ts \| 日志=(.+)$/m)
     expect(directedSummary).not.toBeNull()
     expect(directedSummary![1]).toBe('0')
     expect(directedSummary![2]).toBe('1')
@@ -557,7 +579,10 @@ describe('POO-494 门禁分层与结果复用', () => {
     expect(readFileSync(directedLogPath, 'utf8')).toContain('总结论=red')
   })
 
-  it('GATE-12: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶；禁用分支 mktemp 目录退出清理', { timeout: 180_000 }, () => {
+  // CNB runner（linux 容器）以 root 跑（-u root）：缓存目录/指纹面的 chmod 不可写化对 root 不生效，本用例语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  // 审查 P2-3 拆分：KEEP 钳制半段平台中立保留；禁用分支（chmod .git 不可读）
+  // 半段在 root 下不可构造 → skipIf。
+  it('GATE-12a: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶', { timeout: 180_000 }, () => {
     const sandbox = makeSandbox('keep-clamp')
     const bucketNames = (): string[] =>
       readdirSync(join(sandbox.root, '.gate-cache')).filter((name) => /^[0-9a-f]{24}$/.test(name))
@@ -580,18 +605,24 @@ describe('POO-494 门禁分层与结果复用', () => {
     const newestFp = computeFingerprint(sandbox.root)
     expect(runLanes(sandbox.root, sandbox.script, {}, { GATE_CACHE_KEEP: '0' }).status).toBe(0)
     expect(bucketNames()).toEqual([newestFp])
+  })
 
+  it.skipIf(process.getuid?.() === 0)('GATE-12b: 禁用分支 mktemp 目录退出清理（chmod .git 不可读半段）', { timeout: 180_000 }, () => {
+    const sandbox = makeSandbox('keep-clamp-cleanup')
     // 缓存禁用分支的 mktemp 残留清扫：24h 前的历史目录被清，本次目录保留
     // （汇总行「日志=<路径>」承诺真实存在——GATE-10 契约）
     chmodSync(join(sandbox.root, '.git'), 0o000)
     let tmpDir = ''
     try {
-      const stale = join(tmpdir(), `poo494-lanes.stale-${process.pid}-${Date.now()}`)
+      // 夹具根与 run-test-lanes.sh 清扫扫描根同一口径（${TMPDIR:-/tmp}）；
+      // tmpdir() 在 TMPDIR 未设时回落值与 bash 回落值可能不同（2026-12-30 POO-634 wow2 根因）。
+      const stale = join(process.env.TMPDIR || '/tmp', `poo494-lanes.stale-${process.pid}-${Date.now()}`)
       mkdirSync(stale, { recursive: true })
       const old = new Date(Date.now() - 25 * 60 * 60 * 1000)
       utimesSync(stale, old, old)
       const run = runLanes(sandbox.root, sandbox.script, {})
-      expect(run.status).toBe(0)
+      // POO-595 R1：git 不可用 → lane 3 清单为空 → 执行器空清单红（失效显性）
+      expect(run.status).toBe(1)
       tmpDir = run.stdout.match(/日志落 (\S+)/)?.[1] ?? ''
       expect(tmpDir).toContain('poo494-lanes.')
       expect(existsSync(stale)).toBe(false)
@@ -599,6 +630,27 @@ describe('POO-494 门禁分层与结果复用', () => {
     } finally {
       chmodSync(join(sandbox.root, '.git'), 0o755)
     }
+  })
+
+  it('GATE-13: fast 单文件红 → sweep 红且失败清单带精确路径；同指纹转绿 → 只补 sweep（POO-595）', { timeout: 120_000 }, () => {
+    const sandbox = makeSandbox('fast-red')
+    // 第一轮：fast1 恒红（执行器重试一次仍红）→ sweep 红，失败清单 = sweep[路径]
+    const run1 = runLanes(sandbox.root, sandbox.script, {}, { FAKE_FAST1_EXIT: '1' })
+    expect(run1.status).toBe(1)
+    const fp = computeFingerprint(sandbox.root)
+    expect(laneRecord(sandbox.root, fp, 'sweep').status).toBe('red')
+    const summaryMatch = run1.stdout.trim().match(
+      /^总结论=red \| 泳道=2\/3 绿 \| 失败=sweep\[apps\/cli\/fast1\.test\.ts\] \| 日志=/m,
+    )
+    expect(summaryMatch).not.toBeNull()
+
+    // 第二轮同指纹、fast1 转绿：只有 sweep 真跑（3 个 fast 文件各一次），
+    // journeys/heavy 缓存绿跳过；sweep 记录翻绿
+    const run2 = runLanes(sandbox.root, sandbox.script, {})
+    expect(run2.status).toBe(0)
+    expect(run2.invocations).toHaveLength(3)
+    expect(run2.stdout.match(/SKIPPED \(cached green/g)?.length).toBe(2)
+    expect(laneRecord(sandbox.root, fp, 'sweep').status).toBe('green')
   })
 })
 
@@ -833,6 +885,31 @@ describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）'
     )
     expect(proc.status).toBe(2)
     expect(proc.stderr).toContain('绝对路径')
+  })
+
+  it('MAP-07: parsePerFileResults 列解析——跳 # 注释行、容忍坏行、空输入返回空（POO-595）', () => {
+    const tsv = [
+      '# seq\tpath\tfinal\tattempts\tfirst\tlast',
+      '1\tapps/cli/a.test.ts\tok\t1\tok/0/1.00\tok/0/1.00',
+      'bad-line-no-tabs',
+      '2\tapps/cli/b.test.ts\ttimeout\t2\tfailed/1/180.00\ttimeout/143/180.00',
+      '',
+    ].join('\n')
+    const rows = parsePerFileResults(tsv)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toEqual({
+      seq: '1',
+      path: 'apps/cli/a.test.ts',
+      final: 'ok',
+      attempts: '1',
+      first: 'ok/0/1.00',
+      last: 'ok/0/1.00',
+    })
+    expect(rows[1]!.final).toBe('timeout')
+    expect(rows[1]!.attempts).toBe('2')
+    expect(parsePerFileResults('')).toEqual([])
+    expect(parsePerFileResults('# only comment\n\n')).toEqual([])
+    expect(parsePerFileResults('a\tb\n')).toEqual([]) // 少于 6 列的行跳过
   })
 
   it('MAP-06: 集成清单剔除只作用于 fast 归类——同在 heavy 清单的集成成员进 heavy 串行', () => {

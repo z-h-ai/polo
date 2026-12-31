@@ -115,13 +115,23 @@ describe('default thinking level storage', () => {
     expect(output).toBe('medium')
   })
 
+  // 门禁负载下的结构性提速：全部档位的 set→read 回环在**单个**子进程里跑完
+  // （12 次 spawn 合成 1 次——共享开发机高负载下每次 spawn ~1.5s，串联 12 个
+  // 连 20s 预算都压不住，见门禁 7509ms/20309ms 两连红）。断言语义不变：
+  // 每个档位仍是 set→重新读取 的真实存储回环。
   it('supports every thinking level', () => {
     const { configDir } = setupWorkspaceConfigDir()
-    for (const level of THINKING_LEVEL_IDS) {
-      runEval(configDir, `setDefaultThinkingLevel('${level}')`)
-      const output = runEval(configDir, "console.log(String(getDefaultThinkingLevel()))")
-      expect(output).toBe(level)
-    }
+    const code = [
+      `const levels = ${JSON.stringify(THINKING_LEVEL_IDS)}`,
+      "for (const level of levels) {",
+      "  setDefaultThinkingLevel(level)",
+      "  console.log(level + '=' + String(getDefaultThinkingLevel()))",
+      "}",
+    ].join("\n")
+    const output = runEval(configDir, code)
+    const got = Object.fromEntries(output.split("\n").filter(Boolean).map((line) => line.split("=")))
+    for (const level of THINKING_LEVEL_IDS) expect(got[level]).toBe(level)
+    expect(Object.keys(got).length).toBe(THINKING_LEVEL_IDS.length)
   })
 
   it('migrates legacy "think" value to "medium"', () => {

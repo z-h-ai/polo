@@ -11,6 +11,8 @@
  */
 import { describe, expect, it } from 'bun:test';
 import { createDelegateCoordinator, type DelegateCoordinatorDeps, type WorkerRunOutcome } from '../delegate-coordinator.ts';
+// POO-609（C2）：buildBrainSystemPrompt 输入改收生效清单（机械换参）。
+import { capabilityBuiltinTools } from '@polo-ai/shared/agent/delegate/toolset';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
 import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
 import type { DelegateStatus, DelegateToolResult } from '@polo-ai/shared/agent/delegate/contract';
@@ -609,7 +611,9 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
       CTX,
     );
     expect(denied.isError).toBe(true);
-    expect(denied.content).toContain('not in the delegate whitelist for capability "read"');
+    // POO-608：judge 第二参改收允许的内建名集合（本卡按档位展开，放行/拒
+    // 语义不变），拒句从「for capability "read"」改为集合口径。
+    expect(denied.content).toContain('not in the allowed delegate tool set for this run');
     hRead.completeRun(hRead.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     await pRead;
 
@@ -633,7 +637,7 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
       CTX,
     );
     expect(deniedBash.isError).toBe(true);
-    expect(deniedBash.content).toContain('not in the delegate whitelist for capability "write"');
+    expect(deniedBash.content).toContain('not in the allowed delegate tool set for this run');
     hWrite.completeRun(hWrite.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     await pWrite;
 
@@ -656,17 +660,17 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     const { BRAIN_SYSTEM_PROMPT, buildBrainSystemPrompt } = require('../delegate-coordinator.ts');
     expect(BRAIN_SYSTEM_PROMPT).toContain('ONE pass');
     expect(BRAIN_SYSTEM_PROMPT).toContain('FAILED run');
-    expect(buildBrainSystemPrompt('write')).not.toBe(BRAIN_SYSTEM_PROMPT);
-    expect(buildBrainSystemPrompt('bash')).not.toBe(BRAIN_SYSTEM_PROMPT);
+    expect(buildBrainSystemPrompt(capabilityBuiltinTools('write'))).not.toBe(BRAIN_SYSTEM_PROMPT);
+    expect(buildBrainSystemPrompt(capabilityBuiltinTools('bash'))).not.toBe(BRAIN_SYSTEM_PROMPT);
   });
 
   it('bash 档提示词姿态（owner 裁决）：声明命令不受文件围栏、可联网', () => {
     const { buildBrainSystemPrompt } = require('../delegate-coordinator.ts');
-    const bashPrompt = String(buildBrainSystemPrompt('bash'));
+    const bashPrompt = String(buildBrainSystemPrompt(capabilityBuiltinTools('bash')));
     expect(bashPrompt).toContain('the file fence binds the FILE tools only');
     expect(bashPrompt).toContain('including the network');
     // write 档没有 shell 宣称。
-    const writePrompt = String(buildBrainSystemPrompt('write'));
+    const writePrompt = String(buildBrainSystemPrompt(capabilityBuiltinTools('write')));
     expect(writePrompt).not.toContain('shell commands');
   });
 

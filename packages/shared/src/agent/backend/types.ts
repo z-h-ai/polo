@@ -1034,8 +1034,10 @@ export interface AgentBackend {
   /**
    * POO-533（审查阻塞 8）：迟到的 delegate_result 补记账钩子——会话层把它
    * stamp 到协调器的 recordLateResult，超时后到达的用量不丢计量。
+   * POO-609（C2 审查 R1）：迟到的 toolCalls（按尝试计数）同样带出——取消/
+   * 超时先结算的 run 不丢工具留痕。
    */
-  onDelegateLateResult?: ((runId: string, result: { usage?: import('../delegate/contract').DelegateUsage; model?: string }) => void) | null;
+  onDelegateLateResult?: ((runId: string, result: { usage?: import('../delegate/contract').DelegateUsage; model?: string; toolCalls?: import('../delegate/contract').DelegateToolCallCounts }) => void) | null;
 
   /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the

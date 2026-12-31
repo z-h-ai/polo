@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -140,6 +140,85 @@ export function checkReleaseVersion(root: string, expectedTag: string): void {
   console.log(`Release version check passed: ${normalizeTag(expectedTag).tag}`)
 }
 
+// POO-593 U2: the CLI `check` subcommand runs the pre-release content guard
+// (index tree) after the version numbers match. The guard runner is injectable
+// so unit tests never spawn a real subprocess; the default inherits the
+// child's stdout/stderr so guard findings render above the verdict lines.
+// This deliberately runs with no node_modules-existence guard of its own: the
+// version dispatcher (发号器) calls this from a detached worktree that has no
+// node_modules, and `bun` auto-installs the guard's named imports (js-yaml)
+// in that situation — verified working, keep it that way. Auto-install leans
+// on the network or the global ~/.bun/install/cache, and takes the registry's
+// latest matching version (not the repo lockfile's ^4.1.1).
+export type ContentGuardOutcome =
+  | { ran: true; status: number }
+  | { ran: false; reason: string }
+
+export type ContentGuardSpawnResult = {
+  status: number | null
+  error?: Error
+  signal?: string | null
+}
+
+export type ContentGuardSpawnSync = (
+  file: string,
+  args: readonly string[],
+  options: { cwd: string; stdio: ['ignore', 'inherit', 'inherit'] },
+) => ContentGuardSpawnResult
+
+export type ContentGuardRunner = (root: string) => number | ContentGuardOutcome
+
+export type ReleaseCheckOptions = {
+  runContentGuard?: ContentGuardRunner
+}
+
+// POO-593 U2/U3 review: a spawn-level failure (missing `bun` binary, child
+// killed by a signal) must not be reported as a guard finding. `error` /
+// `signal` present or `status === null` mean the guard never ran to
+// completion, so the outcome carries the reason instead of collapsing it into
+// a fake exit code. The spawn function is injectable so tests pin the
+// production call contract — notably that no `env` key is passed (the guard
+// must inherit the dispatcher's exported variables).
+export function defaultRunContentGuard(root: string, spawn: ContentGuardSpawnSync = spawnSync): ContentGuardOutcome {
+  const result = spawn('bun', ['scripts/release-content-guard.ts', 'check'], {
+    cwd: root,
+    stdio: ['ignore', 'inherit', 'inherit'],
+  })
+  if (result.error) return { ran: false, reason: result.error.message }
+  if (result.signal) return { ran: false, reason: `signal ${result.signal}` }
+  if (result.status === null) return { ran: false, reason: 'spawn status null' }
+  return { ran: true, status: result.status }
+}
+
+/**
+ * POO-593 U2: the CLI `check` branch = version sync first, then the release
+ * content guard. Ordering is deliberate: a red version check must not run the
+ * guard at all (cheap local check first). The `set` path — and therefore the
+ * version dispatcher's renumbering — never runs the guard; only this check
+ * branch does.
+ */
+export function runReleaseCheck(root: string, expectedTag: string, options: ReleaseCheckOptions = {}): void {
+  checkReleaseVersion(root, expectedTag)
+  const outcome = (options.runContentGuard ?? defaultRunContentGuard)(root)
+  // Bare-number results come from injected runners (tests) and mean "ran".
+  const guard = typeof outcome === 'number' ? { ran: true, status: outcome } : outcome
+  if (!guard.ran) {
+    // Spawn-level failure: there is no per-item report above, so this verdict
+    // must say so instead of pointing at findings that do not exist.
+    console.error(`发车前守卫未能运行（${guard.reason}）——同样按红处理`)
+    throw new Error(`release content guard did not run (${guard.reason})`)
+  }
+  if (guard.status !== 0) {
+    // The guard prints its findings itself (inherited stdio) when it gets that
+    // far — but exit non-zero can also mean it crashed before reporting (e.g.
+    // a failed dependency auto-install on the detached worktree), which looks
+    // identical to real findings from out here. The wording must stay true in
+    // both cases (POO-593 U2/U3 review).
+    console.error(`发车前守卫未通过（exit ${guard.status}）；上方若无逐条报告，说明守卫自身没跑起来，同样按红处理`)
+    throw new Error(`release content guard failed (exit ${guard.status})`)
+  }
+}
+
 function writePackageVersion(path: string, version: string): void {
   const pkg = JSON.parse(readFileSync(path, 'utf8')) as PackageJson
   pkg.version = version
@@ -209,7 +288,7 @@ if (import.meta.main) {
   if ((command !== 'set' && command !== 'check') || !input) usage()
   try {
     if (command === 'set') setReleaseVersion(join(import.meta.dir, '..'), input)
-    else checkReleaseVersion(join(import.meta.dir, '..'), input)
+    else runReleaseCheck(join(import.meta.dir, '..'), input)
   } catch (error) {
     console.error(`Release version check failed: ${error instanceof Error ? error.message : String(error)}`)
     process.exit(1)

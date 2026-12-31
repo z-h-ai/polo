@@ -288,6 +288,7 @@ import type {
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetControlSupportedRequest,
   BrowserAreaShortcutNudgePayload,
+  BrowserAreaZoomNudgePayload,
   BrowserPaneFindResultPayload,
   BrowserAreaPopOutRequest,
   BrowserAreaReturnToSidebarRequest,
@@ -438,22 +439,28 @@ export type {
 } from '@polo-ai/shared/admin/types'
 import type { AppDefinition } from './tab-browser-types'
 export type { AdminConsoleTabKind } from './tab-browser-types'
-// POO-561: brain library management RPC wire types (type-only leaf — no zod
+// POO-612 (C5a): sub-agents settings RPC wire types (type-only leaf — no zod
 // chain reaches the preload through this file).
 import type {
-  BrainLibraryDeleteRequest,
-  BrainLibraryListRequest,
-  BrainLibraryListResult,
-} from './brain-library-types'
+  SubAgentDeleteRequest,
+  SubAgentDeleteResult,
+  SubAgentListResult,
+  SubAgentSaveRequest,
+  SubAgentSaveResult,
+  SubAgentSetEnabledRequest,
+  SubAgentSummary,
+} from './sub-agent-types'
 export type {
-  BrainLibraryAgentSummary,
-  BrainLibraryBuiltinSummary,
-  BrainLibraryDeleteRequest,
-  BrainLibraryDepositSummary,
-  BrainLibraryLayer,
-  BrainLibraryListRequest,
-  BrainLibraryListResult,
-} from './brain-library-types'
+  SubAgentDeleteRequest,
+  SubAgentDeleteResult,
+  SubAgentIssue,
+  SubAgentListResult,
+  SubAgentSaveRequest,
+  SubAgentSaveResult,
+  SubAgentSetEnabledRequest,
+  SubAgentStoreState,
+  SubAgentSummary,
+} from './sub-agent-types'
 
 /**
  * Audit record for pinning a generate_app canvas app into the tab browser
@@ -1034,12 +1041,16 @@ export interface ElectronAPI {
   getTabBrowserApps(): Promise<AppDefinition[]>
   saveTabBrowserApps(apps: AppDefinition[]): Promise<void>
 
-  // Brain library management (POO-561): the scope is derived Main-side from
-  // the calling window's trusted triple (the renderer never names it); the
-  // summaries carry NO tier/model fields (Plan §3 management-plane rule).
-  // Coded errors: see BrainLibraryDeleteRequest's doc in brain-library-types.
-  brainLibraryList(request?: BrainLibraryListRequest): Promise<BrainLibraryListResult>
-  brainLibraryDelete(request: BrainLibraryDeleteRequest): Promise<void>
+  // Sub-agents settings (POO-612 C5a): the device-level user store
+  // (~/.polo-ai/user-sub-agents.json) and the effective official roster —
+  // readable in logged-out windows, no scope derivation Main-side. Draft
+  // failures ride the ok:false issues[] result; coded errors: see the
+  // module comment at the top of sub-agent-types (member docs in
+  // @polo-ai/shared/protocol/sub-agent-codes).
+  subAgentsList(): Promise<SubAgentListResult>
+  subAgentsSave(request: SubAgentSaveRequest): Promise<SubAgentSaveResult>
+  subAgentsSetEnabled(request: SubAgentSetEnabledRequest): Promise<SubAgentSaveResult>
+  subAgentsDelete(request: SubAgentDeleteRequest): Promise<SubAgentDeleteResult>
 
   // Payment center embedded tab (POO-259): Main resolves the entry from the
   // account+space-scoped payment partition's session cookie (see
@@ -1941,7 +1952,13 @@ export interface ElectronAPI {
   // POO-269 U7a: the three lifecycle channels take the R2 union — an
   // organization scope (r1) or a committed personal scope (r2, POL-309) —
   // and answer the matching response shape.
-  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse | import('@polo-ai/shared/protocol').ListProjectsResponseR4 | import('@polo-ai/shared/protocol').ListPersonalProjectsResponseR4>
+  // POO-624 (POL-422 members-summary slice): the enterprise branch may now
+  // answer the r5 shape — the r4 rows plus the per-project `members` preview.
+  // An older backend — including an r4-aware one — answers the unknown r5
+  // literal with the FROZEN r1 body (absent key; 缺 fileEditPolicy/
+  // archivedAt/members), and the trusted service re-reads with 'r4' so an
+  // r4-aware backend still serves its rows (客户端不依赖后台发布顺序).
+  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse | import('@polo-ai/shared/protocol').ListProjectsResponseR4 | import('@polo-ai/shared/protocol').ListProjectsResponseR5 | import('@polo-ai/shared/protocol').ListPersonalProjectsResponseR4>
   // POO-537 (POL-397 archive slice): archive/restore write commands and the
   // archived-list read. The archived answer's `contractVersion` literal is
   // the C-02 capability verdict (`poo205-contract-r4` = served; a frozen
@@ -2263,6 +2280,8 @@ export interface ElectronAPI {
     onFindRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
     /** POO-265 U7: an area shortcut asked to focus the address bar (⌘L). */
     onFocusAddressRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
+    /** POO-585 (plan §2.4): a zoom shortcut on a built-in-viewer file tab — the viewer host routes it to the registry. */
+    onZoomRequested(callback: (payload: BrowserAreaZoomNudgePayload) => void): () => void
     onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */

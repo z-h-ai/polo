@@ -1,0 +1,397 @@
+# POO-622 — release-gate：发布测试门禁上云（POO-621 定案 8 题 + 评审修订 r2/r2.1）。
+#
+# 与本地门禁（scripts/release-gate.sh）的关系：
+#   - 三段命令与本地门禁逐字同源（validate-ci / test-lanes / isolated，见
+#     scripts/release-gate.sh 的 step_command）——云端无缓存跳段全量跑，云端是权威。
+#   - 不做沙箱审计（POO-621 定案 Q4：沙箱保护对象是本机真实配置数据，云端新机器
+#     没有这份数据；测试越界由既有用例级夹具继续守）。
+# 结论权（r2.1 第 1 条；POO-628 起 backend=github 时维持下述分工，backend=cnb
+# 时本 workflow 的 macos/portable job 整体降为通报面——红不自动挡车，判据来源
+# ＝release-gate-cnb.ts 结论，见 .release-lane.json.keys.md 六组合表）：
+#   - macos job ＝ backend=github 时挡车判据（现行门禁语义的忠实承接；
+#     backend=cnb 时为通报面，尽力跑出数据）；
+#   - portable（ubuntu）job ＝ 增量覆盖，continue-on-error: true 只记录不判
+#     （shadow 期只记录；切云后红只通报不自动挡车）；
+#   - marker job ＝ 独立 job、仅在 macos success 时按 macos 的 outputs.tested_sha
+#     （dispatch 入参 expected_sha ／ push 的 github.sha，推标记前再断言一次）
+#     推轻量引用 refs/release/gate-green/<head_sha>——marker 只绑实际测过的提交
+#     （树哈希由读取方 fetch 后用 git 计算；不用 annotated 引用，避开 ls-remote
+#     双行坑）。仓库写权限只存在于这个 job；标记不自动清理（清理是带外手动，
+#     见 .release-lane.json.keys.md；增长速率＝每次绿一个，量级可忽略）。
+# 触发/等待与出口码：scripts/release-gate-cloud.ts（认领键＝事件＋
+# head_sha==expected_sha＋head 分支＋派发后时间窗；push 路认领同键）。
+# fetch-depth 必须 0：仓内 updates-static-deploy 测试无条件 `git rev-parse
+# origin/dev`，浅克隆在 release/hotfix 分支跑必红（r2.1 第 4 条）。
+name: Release gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to gate（如 release/v0.126.0）
+        required: true
+        type: string
+      expected_sha:
+        description: Full 40-hex head SHA the run is claimed against
+        required: true
+        type: string
+      round_label:
+        description: Dual-track round label（POO-622 双轨记录用）
+        required: false
+        type: string
+        default: ""
+      with_boot_probe:
+        description: 加跑可选启动探针试点 job（与发布流水线共抢 mac 池）
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - "release/**"
+      - "hotfix/**"
+
+# 按分支分组、不取消在途（r2 第 5 条）：同一分支的重触发排队续跑而非互踩。
+concurrency:
+  group: release-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# 注：GATE_LOG_DIR 不能放 workflow 级 env——${{ runner.temp }} 的 runner 上下文在
+# workflow 级不可用，GitHub 会拒收整个文件（actionlint [expression] 报错；实测
+# 首推即 startup failure、0 job）。各判据 job 在自己的 job 级 env 用字面路径
+# /tmp/release-gate-logs（两平台 runner 上 /tmp 都是每次 job 独立的）。
+
+jobs:
+  # ── portable：ubuntu 上的同款三段（只记录不判）──────────────────────────
+  portable:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 150
+    env:
+      GATE_LOG_DIR: /tmp/release-gate-logs
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          # 判据输入绑实际测过的提交：dispatch 测 expected_sha，push 测 github.sha。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || github.sha }}
+          fetch-depth: 0
+
+      # 派发入参一致性闸（P0）：expected_sha 必须＝派发那一刻分支的头（github.sha）。
+      # 不一致说明派发与认领之间分支又前移了——测的就不是会话认领的那个提交。
+      # 入参经 env 进 shell（不直接内插进脚本，inputs 是派发方可控字符串）。
+      - name: Dispatch consistency gate (expected_sha == dispatched head)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DISPATCHED_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EXPECTED_SHA" != "$DISPATCHED_SHA" ]; then
+            echo "::error::派发入参不一致：inputs.expected_sha=${EXPECTED_SHA} ≠ 派发分支头 github.sha=${DISPATCHED_SHA}。测的不再是会话认领的那个提交，job 终止（请对最新头重派发）。"
+            exit 1
+          fi
+          echo "dispatch 一致性 ok：inputs.expected_sha == github.sha == ${DISPATCHED_SHA}"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.10"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      # 前置步骤照 .github/workflows/validate.yml 清单（含 Windows 非法文件名拒绝）。
+      - name: Reject Windows-illegal filenames
+        run: |
+          # core.quotepath=false: non-ASCII filenames must not be C-quoted, or the
+          # quoting's own double quotes match the pattern below and false-positive.
+          BAD=$(git -c core.quotepath=false ls-files | grep -E '[<>:"|?*]' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Files with characters illegal on Windows:"
+            echo "$BAD"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare gate log dir
+        run: mkdir -p "$GATE_LOG_DIR"
+
+      # 三段命令与 scripts/release-gate.sh 的 step_command 逐字同源；tee 是显式
+      # 落 artifact（泳道自身日志在 .gate-cache 指纹桶内，行日志要从 stdout 捞）。
+      - id: gate-validate-ci
+        name: "Gate segment 1/3: validate-ci (same command as release-gate.sh)"
+        run: |
+          set -o pipefail
+          bun run validate:ci 2>&1 | tee "$GATE_LOG_DIR/validate-ci.log"
+
+      - id: gate-test-lanes
+        name: "Gate segment 2/3: test-lanes (same command as release-gate.sh)"
+        run: |
+          set -o pipefail
+          bash scripts/run-test-lanes.sh 2>&1 | tee "$GATE_LOG_DIR/test-lanes.log"
+
+      - id: gate-isolated
+        name: "Gate segment 3/3: isolated (same command as release-gate.sh)"
+        run: |
+          set -o pipefail
+          bash scripts/run-isolated-tests.sh 2>&1 | tee "$GATE_LOG_DIR/isolated.log"
+
+      - name: Upload gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-gate-logs-${{ github.run_id }}-portable
+          path: /tmp/release-gate-logs
+          if-no-files-found: warn
+
+      # 末步四字段汇总＋树哈希（与本地门禁同一款四字段格式）。
+      - name: Four-field summary and tree hash
+        if: always()
+        # round_label 经 env 进 shell（inputs 是派发方可控字符串，不直接内插脚本）。
+        env:
+          ROUND_LABEL: ${{ github.event_name == 'workflow_dispatch' && inputs.round_label || '' }}
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          ok=0
+          failed=""
+          failed_sep=""
+          for pair in "validate-ci:${{ steps.gate-validate-ci.outcome }}" "test-lanes:${{ steps.gate-test-lanes.outcome }}" "isolated:${{ steps.gate-isolated.outcome }}"; do
+            seg="${pair%%:*}"
+            outcome="${pair##*:}"
+            if [ "$outcome" = "success" ]; then
+              ok=$((ok + 1))
+            else
+              failed="$failed$failed_sep$seg"
+              failed_sep=","
+            fi
+          done
+          if [ -z "$failed" ]; then verdict=green; else verdict=red; fi
+          # round_label 派发入参消费在此（不输出＝静默丢弃）；push 轮没有该入参。
+          echo "总结论=$verdict | 段=$ok/3 绿 | 失败=${failed:-无} | 日志=artifact release-gate-logs-${{ github.run_id }}-portable | 轮=${ROUND_LABEL:-(push 轮无标签)}"
+          echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "树哈希=$tree"
+          echo "结论权=本 job 是 portable（ubuntu）：只记录不判；挡车判据在 macos job（POO-621 r2.1）"
+
+  # ── macos：backend=github 时挡车判据 job（结论权在此；backend=cnb 时通报面）──
+  macos:
+    # 显式钉住显示名＝id（release-gate-cloud.ts 的 macosJobConclusion 按
+    # j.name === 'macos' 取结论；GHA 无 name 时显示名虽默认等于 id，但显式
+    # 钉住防改名漂移——改显示名会让云门脚本读不到结论而失联）。
+    name: macos
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      GATE_LOG_DIR: /tmp/release-gate-logs
+      # macos-15 runner 内存小：validate-ci 里 shared 包 tsc 撑爆 Node 默认堆
+      # （FATAL ERROR: Ineffective mark-compacts near heap limit，12-30 三连实证
+      # run 52745406356；ubuntu 7GB 与本机大内存均绿）。命令逐字不变，只抬堆上限。
+      NODE_OPTIONS: --max-old-space-size=6144
+    outputs:
+      tested_sha: ${{ steps.tested_sha.outputs.sha }}
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          # 判据输入绑实际测过的提交：dispatch 测 expected_sha，push 测 github.sha。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || github.sha }}
+          fetch-depth: 0
+
+      # 派发入参一致性闸（P0）：expected_sha 必须＝派发那一刻分支的头（github.sha）。
+      # 不一致说明派发与认领之间分支又前移了——测的就不是会话认领的那个提交。
+      # 入参经 env 进 shell（不直接内插进脚本，inputs 是派发方可控字符串）。
+      - name: Dispatch consistency gate (expected_sha == dispatched head)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DISPATCHED_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EXPECTED_SHA" != "$DISPATCHED_SHA" ]; then
+            echo "::error::派发入参不一致：inputs.expected_sha=${EXPECTED_SHA} ≠ 派发分支头 github.sha=${DISPATCHED_SHA}。测的不再是会话认领的那个提交，job 终止（请对最新头重派发）。"
+            exit 1
+          fi
+          echo "dispatch 一致性 ok：inputs.expected_sha == github.sha == ${DISPATCHED_SHA}"
+
+      # marker 只为这个提交立标：记录实际检出的头（＝一致性闸核对过的 expected_sha）。
+      - id: tested_sha
+        name: Record the tested head sha (marker binds to this commit)
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.10"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Reject Windows-illegal filenames
+        run: |
+          # core.quotepath=false: non-ASCII filenames must not be C-quoted, or the
+          # quoting's own double quotes match the pattern below and false-positive.
+          BAD=$(git -c core.quotepath=false ls-files | grep -E '[<>:"|?*]' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Files with characters illegal on Windows:"
+            echo "$BAD"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare gate log dir
+        run: mkdir -p "$GATE_LOG_DIR"
+
+      # macOS 专属段的沙箱审计不上云（POO-621 定案 Q4）；三段命令照本地门禁直跑。
+      - id: gate-validate-ci
+        name: "Gate segment 1/3: validate-ci (same command as release-gate.sh)"
+        run: |
+          set -o pipefail
+          bun run validate:ci 2>&1 | tee "$GATE_LOG_DIR/validate-ci.log"
+
+      - id: gate-test-lanes
+        name: "Gate segment 2/3: test-lanes (same command as release-gate.sh)"
+        run: |
+          set -o pipefail
+          bash scripts/run-test-lanes.sh 2>&1 | tee "$GATE_LOG_DIR/test-lanes.log"
+
+      - id: gate-isolated
+        name: "Gate segment 3/3: isolated (same command as release-gate.sh)"
+        run: |
+          set -o pipefail
+          bash scripts/run-isolated-tests.sh 2>&1 | tee "$GATE_LOG_DIR/isolated.log"
+
+      - name: Upload gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-gate-logs-${{ github.run_id }}-macos
+          path: /tmp/release-gate-logs
+          if-no-files-found: warn
+
+      - name: Four-field summary and tree hash
+        if: always()
+        # round_label 经 env 进 shell（inputs 是派发方可控字符串，不直接内插脚本）。
+        env:
+          ROUND_LABEL: ${{ github.event_name == 'workflow_dispatch' && inputs.round_label || '' }}
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          ok=0
+          failed=""
+          failed_sep=""
+          for pair in "validate-ci:${{ steps.gate-validate-ci.outcome }}" "test-lanes:${{ steps.gate-test-lanes.outcome }}" "isolated:${{ steps.gate-isolated.outcome }}"; do
+            seg="${pair%%:*}"
+            outcome="${pair##*:}"
+            if [ "$outcome" = "success" ]; then
+              ok=$((ok + 1))
+            else
+              failed="$failed$failed_sep$seg"
+              failed_sep=","
+            fi
+          done
+          if [ -z "$failed" ]; then verdict=green; else verdict=red; fi
+          # round_label 派发入参消费在此（不输出＝静默丢弃）；push 轮没有该入参。
+          echo "总结论=$verdict | 段=$ok/3 绿 | 失败=${failed:-无} | 日志=artifact release-gate-logs-${{ github.run_id }}-macos | 轮=${ROUND_LABEL:-(push 轮无标签)}"
+          echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "树哈希=$tree"
+          echo "结论权=本 job 是 macos：挡车判据（绿由 marker job 推 refs/release/gate-green/<head_sha>）"
+
+  # ── marker：标记推送专用 job（写权限只在这里）──────────────────────────
+  marker:
+    needs: [macos]
+    if: needs.macos.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the tested commit (full history)
+        uses: actions/checkout@v4
+        with:
+          # P0：marker 只绑 macos 实际测过的提交（outputs.tested_sha），不再按
+          # 分支名检出（分支在等待/排队期间可能前移，检出分支头会立错标）。
+          ref: ${{ needs.macos.outputs.tested_sha }}
+          fetch-depth: 0
+
+      - name: Push the lightweight gate-green marker
+        env:
+          TESTED_SHA: ${{ needs.macos.outputs.tested_sha }}
+        run: |
+          head_sha="$(git rev-parse HEAD)"
+          # 推的就是测过的：推之前断言检出的头＝macos 的 tested_sha，不等即终止
+          # （checkout 漂移时宁可没有标记，也不能给没测过的提交立绿标）。
+          if [ "$head_sha" != "$TESTED_SHA" ]; then
+            echo "::error::marker job 检出 HEAD（${head_sha}）≠ macos 实测提交（${TESTED_SHA}）：不推标记，终止。"
+            exit 1
+          fi
+          git push origin "HEAD:refs/release/gate-green/${head_sha}"
+          echo "gate-green marker: refs/release/gate-green/${head_sha} → ${head_sha}（轻量引用；树哈希由读取方 fetch 后计算）"
+
+      # 不自动清理（临时仓已实证按提交时间排序会误清在途旧头）：标记增长速率＝
+      # 每次绿一个，量级可忽略；清理是带外手动动作（一行命令见
+      # .release-lane.json.keys.md 的 cloud_gate 行），由人核对哪些头还在途后再删。
+
+  # ── boot-probe：可选启动探针试点（POO-621 r2 第 7 条收窄）──────────────
+  boot-probe:
+    if: github.event_name == 'workflow_dispatch' && inputs.with_boot_probe == true
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - name: Checkout the tested commit (full history)
+        uses: actions/checkout@v4
+        with:
+          # 与 macos 同款绑定：探针只对实际测过的提交跑（分支头可能在本轮排队期间前移）。
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.10"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # bash≥4 前置断言：run-test-lanes 的 readarray 分块依赖 bash 4；macOS 自带
+      # /bin/bash 是 3.2，runner 上的 PATH bash 版本在此显式核对（fail loud）。
+      - name: Assert bash >= 4 (gate scripts assume readarray/arrays)
+        run: |
+          if [ -z "${BASH_VERSINFO[0]:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+            echo "::error::runner bash ${BASH_VERSINFO[0]:-unknown} < 4：云门口径要求 bash≥4（run-test-lanes.sh 的 readarray 分块在 3.2 下会静默零跑）"
+            exit 1
+          fi
+          echo "bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} ≥ 4 ok"
+
+      # dev 档构建未公证 mac 包（electron-dist.ts dev 档跳过公证），产物在
+      # apps/electron/release/mac-arm64/Polo AI.app（electron-builder.yml 的
+      # directories.output=release 相对 apps/electron）。
+      - name: Build the unsigned dev mac package
+        run: bun run electron:dist:dev:mac
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # boot02＝干净一次性配置启动；boot03＝POO-573 复现夹具，夹具由
+      # POLO573_REPRO_CONFIG 提供——credentials.enc 是加密信封（POLOAI1 魔数＋
+      # 密钥链派生密钥），云端不伪造凭据字节，合成夹具暂不可得时 boot03 不跑
+      # （POO-621 r2 第 7 条：真实/复现配置启动留本机验收跑器，试点只答
+      # 「干净配置能否上云启动」）。时长记录在输出里供 mac 段定型（Q3）。
+      - name: Boot probe (boot02, record duration)
+        run: |
+          app="apps/electron/release/mac-arm64/Polo AI.app"
+          [ -d "$app" ] || { echo "::error::未找到打包产物 $app"; exit 1; }
+          start="$(date +%s)"
+          bash scripts/polo-boot-gate.sh "$app" boot02
+          echo "boot probe duration: $(( $(date +%s) - start ))s（boot02）"
+          echo "note: 本 job 与发布流水线（electron-artifact-full / electron-release）共抢 macos-15 池——排队互踩是已知取舍，发布窗口请勿并行派发探针"

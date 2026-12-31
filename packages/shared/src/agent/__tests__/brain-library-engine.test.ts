@@ -18,8 +18,8 @@ import {
   type DelegateRunObservation,
   type LibraryEntriesView,
 } from '../delegate/library/engine.ts';
-import { isReservedSubAgentName } from '../delegate/library/builtin-agents.ts';
-import { normalizeTitleKey } from '../delegate/library/normalize.ts';
+import { BUILTIN_SUB_AGENT_NAMES } from '../delegate/library/builtin-agents.ts';
+import { isReservedSubAgentName, normalizeTitleKey } from '../delegate/library/normalize.ts';
 import { DELEGATE_RUNTIME_DEFAULTS } from '../delegate/runtime-params.ts';
 import { SUB_AGENT_EVIDENCE_SAMPLE_DELEGATE_IDS_MAX } from '../delegate/library/types.ts';
 
@@ -335,13 +335,13 @@ describe('evaluateDepositEligibility — 去重 / 墓碑 / 保留键 / 重名', 
   });
 
   it('保留键：名字撞内置保留名（按名字归一键，变形名也算）→ reserved-name', () => {
-    expect(isReservedSubAgentName('探查')).toBe(true);
+    expect(isReservedSubAgentName('探查', undefined, BUILTIN_SUB_AGENT_NAMES)).toBe(true);
     for (const name of ['探查', ' 探查 ', '探查!']) {
       const c = { key: makeLibraryBucketKey(name, 'read', 'runner')!, name, layer: 'personal' as const };
       expect(evaluateDepositEligibility(c, empty)).toEqual({ eligible: false, reason: 'reserved-name' });
     }
     // 无关名不受影响。
-    expect(isReservedSubAgentName('整理笔记')).toBe(false);
+    expect(isReservedSubAgentName('整理笔记', undefined, BUILTIN_SUB_AGENT_NAMES)).toBe(false);
   });
 
   it('同层重名 → duplicate-name；跨层同名不冲突（两层文件独立）', () => {

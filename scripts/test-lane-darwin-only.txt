@@ -1,0 +1,94 @@
+# POO-628 — 平台守卫清单（darwin-only）：本清单内的测试文件在非 darwin 平台
+# （Linux／CNB 测试主力段，POO-621 r3/r3.1）从测试泳道与逐文件隔离段剔除，
+# 让 Linux/CNB 段产出干净红名单；darwin 平台零变化（守卫不生效）。
+#
+# 定稿方法＝GHA 首跑红名单逐文件开内容核对（run 52753817881 portable 段首跑
+# ＋ run 52778769130 release/pre-v0.125.0 云门 portable 段，两条红名单取并集
+# 逐文件核对），确凿 mac 语义才进清单；可疑不进、列于下方「待 Linux 实跑归因」。
+#
+# 格式（沿 scripts/test-lane-heavy.txt 的注释先例）：逐行「仓库相对路径 # 归因注释」；
+# 整行 # 开头为注释行，空行忽略。清单 blob（git rev-parse HEAD:<本文件>）随
+# 泳道输出打印进构建日志，并进双轨轮次记录（口径变更＝重新起算，POO-621 r3.2）。
+apps/electron/e2e/live-admin/acceptance-browser.test.ts # 真 PlistBuddy/Info.plist（CFBundleIdentifier）校验＋Chrome for Testing .app 夹具＋ditto 下载安装族；Linux 上解析即判 ACCEPTANCE_BROWSER_NOT_FOR_TESTING（run 52753817881/52778769130 红名单错误体逐条实证）
+apps/electron/e2e/live-admin/packaged-login.test.ts # 打包登录观测面＝macOS 专属工具链：dscacheutil 主机解析（Linux 无此命令→localhost 解析 0 条红）、lsof 连接差分、Safari/Chrome 进程行夹具（run 52778769130 错误体实证）
+apps/electron/src/main/__tests__/browser-pane-manager.file-tabs.test.ts # 测试缺陷（断言写死 'Show in Finder'，产品代码本身平台感知——getFileManagerName() mac=Finder/Linux=File Manager）待修测试，暂列守卫（run 52778769130 labels 差异实证）
+packages/shared/src/agent/__tests__/claude-delegate.test.ts # POO-425 授权模型路径围栏：macOS /var→/private/var 符号链接别名规范化语义（Linux 的 /tmp 无别名可消灭→写回断言必红；测试注释自证该语义）；置信度较低（仅一条断言依赖 mac tmpdir 别名），r3 点名路径围栏族故保留
+packages/shared/src/agent/core/__tests__/local-access-scope-whole-machine.test.ts # POO-425 授权模型：~/Library、~/Library/Containers/com.apple.mail、~/Library/Mail 等 darwin 目录语义（内容逐用例钉死，内容实证）
+packages/shared/src/agent/core/__tests__/local-access-scope.test.ts # POO-425 授权模型：/System/Volumes/Data/Users 等 darwin 卷路径语义（内容实证）
+scripts/local-release-lane.test.ts # 本机发版链＝macOS 发版语义：security find-identity -v -p codesigning 钥匙串解析、Developer ID/公证凭据面（内容实证；Linux 无 security 工具）
+# —— CNB r3 isolated 段新增（run cnb-76e-1kb47pr8l，Linux 首次真跑暴露）——
+#   POO-425 授权模型族：目录学按 activePlatform=process.platform 门控（local-access-scope.ts:519），
+#   darwin 的 app-data 目录（~/Library/Containers 等）在 Linux 不生效→决策 prompt 变 allow；
+#   与首批 local-access-scope *.test.ts 同族同因（isolated 版此前被过滤器 bug 掩盖）。
+packages/shared/src/agent/core/__tests__/pre-tool-use-location-card.isolated.ts # POO-425 授权模型（44 条断言 darwin app-data 目录学；run cnb-76e-1kb47pr8l 实录 44 fail）
+packages/shared/src/agent/core/__tests__/pre-tool-use-checks.isolated.ts # POO-425 授权模型（21 条 local access guard step 1.5；run cnb-76e-1kb47pr8l 实录 21 fail）
+packages/shared/src/agent/core/__tests__/pre-tool-use-turn-memory.isolated.ts # POO-425 授权模型（8 条 turn allowance 按 app-data 根；run cnb-76e-1kb47pr8l 实录 8 fail）
+packages/shared/src/agent/core/__tests__/pre-tool-use-turn-lifecycle.isolated.ts # POO-425 授权模型（2 条 turn lifecycle；run cnb-76e-1kb47pr8l 实录 2 fail）
+packages/shared/src/agent/__tests__/permission-presentation-metadata.isolated.ts # POO-425 授权模型（17 条 attended app-folder card；run cnb-76e-1kb47pr8l 实录 17 fail）
+#   macOS 快捷键族：断言 ⌘（meta）加速器表，linux 键位表不同→null
+apps/electron/src/main/__tests__/menu-webview-shortcuts.isolated.ts # macOS ⌘ 快捷键决策 J（9 条 mac 专属菜单接线；run cnb-76e-1kb47pr8l 实录 9 fail，meta 键位；同文件另 16 条平台中立随本条目剔除，POO-628 fix4 注明）
+apps/electron/src/main/__tests__/browser-pane-manager.shortcuts.isolated.ts # macOS ⌘ 快捷键页面分发（6 条；run cnb-76e-1kb47pr8l 实录 6 fail，meta 键位）
+#   DMG 自动安装：整文件条目已撤出（POO-628 fix4，审查 P2-7）——r3 实录 7 条红
+#   已在测试层用例级 skipIf（3 条 TARGET=/Applications/Polo AI.app 真实机路径
+#   依赖 skipIf(!existsSync(target))＋4 条 root 下权限位失效 skipIf(uid===0)），
+#   其余 100+ 条平台中立照跑，不再占整文件剔除。
+#   登录项：macOS API（login item）
+apps/electron/src/renderer/pages/settings/__tests__/AppSettingsPage.proxy-dirty.isolated.ts # 测试缺陷（mock 注入错误：login item/config 读取爆炸注入未按平台收口，产品 API 本身平台感知）——二次归因后修测试或维持守卫（run cnb-76e-1kb47pr8l 实录 login item exploded；POO-628 fix4 如实口径）
+#   shell 环境收集：产品 loadShellEnv darwin 门（shell-env.ts:286 非 darwin 直接
+#   return——GUI 应用最小环境仅 mac 有此问题），缓存面 4 用例经 loadShellEnv 走
+apps/electron/src/main/__tests__/shell-env.cache.isolated.ts # 产品 darwin 门（shell-env.ts:286；run cnb-g71-1kb4ig4gi 实录 4 fail 全在 cache paths 族，同文件 non-macOS-skip 用例自证该门；POO-628 fix4 终验轮归因）
+#
+# —— 待 Linux 实跑归因（红因可疑：Linux 测试缺陷／GHA 环境泄漏／负载抖动；不进守卫，CNB 首轮实跑后逐条归因再定去留）——
+#   packages/server-core/src/project-context/__tests__/line-text.test.ts                    两个 run 均「重试后通过」＝负载抖动（评审实录）
+#   packages/server-core/src/runtime/__tests__/canonical-skills-managed-filter.test.ts      两个 run 均「重试后通过」＝抖动（评审实录）
+#   packages/server-core/src/runtime/__tests__/managed-skill-enablement.test.ts             mtimeMs 毫秒精度断言（r3.1「1ms 时间戳」测试缺陷族）
+#   packages/server-core/src/project-context/__tests__/upload-diag.test.ts                  断言写死 syscall=stat，Linux 是 statx＝测试缺陷（评审实录）
+#   packages/session-tools-core/src/runtime/sandbox-env.test.ts                             UV_CACHE_DIR 被 GHA setup-uv 步泄漏＝环境问题（CNB 无此步，大概率本来就绿）
+#   packages/shared/src/agent/__tests__/canonical-skill-read-first.test.ts                  GHA ubuntu 预装 pwsh→looksLikePowerShell 深路径要 validator root 未设而抛错；本机 mac 无 pwsh 走短路＝环境×测试初始化缺陷
+#   packages/shared/src/agent/__tests__/canonical-skill-read.test.ts                        同上（PowerShell validator root）
+#   packages/shared/src/agent/__tests__/mode-manager-path-boundary.test.ts                  同上（PowerShell validator root）
+#   packages/shared/src/agent/backend/__tests__/read-patterns.test.ts                       同上（parseReadCommand→parseCommand 链）
+#   packages/shared/src/agent/__tests__/skill-read-match.test.ts                            realpath 规范化匹配，红因待实跑（疑同 pwsh 链）
+#   packages/shared/src/config/__tests__/config-recovery.test.ts                            内容无 mac 语义，红因待实跑
+#   packages/shared/tests/mode-manager.test.ts                                              pwsh 可用面打开更多代码路径，红因待实跑
+#   apps/electron/e2e/live-admin/connector-identity-fixture.test.ts                         symlink ENOENT（r3.1 测试缺陷族）
+#   scripts/__tests__/e2e-preflight.test.ts                                                 注入式 runner 跨平台设计，红因待实跑
+#   scripts/install-app-shell.test.ts                                                       测的是 Linux 安装器（shell PATH/AppImage），绝非 darwin-only；红因待实跑
+#   scripts/release-lane-check.test.ts                                                      纯 git 面，跨平台；红因待实跑
+#
+# —— 性能预算哨兵（不进清单；负责人裁决：哨兵保留在门禁，预算按 CNB/Linux 实测校准后回写）——
+#   packages/shared/src/agent/core/__tests__/catastrophic-command.test.ts                   1500ms 预算
+#   packages/server-core/src/handlers/rpc/files.extract-document-text.worker.test.ts        1800ms/1000ms 预算
+#
+# —— CNB r2 首跑归因实测（2026-12-30，run cnb-2bo-1kb41jlt4／cnb-olc-1kb3uqsm0；POO-628 归因循环）——
+#   34 文件红名单三分处置结果：Linux 测试缺陷修测试 19（root 权限语义 15＋平台显式化 4，
+#   已修：it.skipIf(root)／stat|statx 分支／POSIX 夹具／mtime 回拨）、环境 10（其中 9 项已由
+#   .cnb.yml 环境补齐＋测试层 skipIf「已解」：ELECTRON_MIRROR 翻正解 5 个 import-electron
+#   测试、procps 解 launch 家族、lsof 解 archive＋PF-06、pyyaml 解 updates-static-deploy、
+#   zip/unzip 解 build-common-bun-archive、测试层 skipIf(docker) 解 PoloCaddyfile、worker
+#   预算 elapsed<3000 覆盖 CNB 实测；SentryCLI 等 0 项新增）、真 mac 语义新增 9（CNB r3
+#   isolated 段：POO-425 授权模型 ×5＋⌘ 快捷键 ×2＋DMG 安装器＋登录项，见下）、
+#   真回归上报 1（connector symlink 父目录，已授权修复）、待复核 4
+#   （callback-server／host-completion-policy／publish-electron-release/useSessionSearch，
+#   本地 linux+root 容器多轮无法复现，待 CNB 构建页摘录二次归因）。
+# —— CNB r3 环境补齐后收尾（run cnb-0vb-1kb45b5qn）——isolated 561 红＝bun 1.3.10
+#   把裸相对路径当过滤器（缺 ./ 前缀，run-isolated spawn 已修）；electron 5 文件红＝
+#   --ignore-scripts 跳过 postinstall（install-deps 已显式补跑 install.js＋
+#   ELECTRON_MIRROR=npmmirror）；PoloCaddyfile 测试层 skipIf(docker 不可用) 不入本清单
+#   （非 mac 语义，准入纯度不变）；launch 家族已由 procps 解、archive＋PF-06 由 lsof 解、
+#   updates-static-deploy 由 pyyaml＋CNB 侧 dev 预取解、build-common-bun-archive 由
+#   zip 解；canonical-skills-managed-filter 与 release-lane-check 为负载/网络抖动
+#   （三连 retry ok 实录，重试机制兜底，不动）；callback-server／host-completion-
+#   policy／publish-electron-release 待复核（runner host 网络 localhost 形态，本地
+#   容器两轮无法复现，待构建页摘录二次归因）。
+# —— CNB gate/r4 终验轮残余（run cnb-g71-1kb4ig4gi，树 d3be567e7；fix4 后首次
+#    全量真跑：validate 绿＋三泳道 1193/1194＋isolated 554/557，summary RED）——
+#   scripts/publish-electron-release.test.ts                                    sweep 唯一红（r3 同因重演：Release already exists with different
+#                                                                               contents；本地 darwin＋同基座 root 容器均绿，疑 runner workspace
+#                                                                               卷 FS 语义，维持待复核登记）
+#   apps/electron/src/renderer/components/project-context/__tests__/
+#     ProjectFileLibrary.interaction.isolated.ts                               单用例「slow revalidation 2px 线」68s waitFor 超时（darwin 绿；
+#                                                                              runner 负载抖动族，同 line-text「重试后通过」判据，不动）；
+#   file-edit-grant R3#5 两用例 ＝ ~/Documents 父链 ENOENT 已按同族修法修测试
+#   （mkdir -p，见上）；shell-env.cache 4 用例＝产品 darwin 门，已入清单（见上）。
+# journeys 泳道不进守卫（首跑绿）；日后红了在测试层加平台 skip（POO-621 r3.1 第 4 条）。

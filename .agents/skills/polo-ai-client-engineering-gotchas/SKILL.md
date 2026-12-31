@@ -148,3 +148,7 @@ heredoc 引号打架两次整段未写入、拿着旧脚本继续跑还下结论
 ### 33. 打包应用挂死的排查规程（2026-12-27，三平台连挂实证）
 
 先给验证脚本探针补「打印应用捕获 stdout/stderr」诊断强推重跑拿临终遗言，不盲改盲二分；对挂死进程采样堆栈、向 main.cjs 注入异常处理器写文件拿文本；归因前核各平台腿验证模式——signing 腿不含探针，「腿绿」≠探针过。
+
+### 34. find 扫描根是符号链接就不遍历，mktemp 落盘却跟链——清扫与落盘两侧必须统一到物理路径（2026-12-30，POO-634）
+
+macOS `/tmp→/private/tmp`、`/var/folders→/private/var/folders`：`find /tmp -maxdepth 1` 只回根本身、不下降到子项（加 `-name` 过滤后输出为空，看起来像「没匹配」），mktemp 却照常落进物理目录——同一条 `${TMPDIR:-/tmp}` 两侧不对称，清扫静默漏删（wow2 红门禁窗口的 poo494-lanes 泄漏桶堆积实证：/tmp 侧 20+ 个永不清扫）。清扫/枚举前 `-L` 判定＋`pwd -P` 解析，写法与实证出处见 `scripts/run-test-lanes.sh` POO-634 注释。同根因第二面＝bun 的 `tmpdir()` 在 TMPDIR 未设时按 env 语义回落 `/tmp`（不走 confstr），而 colima VM 只挂 `/private/*` 与 `~`，符号路径形态在 VM 内无视图→docker bind mount 容器内为空（POO-629 的「colima 挂载形态两代翻转」真根因）；对策＝挂载源 canary 自适应选通（`infra/updates-static/PoloCaddyfile.test.ts`）＋门禁树未设时自钉 confstr（`scripts/release-gate.sh`）。

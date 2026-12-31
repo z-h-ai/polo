@@ -1,64 +1,33 @@
 /**
- * POO-560 脑库（POO-554 线卡 E）— 主进程接线：可信 scope 推导、活的读
- * resolver、结算观察喂引擎、沉淀写与每回合目录
+ * POO-560 脑库（POO-554 线卡 E）— 主进程接线：活的读 resolver、结算观察
+ * 喂引擎、沉淀写与每回合目录
  *
- * 卡 B 的协调器已把具名引用解析留了 {@link DelegateCoordinatorDeps.listLibraryAgents}
- * 注入缝（缺省恒空数组＝只有内置可引用），卡 C 的存储（store.ts 两层文件）
- * 与沉淀引擎（engine.ts 纯函数）和卡 D 的目录格式化（catalog.ts）都已
- * 在位；本模块把它们接到主进程的会话真值上：
+ * POO-610（C3 来源解耦）改版后的面貌：可见性只看 `source`（isSubAgentVisible
+ * ——客户端不再读 `brainLibrary.deposit`）；resolver 与目录函数不再要
+ * scope 与开关；具名引用面 = 生效官方在前（C4 的 listEffectiveOfficialSub
+ * Agents，含内置兜底）＋未被遮蔽的启用自建在后（user-store 设备级文件）；
+ * 沉淀条目退出解析与目录（一期整个关掉自动攒——旧 v1 文件只读不迁移不显
+ * 示）。本模块现在承担三块：
  *
- * - 可信 scope（Plan §3 fail-closed）：从 ManagedSession 的**不可变戳**
- *   推导——accountId 与 productSpaceId 都是非空字符串才可信（缺一返回
- *   null，读写全部退化为只有内置）；有 projectId 是项目会话 → 写读项目
- *   层（scope 带 projectId），否则个人层（scope 不带 projectId——两层
- *   戳口径不同，个人层戳无 projectId）；workspaceId 取 managed.workspace.id。
- * - resolver（给协调器的 listLibraryAgents）：**活的读**——协调器按会话
- *   缓存，闭包内每次调用现读两层库文件（store 读有 (路径,mtime,size) 进
- *   程内缓存，不做无缓存 I/O），不捕快照：沉淀落盘后无需重建协调器即可
- *   引用。开关门控归 resolver（`brainLibrary.deposit !== true` → 空数
- *   组）；resolver 自过滤（scope 戳不符/墓碑/坏形状由 store 读侧当不存在，
- *   内置保留名在本层再滤一道）并按名去重；返回顺序 = 项目层在前、个人层
- *   在后（协调器取首个命中——项目层遮个人层，与目录块同名去重同优先级）。
- * - 结算观察：SessionManager 的 appendLog 钩子（每个 delegate 出口恰好
- *   一次落盘的那条终态记录）喂 {@link observeDelegateRun}。字段投影：
- *   kind/status/correction/agent（原值）/title/capability（钉档后生效
- *   值——已知口径：受限模式沉淀出的定义都是只读）/sessionId/startedAt
- *   直接取；tier 用 tierResolved（解析后的生效档，不是请求档）。引擎状态
- *   按**写入目标**各持一份（引擎文件头「给卡 E 接线者」）：状态键 = 层 +
- *   (accountId, productSpaceId, workspaceId[, projectId])——项目会话与
- *   非项目会话不共用（混用会把证据喂错层）。observeDelegateRun 对
- *   delegateId 不幂等：进程内 Set 记已喂 id，每 id 只喂一次（迟到的
- *   correction 关联行同 id，天然被 Set 挡住）。v1 已知边界：不做
- *   delegate-log.jsonl 历史重建，跨重启的 30 天窗口从零累计——触发变慢，
- *   不会误触发（引擎文件头同口径）。
- * - 沉淀写（Plan §2.2：写入时机只有沉淀创建）：引擎产出候选后先在主线程
- *   预判（listAgents + evaluateDepositEligibility，省锁——常见的数据态
- *   去重/墓碑/重名不进锁），过了才 saveDeposit（store 在锁内用磁盘现值
- *   重跑同一判定作最终裁决；墓碑列表只有锁内现值可见，预判放行的墓碑命
- *   中由 saveDeposit 跳过，正确性不受影响）。saveDeposit/deleteAgent 调
- *   用整段 try/catch：失败只写一条 diag（条数与原因，机器字段），绝不抛
- *   进回合。离线只读（isRuntimeOfflineReadOnly）不写盘。已知形态备案
- *   （换账号，与 handlers/brain-library.ts 管理面同口径）：同工作区同项
- *   目的库文件戳含 accountId——第二个账号**写侧**（saveDeposit 锁内直读
- *   磁盘）见戳不符档抛错 → save_failed diag + 条目不落；**读侧**当不存
- *   在（resolver/目录空）。这是 store「绝不静默覆盖戳不符文件」铁律的
- *   数据面，不是故障；条目归还前账号即可恢复可见。
- * - 三态静默：开关关 / 无可信 scope / 离线只读都**不写 diag**（数据态，
- *   不是故障）；只有写入抛错与观察者自身的意外才落 diag。
- * - 三态静默：开关关 / 无可信 scope / 离线只读都**不写 diag**（数据态，
- *   不是故障）；只有写入抛错与观察者自身的意外才落 diag。
- * - 每回合目录（Plan §3）：开关开 + scope 可信 + 沉淀列表非空时，
- *   ChatOptions.subAgentCatalog = formatSubAgentCatalog(条目,
- *   resolveDelegateRuntimeParams().libraryCatalogMaxBytes)——第二参**显
- *   式传**：函数缺省值取参数表默认（不吃环境覆盖），生效值（含
- *   POLO_DELEGATE_RUNTIME_PARAMS 覆盖）必须由调用方传入。空列表/关/不可
- *   信 → undefined（零字节，回合消息与从前完全相同）。
- *
- * 管理面 RPC（brainLibrary:list / :delete）卡 F 已落地：错误码映射与窗口
- * scope 推导在 apps/electron/src/main/handlers/brain-library.ts（复用本模
- * 块的 {@link listBrainLibraryEntriesForManagement} 读与
- * {@link deleteLibraryAgent} 受控删除包装）；后续项（渲染端库管理界面、
- * 错误码的用户文案）在卡 G。
+ * - resolver（给协调器的 listLibraryAgents，{@link createBrainLibraryAgents
+ *   Resolver} 无参）：**活的读**——闭包内每次调用现查官方清单（缓存文件按
+ *   (路径,mtime,size) 判新鲜）与自建文件（user-store 读缓存），不捕快照：
+ *   清单同步或自建增删停后，下一次 dispatch 即按新状态解析，协调器不重建
+ *   （清单与自建都不写 adminDelegatePolicy，静态守卫钉住）。同名遮蔽：官
+ *   方在前自建在后取首个命中，同名自建在解析面整条剔除（列表面 C5a 标
+ *   shadowed:true）。返回值由协调器做逐条形状校验（注入依赖不信任）。
+ * - 每回合目录（{@link buildSubAgentCatalogForTurn({ readOnlyNote })}）：
+ *   只装启用的自建条目（formatSubAgentCatalog 自过滤），readOnlyNote 由
+ *   调用方用 isDelegateReadOnlyGate 换算传入（与派发处同源）。整体
+ *   try/catch，意外降级 undefined，绝不打断回合 prep。
+ * - 结算观察 → 沉淀引擎（POO-608 一期关停后**没有生产调用方**：Session
+ *   Manager 已不再喂引擎；导出保留供旧 RPC 与测试，R1 退役时一并删）。
+ *   引擎状态按**写入目标**各持一份（状态键 = 层 + (accountId, product
+ *   SpaceId, workspaceId[, projectId])）；observeDelegateRun 对 delegateId
+ *   不幂等：进程内 Set 记已喂 id，每 id 只喂一次。沉淀写（writeDeposit
+ *   Candidate）先预判省锁、saveDeposit 锁内重判；保留名比对面**动态**
+ *   （officialSubAgentNameKeys，C4 移交①）；失败只落一条 diag（固定机器
+ *   词，脱路径），绝不抛进回合。
  */
 
 import { machineWordDiagSummary, pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics';
@@ -74,12 +43,12 @@ import {
   type DelegateRunObservation,
   type LibraryEngineParams,
 } from '@polo-ai/shared/agent/delegate/library/engine';
-import { isReservedSubAgentName } from '@polo-ai/shared/agent/delegate/library/builtin-agents';
-import { isPublishableSubAgentName } from '@polo-ai/shared/agent/delegate/library/normalize';
+import { listEffectiveOfficialSubAgents, officialSubAgentNameKeys } from '@polo-ai/shared/agent/delegate/library/official';
+import { isPublishableSubAgentName, isSubAgentVisible } from '@polo-ai/shared/agent/delegate/library/normalize';
+import { listUserSubAgents } from '@polo-ai/shared/agent/delegate/library/user-store';
 import { formatSubAgentCatalog } from '@polo-ai/shared/agent/delegate/library/catalog';
 import {
   BRAIN_LIBRARY_PROJECT_ID_PATTERN,
-  deleteAgent,
   listAgents,
   saveDeposit,
   type BrainLibraryLayer,
@@ -227,59 +196,32 @@ function engineStateFor(
 const observedDelegateIds = new Set<string>();
 
 // ============================================================
-// 两层读取与去重（resolver 与每回合目录共用）
-// ============================================================
-
-/**
- * 读本会话可信 scope 可见的沉淀条目：项目层在前、个人层在后；同名只保留
- * 首个（项目层遮个人层——协调器取首个命中，目录块同名去重同优先级）；内
- * 置保留名整条滤掉（沉淀引擎已拒绝保留名，这里防手改/外工具写入的档）。
- * store 读侧已把 scope 戳不符/墓碑条目/坏形状行当不存在（读三态一律空），
- * 这里不再重复。每次调用现读（store 有按 (路径,mtime,size) 的进程内缓存，
- * 不做无缓存 I/O）。
- */
-function listReferenceableAgents(trusted: TrustedBrainLibraryScope, workspaceRoot: string | undefined): SubAgentDefinition[] {
-  const agents: SubAgentDefinition[] = [];
-  if (trusted.layer === 'project' && workspaceRoot) {
-    agents.push(...listAgents('project', trusted.scope, workspaceRoot));
-  }
-  // 个人层读用剥掉 projectId 的戳（两层戳口径不同：个人层文件的项目归属
-  // 字段不存在，store 读侧只校验 accountId/productSpaceId/workspaceId；
-  // 显式剥除让「项目会话读个人层」与「非项目会话读个人层」走同一把尺）。
-  agents.push(...listAgents('personal', {
-    accountId: trusted.scope.accountId,
-    productSpaceId: trusted.scope.productSpaceId,
-    workspaceId: trusted.scope.workspaceId,
-  }));
-  const seenNames = new Set<string>();
-  return agents.filter((def) => {
-    if (isReservedSubAgentName(def.name)) return false;
-    if (seenNames.has(def.name)) return false;
-    seenNames.add(def.name);
-    return true;
-  });
-}
-
-// ============================================================
 // resolver（协调器 listLibraryAgents 注入）
 // ============================================================
 
 /**
- * 造本会话的脑库 resolver（协调器按会话缓存，闭包活的读）：开关关（
- * `brainLibrary.deposit !== true`）或无可信 scope → 空数组（条目不可引
- * 用、不进目录；内置不受约束，协调器先查内置）。同步签名——store 读有
- * 缓存，不做无缓存 I/O。返回值由协调器做逐条形状校验（注入依赖不信任），
- * 这里只保证「库文件里合法的条目、过滤后按序返回」。
+ * 本会话的脑库 resolver（POO-610 C3 起**无参**、生效官方在前）：协调器把
+ * 返回清单当权威面（同名取首个命中），本函数保证顺序语义——
+ *
+ * 1. `listEffectiveOfficialSubAgents()`（C4，活的读：下发清单生效时是下发
+ *    条目、未配置/回落时是内置两条，条目 layer 恒 'builtin'）在前；
+ * 2. 启用的自建条目（设备级 user-store，listUserSubAgents 读缓存）在后，
+ *    名字与官方条目**同名**的（Exact-name 遮蔽——协调器按原名精确匹配取
+ *    首个命中，同名自建永远轮不到）经 {@link excludeOfficialShadowed} 整条
+ *    剔除（C5a 的列表面给它们标 `shadowed:true`，解析面直接不给；每回合
+ *    目录共用同一个过滤，R1）；停用的不进（isSubAgentVisible 同尺）。
+ *
+ * 活读：官方清单与自建文件都按调用时现查（两者都有进程内 stat 缓存，不
+ * 做无缓存 I/O）——会话进行中清单同步或自建增删停，下一次 dispatch 即按
+ * 新状态解析；协调器不重建（清单不经 setAdminDelegatePolicy，静态守卫钉
+ * 住）。沉淀条目（source 'deposit'）不再出现——一期整个关掉自动攒（旧
+ * v1 行只读不显示不可引用）。
  */
-export function createBrainLibraryAgentsResolver(input: BrainLibrarySessionScopeInput & {
-  /** 生效开关（每调用现查；SessionManager 传 getAdminDelegatePolicy 的读取闭包）。 */
-  depositEnabled: () => boolean;
-}): () => readonly SubAgentDefinition[] {
+export function createBrainLibraryAgentsResolver(): () => readonly SubAgentDefinition[] {
   return () => {
-    if (!input.depositEnabled()) return [];
-    const trusted = deriveTrustedBrainLibraryScope(input);
-    if (!trusted) return [];
-    return listReferenceableAgents(trusted, input.workspaceRoot ?? undefined);
+    const official = listEffectiveOfficialSubAgents();
+    const unshadowedUsers = excludeOfficialShadowed(listUserSubAgents().agents.filter(def => isSubAgentVisible(def)));
+    return [...official, ...unshadowedUsers];
   };
 }
 
@@ -288,25 +230,41 @@ export function createBrainLibraryAgentsResolver(input: BrainLibrarySessionScope
 // ============================================================
 
 /**
- * 本回合的 <sub_agents> 目录块（base-agent 拼在消息尾部）：开关开 + scope
- * 可信 + 沉淀列表非空才返回（其余 undefined——零字节，回合消息与从前完全
- * 相同）。字节预算显式传 resolveDelegateRuntimeParams().libraryCatalogMaxBytes
- * （生效值含环境覆盖；formatSubAgentCatalog 的缺省值是参数表默认，不吃覆盖）。
- * E 审查收口（P2-1）：整体 try/catch——目录是展示性附加面，任何意外（坏
- * 输入形状、盘错误）都只降级为 undefined（字节与无库时相同），绝不打断
- * 回合 prep。
+ * 官方同名遮蔽的共用过滤（C3 审查 R1：resolver 与每回合目录**同一把尺**，
+ * 两处不得漂移）：剔除名字与生效官方清单条目相同的定义。Exact-name 遮蔽
+ * 的语义在解析面本就成立（协调器按名取首个命中，官方在前永远轮不到同名
+ * 自建）；目录若把同名自建行印出来，模型会按自建行选人、派发却拿到官方
+ * 定义——所以目录侧同样整条剔除。每次调用现查（official.ts 活读缓存，
+ * 下发清单变化下一回合即生效）。
  */
-export function buildSubAgentCatalogForTurn(input: BrainLibrarySessionScopeInput & {
-  depositEnabled: () => boolean;
-}): string | undefined {
+function excludeOfficialShadowed(agents: readonly SubAgentDefinition[]): SubAgentDefinition[] {
+  const officialNames = new Set(listEffectiveOfficialSubAgents().map(def => def.name));
+  return agents.filter(def => !officialNames.has(def.name));
+}
+
+/**
+ * 本回合的 <sub_agents> 目录块（base-agent 拼在消息尾部；POO-610 C3 改
+ * 版）：只装**启用的自建条目**（formatSubAgentCatalog 自过滤官方/沉淀/停
+ * 用——官方条目不进目录，由 C6 的 delegate 工具描述承载），且与 resolver
+ * 共用同一把官方同名遮蔽过滤（{@link excludeOfficialShadowed}——下发官方
+ * 同名条目后目录不再印自建行，R1），内部读 user-store。`readOnlyNote`
+ * （计划/询问模式的只读小尾块）必须由调用方用 isDelegateReadOnlyGate 换
+ * 算传入（SessionManager 的输入与派发处同源：agent.getPermissionMode() +
+ * getPlanMode(managed.id)）。字节预算显式传
+ * resolveDelegateRuntimeParams().libraryCatalogMaxBytes（生效值含环境覆
+ * 盖；formatSubAgentCatalog 的缺省值是参数表默认，不吃覆盖）。无自建条
+ * 目且非只读 → undefined（零字节，回合消息与从前完全相同）；只读时即便
+ * 零条目也给信封＋只读行。整体 try/catch——目录是展示性附加面，任何意外
+ * （存储损坏、盘错误）都只降级为 undefined，绝不打断回合 prep。
+ */
+export function buildSubAgentCatalogForTurn(input: {
+  /** 计划/询问模式为 true：条目行之后追加只读说明行（零条目时信封内只有这一行）。 */
+  readOnlyNote?: boolean;
+} = {}): string | undefined {
   try {
-    if (!input.depositEnabled()) return undefined;
-    const trusted = deriveTrustedBrainLibraryScope(input);
-    if (!trusted) return undefined;
-    const agents = listReferenceableAgents(trusted, input.workspaceRoot ?? undefined);
-    if (agents.length === 0) return undefined;
+    const users = excludeOfficialShadowed(listUserSubAgents().agents);
     const maxBytes = resolveDelegateRuntimeParams().libraryCatalogMaxBytes;
-    return formatSubAgentCatalog(agents, maxBytes) || undefined;
+    return formatSubAgentCatalog(users, maxBytes, { readOnlyNote: input.readOnlyNote === true }) || undefined;
   } catch {
     return undefined; // 展示面降级：不抛进回合 prep
   }
@@ -347,7 +305,7 @@ function toRunObservation(entry: DelegateLogEntry): DelegateRunObservation {
  * {@link machineWordDiagSummary} + errno/syscall。
  */
 function writeBrainLibraryDiag(
-  outcome: 'save_failed' | 'delete_failed' | 'observe_failed',
+  outcome: 'save_failed' | 'observe_failed',
   error: unknown,
   count = 1,
 ): void {
@@ -377,10 +335,18 @@ function writeDepositCandidate(
   workspaceRoot: string | undefined,
 ): void {
   try {
+    // POO-610（C4 审查移交①，写侧保留名动态化）：保留名比对面改为**动态**
+    // ——生效官方清单的名字（下发清单生效时是官方名；未配置/回落时
+    // officialSubAgentNameKeys 返回内置两条名，与旧口径逐字节一致）。预判
+    // 与锁内重判共用一次现查，保证两道判定同一时刻的同一份名单。引擎
+    // （evaluateDepositEligibility/saveDeposit）本卡不改签名——二期复用；
+    // 传参由本调用方补齐。
+    const officialNames = officialSubAgentNameKeys();
     const existing = listAgents(trusted.layer, trusted.scope, workspaceRoot);
     const eligibility = evaluateDepositEligibility(
       { key: candidate.key, name: candidate.name, layer: trusted.layer },
       { agents: existing, dismissed: [] },
+      { officialNames },
     );
     if (!eligibility.eligible) return; // 数据态：静默
     if (!isPublishableSubAgentName(candidate.name)) return; // 数据态：锁内也会跳，预判省锁
@@ -392,6 +358,7 @@ function writeDepositCandidate(
       capability: candidate.capability,
       tier: candidate.tier,
       evidence: candidate.evidence,
+      officialNames,
     });
     if (outcome.status === 'skipped') return; // 锁内重判不过：数据态，静默
   } catch (error) {
@@ -441,66 +408,6 @@ export function observeDelegateSettlement(input: ObserveDelegateSettlementInput)
     // 兜底（引擎纯函数不抛，能到这里的是投影/注册表的意外）：结算路径绝
     // 不能被脑库打断——吞掉异常，只留一条 observe_failed diag 供事后排查。
     writeBrainLibraryDiag('observe_failed', error);
-  }
-}
-
-// ============================================================
-// 管理面读（卡 F 的 brain-library:list）
-// ============================================================
-
-/**
- * 管理面的两层可见条目读（卡 F）：可见性与 resolver / 每回合目录**同一把
- * 尺**——reserved-name 过滤、项目层在前/个人层在后、跨层同名只留首个（项
- * 目层遮个人层）；在此之上补管理面的**层内顺序**：createdAt 降序（新在前）
- * 、同刻 id 升序兜底（稳定确定序——createdAt 同毫秒的沉淀不依赖文件行序）。
- * 调用方（RPC handler）拿到后按 layer 拆分出参；拆分不破坏「同名遮蔽」的
- * 可见性语义（被遮蔽的个人层条目本就不可引用，管理面也不展示）。F 审查
- * 收口（P2-1）：排序在本函数实现（文档三处 service:431 / handlers/
- * brain-library.ts / shared/brain-library-types.ts 同口径），resolver 与
- * 目录不改序（协调器取首个命中的遮蔽语义与层内序无关）。
- */
-export function listBrainLibraryEntriesForManagement(
-  trusted: TrustedBrainLibraryScope,
-  workspaceRoot: string | undefined,
-): SubAgentDefinition[] {
-  const entries = listReferenceableAgents(trusted, workspaceRoot);
-  // listReferenceableAgents 返回新数组（filter），就地排序不影响缓存。
-  return entries.sort((a, b) => {
-    if (a.layer !== b.layer) return a.layer === 'project' ? -1 : 1; // 项目层前、个人层后
-    if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt; // 层内 createdAt 降序
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; // 同刻兜底：id 升序
-  });
-}
-
-// ============================================================
-// deleteAgent 的整段 try/catch 包装（管理面 RPC 在卡 F 复用）
-// ============================================================
-
-export type DeleteLibraryAgentOutcome =
-  | { status: 'deleted' }
-  | { status: 'not-found' }
-  | { status: 'failed' };
-
-/**
- * 删除沉淀条目（写墓碑）的受控包装：store.deleteAgent 整段 try/catch——
- * 不可用档抛错 → diag（delete_failed）+ failed；数据态（缺文件/损坏/
- * 条目不存在）→ not-found；成功 → deleted。scope/层/工作区根由调用方给
- * 出（卡 F 用 deriveTrustedBrainLibraryScope 推导并把 null 映射成
- * BRAIN_LIBRARY_SCOPE_REQUIRED；本模块不做错误码映射）。开关不门控删除
- * （产品裁决 4：开关关后管理面可查可删、文件不删）。
- */
-export function deleteLibraryAgent(input: {
-  layer: BrainLibraryLayer;
-  scope: SubAgentScopeStamp;
-  workspaceRoot?: string;
-  id: string;
-}): DeleteLibraryAgentOutcome {
-  try {
-    const outcome = deleteAgent({ layer: input.layer, scope: input.scope, workspaceRoot: input.workspaceRoot, id: input.id });
-    return outcome.status === 'deleted' ? { status: 'deleted' } : { status: 'not-found' };
-  } catch (error) {
-    writeBrainLibraryDiag('delete_failed', error);
-    return { status: 'failed' };
   }
 }
 

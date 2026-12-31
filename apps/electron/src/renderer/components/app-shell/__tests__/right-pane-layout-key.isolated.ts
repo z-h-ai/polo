@@ -125,6 +125,19 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  // POO-585 ride-along (发版门禁 isolated 泳道修复): the pane graph's real
+  // chain names the viewer-chrome barrel exports (RightSidebarPane:
+  // createViewerChromeRegistry/ViewerChromeProvider; BrowserAreaNavRow:
+  // ViewerChromeOutlet; FilePreviewPane: ViewerChromePortal/useViewerChrome/
+  // useViewerChromeCapabilities/useViewerChromeLayout; AiQuietMarker:
+  // useViewerChromeLayout). This suite drives the registry for real —
+  // BrowserAreaChrome's row layout calls setWidth/setOutlet/getLayout — so
+  // link the REAL pure-react module (bun loads it directly; a shallow stub
+  // breaks those calls).
+  const viewerChrome = require(new URL(
+    '../../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx',
+    import.meta.url,
+  ).pathname) as Record<string, any>
   // The pane graph also names other barrel exports; this suite exercises only
   // pane layout, so overlays/cards/office renderers stay null stubs while
   // usePlatform yields no-op actions (POO-333 组B).
@@ -142,6 +155,16 @@ mock.module('@polo-ai/ui', () => {
     Tooltip,
     TooltipTrigger,
     TooltipContent,
+    // POO-585 ride-along: the real viewer-chrome exports (see note above).
+    createViewerChromeRegistry: viewerChrome.createViewerChromeRegistry,
+    ViewerChromeProvider: viewerChrome.ViewerChromeProvider,
+    ViewerChromeOutlet: viewerChrome.ViewerChromeOutlet,
+    ViewerChromePortal: viewerChrome.ViewerChromePortal,
+    useViewerChrome: viewerChrome.useViewerChrome,
+    useViewerChromeLayout: viewerChrome.useViewerChromeLayout,
+    useViewerChromeCapabilities: viewerChrome.useViewerChromeCapabilities,
+    useViewerChromeMenuActions: viewerChrome.useViewerChromeMenuActions,
+    useViewerChromeZoom: viewerChrome.useViewerChromeZoom,
     usePlatform,
     Spinner: NullComponent,
     FileTypeIcon: NullComponent,

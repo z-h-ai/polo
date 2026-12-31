@@ -52,7 +52,7 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, { get: () => () => 
 const stubState = { value: '', caret: 0, focusCount: 0, renderedValue: null as string | null, renderedCaret: null as number | null }
 const latestInputProps: { current: Record<string, ((...args: unknown[]) => unknown) | undefined> | null } = { current: null }
 
-const { forwardRef, useImperativeHandle } = await import('react')
+const { forwardRef, useImperativeHandle, useRef } = await import('react')
 const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
   latestInputProps.current = {
     ...(props as Record<string, ((...args: unknown[]) => unknown) | undefined>),
@@ -64,6 +64,7 @@ const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
       ;(props.onCompositionInput as ((...args: unknown[]) => unknown) | undefined)?.(value, caret)
     },
   } as never
+  const hostRef = useRef<HTMLDivElement | null>(null)
   useImperativeHandle(ref, () => ({
     focus: () => { stubState.focusCount++ },
     blur: () => {},
@@ -76,9 +77,19 @@ const RichTextInputStub = forwardRef((props: Record<string, unknown>, ref) => {
     }),
     getBoundingClientRect: () => ({ left: 20, top: 600, right: 620, bottom: 660, width: 600, height: 60, x: 20, y: 600, toJSON: () => ({}) }) as unknown as DOMRect,
     getCaretRect: () => ({ left: 40, top: 620, right: 41, bottom: 636, width: 1, height: 16, x: 40, y: 620, toJSON: () => ({}) }) as unknown as DOMRect,
-    element: null,
+    // POO-619 COR-04: the real handle exposes the execCommand-based paths;
+    // this stub has no live DOM editor, so they decline (false) and the
+    // composer keeps its controlled-write fallback — the value contract the
+    // assertions below read is unchanged.
+    insertMentionBadge: () => false,
+    applyLocalTextEdit: () => false,
+    // POO-618 CM-06: the REAL handle exposes the live editable div — the
+    // composer's document-level ⌘Enter catch reads it to stand down for
+    // editor-path events. A null here would defeat that guard.
+    get element() { return hostRef.current },
   }))
   return createElement('div', {
+    ref: hostRef,
     'data-testid': 'rich-input-stub',
     tabIndex: 0,
     onKeyDown: (e: KeyboardEvent) => (props.onKeyDown as ((ke: KeyboardEvent) => void) | undefined)?.(e),
@@ -464,6 +475,49 @@ describe('POO-306 `$` skill panel at the composer level', () => {
   // already landed the shared pinyin module, so the zero-row armed window is
   // unobservable and the case cannot discriminate. It runs in its own cold
   // process: FreeFormInput.composer-esc.isolated.ts.
+})
+
+// ============================================================================
+// POO-618 Q5 — ⌘/Ctrl+Enter is the SEND shortcut at every moment: every
+// floating panel branch (asset popover, generic @, slash, #, $) and the 「+」
+// panel branch yield the modifier combo straight to the send gate. The 「+」
+// branch previously preventDefault'ed even ⌘Enter (a dead send while the
+// panel floated).
+// ============================================================================
+describe('POO-618 ⌘Enter — panels yield to the send shortcut (SHF-05)', () => {
+  it('⌘Enter with the `$` panel open sends the draft and does NOT pick a skill row', async () => {
+    const { handlers } = harness()
+    typeComposerText('正文 $fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+
+    fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Enter', metaKey: true })
+    // The send went through — once, with the untouched draft.
+    expect(handlers.submissions).toHaveLength(1)
+    expect(handlers.submissions[0]?.message).toContain('正文')
+    // The modifier combo was NOT a row pick: no mention got inserted.
+    expect(composerValue()).not.toContain('[skill:')
+  })
+
+  it('⌘Enter with the 「+」 panel open sends (the old dead-send branch is gone)', () => {
+    const { handlers } = harness()
+    typeComposerText('带正文的草稿')
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    expect(screen.getByTestId('composer-plus-panel')).toBeTruthy()
+
+    fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Enter', metaKey: true })
+    expect(handlers.submissions).toHaveLength(1)
+  })
+
+  it('plain Enter with a panel open still belongs to the panel (no send)', async () => {
+    const { handlers } = harness()
+    typeComposerText('正文 $fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+
+    fireEvent.keyDown(screen.getByTestId('rich-input-stub'), { key: 'Enter' })
+    expect(handlers.submissions).toHaveLength(0)
+    // The panel picked the highlighted row instead.
+    expect(composerValue()).toContain('[skill:release-checklist]')
+  })
 })
 
 // ============================================================================

@@ -68,6 +68,8 @@ describe('request_plan_mode backend registration (POO-566 D4)', () => {
       allowChatFileSend: false,
       allowPlanModeRequest: false,
       renderUiCatalogKey: '',
+      // POO-614: the roster key part (delegate unarmed in this fixture → '').
+      officialSubAgentsKey: '',
     };
     const off = sessionScopedToolsCacheKey(base);
     const on = sessionScopedToolsCacheKey({ ...base, allowPlanModeRequest: true });

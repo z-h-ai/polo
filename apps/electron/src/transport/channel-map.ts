@@ -180,12 +180,14 @@ export const CHANNEL_MAP = {
   getTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.GET_APPS),
   saveTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.SAVE_APPS),
 
-  // Brain library management (POO-561): the device-local two-layer store is
-  // read/deleted through Main-derived trusted scope — codedErrors keeps the
-  // BRAIN_LIBRARY_* codes classable on the renderer (scope gate / read-only
-  // / builtin undeletable / not-found / delete-failed).
-  brainLibraryList: invokeCoded(RPC_CHANNELS.brainLibrary.LIST),
-  brainLibraryDelete: invokeCoded(RPC_CHANNELS.brainLibrary.DELETE),
+  // Sub-agents settings (POO-612 C5a): the device-level user store and the
+  // effective official roster — codedErrors keeps the SUB_AGENTS_* codes
+  // classable on the renderer (invalid request / not found / revision
+  // conflict / store unusable / write failed / offline read-only).
+  subAgentsList: invokeCoded(RPC_CHANNELS.subAgents.LIST),
+  subAgentsSave: invokeCoded(RPC_CHANNELS.subAgents.SAVE),
+  subAgentsSetEnabled: invokeCoded(RPC_CHANNELS.subAgents.SET_ENABLED),
+  subAgentsDelete: invokeCoded(RPC_CHANNELS.subAgents.DELETE),
 
   // Payment center embedded tab (POO-259): entry resolution and the
   // page-theme cookie write — both LOCAL_ONLY (see routing.ts).
@@ -847,6 +849,8 @@ export const CHANNEL_MAP = {
   // POO-265 U7: area shortcut nudges (find bar / address bar).
   'browserArea.onFindRequested': listener(RPC_CHANNELS.browserArea.FIND_REQUESTED),
   'browserArea.onFocusAddressRequested': listener(RPC_CHANNELS.browserArea.FOCUS_ADDRESS),
+  // POO-585 (plan §2.4): the viewer zoom nudge (built-in-viewer file tabs).
+  'browserArea.onZoomRequested': listener(RPC_CHANNELS.browserArea.ZOOM_REQUESTED),
   'browserArea.onStateChanged': listener(RPC_CHANNELS.browserArea.STATE_CHANGED),
   'browserArea.onRemoved': listener(RPC_CHANNELS.browserArea.REMOVED),
   'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),

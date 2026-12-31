@@ -13,12 +13,13 @@ import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import { ProjectMemberAvatarStack } from '@/components/tab-browser/ProjectMemberAvatarStack'
 import type { CatalogApp } from '@polo-ai/shared/admin'
 import { getCatalogAppIdentityKey } from '@polo-ai/shared/admin/catalog-view'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
-import { HomeAppMidCard, HomeAppIconTile, ConnectorAppIconTile, BrainLibraryAppIconTile, sortHomeAppCards, type HomeAppCardModel } from './HomeAppCards'
+import { HomeAppMidCard, HomeAppIconTile, ConnectorAppIconTile, sortHomeAppCards, type HomeAppCardModel } from './HomeAppCards'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -56,6 +57,7 @@ import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@
 import {
   pinProject,
   projectDirectoryMatchesQuery,
+  projectDirectoryMembersOf,
   readProjectDirectoryCache,
   readProjectPins,
   readProjectVisitCount,
@@ -90,7 +92,7 @@ import {
 } from '@/lib/home-onboarding'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
 import { useSelfIdentity } from '@/hooks/useSelfIdentity'
-import { BRAIN_LIBRARY_APP_DEFINITION, CONNECTOR_APP_DEFINITION, type AppDefinition } from '../../../shared/tab-browser-types'
+import { CONNECTOR_APP_DEFINITION, type AppDefinition } from '../../../shared/tab-browser-types'
 import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
 import { formatHomeRelativeTime } from '@/lib/relative-time'
 import { tileColorForName, tileInitialForName } from '@/lib/project-visuals'
@@ -983,6 +985,12 @@ export function HomePage({ onEnterProject }: {
           // shape — absence (or null) always reads 未归档 (spec D9).
           const rawArchivedAt = (project as { archivedAt?: unknown }).archivedAt
           const archivedAt = typeof rawArchivedAt === 'string' ? rawArchivedAt : undefined
+          // POO-624 (POL-422 r5): the `members` preview rides the r5 rows;
+          // the union's shape alone is not trusted — the value goes through
+          // the fail-closed validator (a non-array or half-shaped payload
+          // reads undefined), so an r1/r3/r4 row (no key) and a corrupted
+          // one land identically: no preview, the card keeps its 文字门.
+          const members = projectDirectoryMembersOf((project as { members?: unknown }).members)
           return {
             id: normalized.id,
             name: normalized.name,
@@ -1000,6 +1008,7 @@ export function HomePage({ onEnterProject }: {
               ? { fileEditPolicy: normalized.fileEditPolicy }
               : {}),
             ...(archivedAt !== undefined ? { archivedAt } : {}),
+            ...(members !== undefined ? { members } : {}),
           }
         })
         setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, entryDecisionAtRead })
@@ -1040,7 +1049,7 @@ export function HomePage({ onEnterProject }: {
           keepUnlistedProjectTabs: archivedReadPendingRef.current || !archivedPartitionProvenRef.current,
           // POO-562 S1 (复查): the read's scope fences the last-active memory
           // check — a remembered project this directory no longer lists
-          // leaves the memory (the brain library's 「当前项目」 group goes).
+          // leaves the memory.
           accountId: projectsOrgScope.accountId,
           organizationProductSpaceId: projectsOrgScope.productSpaceId,
         })
@@ -2007,7 +2016,6 @@ export function HomePage({ onEnterProject }: {
 
   type HomeAppListRow = HomeAppCardModel & (
     | { kind: 'connector' }
-    | { kind: 'brain-library' }
     | { kind: 'directory'; entry: HomeAppDirectoryEntry }
     | { kind: 'own'; app: MyAppSummary; localApp?: AppDefinition }
   )
@@ -2077,23 +2085,14 @@ export function HomePage({ onEnterProject }: {
     })
   }, [])
 
-  /** The connector row model (D4: fixed FIRST). */
+  /** The connector row model (D4: fixed FIRST). POO-582: the former second
+   * resident row (the brain library) retired from the interface. */
   const connectorRow = useMemo<HomeAppListRow>(() => ({
     kind: 'connector',
     key: 'connector',
     name: t('connector.tabTitle'),
     description: t('connector.market.subtitle'),
     usageKey: 'connector',
-  }), [t])
-
-  /** POO-562 (脑库卡 G): the brain library row — 常驻入口 (always present,
-   * like the connector; it sorts among the rows by the shared comparator). */
-  const brainLibraryRow = useMemo<HomeAppListRow>(() => ({
-    kind: 'brain-library',
-    key: 'brain-library',
-    name: t('brainLibrary.tabTitle'),
-    description: t('home.apps.brainLibraryHint'),
-    usageKey: 'brain-library',
   }), [t])
 
   /** The directory row's underlying entry (null for connector/own rows) —
@@ -2110,7 +2109,6 @@ export function HomePage({ onEnterProject }: {
   const stripRows = useMemo(() => {
     const rows: HomeAppListRow[] = [
       connectorRow,
-      brainLibraryRow,
       ...directoryRows.filter(row => {
         const entry = directoryEntryOf(row)
         return entry === null || phase !== 'ready' || !entry.launchBlocked
@@ -2119,7 +2117,7 @@ export function HomePage({ onEnterProject }: {
     ]
     const sorted = sortHomeAppCards(withCreatorLines(rows), 'recent', usage)
     return sorted.slice(0, HOME_APPS_STRIP_MAX)
-  }, [brainLibraryRow, connectorRow, directoryEntryOf, directoryRows, ownPublishedRows, phase, usage, withCreatorLines])
+  }, [connectorRow, directoryEntryOf, directoryRows, ownPublishedRows, phase, usage, withCreatorLines])
 
   /** D4: the count behind 「N 个应用已不可用 ›」 — launchable-excluded rows of
    * the ready directory (per-row facts; a non-ready phase explains itself
@@ -2147,10 +2145,6 @@ export function HomePage({ onEnterProject }: {
         || (connectorRow.description ?? '').toLocaleLowerCase().includes(normalizedQuery)
         ? [connectorRow]
         : []),
-      ...(brainLibraryRow.name.toLocaleLowerCase().includes(normalizedQuery)
-        || (brainLibraryRow.description ?? '').toLocaleLowerCase().includes(normalizedQuery)
-        ? [brainLibraryRow]
-        : []),
       ...directoryRows.filter(row => {
         const entry = directoryEntryOf(row)
         return entry !== null
@@ -2163,7 +2157,7 @@ export function HomePage({ onEnterProject }: {
         || (row.description ?? '').toLocaleLowerCase().includes(normalizedQuery)),
     ]
     return sortHomeAppCards(withCreatorLines(rows), sortMode, usage)
-  }, [brainLibraryRow, connectorRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, phase, sortMode, sourceFilter, usage, withCreatorLines])
+  }, [connectorRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, phase, sortMode, sourceFilter, usage, withCreatorLines])
 
   /** The unavailable rows of the FILTERED expanded list (search/source apply;
    * D5: the list's bottom single-column section) — per-row facts of a READY
@@ -2181,9 +2175,9 @@ export function HomePage({ onEnterProject }: {
 
   /** D5/S-03: the toolbar renders only when MORE than 9 apps are listed —
    * counted over the UNFILTERED list so a narrowing search never pulls the
-   * controls out from under the member. (POO-562: the two 常驻 builtins —
-   * connector + brain library — are counted too.) */
-  const allAppsTotalCount = 2
+   * controls out from under the member. (The one 常驻 builtin — the
+   * connector — is counted too; POO-582 retired the second resident.) */
+  const allAppsTotalCount = 1
     + directoryRows.filter(row => {
       const entry = directoryEntryOf(row)
       return entry !== null && (phase !== 'ready' || !entry.launchBlocked)
@@ -2501,8 +2495,9 @@ export function HomePage({ onEnterProject }: {
   // the same verified-empty contract (an honest claim only, never over a
   // loading/failed/rejected partition), with the merged component itself
   // kept for the expanded view. POO-562 M4 (S-09 契约变更): the face claims
-  // the space/own partitions only — the two 常驻 builtin tiles keep their
-  // doors open beneath it (「入口恒可达」), so empty ≠ 无图标行.
+  // the space/own partitions only — the 常驻 builtin tile (the connector;
+  // POO-582 retired the second resident) keeps its door open beneath it
+  // (「入口恒可达」), so empty ≠ 无图标行.
   const hasAnyAppsForStrip = matchableEntries.length > 0
     || localApps.length > 0
     || myApps.state.apps.length > 0
@@ -3087,10 +3082,26 @@ export function HomePage({ onEnterProject }: {
             />
           )}
           <div className="flex shrink-0 items-center gap-[12px]">
-            {/* The member fallback (enterprise rows only, and only when the
-            directory actually knows a >1 count — a lone member learns nothing
-            from 「1 位成员」). */}
-            {spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
+            {/* POO-624 (POL-422 r5, POO-430 Q7-A 定案): the members preview
+            paints the avatar stack here too through the SHARED
+            ProjectMemberAvatarStack (22px faces + the SAME-SIZE circular +N
+            badge, 2px surface rings). One member = one avatar, no badge (the
+            +0 derivation clamps to 0 — the 拍板 assumption retires the old
+            文字门 for rows that carry members). NO fadeOnGroupHover: this
+            card's primary button is always visible and never swaps with the
+            stack. */}
+            {spaceKind !== 'personal' && continueEntry.members?.length ? (
+              <ProjectMemberAvatarStack
+                testId="home-continue-members"
+                members={continueEntry.members}
+                memberCount={continueEntry.memberCount}
+                sizeClass="size-[22px]"
+                badgeClassName="size-[22px]"
+              />
+            ) : spaceKind !== 'personal' && typeof continueEntry.memberCount === 'number' && continueEntry.memberCount > 1 && (
+              /* The member fallback (enterprise rows only, and only when the
+              directory actually knows a >1 count — a lone member learns nothing
+              from 「1 位成员」). */
               <span className="whitespace-nowrap text-[12px] text-muted-foreground">
                 {t('home.projects.memberCount', { count: continueEntry.memberCount })}
               </span>
@@ -3376,10 +3387,10 @@ export function HomePage({ onEnterProject }: {
       expanded/phase conditions alone. The loading / load-failed phase faces
       still suppress the strip — those states keep their own honest face.
       POO-562 S-09 contract change (M4, 卡内备案): the verified-empty claim
-      no longer means 「无图标行」 — the two 常驻 builtin tiles (connector +
-      brain library) render BELOW the empty face; a zero-app space is exactly
-      the place an always-reachable door matters, and the empty claim keeps
-      speaking for the space/own partitions only. */}
+      no longer means 「无图标行」 — the 常驻 builtin tile (the connector;
+      POO-582 retired the second resident) renders BELOW the empty face; a
+      zero-app space is exactly the place an always-reachable door matters,
+      and the empty claim keeps speaking for the space/own partitions only. */}
       {!appsDirectoryExpanded && !directoryPhaseFace && (
         <section className="mb-[36px]" data-testid="home-apps-strip">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
@@ -3420,22 +3431,17 @@ export function HomePage({ onEnterProject }: {
                     key={row.key}
                     testId={row.kind === 'connector'
                       ? 'home-apps-strip-item-connector'
-                      : row.kind === 'brain-library'
-                        ? 'home-apps-strip-item-brain-library'
-                        : row.kind === 'own'
-                          ? `home-apps-strip-item-${row.app.appId}`
-                          : `home-apps-strip-item-${row.entry.app.id}`}
+                      : row.kind === 'own'
+                        ? `home-apps-strip-item-${row.app.appId}`
+                        : `home-apps-strip-item-${row.entry.app.id}`}
                     name={row.name}
                     description={row.description}
                     tile={row.kind === 'connector'
                       ? <ConnectorAppIconTile />
-                      : row.kind === 'brain-library'
-                        ? <BrainLibraryAppIconTile />
-                        : <HomeAppIconTile name={row.name} iconUrl={row.iconUrl} iconSpec={row.iconSpec} />}
+                      : <HomeAppIconTile name={row.name} iconUrl={row.iconUrl} iconSpec={row.iconSpec} />}
                     disabledTitle={stripItemDisabledTitleFor(row)}
                     onOpen={() => {
                       if (row.kind === 'connector') openApp(CONNECTOR_APP_DEFINITION)
-                      else if (row.kind === 'brain-library') openApp(BRAIN_LIBRARY_APP_DEFINITION)
                       else if (row.kind === 'own') void handleOpenMyApp(row.app, row.localApp)
                       else handleOpenApp(row.entry)
                     }}
@@ -3573,16 +3579,6 @@ export function HomePage({ onEnterProject }: {
                       model={row}
                       testId="home-directory-app-connector"
                       onOpen={() => openApp(CONNECTOR_APP_DEFINITION)}
-                    />
-                  )
-                }
-                if (row.kind === 'brain-library') {
-                  return (
-                    <HomeAppMidCard
-                      key={row.key}
-                      model={row}
-                      testId="home-directory-app-brain-library"
-                      onOpen={() => openApp(BRAIN_LIBRARY_APP_DEFINITION)}
                     />
                   )
                 }

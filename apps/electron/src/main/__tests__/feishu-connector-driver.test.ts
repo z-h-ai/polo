@@ -2230,7 +2230,8 @@ exit 0
     }
   }, 30_000)
 
-  test('FROOT-06: larkCliHomeCheck + 只读临时根 → 立即 failed messaging_unavailable detail tool_error（不可写≠长度问题；不空等 60s）', async () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→仍可写」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  test.skipIf(process.getuid?.() === 0)('FROOT-06: larkCliHomeCheck + 只读临时根 → 立即 failed messaging_unavailable detail tool_error（不可写≠长度问题；不空等 60s）', async () => {
     const root = makeTempRoot()
     const readOnly = mkdtempSync(join('/tmp', 'poo576-readonly-'))
     chmodSync(readOnly, 0o500)

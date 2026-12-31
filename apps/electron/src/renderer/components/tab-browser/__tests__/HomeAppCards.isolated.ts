@@ -15,8 +15,8 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
  * - The mid card: icon tile left, name (one truncated line) + at most TWO
  *   description lines, the WHOLE card opens; a nested button keeps its own
  *   click (the POO-430 Fix-A gate).
- * - The D4 sort: the RESIDENT rows (connector + POO-562 brain library) pin
- *   FIRST in caller order, then recently-used-first with the name fallback
+ * - The D4 sort: the RESIDENT row (the connector; POO-582 retired the second
+ *   resident) pins FIRST, then recently-used-first with the name fallback
  *   (S-01/S-11), across recent/frequent/name modes.
  */
 
@@ -195,36 +195,39 @@ describe('POO-538 D4 sort (residents first → usage → name)', () => {
     expect(sortHomeAppCards(rows, 'name', usage).map(row => row.key)).toEqual(['connector', 'b', 'c', 'a'])
   })
 
-  it('POO-562 M3: 常驻行（connector、brain-library）按调用方顺序恒在前——8 个已用应用也压不过', () => {
+  it('POO-486 M3: 常驻行（connector）恒在前——8 个已用应用也压不过（POO-582 后仅剩一个常驻）', () => {
     const used: HomeAppCardModel[] = Array.from({ length: 8 }, (_, i) => ({
       key: `app-${i}`,
       name: `App ${i}`,
       usageKey: `app-${i}`,
     }))
-    // Every used app has a fresh usage record; the residents sit at the END
+    // Every used app has a fresh usage record; the resident sits at the END
     // of the caller order.
     const usage = new Map(used.map((row, i) => [row.usageKey, { lastUsedAt: 10_000 - i, openCount: 8 - i }]))
-    const rowsWithResidents: HomeAppCardModel[] = [
+    const rowsWithResident: HomeAppCardModel[] = [
       ...used,
       { key: 'connector', name: 'Connector', usageKey: 'connector' },
-      { key: 'brain-library', name: 'Brain Library', usageKey: 'brain-library' },
     ]
-    const sortedKeys = sortHomeAppCards(rowsWithResidents, 'recent', usage).map(row => row.key)
-    expect(sortedKeys.slice(0, 2)).toEqual(['connector', 'brain-library'])
-    // The eight used rows follow in recency order behind the residents.
-    expect(sortedKeys.slice(2)).toEqual(used.map(row => row.key))
+    const sortedKeys = sortHomeAppCards(rowsWithResident, 'recent', usage).map(row => row.key)
+    expect(sortedKeys[0]).toBe('connector')
+    // The eight used rows follow in recency order behind the resident.
+    expect(sortedKeys.slice(1)).toEqual(used.map(row => row.key))
 
-    // Caller order decides among the residents themselves (no fixed bias).
-    const swapped: HomeAppCardModel[] = [
+    // A retired resident key (the POO-562 brain library) is no longer
+    // resident — usage order applies to it like any other row.
+    const retired: HomeAppCardModel[] = [
       ...used,
       { key: 'brain-library', name: 'Brain Library', usageKey: 'brain-library' },
-      { key: 'connector', name: 'Connector', usageKey: 'connector' },
     ]
-    expect(sortHomeAppCards(swapped, 'recent', usage).map(row => row.key).slice(0, 2))
-      .toEqual(['brain-library', 'connector'])
+    const retiredUsage = new Map([
+      ...usage,
+      ['brain-library', { lastUsedAt: 1, openCount: 1 }],
+    ])
+    expect(sortHomeAppCards(retired, 'recent', retiredUsage).map(row => row.key)[0])
+      .not.toBe('brain-library')
 
     // The pin holds in every toolbar mode (name mode sorts the rest by name).
-    expect(sortHomeAppCards(rowsWithResidents, 'name', usage).map(row => row.key).slice(0, 2))
-      .toEqual(['connector', 'brain-library'])
+    expect(sortHomeAppCards(rowsWithResident, 'name', usage).map(row => row.key)[0])
+      .toBe('connector')
   })
 })

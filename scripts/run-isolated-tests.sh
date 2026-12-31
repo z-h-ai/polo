@@ -25,6 +25,15 @@
 #
 # The bun process and the watchdog are each made their own process-group
 # leader via perl setpgrp so the group kills are possible.
+#
+# POO-628 平台守卫（POO-621 r3.1 第 4 条）：非 darwin 平台从 find 循环剔除
+# scripts/test-lane-darwin-only.txt 清单内的 darwin-only 文件（过滤本体＝
+# scripts/test-lane-platform-guard.sh 纯函数面，与 run-test-lanes.sh 同一份清单
+# 同款标记行），否则 CNB 首轮隔离段一红即整轮红；darwin 平台零变化。
+# 双轨口径（GCD-02）：isolated 段首次 Linux 实跑归因完成前，该段轮次不计入
+# 切云判据的连续 3 轮（与 gate-dual-track.ts judge 的清单口径过滤互补——
+# 归因以 CNB 首轮 isolated 段实跑清单为准，在那之前 isolate 段证据不闭环）。
+# Windows 的 PowerShell MINGW 守卫保持不动（darwin/Linux 均不执行该分支）。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -75,7 +84,10 @@ kill -KILL "-$3" 2>/dev/null'
 # run_one <file>: 0 = ok, non-zero = failed or timed out (already reported).
 run_one() {
   local test_file="$1"
-  perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "$test_file" &
+  # bun 1.3.10 把不含 .test/.spec 的裸相对路径当「过滤器」（.isolated.ts 零匹配
+# → exit 1 "filters did not match any test files"，CNB run cnb-0vb 实录 561/561；
+# bun 自身提示：加 ./ 前缀按路径处理）。守卫剥掉的 ./ 在 spawn 点补回。
+perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "./$test_file" &
   local pid=$!
   # Publish the pids to the signal handlers immediately: assigning them only
   # after the barrier below leaves a ~ms window in which INT/TERM/HUP takes
@@ -123,11 +135,18 @@ run_one() {
   return 1
 }
 
-while IFS= read -r -d '' test_file; do
+while IFS= read -r test_file; do
   total=$((total + 1))
-  echo "── [$total] bun test --isolate $test_file"
+  echo "── [$total] bun test --isolate ./$test_file"
   run_one "$test_file" || true
 done < <(
+  # POO-628 平台守卫：find 结果经守卫脚本按平台过滤（非 darwin 剔除清单内
+  # 文件＋同款标记行；darwin 原样零变化）。改用 -print 行分隔（原 -print0）：
+  # 过滤面是行式的（清单条目＝仓库相对路径，grep/awk 面语义一致）。行式的
+  # 已知边界＝文件名带换行会被拆行——仓内现实里不存在这类文件名（CI
+  # 「Reject Windows-illegal filenames」拦非法字符；换行符本身不在其拦截面，
+  # 评审 P3 注记：这是「现实里没有」而非「机器把守」）。守卫脚本在匹配前
+  # 统一剥行首 ./（评审 P1：原实现整行精确匹配一条不滤，静默空转）。
   find . \
     \( \
       -path './.git' \
@@ -140,7 +159,8 @@ done < <(
     -o -type f \( \
       -name '*.isolated.ts' \
       -o -name '*.isolated.tsx' \
-    \) -print0
+    \) -print \
+    | bash "$ROOT/scripts/test-lane-platform-guard.sh" filter "$(uname -s)" "scripts/test-lane-darwin-only.txt"
 )
 
 # An empty sweep is a broken gate, not a green one — fail loudly instead of
@@ -175,11 +195,18 @@ for f in "${failed_files[@]:-}"; do
   [ -n "$f" ] && echo "  FAILED:  $f"
 done
 [ "$ps_fail" -ne 0 ] && echo "  FAILED:  windows powershell steps (see output above)"
-if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps_fail" -eq 0 ]; then
-  echo "isolated tests: all green"
-  exit 0
-fi
+# POO-628（GCD-02）：双轨口径写进输出行——isolated 段在首次 Linux 实跑归因前
+# 不计入切云判据的连续 3 轮（口径细则见文件头注与发版技能门禁节）。
+guard_note=""
+[ "$(uname -s)" != "Darwin" ] && guard_note="（isolated 段首次 Linux 实跑归因前，本段轮次不计入双轨 3 轮）"
 ps_suffix=""
 [ "$ps_fail" -ne 0 ] && ps_suffix=", windows powershell step failed"
-echo "isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix)"
+# 汇总行拼接带条件空格（评审 P3：darwin 上 guard_note 为空串时不再留尾随空格）。
+green_line="isolated tests: all green${guard_note:+ ${guard_note}}"
+failed_line="isolated tests: FAILED (${#failed_files[@]} failed, ${#timeout_files[@]} timed out of $total$ps_suffix)${guard_note:+ ${guard_note}}"
+if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps_fail" -eq 0 ]; then
+  echo "$green_line"
+  exit 0
+fi
+echo "$failed_line"
 exit 1

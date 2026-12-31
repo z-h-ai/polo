@@ -73,6 +73,18 @@ mock.module('@polo-ai/ui', async () => {
   const TooltipTrigger = ({ children }: { children?: unknown }) => children ?? null
   const TooltipContent = ({ children }: { children?: unknown }) => children ?? null
   return {
+    // POO-585 落地随车：viewer-chrome registry 系列进 barrel 后，图内 AiQuietMarker 等
+    // 经 '@polo-ai/ui' 引用以下符号——惰性 stub（layout/capabilities 均 null 安全）。
+    // 不补会触发 bun 的 link-time named-import 检查把整个文件打红（POO-333 组B 同款）。
+    ViewerChromeProvider: ({ children }: { children?: unknown }) => children ?? null,
+    ViewerChromeOutlet: () => null,
+    ViewerChromePortal: () => null,
+    useViewerChrome: () => null,
+    useViewerChromeLayout: () => null,
+    useViewerChromeCapabilities: () => null,
+    useViewerChromeMenuActions: () => null,
+    useViewerChromeZoom: () => null,
+    createViewerChromeRegistry: () => null,
     // F1: FilePreviewPane lazily mounts the editing faces behind a centred-Spinner
     // Suspense — stubbed here like the rest of the barrel.
     Spinner: ({ children }: { children?: unknown }) => children ?? null,

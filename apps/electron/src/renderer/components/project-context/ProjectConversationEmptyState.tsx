@@ -606,6 +606,17 @@ export function ProjectConversationEmptyState({
         limit: 20,
       })
       : Promise.resolve({ degraded: true, hits: [] }),
+    // P1-2: the landing composer's bare-`@` shelf — the same scope triple
+    // ChatDisplay wires for project sessions (active view, shelf budget 20).
+    listDefault: () => projectId
+      ? window.electronAPI.pcListAssets({
+        workspaceId,
+        productSpaceId,
+        projectId,
+        view: 'active',
+        limit: 20,
+      })
+      : Promise.resolve({ assets: [], canManage: false }),
   }), [productSpaceId, projectId, workspaceId])
 
   // P1-2 (FIX4): the library scope is memoized BY VALUE — the previous
@@ -822,6 +833,9 @@ export function ProjectConversationEmptyState({
               elementReferencesValue={draft.elementReferences}
               onElementReferencesChange={handleElementReferencesChange}
               projectAssetMention={projectAssetMention}
+              // P1-2: the faces' 查看全部资料 exit lands on this surface's
+              // own files view (the same tab switch the header buttons use).
+              onOpenProjectFilesView={() => setProjectTab('files')}
               projectAssetRefsValue={draft.projectAssetRefs}
               onProjectAssetRefsChange={handleProjectAssetRefsChange}
               composerSkills={projectScope ? projectCallableSkills.skills : undefined}

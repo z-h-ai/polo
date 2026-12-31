@@ -207,7 +207,10 @@ describe('unified @ popover extra-row pick keeps the composer text (POO-196 R-1)
     expect(screen.getByTestId('pc-mention-popover')).toBeTruthy()
     await screen.findByTestId('pc-mention-extra-skill:reviewer')
 
-    fireEvent.mouseDown(screen.getByTestId('pc-mention-extra-skill:reviewer'))
+    // POO-618: the popover rides the shared FlatPanel family — rows pick on
+    // CLICK (mousedown is preventDefault'ed to keep composer focus), so the
+    // pointer pick fires click instead of the pre-migration mousedown.
+    fireEvent.click(screen.getByTestId('pc-mention-extra-skill:reviewer'))
 
     // The draft survives and the mention lands where the `@query` was.
     expect((screen.getByTestId('applied-value') as HTMLInputElement).value)
@@ -242,7 +245,8 @@ describe('unified @ popover extra-row pick keeps the composer text (POO-196 R-1)
     type('看下数据 @ga')
     await screen.findByTestId('pc-mention-extra-source:ga')
 
-    fireEvent.mouseDown(screen.getByTestId('pc-mention-extra-source:ga'))
+    // POO-618: FlatRow rows pick on click (see the skill pick above).
+    fireEvent.click(screen.getByTestId('pc-mention-extra-source:ga'))
 
     expect((screen.getByTestId('applied-value') as HTMLInputElement).value)
       .toBe('看下数据 [source:ga] ')

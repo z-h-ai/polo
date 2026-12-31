@@ -47,6 +47,10 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 # 工作树脏态，构建溯源被标 +dirty 烘进产物；gate-cache.ts 的内容指纹也排除它。
 .gate-cache/
 
+# POO-622 云门双轨记录（rounds.jsonl）。本机状态不入仓：每轮记录含本机/云端
+# 红名单与归因，是切云判据（gate-dual-track.ts judge）的本机数据面。
+.gate-dual-track/
+
 # OSS sync temp directory
 .oss-sync-temp/
 

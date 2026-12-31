@@ -5,7 +5,12 @@ function runStapler(command, args, run = spawnSync) {
   const result = run(command, args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 20 * 60_000,
+    // POO-589 backup-lane drills (2026-12-29): cross-built x64 artifacts
+    // (~550 MB) over a throttled route exceed the former 20-minute ceiling,
+    // burning all three attempts on spawnSync ETIMEDOUT before Apple could
+    // finish the upload. 45 minutes is still only a ceiling on fast CI
+    // networks; notarization success itself is verified below.
+    timeout: 45 * 60_000,
   });
   return { ok: !result.error && result.status === 0, output: `${result.stdout || ''}${result.stderr || ''}` };
 }

@@ -79,7 +79,11 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
-  return { SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+  // POO-585 U10: BrowserAreaTabStrip name-imports usePlatform (the file pill's
+  // context menu) — the suite mounts web tabs only, so a noop keeps the named
+  // import resolvable without touching the heavy real barrel.
+  const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  return { SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, usePlatform }
 })
 
 import type { BrowserAreaTabInfo } from '../../../../shared/types'
@@ -88,7 +92,7 @@ const { render, cleanup, screen, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { areaKey } = await import('@/atoms/browser-area')
-const { BrowserAreaTabStrip, computeStripLayout } = await import('../BrowserAreaTabStrip')
+const { BrowserAreaTabStrip, computeStripLayout, TAB_STRIP_GAP } = await import('../BrowserAreaTabStrip')
 
 afterEach(() => {
   cleanup()
@@ -132,11 +136,11 @@ function makeTab(id: string): BrowserAreaTabInfo {
   return { id, kind: 'web', role: 'user', title: `Tab ${id}`, url: `https://example.com/${id}` }
 }
 
-function renderStrip(tabIds: string[]) {
+function renderStrip(tabIds: string[], make: (id: string) => BrowserAreaTabInfo = makeTab) {
   const noop = () => {}
   const store = createStore()
   const props = {
-    tabs: tabIds.map(makeTab),
+    tabs: tabIds.map(make),
     activeTabId: tabIds[0] ?? null,
     sessionId: 'sess-1',
     areaKey: areaKey('ws-a', 'sess-1'),
@@ -258,5 +262,42 @@ describe('BrowserAreaTabStrip — row width coupled to the mounted 「∨」 (PO
     } finally {
       restore()
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-585 U10 (plan §1-⑥) — titles FLEX: the `max-w-[120px]` cap is gone,
+// computeStripLayout untouched (fits = natural width, cramped = the equal
+// per-tab budget). A single file tab keeps its labeled pill at any width; a
+// cramped multi-tab row splits the budget EQUALLY (every tab the same width,
+// titles clipped not dropped).
+// ---------------------------------------------------------------------------
+
+describe('POO-585 U10 — flexing tab titles (max-w cap removed, equal split preserved)', () => {
+  function makeFileTab(id: string): BrowserAreaTabInfo {
+    return { id, kind: 'file-html', role: 'user', title: `notes-${id}.txt`, url: `/tmp/sess/${id}.txt` } as BrowserAreaTabInfo
+  }
+
+  it('a single file tab renders its labeled pill with an UNCAPPED title span (flex-1 by natural width)', () => {
+    const restore = installCoupledRowRects(400)
+    try {
+      const view = renderStrip(['f1'], makeFileTab)
+      const pill = view.getByTestId('browser-area-tab-f1')
+      const span = pill.querySelector('span.truncate') as HTMLElement | null
+      expect(span).toBeTruthy()
+      expect(span!.className).not.toContain('max-w-[120px]')
+      // the POO-585 two-line hover title rides along (filename + parent dir)
+      expect(pill.getAttribute('title')).toBe('notes-f1.txt\n/tmp/sess')
+    } finally {
+      restore()
+    }
+  })
+
+  it('multi-tab under pressure: the truncated budget is EQUALLY split and every rendered tab gets that width', () => {
+    // Pure level: 4 wide tabs, 500px row → budget (500 − 3×4) / 4 = 122 for ALL.
+    const widths = Array.from({ length: 4 }, (_, i) => ({ id: `t${i + 1}`, width: 300 }))
+    const layout = computeStripLayout(widths, 500)
+    expect(layout.mode).toBe('truncated')
+    expect(layout.truncatedWidth).toBe(Math.floor((500 - 3 * TAB_STRIP_GAP) / 4))
   })
 })

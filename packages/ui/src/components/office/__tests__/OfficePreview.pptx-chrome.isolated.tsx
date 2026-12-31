@@ -126,6 +126,7 @@ mock.module('../OfficePptxContent', () => ({
 }))
 
 const { render, cleanup, fireEvent, waitFor, act } = await import('@testing-library/react')
+const { createViewerChromeRegistry, ViewerChromeProvider, ViewerChromeOutlet } = await import('../../overlay/viewer-chrome')
 const { OfficePreview } = await import('../OfficePreview')
 
 afterEach(() => {
@@ -150,6 +151,26 @@ const baseProps = (overrides: Record<string, unknown> = {}) => ({
 })
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+// POO-585 (U6): a CONTROLLABLE ResizeObserver — the chrome-mode width feed
+// publishes the scroller's clientWidth through it (happy-dom does no layout).
+const resizeCallbacks: Array<ResizeObserverCallback> = []
+;(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+  private readonly cb: ResizeObserverCallback
+  constructor(cb: ResizeObserverCallback) {
+    this.cb = cb
+    resizeCallbacks.push(cb)
+  }
+  observe() {}
+  unobserve() {}
+  disconnect() {
+    const index = resizeCallbacks.indexOf(this.cb)
+    if (index >= 0) resizeCallbacks.splice(index, 1)
+  }
+}
+const fireResize = () => {
+  for (const cb of [...resizeCallbacks]) cb([], {} as ResizeObserver)
+}
 
 describe('OfficePreview pptx chrome (POO-449 U6b)', () => {
   it('the indicator follows onCurrentSlideChange; ‹/› navigate; arrows disable at the ends', async () => {
@@ -308,5 +329,156 @@ describe('OfficePreview pptx chrome (POO-449 U6b)', () => {
     await waitFor(() => expect(pptx.getByTestId('stub-pptx-content')).toBeTruthy())
     fireEvent.click(pptx.getByTitle('viewer.zoomOptions'))
     expect(pptx.getByTestId('viewer-zoom-fit-page')).toBeTruthy()
+  })
+})
+
+// ── POO-585 (U6): inside a tabbed host (a scoped registry above) the self
+// header is NOT rendered — the same controls portal into the second row's
+// outlet, the host's layout ladder drives the forms, and Main's zoom nudges
+// ride the viewer's own ×1.2 steps (no replay of pre-mount requests).
+describe('OfficePreview 页签第二行接入 (POO-585 U6)', () => {
+  /** Mount inside a scoped registry + outlet (the U10 host shape). */
+  function mountInChromeHost(
+    registry: ReturnType<typeof createViewerChromeRegistry>,
+    props: Record<string, unknown> = {},
+  ) {
+    return render(
+      createElement(ViewerChromeProvider, { registry },
+        createElement(ViewerChromeOutlet, { registry }),
+        createElement(OfficePreview, baseProps(props)),
+      ),
+    )
+  }
+
+  function chromeOutlet(): HTMLElement {
+    const outlet = document.querySelector('[data-testid="browser-area-row2-controls"]') as HTMLElement | null
+    expect(outlet).toBeTruthy()
+    return outlet!
+  }
+
+  it('chrome mode: no self header — page nav + toggles + zoom portal into the row outlet', async () => {
+    const registry = createViewerChromeRegistry()
+    const view = mountInChromeHost(registry)
+    await waitFor(() => expect(view.getByTestId('stub-pptx-content')).toBeTruthy())
+
+    // The self header is gone (close lives in the tab strip / row 1). This
+    // file stubs i18n with raw keys, so the title is the key, not the copy.
+    expect(view.queryByTitle('common.closeEsc')).toBeNull()
+    // The controls teleported into the outlet.
+    const outlet = chromeOutlet()
+    expect(outlet.contains(view.getByTestId('office-page-indicator'))).toBe(true)
+    expect(outlet.contains(view.getByTestId('office-thumbs-toggle'))).toBe(true)
+    expect(outlet.contains(view.getByTestId('office-search-toggle'))).toBe(true)
+    expect(outlet.contains(view.getByTestId('viewer-zoom'))).toBe(true)
+    // The search panel still docks INLINE at the top of the viewer body
+    // (POO-449 U6b docking unchanged — chrome mode only drops the header).
+    fireEvent.click(view.getByTestId('office-search-toggle'))
+    expect(view.getByTestId('office-search-panel')).toBeTruthy()
+  })
+
+  it('null chrome keeps the old self header (非页签宿主零改动)', async () => {
+    const view = render(createElement(OfficePreview, baseProps()))
+    await waitFor(() => expect(view.getByTestId('stub-pptx-content')).toBeTruthy())
+    // The self header is present, no row outlet exists, and the pill carries
+    // NO separate 适合宽度 button anymore (its testid disappeared repo-wide).
+    expect(view.getByTitle('common.closeEsc')).toBeTruthy()
+    expect(document.querySelector('[data-testid="browser-area-row2-controls"]')).toBeNull()
+    expect(view.queryByTestId('office-preview-fit-width')).toBeNull()
+  })
+
+  it('caps: pptx publishes the two ICON toggles + page nav — toggleLabeled stays FALSE at any width (review P1-3: the toggles are icon-only in every form, so a labeled budget made the ladder non-monotonic); the quiet marker rides headerExtra', async () => {
+    const registry = createViewerChromeRegistry()
+    const view = mountInChromeHost(registry, {
+      headerExtra: createElement('div', { 'data-testid': 'office-quiet-marker' }, 'AI 2'),
+    })
+    await waitFor(() => expect(view.getByTestId('stub-pptx-content')).toBeTruthy())
+
+    expect(registry.getCaps()).toEqual({
+      marker: true, toggleCount: 2, toggleLabeled: false, pageNav: true, zoom: true, editChips: false, editToggle: false,
+    })
+    expect(chromeOutlet().contains(view.getByTestId('office-quiet-marker'))).toBe(true)
+
+    // The old chromeWidth feed claimed ≥380 → labeled budget. The toggles are
+    // ALWAYS w-7 icons, so the cap must stay false no matter what the scroller
+    // measures — the ladder's forms come from the HOST's layout, not this width.
+    const scroll = view.getByTestId('office-preview-scroll') as HTMLElement
+    Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => 500 })
+    act(() => { fireResize() })
+    expect(registry.getCaps().toggleLabeled).toBe(false)
+
+    // docx: no toggles, no page nav — the caps reserve nothing for them.
+    const docxRegistry = createViewerChromeRegistry()
+    const docx = mountInChromeHost(docxRegistry, { kind: 'docx', fileName: '文档.docx' })
+    await waitFor(() => expect(docx.getByTestId('office-docx-content')).toBeTruthy())
+    expect(docxRegistry.getCaps()).toEqual({
+      marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: true, editChips: false, editToggle: false,
+    })
+    docx.unmount()
+
+    // Unmount resets to zero caps — a gone viewer reserves no row budget.
+    view.unmount()
+    expect(registry.getCaps()).toEqual({
+      marker: false, toggleCount: 0, toggleLabeled: false, pageNav: false, zoom: false, editChips: false, editToggle: false,
+    })
+  })
+
+  it('portal order (review P2, spec rule 3): marker → thumbs toggle → search toggle → page nav → zoom', async () => {
+    const registry = createViewerChromeRegistry()
+    const view = mountInChromeHost(registry, {
+      headerExtra: createElement('div', { 'data-testid': 'office-quiet-marker' }, 'AI 2'),
+    })
+    await waitFor(() => expect(view.getByTestId('stub-pptx-content')).toBeTruthy())
+
+    const order = Array.from(chromeOutlet().children)
+      .map((child) => child.getAttribute('data-testid') ?? child.firstElementChild?.getAttribute('data-testid'))
+    expect(order).toEqual([
+      'office-quiet-marker',
+      'office-thumbs-toggle',
+      'office-search-toggle',
+      'office-page-indicator',
+      'viewer-zoom',
+    ])
+  })
+
+  it('zoom nudges: ×1.2 steps through the viewer step setter, 复原 = 100%, no pre-mount replay', async () => {
+    const registry = createViewerChromeRegistry()
+    act(() => { registry.requestZoom('zoomIn') })
+    const view = mountInChromeHost(registry)
+    await waitFor(() => expect(view.getByTestId('stub-pptx-content')).toBeTruthy())
+    // No replay: still at the opened 100%.
+    expect(view.getByTestId('viewer-zoom-menu-toggle').textContent).toContain('100%')
+
+    act(() => { registry.requestZoom('zoomIn') })
+    await waitFor(() => expect(view.getByTestId('viewer-zoom-menu-toggle').textContent).toContain('120%'))
+
+    act(() => { registry.requestZoom('zoomReset') })
+    await waitFor(() => expect(view.getByTestId('viewer-zoom-menu-toggle').textContent).toContain('100%'))
+    expect(view.getByTestId('viewer-zoom-menu-toggle').textContent).not.toContain('99%')
+    expect(view.getByTestId('viewer-zoom-menu-toggle').textContent).not.toContain('120%')
+  })
+
+  it('the host layout ladder drives the row forms: stage-5 forms hide total, menu and toggles', async () => {
+    const registry = createViewerChromeRegistry()
+    const view = mountInChromeHost(registry)
+    await waitFor(() => expect(view.getByTestId('stub-pptx-content')).toBeTruthy())
+    expect(view.getByTestId('office-thumbs-toggle')).toBeTruthy()
+    expect(view.getByTestId('office-search-toggle')).toBeTruthy()
+    expect(view.getByTestId('office-page-indicator').textContent).toContain('1 / 12')
+
+    act(() => {
+      registry.setLayout({
+        showSource: false, showToggles: false, showPageTotal: false, zoomForm: 'mini',
+        markerForm: 'compact', editToggleForm: 'icon', showSaveStatus: false, syncChipCompact: true,
+      })
+    })
+    await waitFor(() => expect(view.queryByTestId('office-thumbs-toggle')).toBeNull())
+    expect(view.queryByTestId('office-search-toggle')).toBeNull()
+    expect(view.queryByTestId('viewer-zoom-menu-toggle')).toBeNull()
+    // The pill keeps its arrows; the visible 「N / M」 label yields (the
+    // accessible name on the capsule still carries the full text).
+    expect(view.getByTestId('office-page-indicator').textContent).not.toContain('1 / 12')
+    expect(view.getByTestId('office-prev-slide')).toBeTruthy()
+    expect(view.getByTestId('viewer-zoom-out')).toBeTruthy()
+    expect(view.getByTestId('viewer-zoom-in')).toBeTruthy()
   })
 })

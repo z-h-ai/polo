@@ -11,12 +11,13 @@
  * cap or non-UTF-8 never mount this face — the read-only viewer stays.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FullscreenOverlayBaseHeader } from '@polo-ai/ui'
+import { FullscreenOverlayBaseHeader, ViewerChromePortal, useViewerChrome, useViewerChromeCapabilities, useViewerChromeLayout, type ViewerChromeCapabilities } from '@polo-ai/ui'
 import { truncateFileSelectionText } from '@polo-ai/ui/file-editor'
 import { useFileEditorContext } from './FileEditorContext'
 import { AiQuietMarker } from './AiQuietMarker'
+import { countActiveChangeRecords } from './ai-change-model'
 import { SaveStatusChip } from './SaveStatusChip'
 import { SyncStatusChip } from './ProjectFileSyncCards'
 import * as fileEditorRegistry from './fileEditorRegistry'
@@ -45,6 +46,26 @@ export function PlainTextFileEditor({ onClose, filePath, badgeTitle }: PlainText
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const phaseRef = useRef({ value, realPath })
   phaseRef.current = { value, realPath }
+
+  // POO-585 (U9): inside a tabbed host the header (quiet marker + save/sync
+  // chips) portals into the host's second row and this face PUBLISHES the
+  // row caps (editChips true, editToggle false — plain text has no mode
+  // toggle; plan §2.1). Outside a host (null) the own header stays. The save
+  // chip answers to the host's ladder too (review P2-6, same gate as the
+  // markdown face): stage 4+ hides it; a null layout keeps it.
+  const viewerChrome = useViewerChrome()
+  const viewerChromeLayout = useViewerChromeLayout()
+  const markerPresent = countActiveChangeRecords(editor.snapshot?.changeSets ?? []) > 0
+  const chromeCaps = useMemo<ViewerChromeCapabilities>(() => ({
+    marker: markerPresent,
+    toggleCount: 0,
+    toggleLabeled: false,
+    pageNav: false,
+    zoom: false,
+    editChips: true,
+    editToggle: false,
+  }), [markerPresent])
+  useViewerChromeCapabilities(chromeCaps)
 
   // Adopt the baseline once the registry holds it (the pane gate normally
   // mounts this face post-load; direct mounts land while it is in flight).
@@ -138,6 +159,14 @@ export function PlainTextFileEditor({ onClose, filePath, badgeTitle }: PlainText
     requestForDirectEdit()
   }, [requestForDirectEdit])
 
+  /* ── The status chips (review P2-6): the save chip yields at ladder stage 4+ ── */
+  const statusChips = (
+    <>
+      {(viewerChromeLayout?.showSaveStatus ?? true) && <SaveStatusChip realPath={realPath} />}
+      <SyncStatusChip realPath={realPath} />
+    </>
+  )
+
   /* ── Selection → U8 context ({kind:'text', line, col}) ──────────────── */
   const handleSelect = useCallback((event: React.SyntheticEvent<HTMLTextAreaElement>) => {
     if (!selectionAllowed) return
@@ -168,15 +197,23 @@ export function PlainTextFileEditor({ onClose, filePath, badgeTitle }: PlainText
       className="flex h-full min-h-0 flex-1 flex-col"
       onFocusCapture={handleFocus}
     >
-      <FullscreenOverlayBaseHeader
-        onClose={onClose}
-        {...(badgeTitle ? { badgeTitle } : { filePath })}
-        headerActions={<>
-          <AiQuietMarker />
-          <SaveStatusChip realPath={realPath} />
-          <SyncStatusChip realPath={realPath} />
-        </>}
-      />
+      {viewerChrome ? (
+        <ViewerChromePortal>
+          <div className="flex items-center gap-1.5">
+            <AiQuietMarker />
+            {statusChips}
+          </div>
+        </ViewerChromePortal>
+      ) : (
+        <FullscreenOverlayBaseHeader
+          onClose={onClose}
+          {...(badgeTitle ? { badgeTitle } : { filePath })}
+          headerActions={<>
+            <AiQuietMarker />
+            {statusChips}
+          </>}
+        />
+      )}
       <textarea
         ref={textareaRef}
         data-testid="plain-text-editor-area"

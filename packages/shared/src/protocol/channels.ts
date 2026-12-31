@@ -248,13 +248,16 @@ export const RPC_CHANNELS = {
     GET_APPS: 'tab-browser:getApps',
     SAVE_APPS: 'tab-browser:saveApps',
   },
-  // POO-561 脑库（POO-554 线卡 F）：管理面 RPC——两层沉淀条目的只读列表与
-  // 受控删除（内置条目不可删）。scope 由 Main 从调用窗口的信任三元组现推
-  // （渲染进程永不指名 scope），数据都在本机（个人层 ~/.polo-ai、项目层
-  // 工作区的 project-sessions），所以整组 LOCAL_ONLY（见 routing.ts）。
-  brainLibrary: {
-    LIST: 'brain-library:list',
-    DELETE: 'brain-library:delete',
+  // POO-612 (C5a) 子智能体一期·本地 RPC 面：设置页「子智能体」的增改停删
+  // 数据通道。设备级自建档（~/.polo-ai/user-sub-agents.json）与生效官方清单
+  // 都在本机、登出窗口照读（POO-583 Q21＝A），handler 不做 scope 推导，所以
+  // 整组 LOCAL_ONLY（见 routing.ts）。新族不扩旧的 brain-library:*（旧通道
+  // 随脑库页下线由 R1 退役）。
+  subAgents: {
+    LIST: 'sub-agents:list',
+    SAVE: 'sub-agents:save',
+    SET_ENABLED: 'sub-agents:set-enabled',
+    DELETE: 'sub-agents:delete',
   },
   // POO-259: 「积分与用量」embedded as a Polo tab. Entry resolution reads the
   // payment partition's `organization_session` cookie and the theme switch
@@ -1013,6 +1016,12 @@ export const RPC_CHANNELS = {
     // the area (right pane or the U6 carrier). { to: 'all' }, dual-id filter.
     FIND_REQUESTED: 'browser-area:find-requested',
     FOCUS_ADDRESS: 'browser-area:focus-address',
+    // POO-585 (plan §1-③/§2.4): a zoom shortcut fired on a file tab that is a
+    // BUILT-IN VIEWER (not a rendered document) — Main's setTabZoom acts on a
+    // hidden about:blank page view and would be a no-op, so Main instead
+    // nudges the viewer host with the action; the viewer chrome registry
+    // routes it to the live viewer (no new invoke face).
+    ZOOM_REQUESTED: 'browser-area:zoom-requested',
     STATE_CHANGED: 'browser-area:state-changed',
     REMOVED: 'browser-area:removed',
     /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */

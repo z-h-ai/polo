@@ -80,9 +80,13 @@ export const POPOUT_CONSISTENCY: Scenario = {
     await ctx.until(async () => (await carrierCount(ctx, '[data-testid="file-editor-ai-result-card"]')) > 0, 15000)
     ctx.check('carrier opened the SAME result card', true)
     await ctx.until(async () => (await carrierCount(ctx, '[data-testid="file-editor-quiet-marker"]')) > 0, 15000)
+    // POO-585 (plan §2.3): the carrier is ALSO a tabbed host — the marker may
+    // render compact (bare count), with the full copy on the accessible name.
+    const carrierQuietAria = await carrierJs<string | null>(ctx, `document.querySelector('[data-testid="file-editor-quiet-marker"]')?.getAttribute('aria-label') ?? null`)
     const carrierQuiet = await carrierJs<string | null>(ctx, `document.querySelector('[data-testid="file-editor-quiet-marker-label"]')?.textContent ?? null`)
     const wantQuiet = await translate(ctx, 'fileEditor.quiet.label', { count: 2 })
-    ctx.check('carrier quiet marker counts 2 like the host', carrierQuiet === wantQuiet, { carrierQuiet, wantQuiet })
+    const carrierQuietOk = carrierQuietAria === wantQuiet && (carrierQuiet === wantQuiet || carrierQuiet === '2')
+    ctx.check('carrier quiet marker counts 2 like the host (aria 全文；可见全文或紧凑计数)', carrierQuietOk, { carrierQuietAria, carrierQuiet, wantQuiet })
     // 首跑修正（口径）: the injected event reaches EVERY renderer root, but
     // only roots with a MOUNTED editor render a card — after the popOut the
     // editing surface lives IN THE CARRIER and the host pane is folded to

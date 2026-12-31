@@ -266,9 +266,21 @@ export async function runElectronDist(
     )
   }
   if (options.platform !== process.platform) {
-    throw new Error(
-      `Electron release packaging must run on its native platform: `
-      + `target=${options.platform}, host=${process.platform}`,
+    // POO-589 backup release lane: cross-platform packaging stays fail-closed
+    // unless explicitly opted in per invocation, so the default release path
+    // (CI and every manual run) keeps its native-platform guarantee.
+    const allowCrossPlatform = process.env.POLO_AI_ALLOW_CROSS_PLATFORM_PACKAGING === '1'
+    if (!allowCrossPlatform) {
+      throw new Error(
+        `Electron release packaging must run on its native platform: `
+        + `target=${options.platform}, host=${process.platform}. `
+        + `Set POLO_AI_ALLOW_CROSS_PLATFORM_PACKAGING=1 to explicitly allow a backup-lane cross-build `
+        + `(the target platform cannot be launch-verified on this host).`,
+      )
+    }
+    console.warn(
+      `[electron-dist] POLO_AI_ALLOW_CROSS_PLATFORM_PACKAGING=1: cross-build for target=${options.platform} `
+      + `on host=${process.platform} — skip platform-native launch verification by design`,
     )
   }
 

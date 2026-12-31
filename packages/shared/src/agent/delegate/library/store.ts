@@ -53,6 +53,7 @@ import {
   type DelegateCapability,
   type DelegateTier,
 } from '../contract.ts';
+import { capabilityBuiltinTools } from '../toolset.ts';
 import {
   evaluateDepositEligibility,
   hasTrustedLibraryScope,
@@ -70,10 +71,20 @@ import {
   type SubAgentEvidence,
   type SubAgentLibraryFile,
   type SubAgentScopeStamp,
+  type SubAgentToolSelection,
 } from './types.ts';
 
 /** 落盘层（内置不落盘）。 */
 export type BrainLibraryLayer = 'personal' | 'project';
+
+/**
+ * POO-608：capability → 工具清单的展开（显式 custom 清单，不存 'all' 标记
+ * ——沉淀与旧档都是「按档位」的旧口径，展开后口径与新形状对齐且 fail-
+ * closed：以后新增内建工具不会悄悄混进来）。
+ */
+function toolsSelectionFromCapability(capability: DelegateCapability): SubAgentToolSelection {
+  return { mode: 'custom', names: [...capabilityBuiltinTools(capability)] };
+}
 
 /**
  * projectId 的落盘模式。与 protocol/project-skills.ts 的
@@ -217,17 +228,24 @@ function parseAgentRow(raw: unknown, layer: BrainLibraryLayer): SubAgentDefiniti
   if (typeof raw.brief !== 'string' || !raw.brief) return undefined;
   if (raw.layer !== layer) return undefined;
   if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt)) return undefined;
-  if (typeof raw.key !== 'string' || !raw.key) return undefined;
+  // POO-608：key 不再必填（旧档行可能无 key；无 key 行不可删——删除的墓碑
+  // 机制以分桶键为前提，deleteAgent 对无 key 行返回 not-found）。
   const evidence = parseEvidenceRow(raw.evidence);
+  const capability = raw.capability as DelegateCapability;
   return {
     id: raw.id,
     name: raw.name,
-    capability: raw.capability as DelegateCapability,
+    capability,
     tier: raw.tier as DelegateTier,
     brief: raw.brief,
+    // POO-608：v1 旧行读入即标 deposit（isSubAgentVisible 恒假——只读不改
+    // 不显示不可引用；layer 保持 personal/project），tools 由 capability 展开
+    // （显式 custom 清单），enabled 缺省（沉淀不参与启用位语义）。
+    tools: toolsSelectionFromCapability(capability),
+    source: 'deposit',
     layer,
     createdAt: raw.createdAt,
-    key: raw.key,
+    ...(typeof raw.key === 'string' && raw.key ? { key: raw.key } : {}),
     ...(evidence !== undefined ? { evidence } : {}),
   };
 }
@@ -400,7 +418,16 @@ function persistLibraryFile(filePath: string, scope: SubAgentScopeStamp, next: S
   const cacheKey = cacheKeyFor(filePath, scope);
   try {
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    // POO-608 R4（审查）：v1 落盘剥离新形状键 tools/source——读侧
+    // parseAgentRow 对 deposit 行已重新派生（source 标 deposit、tools 由
+    // capability 展开），落盘多余；剥掉保证「读→写」往返字节稳定（内存里
+    // 派生的键不因写回被钉进文件，v1 文件保持旧格式）。内存缓存仍存全形状
+    // （与读侧派生结果一致），只剥序列化视图。
+    const serialized = {
+      ...next,
+      agents: next.agents.map(({ tools: _tools, source: _source, ...row }) => row),
+    };
+    atomicWriteFileSync(filePath, `${JSON.stringify(serialized, null, 2)}\n`, 0o600);
   } catch (error) {
     libraryFileCache.delete(cacheKey);
     throw error;
@@ -445,6 +472,10 @@ export interface SaveDepositInput {
   tier: DelegateTier;
   /** 引擎归约的证据快照（at 由本次写入冻结）。 */
   evidence: DepositEvidenceDraft;
+  /** POO-608：生效官方清单的名字（保留名判定扩到官方面，经
+   * evaluateDepositEligibility 传给 isReservedSubAgentName；缺省只兜底两条）。
+   * C4 接线后由调用方现查传入。 */
+  officialNames?: readonly string[];
   /** 写入时刻（缺省取时钟；测试可注入）。 */
   now?: number;
 }
@@ -531,6 +562,7 @@ export function saveDeposit(input: SaveDepositInput): SaveDepositOutcome {
     const eligibility = evaluateDepositEligibility(
       { key, name, layer: input.layer },
       { agents: base.agents, dismissed: base.dismissed },
+      { officialNames: input.officialNames },
     );
     if (!eligibility.eligible) return { status: 'skipped' as const, reason: eligibility.reason };
     const agent: SubAgentDefinition = {
@@ -538,7 +570,11 @@ export function saveDeposit(input: SaveDepositInput): SaveDepositOutcome {
       name,
       capability: input.capability,
       tier: input.tier,
+      // POO-608：新形状必填的来源与工具清单（沉淀照旧走模板 brief、不带
+      // description；工具面由 capability 展开成显式 custom 清单）。
+      tools: toolsSelectionFromCapability(input.capability),
       brief: buildSubAgentBrief({ name, capability: input.capability, tier: input.tier }),
+      source: 'deposit',
       layer: input.layer,
       createdAt: now,
       key,
@@ -593,7 +629,9 @@ export function deleteAgent(input: DeleteAgentInput): DeleteAgentOutcome {
     const index = fresh.file.agents.findIndex(agent => agent.id === input.id);
     if (index === -1) return { status: 'not-found' as const };
     const removed = fresh.file.agents[index]!;
-    if (!removed.key) return { status: 'not-found' as const }; // 沉淀行恒带 key（读侧校验保证）
+    // POO-608：key 不再必填——无分桶键的行无从写墓碑，按 not-found 处理
+    // （数据态；旧行带 key 的删除路径不变）。
+    if (!removed.key) return { status: 'not-found' as const };
     // 读结果视为不可变：拷贝构造 next（条目移出 agents、分桶键进墓碑）。
     const next: SubAgentLibraryFile = {
       ...fresh.file,

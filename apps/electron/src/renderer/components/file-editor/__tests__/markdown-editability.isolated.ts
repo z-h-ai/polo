@@ -2,9 +2,11 @@
  * POO-450 (U10) — markdown-editability.isolated: the WYSIWYG guard's
  * construction set. PASS = files the editing editor can store losslessly
  * (the guard's normalized form must be a round-trip FIXED POINT);
- * FAIL = constructs the editor's node set cannot represent (raw HTML,
- * footnotes, frontmatter, GFM tables — a pipe table flattens to `ab12`),
- * each provable BEFORE any write. Also: the per-file downgrade memory,
+ * FAIL = constructs the editor's node set cannot represent (footnotes,
+ * frontmatter, GFM tables — a pipe table flattens to `ab12`), each provable
+ * BEFORE any write. POO-585 (plan §1-⑨): raw HTML is no longer a FAIL — the
+ * rawHtmlBlock/rawHtmlInline nodes carry it losslessly (round-trip evidence
+ * in tiptap-raw-html.isolated.tsx). Also: the per-file downgrade memory,
  * source-coordinate line/col helper and the shared parse surface's
  * idempotency.
  *
@@ -28,6 +30,7 @@ import {
   markMarkdownDowngraded,
   runMarkdownGuard,
   scanMarkdownConstructs,
+  scanPasteConstructs,
   visibleTextMatches,
 } from '../markdown-editability'
 
@@ -41,10 +44,7 @@ afterEach(() => {
 })
 
 describe('POO-450 U10 guard: construct whitelist scan', () => {
-  it('flags raw HTML, footnotes, frontmatter and pipe tables outside code', () => {
-    expect(scanMarkdownConstructs('<table><tr><td>x</td></tr></table>')).toEqual(['html@L1'])
-    expect(scanMarkdownConstructs('Hello <span style="color:red">red</span> world.')).toEqual(['html@L1'])
-    expect(scanMarkdownConstructs('before <!-- secret --> after')).toEqual(['html@L1'])
+  it('flags footnotes, frontmatter and pipe tables outside code', () => {
     expect(scanMarkdownConstructs('Text[^1]\n\n[^1]: note')).toEqual(['footnote@L1', 'footnote@L3'])
     expect(scanMarkdownConstructs('---\ntitle: hi\n---\n\nBody.')).toContain('frontmatter@L1')
     expect(scanMarkdownConstructs('| a | b |\n| --- | --- |\n| 1 | 2 |')).toEqual([
@@ -54,29 +54,60 @@ describe('POO-450 U10 guard: construct whitelist scan', () => {
     ])
   })
 
-  it('P2 review: ordinary generics and autolinks are NOT html (paired or known tags only)', () => {
-    // The old regex matched any <Letter…> shape — both of these are prose.
+  it('POO-585 (plan §1-⑨): raw HTML is NO LONGER a construct hit — the rawHtml nodes carry it', () => {
+    expect(scanMarkdownConstructs('<table><tr><td>x</td></tr></table>')).toEqual([])
+    expect(scanMarkdownConstructs('Hello <span style="color:red">red</span> world.')).toEqual([])
+    expect(scanMarkdownConstructs('before <!-- secret --> after')).toEqual([])
+    expect(scanMarkdownConstructs('plain <div> text')).toEqual([])
+    expect(scanMarkdownConstructs('<foo>bar</foo>')).toEqual([])
+    expect(scanMarkdownConstructs('<!DOCTYPE html>')).toEqual([])
+    expect(scanMarkdownConstructs('<script>window.__pwned=1</script>\n')).toEqual([])
+    // Judgment per line: a table row with html inside still reports its table.
+    expect(scanMarkdownConstructs('| a | <b>c</b> |')).toEqual(['table@L1'])
+  })
+
+  it('P2 review: ordinary generics and autolinks are NOT constructs (plain prose)', () => {
     expect(scanMarkdownConstructs('the map is Map<String, Int> here')).toEqual([])
     expect(scanMarkdownConstructs('see <https://example.com/docs> for details')).toEqual([])
     expect(scanMarkdownConstructs('List<Int> and Map<K,V> stay plain')).toEqual([])
-    // A KNOWN tag name still hits without any pairing.
-    expect(scanMarkdownConstructs('plain <div> text')).toEqual(['html@L1'])
-    expect(scanMarkdownConstructs('plain </div> text')).toEqual(['html@L1'])
-    // An arbitrary-name fragment hits when it PAIRS.
-    expect(scanMarkdownConstructs('<foo>bar</foo>')).toEqual(['html@L1'])
-    expect(scanMarkdownConstructs('<foo>line one\n</foo>')).toEqual(['html@L1'])
-    // …but an unpaired stray does not.
+    // An unpaired stray is prose.
     expect(scanMarkdownConstructs('a <foo> b')).toEqual([])
-    // Comments and doctypes stay hits.
-    expect(scanMarkdownConstructs('before <!-- secret --> after')).toEqual(['html@L1'])
-    expect(scanMarkdownConstructs('<!DOCTYPE html>')).toEqual(['html@L1'])
   })
 
   it('ignores lookalike constructs inside fenced and inline code', () => {
     expect(scanMarkdownConstructs('```\n<div>not real</div>\n| a | b |\n```')).toEqual([])
     expect(scanMarkdownConstructs('Use `<div>` tags and `| a |` pipes.')).toEqual([])
-    // A "~" line is not a fence; HTML below it is still flagged.
-    expect(scanMarkdownConstructs('~~strike~~\n<br/>')).toEqual(['html@L2'])
+    // A "~" line is not a fence; the HTML below it is prose-level (and no
+    // longer a construct hit at all — POO-585).
+    expect(scanMarkdownConstructs('~~strike~~\n<br/>')).toEqual([])
+  })
+})
+
+describe('POO-585 U5 guard: PASTE scan keeps html interception (the paste pipeline cannot carry it)', () => {
+  it('raw HTML still downgrades a PASTE (block HTML would be silently dropped by parseSlice)', () => {
+    expect(scanPasteConstructs('<table><tr><td>x</td></tr></table>')).toEqual(['html@L1'])
+    expect(scanPasteConstructs('Hello <span style="color:red">red</span> world.')).toEqual(['html@L1'])
+    expect(scanPasteConstructs('before <!-- secret --> after')).toEqual(['html@L1'])
+    expect(scanPasteConstructs('<script>window.__pwned=1</script>')).toEqual(['html@L1'])
+  })
+
+  it('the P2 false-positive protections carry over — generics and autolinks paste clean', () => {
+    expect(scanPasteConstructs('the map is Map<String, Int> here')).toEqual([])
+    expect(scanPasteConstructs('see <https://example.com/docs> for details')).toEqual([])
+    expect(scanPasteConstructs('a <foo> b')).toEqual([])
+    // Paired arbitrary fragments and known tags still hit.
+    expect(scanPasteConstructs('<foo>bar</foo>')).toEqual(['html@L1'])
+  })
+
+  it('footnote/table hits and html hits co-exist in the paste scan', () => {
+    expect(scanPasteConstructs('| a | b |\n| --- | --- |\n| 1 | 2 |')).toEqual([
+      'table@L1',
+      'table@L2',
+      'table@L3',
+    ])
+    expect(scanPasteConstructs('Use `<div>` tags only.')).toEqual([])
+    // fenced html stays exempt on the paste path too
+    expect(scanPasteConstructs('```\n<div>not real</div>\n```')).toEqual([])
   })
 })
 
@@ -100,6 +131,14 @@ describe('POO-450 U10 guard: full verdicts', () => {
     ['entities', 'AT&amp;T and &lt;tag&gt;\n'],
     ['autolink', 'Visit https://example.com now.\n'],
     ['hr', 'Above.\n\n---\n\nBelow.\n'],
+    // POO-585 (plan §1-⑨): raw HTML passes — the rawHtml nodes round-trip it.
+    ['html block', '<div class="box">hello</div>\n\nworld\n'],
+    ['html table', '<table><tr><td>x</td></tr></table>\n'],
+    ['inline html', 'Hello <span style="color:red">red</span> world.\n'],
+    ['html comment', '<!-- a note -->\n'],
+    ['inline html comment', 'before <!-- secret --> after\n'],
+    ['script block (inert source node)', '<script>window.__pwned=1</script>\n'],
+    ['html + markdown mixed', 'text\n\n<br/>\n\nmore\n'],
     ['empty file', ''],
   ]
 
@@ -113,8 +152,6 @@ describe('POO-450 U10 guard: full verdicts', () => {
 
   const FAIL_CASES: Array<[string, string, 'construct' | 'unstable' | 'text-drift']> = [
     ['gfm table', '| a | b |\n| --- | --- |\n| 1 | 2 |\n', 'construct'],
-    ['html table', '<table><tr><td>x</td></tr></table>\n', 'construct'],
-    ['inline html', 'Hello <span style="color:red">red</span> world.\n', 'construct'],
     ['footnote', 'Text[^1]\n\n[^1]: note\n', 'construct'],
     ['frontmatter', '---\ntitle: hi\n---\n\nBody here.\n', 'construct'],
   ]

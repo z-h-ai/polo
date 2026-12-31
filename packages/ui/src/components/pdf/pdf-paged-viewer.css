@@ -1,0 +1,25 @@
+/*
+ * POO-585 (plan §1-⑧ / §8) — the PDF 200% fix, scoped to the right-sidebar
+ * paged viewer ONLY. Root cause: react-pdf 10.3.0 writes the scaled canvas
+ * size as inline style, and the chat-side global clamps in
+ * apps/electron/src/renderer/index.css
+ *   .react-pdf__Page        { max-width: 100%; }
+ *   .react-pdf__Page__canvas{ max-width: 100%; height: auto !important; }
+ * pull every canvas back to the container width — so a 200% zoom renders
+ * wider but is clamped right back, and nothing grows.
+ *
+ * This file mirrors those two clamps and overrides them for the paged
+ * viewer's scroll container only. Specificity (0,2,0) beats the globals'
+ * (0,1,0), so load order is irrelevant. The global rules MUST stay untouched
+ * — the chat-side PDF block depends on them (pinned by
+ * packages/ui/src/components/pdf/__tests__/pdf-paged-zoom-css.test.ts).
+ */
+
+.pdf-paged-viewer-scroll .react-pdf__Page {
+  max-width: none;
+}
+
+.pdf-paged-viewer-scroll .react-pdf__Page__canvas {
+  max-width: none;
+  height: auto !important;
+}

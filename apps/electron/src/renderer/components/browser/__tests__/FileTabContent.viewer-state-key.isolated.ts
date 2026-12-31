@@ -44,8 +44,13 @@ const officeMounts: string[] = []
 mock.module('@polo-ai/ui', async () => {
   const passthrough = (tag: string, testId?: string) => (props: Record<string, unknown>) =>
     (createElement as any)(tag, { 'data-testid': testId }, props.children ?? null)
+  // POO-585 U10: the REAL viewer-chrome infra (pure react/react-dom) by file
+  // path — the editor faces' graph name-imports its hooks; outside a tabbed
+  // host they resolve null (the provider-null path this suite pins).
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
+  const viewerChrome = require('../../../../../../../packages/ui/src/components/overlay/viewer-chrome.tsx')
   return {
+    ...viewerChrome,
     // The CAPTURING provider — the heart of this file: it records every
     // bucket key the hosts wrap their viewers with.
     ViewerStateKeyProvider: (props: { stateKey: string; children?: React.ReactNode }) => {

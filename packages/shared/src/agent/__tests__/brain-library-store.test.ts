@@ -39,6 +39,7 @@ const { createProductSpaceContextKey } = await import('../../product-spaces/inde
 const { PROJECT_SKILL_PROJECT_ID_PATTERN } = await import('../../protocol/project-skills.ts');
 const { SUB_AGENT_DEPOSIT_ID_PREFIX } = await import('../delegate/library/types.ts');
 const { makeLibraryBucketKey } = await import('../delegate/library/engine.ts');
+const { isSubAgentVisible } = await import('../delegate/library/normalize.ts');
 
 const SCOPE: SubAgentScopeStamp = { accountId: 'acc-1', productSpaceId: 'ps-1', workspaceId: 'ws-1' };
 const OTHER_WS_SCOPE: SubAgentScopeStamp = { accountId: 'acc-1', productSpaceId: 'ps-1', workspaceId: 'ws-2' };
@@ -298,6 +299,61 @@ describe('损坏 / 版本不符 / 戳不符 → 当不存在（不抛不删）',
     expect(agents[0]!.id).not.toBe('dep_badrow00');
   });
 
+  it('POO-608（SA-C1-14）：v1 旧行读入标 source=deposit、key 不必填、tools 由 capability 展开；读不写字节', () => {
+    const scope = { accountId: 'acc-v1old', productSpaceId: 'ps-v1old', workspaceId: 'ws-v1old' };
+    const filePath = personalLibraryFilePath(scope);
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    // 旧 v1 行：无 key、无 description/tools/source/enabled（新形状字段全缺）。
+    const original = `${JSON.stringify({
+      v: 1,
+      layer: 'personal',
+      scope,
+      revision: 2,
+      updatedAt: 1,
+      agents: [
+        {
+          id: 'dep_abcdef1234',
+          name: '核对第3章引用',
+          capability: 'bash',
+          tier: 'runner',
+          brief: 'Sub-agent distilled from repeated completed delegations ("核对第3章引用").',
+          layer: 'personal',
+          createdAt: 1,
+        },
+      ],
+      dismissed: [],
+    }, null, 2)}\n`;
+    writeFileSync(filePath, original, 'utf8');
+    const agents = listAgents('personal', scope);
+    expect(agents).toHaveLength(1);
+    const row = agents[0]!;
+    expect(row.id).toBe('dep_abcdef1234');
+    expect(row.source).toBe('deposit');
+    expect(row.layer).toBe('personal'); // layer 保持 personal/project
+    expect(row.key).toBeUndefined(); // key 不再必填
+    expect(isSubAgentVisible(row)).toBe(false); // 旧行不可见（不显示不可引用）
+    expect(row.tools).toEqual({ mode: 'custom', names: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'] }); // 由 capability 展开
+    // 读是纯读：文件字节不变。
+    expect(readFileSync(filePath, 'utf8')).toBe(original);
+    // 对比：read 档旧行展开为四读。
+    const scopeRead = { accountId: 'acc-v1old2', productSpaceId: 'ps-v1old2', workspaceId: 'ws-v1old2' };
+    const filePathRead = personalLibraryFilePath(scopeRead);
+    writeFileSync(filePathRead, original.replace('acc-v1old', 'acc-v1old2').replace('ps-v1old', 'ps-v1old2').replace('ws-v1old', 'ws-v1old2').replace('"capability": "bash"', '"capability": "read"'), 'utf8');
+    expect(listAgents('personal', scopeRead)[0]!.tools)
+      .toEqual({ mode: 'custom', names: ['read', 'grep', 'find', 'ls'] });
+    // R4（审查）：写入后的文件里不出现 tools/source 键——v1 落盘剥离新形状
+    // 键（读侧 parseAgentRow 已重新派生），内存派生值不因写回被钉进文件；
+    // 新旧行都保持旧格式。
+    const saved = saveDeposit(depositInput({ scope, title: '整理会议纪要' }));
+    expect(saved.status).toBe('created');
+    const onDisk = JSON.parse(readFileSync(filePath, 'utf8')) as { agents: Array<Record<string, unknown>> };
+    expect(onDisk.agents).toHaveLength(2);
+    for (const row of onDisk.agents) {
+      expect(Object.keys(row)).not.toContain('tools');
+      expect(Object.keys(row)).not.toContain('source');
+    }
+  });
+
   it('卡 C 审查（P2-a）：v≠1 档写入抛错拒绝（不静默覆盖），原文件字节不动；读侧仍当不存在', () => {
     const scope = { accountId: 'acc-v2', productSpaceId: 'ps-v2', workspaceId: 'ws-v2' };
     const filePath = personalLibraryFilePath(scope);
@@ -438,7 +494,8 @@ describe('原子写与并发', () => {
 });
 
 describe('卡 C 审查回归（P1）：读结果不可变', () => {
-  it('写失败不留幻影：只读目录使第二次沉淀抛错 → 恢复后读视图与磁盘一致、重试成功', () => {
+// CNB runner（linux 容器）以 root 跑（-u root）：chmod 权限位对 root 不生效，本用例的「权限位失效→仍可写」语义在 root 下不可构造——显式跳过（darwin/GHA 常规用户环境照常断言；CNB run cnb-2bo-1kb41jlt4）。
+  it.skipIf(process.getuid?.() === 0)('写失败不留幻影：只读目录使第二次沉淀抛错 → 恢复后读视图与磁盘一致、重试成功', () => {
     const scope = { accountId: 'acc-err', productSpaceId: 'ps-err', workspaceId: 'ws-err' };
     expect(saveDeposit(depositInput({ scope, title: '任务甲' })).status).toBe('created');
     const dir = join(personalLibraryFilePath(scope), '..');

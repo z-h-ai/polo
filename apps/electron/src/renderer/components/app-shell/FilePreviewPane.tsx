@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ErrorInfo, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code, ListTree, RotateCw } from 'lucide-react'
@@ -11,17 +11,23 @@ import {
   Markdown,
   PdfPagedViewer,
   Spinner,
+  ViewerChromePortal,
+  useViewerChrome,
+  useViewerChromeCapabilities,
+  useViewerChromeLayout,
   applyChangeHighlights,
   clearChangeHighlights,
   ensureFileEditorHighlightStyles,
   findTextRange,
   revealTextRange,
 } from '@polo-ai/ui'
+import type { ViewerChromeCapabilities } from '@polo-ai/ui'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { MarkdownOutlinePanel } from '@/components/browser/MarkdownOutlinePanel'
 import { activeHeadingIndex, collectHeadings, type MarkdownHeading } from '@/components/browser/markdown-outline'
 import { AiQuietMarker } from '@/components/file-editor/AiQuietMarker'
 import { useOptionalFileEditorContext } from '@/components/file-editor/FileEditorContext'
+import { countActiveChangeRecords } from '@/components/file-editor/ai-change-model'
 import { resolveDirectEditFace } from '@/components/file-editor/direct-edit-face'
 import { captureException, reactErrorBoundaryMechanism } from '../../lib/error-reporting'
 
@@ -77,6 +83,21 @@ class LazyFaceBoundary extends Component<LazyFaceBoundaryProps, LazyFaceBoundary
     if (this.state.error) return this.props.fallback(this.retry)
     return this.props.children
   }
+}
+
+/**
+ * POO-585 (plan §2.1): the pane is the SINGLE caps publisher for the
+ * markdown/html fallback branch — it can see the outline/marker presence AND
+ * whether the direct-edit face (whose chips/toggle portal from
+ * MarkdownFileEditor) is mounted, while every other branch's viewer
+ * (image/pdf/code/json/plain-text) publishes its own caps from its subtree.
+ * Mounted only where the pane's own header would render, so the early-return
+ * branches never clobber their viewer's publication (parent effects run after
+ * children's).
+ */
+function PaneViewerChromeCaps({ caps }: { caps: ViewerChromeCapabilities }) {
+  useViewerChromeCapabilities(caps)
+  return null
 }
 
 export interface FilePreviewPaneProps {
@@ -166,6 +187,40 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
   // verdict + this pane's content type). `none` renders the read-only faces
   // below exactly as before (UEE-33).
   const directFace = resolveDirectEditFace(editor, state.type)
+
+  // ── POO-585 (U8): the tabbed host's second row ─────────────────────────
+  // `viewerChrome` non-null = this pane lives under a tabbed host's scoped
+  // registry: the own header (FullscreenOverlayBaseHeader) is NOT rendered
+  // and the quiet marker + outline/source toggle portal into the host's row
+  // instead. Null (legacy filePreview slot, chat overlays, standalone panes)
+  // keeps today's header byte-identical.
+  const viewerChrome = useViewerChrome()
+  const viewerChromeLayout = useViewerChromeLayout()
+  // The quiet marker's presence (AiQuietMarker's own render gate, mirrored
+  // for the caps budget): a host context with un-reverted assistant changes.
+  const markerPresent = editor !== null && countActiveChangeRecords(editor.snapshot?.changeSets ?? []) > 0
+  // The edit face carries the save/sync chips + WYSIWYG/source toggle in the
+  // row (MarkdownFileEditor portals them); its toggle disappears when the
+  // policy answers source-only — same rule as the face's own `canToggle`.
+  const editFaceMounted = directFace === 'markdown'
+  const editTogglePresent = editFaceMounted && editor !== null && editor.policy.directEditMode !== 'source'
+  const row2ToggleCount = state.type === 'html' || (isMarkdown && headings.length > 0) ? 1 : 0
+  const row2Caps = useMemo<ViewerChromeCapabilities>(() => ({
+    marker: markerPresent,
+    toggleCount: row2ToggleCount,
+    toggleLabeled: false,
+    pageNav: false,
+    zoom: false,
+    editChips: editFaceMounted,
+    editToggle: editTogglePresent,
+  }), [markerPresent, row2ToggleCount, editFaceMounted, editTogglePresent])
+  // The layout ladder hides the row toggles at the narrowest stages — an
+  // outline panel opened before the narrowing must not dead-end with its
+  // toggle gone, so it closes with them.
+  useEffect(() => {
+    if (viewerChromeLayout !== null && !viewerChromeLayout.showToggles) setOutlineOpen(false)
+  }, [viewerChromeLayout])
+
   useEffect(() => {
     if (!isMarkdown) return
     const container = markdownScrollRef.current
@@ -198,6 +253,22 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     heading?.el.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
   }, [headings])
 
+  // POO-585 复查 fix (P0 ping-pong, pane half): the JSON branch parsed the
+  // file text INLINE on every render, handing JSONPreviewOverlay a fresh
+  // `data` identity each render — the churn feeding the menu-action
+  // republish loop (#185). Parse once per file text; `null` = not parseable
+  // to an object (invalid JSON, JSON `null`, primitives) → the branch below
+  // falls through to the code overlay exactly as before. The error rides a
+  // pre-narrowed variable: the deps array cannot narrow the state union.
+  const jsonStateError = state.type === 'json' ? state.error : undefined
+  const parsedJsonObject = useMemo<unknown>(() => {
+    if (state.type !== 'json' || text === null || jsonStateError) return null
+    try {
+      const data: unknown = JSON.parse(text)
+      return data !== null && typeof data === 'object' ? data : null
+    } catch { return null }
+  }, [state.type, jsonStateError, text])
+
   if (state.type === 'image') return <ImagePreviewOverlay {...common} loadDataUrl={loadDataUrl} />
   // POO-449 (U5): the sidebar PDF renders the PAGED viewer (one canvas at a
   // time, page nav + zoom + TOC) instead of the chat-side all-pages overlay.
@@ -213,7 +284,12 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
         onClose={onClose}
         theme={theme}
         {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {})}
-        headerExtra={<AiQuietMarker />}
+        // POO-585 复查 fix (caps answer to the RENDERED controls): the marker
+        // element is passed only when it will actually render — a permanent
+        // element made the viewer's marker CAP true while the row showed no
+        // marker, and the ladder then yielded the page total at widths that
+        // d8 (no marker → full pill) keeps full.
+        headerExtra={markerPresent ? <AiQuietMarker /> : undefined}
       />
     )
   }
@@ -256,10 +332,8 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
   }
   if (text !== null && !state.error && code) return <CodePreviewOverlay {...common} content={text} language={state.type === 'code' ? state.language : 'plaintext'} mode="read" />
   if (text !== null && !state.error && state.type === 'json') {
-    try {
-      const data: unknown = JSON.parse(text)
-      if (data !== null && typeof data === 'object') return <JSONPreviewOverlay {...common} data={data} />
-    } catch { /* Invalid JSON keeps its source available. */ }
+    if (parsedJsonObject !== null) return <JSONPreviewOverlay {...common} data={parsedJsonObject} />
+    // Invalid JSON (or a non-object document) keeps its source available.
     return <CodePreviewOverlay {...common} content={text} language="json" mode="read" />
   }
 
@@ -277,21 +351,48 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     </button>
   )
 
+  // POO-585 (plan §1-⑬): the recovered-tab HTML source toggle rides the same
+  // row-2 portal as the outline toggle (icon button, aria-pressed); outside a
+  // host it stays in the pane header below.
+  const sourceToggle = state.type === 'html' && (
+    <button
+      type="button"
+      aria-label={t('browserPane.sidebar.viewSource')}
+      title={t('browserPane.sidebar.viewSource')}
+      aria-pressed={source}
+      onClick={() => setSource(!source)}
+      className="p-1 rounded hover:bg-muted"
+    >
+      <Code className="w-3.5 h-3.5" />
+    </button>
+  )
+
   // POO-450 (U9): the quiet 「助手改了 N 处」 marker rides the header's right
   // actions (nothing renders when the file has no active assistant changes).
   const quietMarker = <AiQuietMarker />
 
   return <div className="h-full min-h-0 flex flex-col" data-testid="file-preview-pane">
-    <FullscreenOverlayBaseHeader
-      onClose={onClose}
-      {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : { filePath: state.filePath })}
-      headerActions={<>
-        {quietMarker}
-        {state.type === 'html'
-          ? <button type="button" title={t('browserPane.sidebar.viewSource')} aria-pressed={source} onClick={() => setSource(!source)} className="p-1 rounded hover:bg-muted"><Code className="w-3.5 h-3.5" /></button>
-          : outlineToggle}
-      </>}
-    />
+    {viewerChrome ? (
+      <>
+        <PaneViewerChromeCaps caps={row2Caps} />
+        {/* POO-585 (U8): the header's controls teleport into the host's second
+            row (marker first, then the toggle — §2.3's cluster order); the
+            ladder's showToggles=false hides the toggle at the narrow stages. */}
+        <ViewerChromePortal>
+          {quietMarker}
+          {(viewerChromeLayout?.showToggles ?? true) && (state.type === 'html' ? sourceToggle : outlineToggle)}
+        </ViewerChromePortal>
+      </>
+    ) : (
+      <FullscreenOverlayBaseHeader
+        onClose={onClose}
+        {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : { filePath: state.filePath })}
+        headerActions={<>
+          {quietMarker}
+          {state.type === 'html' ? sourceToggle : outlineToggle}
+        </>}
+      />
+    )}
     {text === null ? <div role="status" className="p-4 text-xs text-muted-foreground">{t('common.loading')}</div> : state.error ? <div role="alert" className="p-4 text-xs"><p>{state.error}</p><button type="button" onClick={onRetry} title={t('browserPane.sidebar.reload')} className="p-1 mt-2 rounded hover:bg-muted"><RotateCw className="w-4 h-4" /></button></div> : state.type === 'html' ?
       <div className="flex-1 min-h-0 relative">
         <iframe title={state.filePath} sandbox="allow-scripts" srcDoc={text} className="w-full h-full border-0 bg-white" style={{ visibility: source ? 'hidden' : undefined }} />

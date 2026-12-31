@@ -27,6 +27,7 @@ import {
   movedNotice,
   sourceLineText,
 } from './copy.ts'
+import type { FrontDeskRouteContext } from '@polo-ai/messaging-gateway'
 import { isSlashCommand, isSwitchProjectPhrase, matchGesture, matchNumberReply, matchProjectNameReply, type FrontDeskGestureMatch } from './gestures.ts'
 import { runJudge } from './judge.ts'
 import { loadProjectCandidates } from './project-cards.ts'
@@ -102,8 +103,12 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
    * POO-516 修复轮（P1-10 B6）: an EMPTY first message creates the session
    * WITHOUT a fake user prompt — the gesture literals (新开一个/换个话题)
    * must never become the session's first message. */
-  async function landNewSession(projectId: string, firstMessage: string, sourceTag: string, channelKey: string): Promise<{ sessionId: string; title: string }> {
+  async function landNewSession(projectId: string, firstMessage: string, sourceTag: string, channelKey: string, ctx: FrontDeskRouteContext): Promise<{ sessionId: string; title: string }> {
     const created = await deps.sessionPort.createSession({ projectId })
+    // POO-578 真机缺口③: the reply route must exist BEFORE the first
+    // message rides sendMessage — a fast turn's reply event otherwise
+    // outruns the decision-time registration and silently vanishes.
+    ctx.onLanded?.(created.sessionId)
     if (firstMessage.trim().length > 0) {
       await deps.sessionPort.sendMessage(created.sessionId, firstMessage)
     }
@@ -151,6 +156,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
     originalText: string
     sourceTag: string
     channelKey: string
+    ctx: FrontDeskRouteContext
   }): Promise<FrontDeskDecision> {
     const targetProject = input.gesture.projectId
     const projectCards = await deps.projectsPort.listProjects()
@@ -169,7 +175,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
       ? [`转自 ${sourceLineText(originalProjectName ?? projectName, original.title)}`, digest ? `前情：${digest}` : null].filter(Boolean).join('\n\n')
       : null
     const firstMessage = [frontMatter, input.originalText].filter(Boolean).join('\n\n')
-    const created = await landNewSession(targetProject, firstMessage, input.sourceTag, input.channelKey)
+    const created = await landNewSession(targetProject, firstMessage, input.sourceTag, input.channelKey, input.ctx)
 
     // 原会话在处理 → 静默取消（新会话已落成之后）.
     if (input.currentSessionId) {
@@ -257,6 +263,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             // lands with a short ack instead.
             const deferred = pendingAsk.originalText.trim()
             if (deferred) {
+              input.ctx.onLanded?.(picked.sessionId)
               await deps.sessionPort.sendMessage(picked.sessionId, pendingAsk.originalText)
               await settleLanded(picked.sessionId, picked.projectId, input.sourceTag, input.channelKey)
               logDecision('rules', 'session', { projectId: picked.projectId, sessionId: picked.sessionId })
@@ -270,7 +277,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
               landedSessionId: picked.sessionId,
             }
           }
-          const created = await landNewSession(picked.projectId, pendingAsk.originalText, input.sourceTag, input.channelKey)
+          const created = await landNewSession(picked.projectId, pendingAsk.originalText, input.sourceTag, input.channelKey, input.ctx)
           logDecision('rules', 'session', { projectId: picked.projectId, sessionId: created.sessionId })
           return { kind: 'replied', landedSessionId: created.sessionId }
         }
@@ -330,7 +337,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
               logDecision('rules', 'unavailable')
               return { kind: 'unavailable' }
             }
-            const created = await landNewSession(targetProjectId, '', input.sourceTag, input.channelKey)
+            const created = await landNewSession(targetProjectId, '', input.sourceTag, input.channelKey, input.ctx)
             logDecision('rules', 'session', { projectId: targetProjectId, sessionId: created.sessionId })
             return { kind: 'replied', landedSessionId: created.sessionId }
           }
@@ -348,7 +355,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
               logDecision('rules', 'unavailable')
               return { kind: 'unavailable' }
             }
-            const created = await landNewSession(targetProjectId, '', input.sourceTag, input.channelKey)
+            const created = await landNewSession(targetProjectId, '', input.sourceTag, input.channelKey, input.ctx)
             logDecision('rules', 'session', { projectId: targetProjectId, sessionId: created.sessionId })
             return { kind: 'replied', landedSessionId: created.sessionId }
           }
@@ -363,6 +370,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
             if (!focus || !usableProject(focus.projectId ?? undefined)) {
               break // fall to the judge — nothing (usable) to continue yet
             }
+            input.ctx.onLanded?.(focus.sessionId)
             await deps.sessionPort.sendMessage(focus.sessionId, input.text)
             await settleLanded(focus.sessionId, focus.projectId, input.sourceTag, input.channelKey)
             logDecision('rules', 'session', { projectId: focus.projectId ?? undefined, sessionId: focus.sessionId })
@@ -377,6 +385,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
                   && session.title.toLowerCase().includes(fragment))
               : undefined
             if (!hit || !hit.projectId) break // fall to the judge
+            input.ctx.onLanded?.(hit.sessionId)
             await deps.sessionPort.sendMessage(hit.sessionId, input.text)
             await settleLanded(hit.sessionId, hit.projectId, input.sourceTag, input.channelKey)
             logDecision('rules', 'session', { projectId: hit.projectId, sessionId: hit.sessionId })
@@ -409,6 +418,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
               originalText: input.text,
               sourceTag: input.sourceTag,
               channelKey: input.channelKey,
+              ctx: input.ctx,
             })
             logDecision('rules', decision.kind, { projectId: gesture.projectId })
             return decision
@@ -421,6 +431,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
       //    only governs messages without a quote target. quoted → 被引会话
       //    （引用命中不再改绑 — no pin rides the decision）; pinned → 钉住会话.
       if (input.ctx.quotedSessionId) {
+        input.ctx.onLanded?.(input.ctx.quotedSessionId)
         await deps.sessionPort.sendMessage(input.ctx.quotedSessionId, input.text)
         const context = deps.sessionPort.getContext(input.ctx.quotedSessionId)
         await settleLanded(input.ctx.quotedSessionId, context?.projectId ?? null, input.sourceTag, input.channelKey)
@@ -460,6 +471,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
       if (verdict.outcome === 'routed') {
         const result = verdict.result
         if (result.mode === 'continue' && result.sessionId) {
+          input.ctx.onLanded?.(result.sessionId)
           await deps.sessionPort.sendMessage(result.sessionId, input.text)
           const owner = sessionProjects.get(result.sessionId) ?? null
           await settleLanded(result.sessionId, owner, input.sourceTag, input.channelKey)
@@ -471,7 +483,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
           logDecision('judge', 'unavailable', { confidence: result.confidence, judgeCalls: verdict.callDetails })
           return { kind: 'unavailable' }
         }
-        const created = await landNewSession(targetProjectId, input.text, input.sourceTag, input.channelKey)
+        const created = await landNewSession(targetProjectId, input.text, input.sourceTag, input.channelKey, input.ctx)
         logDecision('judge', 'session', { confidence: result.confidence, projectId: targetProjectId, sessionId: created.sessionId, judgeCalls: verdict.callDetails })
         return { kind: 'replied', landedSessionId: created.sessionId }
       }
@@ -490,7 +502,7 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
           logDecision('judge', 'unavailable')
           return { kind: 'unavailable' }
         }
-        const created = await landNewSession(fallback, input.text, input.sourceTag, input.channelKey)
+        const created = await landNewSession(fallback, input.text, input.sourceTag, input.channelKey, input.ctx)
         logDecision('judge', 'session', { projectId: fallback, sessionId: created.sessionId })
         return { kind: 'replied', landedSessionId: created.sessionId }
       }

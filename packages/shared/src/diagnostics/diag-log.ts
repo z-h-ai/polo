@@ -111,6 +111,10 @@ const EVENT_FIELDS = {
   // `reason` 为 recovery notes 的固定机器码 —— reset-marker |
   // lone-unanchored-data-dir | ambiguous-unanchored-dirs）。
   connector_boot_reset: ['connector', 'reason'],
+  // POO-578 真机缺口①: the bus websocket reconnect bounce — the channel
+  // chain (consumer + daemon) was respawned after a silent post-reconnect
+  // delivery death. Counts only (`reason` is a fixed machine code).
+  connector_channel_bounce: ['connector', 'ok', 'reason'],
   config_recovered: ['source', 'reason'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
@@ -270,10 +274,10 @@ const EVENT_FIELDS = {
   // 'unparseable' | 'timeout' | 'cancelled' | 'no_agent' | 'error' — counts
   // and machine codes only (details live in delegate-log.jsonl).
   pre_deliver_verify: ['ok', 'outcome', 'durationMs', 'errorSummary'],
-  // POO-560 脑库卡 E：沉淀/删除写失败与观察者自身异常（写入抛错或观察者
+  // POO-560 脑库卡 E：沉淀写失败与观察者自身异常（写入抛错或观察者
   // 意外各落一条；开关关/无可信 scope/离线只读三态静默不落）。`outcome`
   // 是闭合词表：
-  // 'save_failed' | 'delete_failed' | 'observe_failed'（E 审查收口 P3：
+  // 'save_failed' | 'observe_failed'（E 审查收口 P3：
   // 观察者自身异常也留一条痕，先例 turn_runtime_hook_failed——被吞掉的异
   // 常不算写失败，词表单独成词）；count = 受影响条目数（当前恒 1——一次
   // 包装调用至多一条），errorSummary = 机器可读原因（pathless：含路径分
@@ -282,6 +286,20 @@ const EVENT_FIELDS = {
   // 概不透传——写侧校验消息内嵌条目名，改用固定机器词+errno/syscall）。
   // 任务文本与条目内容不落（细节在会话/工作区的库文件）。
   brain_library_write: ['outcome', 'count', 'errorSummary'],
+  // POO-611: one line per admin sync's official sub-agents roster outcome.
+  // `outcome` is the closed token: 'unsupported_version' (wrong-versioned
+  // delivery) | 'fallback_all_invalid' (non-empty roster, zero valid entries —
+  // built-in fallback applies) | 'dropped_invalid' (some entries dropped) |
+  // 'write_failed' (cache persistence threw — the sync itself still succeeds).
+  // `count` = received entries (fallback_all_invalid) / dropped entries
+  // (dropped_invalid, including enabled:false and over-cap entries) / 0
+  // otherwise. An ABSENT roster field counts as "not configured" and never
+  // logs. Counts and machine codes only — never entry content.
+  // POO-610 (C4 review hand-off ③): `errorSummary` on 'write_failed' only —
+  // fixed machine word + errno/syscall via machineWordDiagSummary (brain_
+  // library_write precedent: write-side error messages embed local paths, so
+  // the message itself never travels).
+  sub_agents_sync: ['outcome', 'count', 'errorSummary'],
 } as const;
 
 /**
@@ -478,6 +496,13 @@ export const COALESCE_KEY_FIELDS = {
   // save_failed）折进一个桶，不再逐候选刷屏；词表不同的 outcome 或不同
   // 原因各留各的桶。
   brain_library_write: ['outcome', 'errorSummary'],
+  // POO-611: one signature per outcome — the same broken roster re-delivered
+  // by repeated syncs folds into one bucket; a different failure shape keeps
+  // its own. POO-610 (hand-off ③): write_failed summaries join the signature
+  // (brain_library_write precedent) so a persisting disk failure and a
+  // transient one stay apart. Successes ('ok') never enter the log (no
+  // record is written).
+  sub_agents_sync: ['outcome', 'errorSummary'],
 } as const;
 
 /**

@@ -1,15 +1,20 @@
 /**
- * POO-487 — ProfileSettingsPage (redesigned):
- * - IDNC-01: the personal-space name edits through the account card and
- *   PATCHes the server; validation errors speak plainly (trim 1–64).
+ * POO-487 — ProfileSettingsPage (redesigned), POO-625 — one name field that
+ * follows the ACTIVE product space:
+ * - IDNC-01: the personal-space name PATCHes the server; validation errors
+ *   speak plainly (trim 1–64). Explicit save only (button / Enter) — the
+ *   POO-625 retirement of blur auto-save is pinned here too.
  * - IDNC-02: the avatar replaces via the system file box (bytes → PUT) and
  *   resets via DELETE; failures speak plainly.
- * - IDNC-03: each enterprise-space row saves INDEPENDENTLY with its own
- *   enterpriseId.
+ * - POO-625 (IDNC-03 heir): the enterprise form edits the ACTIVE space's
+ *   membership name by enterpriseId; the per-space row list is retired.
  * - IDNC-04: the personal name PATCH carries ONLY displayName — space names
  *   are never touched by it.
  * - IDNC-05: the account number appears ONLY in the small settings line;
  *   the display label falls back to the masked phone, never the username.
+ * - NM-03/04/05: the field follows a space switch (remount), a personal-only
+ *   account still has exactly one field with no empty card, and the account
+ *   card keeps avatar/phone/number only.
  * - The local machine preferences (timezone/city/country/notes) keep their
  *   debounced auto-save; prefs.name is neither read nor written anymore.
  */
@@ -110,11 +115,60 @@ mock.module('@/context/AppShellContext', () => ({
     onMyProfileEdited: (next: MeProfile) => { profile = next },
   }),
 }))
+
+// POO-625: the page reads the active space through
+// useOptionalProductSpaceContext. The context value is mutable so a test can
+// swap the committed space (or drop the provider) before mounting — the mock
+// reads it at call time. Default is a PERSONAL summary: the name field must
+// come from an explicit personal context, never from a null fallback.
+type SpaceSummary =
+  | { id: string; kind: 'personal'; name: string; role: string; accessMode: string; payer: { kind: 'account' } }
+  | { id: string; kind: 'enterprise'; enterpriseId: string; name: string; role: string; accessMode: string; payer: { kind: 'enterprise'; enterpriseId: string } }
+
+const PERSONAL_SPACE_ID = 'space-poo625-personal'
+
+function personalSpaceSummary(): SpaceSummary {
+  return { id: PERSONAL_SPACE_ID, kind: 'personal', name: '我的空间', role: 'owner', accessMode: 'active', payer: { kind: 'account' } }
+}
+
+function enterpriseSpaceSummary(enterpriseId: string, name: string): SpaceSummary {
+  return {
+    id: `space-${enterpriseId}`,
+    kind: 'enterprise',
+    enterpriseId,
+    name,
+    role: 'member',
+    accessMode: 'active',
+    payer: { kind: 'enterprise', enterpriseId },
+  }
+}
+
+let activeSpaceSummary: SpaceSummary | null = personalSpaceSummary()
+
 mock.module('@/context/ProductSpaceContext', () => ({
-  useOptionalProductSpaceContext: () => null,
+  useOptionalProductSpaceContext: () => activeSpaceSummary === null ? null : {
+    accountId: 'account-poo625',
+    activeProductSpaceId: activeSpaceSummary.id,
+    activeProductSpace: activeSpaceSummary,
+    productSpaces: [activeSpaceSummary],
+    allProductSpaces: [activeSpaceSummary],
+    personalProductSpaceId: PERSONAL_SPACE_ID,
+    productSpaceContextKey: `poo625-${activeSpaceSummary.id}`,
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: () => {},
+    onRetryFailedStops: async () => {},
+    onRetryTargetLoad: async () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: async () => {},
+  },
 }))
 
-const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor, within } = await import('@testing-library/react')
 const { default: ProfileSettingsPage } = await import('../ProfileSettingsPage')
 
 type WriteResult = Awaited<ReturnType<typeof window.electronAPI.writePreferences>>
@@ -194,8 +248,10 @@ function renderPage(): ReturnType<typeof render> {
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 const NAME_INPUT = 'profile-name-input'
-const SPACE_INPUT = (id: string) => `profile-space-name-input-${id}`
-const SPACE_SAVE = (id: string) => `profile-space-name-save-${id}`
+const NAME_SAVE = 'profile-name-save'
+const NAME_ERROR = 'profile-name-error'
+const NAME_SECTION = 'profile-name-section'
+const NAME_LABEL = 'profile-name-label'
 
 beforeEach(() => {
   storedContent = JSON.stringify({ name: 'Tester', timezone: 'Asia/Shanghai', notes: 'original' })
@@ -203,6 +259,7 @@ beforeEach(() => {
   writeCount = 0
   currentAdminUser = { userId: 'user-1', username: 'user_8ECSH8xT4GhEVCwj', displayName: null, avatarUrl: null }
   profile = baseProfile()
+  activeSpaceSummary = personalSpaceSummary()
   profilePatchCalls.length = 0
   spacePatchCalls.length = 0
   avatarUploadCalls.length = 0
@@ -239,16 +296,16 @@ describe('account card (IDNC-01/05)', () => {
     expect(screen.queryByTestId('profile-account-number')).toBeNull()
   })
 
-  it('IDNC-01: the name edits inline and PATCHes the server with the trimmed value', async () => {
+  it('IDNC-01: the name edits inline and PATCHes the server with the trimmed value (explicit save button)', async () => {
     renderPage()
     const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
     fireEvent.change(name, { target: { value: '  王小工  ' } })
-    fireEvent.blur(name)
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
     await waitFor(() => {
       expect(profilePatchCalls).toEqual(['王小工'])
     }, { timeout: 3000 })
-    // The card reflects the new name (shell projection updated via the mock).
+    // The field reflects the new name (shell projection updated via the mock).
     expect((screen.getByTestId(NAME_INPUT) as HTMLInputElement).value).toBe('王小工')
   })
 
@@ -283,28 +340,36 @@ describe('account card (IDNC-01/05)', () => {
     expect(screen.getByTestId('profile-name-error').textContent).not.toContain('route not found')
   })
 
-  it('review D3: an explicit failure does NOT auto-resend on blur; typing anew re-arms blur-save', async () => {
+  it('POO-625: blur NEVER saves (no auto-resend of a failed value); retrying is explicit', async () => {
     profilePatchResult = () => ({ success: false, errorCode: 'SERVER_ERROR' })
     renderPage()
     const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
     fireEvent.change(name, { target: { value: '王小工' } })
+    // Blur alone sends nothing — there is no auto-save anymore.
     fireEvent.blur(name)
+    await sleep(150)
+    expect(profilePatchCalls).toEqual([])
+    expect(screen.queryByTestId(NAME_ERROR)).toBeNull()
+
+    // The explicit save goes out and fails (stale-draft semantics aside, the
+    // error speaks on the shared testid).
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
     await waitFor(() => {
       expect(profilePatchCalls).toEqual(['王小工'])
     }, { timeout: 3000 })
-    expect(screen.getByTestId('profile-name-error')).toBeTruthy()
+    expect(screen.getByTestId(NAME_ERROR)).toBeTruthy()
 
     // Blur again WITHOUT typing: the failed save is never auto-resent.
     fireEvent.blur(name)
     await sleep(150)
     expect(profilePatchCalls).toEqual(['王小工'])
     // The error stays visible.
-    expect(screen.getByTestId('profile-name-error')).toBeTruthy()
+    expect(screen.getByTestId(NAME_ERROR)).toBeTruthy()
 
-    // A fresh keystroke re-arms blur-save (new intent, blur sends it).
+    // A fresh edit + an explicit save (button) is what sends again.
     fireEvent.change(name, { target: { value: '王小新' } })
-    fireEvent.blur(name)
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
     await waitFor(() => {
       expect(profilePatchCalls).toEqual(['王小工', '王小新'])
     }, { timeout: 3000 })
@@ -328,7 +393,7 @@ describe('account card (IDNC-01/05)', () => {
     const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
     fireEvent.change(name, { target: { value: '第一版' } })
-    fireEvent.blur(name)
+    fireEvent.keyDown(name, { key: 'Enter' })
     // While the PATCH is in flight the user keeps typing.
     fireEvent.change(name, { target: { value: '第一版继续改' } })
     await act(async () => { gate.resolve() })
@@ -344,13 +409,13 @@ describe('account card (IDNC-01/05)', () => {
     const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
     fireEvent.change(name, { target: { value: '   ' } })
-    fireEvent.blur(name)
-    expect(screen.getByTestId('profile-name-error').textContent).toContain("can't be empty")
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
+    expect(screen.getByTestId(NAME_ERROR).textContent).toContain("can't be empty")
     expect(profilePatchCalls).toEqual([])
 
     fireEvent.change(name, { target: { value: 'x'.repeat(80) } })
-    fireEvent.blur(name)
-    expect(screen.getByTestId('profile-name-error').textContent).toContain('64 characters or fewer')
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
+    expect(screen.getByTestId(NAME_ERROR).textContent).toContain('64 characters or fewer')
     expect(profilePatchCalls).toEqual([])
   })
 
@@ -373,6 +438,28 @@ describe('account card (IDNC-01/05)', () => {
     expect((screen.getByTestId(NAME_INPUT) as HTMLInputElement).value).toBe('')
     expect(screen.getByTestId('profile-account-meta').textContent ?? '').toContain('139****1234')
     expect(screen.queryByText('user_8ECSH8xT4GhEVCwj')).toBeNull()
+  })
+
+  it('POO-625 (NM-05): the account card keeps avatar/phone/number only — no name editor; the avatar is annotated as account-wide', async () => {
+    renderPage()
+    await screen.findByTestId(NAME_INPUT)
+    const card = screen.getByTestId('profile-account-card')
+    // 可编辑姓名输入已从账号卡退役（POO-625）。
+    expect(card.querySelector('input')).toBeNull()
+    expect(screen.queryByTestId('profile-account-name-edit')).toBeNull()
+    expect(within(card as HTMLElement).queryByTestId(NAME_INPUT)).toBeNull()
+    // 头像全网一张脸的小字交底；姓名格在卡外的「姓名」区。
+    expect(card.textContent).toContain(i18n.t('settings.profile.avatarGlobalNote'))
+    expect(screen.getByTestId(NAME_SECTION)).toBeTruthy()
+    expect(screen.getByTestId(NAME_LABEL).textContent).toBe(i18n.t('settings.profile.personalNameLabel'))
+  })
+
+  it('POO-625: no product-space provider → the whole name section stays off while the account card still renders', async () => {
+    activeSpaceSummary = null
+    renderPage()
+    expect(await screen.findByTestId('profile-account-card')).toBeTruthy()
+    expect(screen.queryByTestId(NAME_SECTION)).toBeNull()
+    expect(screen.queryByTestId(NAME_INPUT)).toBeNull()
   })
 })
 
@@ -422,55 +509,114 @@ describe('avatar (IDNC-02)', () => {
   })
 })
 
-describe('enterprise-space names (IDNC-03/04)', () => {
-  it('IDNC-03: each row saves independently with its own enterpriseId', async () => {
-    renderPage()
-    const row1 = await screen.findByTestId(SPACE_INPUT('ent-1'))
-    await sleep(120)
-    fireEvent.change(row1, { target: { value: '道客里的王小工' } })
-    fireEvent.click(screen.getByTestId(SPACE_SAVE('ent-1')))
-    await waitFor(() => {
-      expect(spacePatchCalls).toEqual([{ enterpriseId: 'ent-1', name: '道客里的王小工' }])
-    }, { timeout: 3000 })
-    // Only ent-1 changed; ent-2 keeps its null name.
-    const rows = screen.getAllByTestId('profile-space-name-row')
-    expect(rows).toHaveLength(2)
-    expect((screen.getByTestId(SPACE_INPUT('ent-2')) as HTMLInputElement).value).toBe('')
-  })
-
+describe('the ONE name field follows the active space (POO-625)', () => {
   it('IDNC-04: the personal name PATCH never carries space names', async () => {
     renderPage()
     const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
     fireEvent.change(name, { target: { value: '王新工' } })
-    fireEvent.blur(name)
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
     await waitFor(() => {
       expect(profilePatchCalls).toEqual(['王新工'])
     }, { timeout: 3000 })
     expect(spacePatchCalls).toEqual([])
   })
 
-  it('IDNC-03/review C2: a failing space PATCH shows the localized error on THAT row only', async () => {
+  it('POO-625 (IDNC-03 heir): the enterprise form edits the ACTIVE space — label carries the space name, save rides its enterpriseId', async () => {
+    activeSpaceSummary = enterpriseSpaceSummary('ent-1', '道客')
+    renderPage()
+    const name = await screen.findByTestId(NAME_INPUT)
+    await sleep(120)
+    expect(screen.getByTestId(NAME_LABEL).textContent)
+      .toBe(i18n.t('settings.profile.enterpriseNameLabel', { name: '道客' }))
+    expect((name as HTMLInputElement).value).toBe('王工（企业端）')
+    expect((name as HTMLInputElement).placeholder).toBe(i18n.t('settings.profile.spaceNamePlaceholder'))
+    fireEvent.change(name, { target: { value: '道客里的王小工' } })
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
+    await waitFor(() => {
+      expect(spacePatchCalls).toEqual([{ enterpriseId: 'ent-1', name: '道客里的王小工' }])
+    }, { timeout: 3000 })
+    // The personal channel is never touched by an enterprise edit; the
+    // POO-487 row testids are retired.
+    expect(profilePatchCalls).toEqual([])
+    expect(screen.queryByTestId('profile-space-name-row')).toBeNull()
+    expect(screen.queryByTestId('profile-space-name-input-ent-1')).toBeNull()
+    expect(screen.queryByTestId('profile-space-name-save-ent-1')).toBeNull()
+  })
+
+  it('POO-625 (review C2 heir): a failing space PATCH speaks by errorCode on the SHARED error testid', async () => {
     // "membership_denied_for_space_42" is the raw server text — the errorCode
     // selects the copy instead.
+    activeSpaceSummary = enterpriseSpaceSummary('ent-1', '道客')
     spacePatchResult = () => ({ success: false, errorCode: 'FORBIDDEN', message: 'membership_denied_for_space_42' })
     renderPage()
-    const row1 = await screen.findByTestId(SPACE_INPUT('ent-1'))
+    const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
-    fireEvent.change(row1, { target: { value: '随便改' } })
-    fireEvent.click(screen.getByTestId(SPACE_SAVE('ent-1')))
+    fireEvent.change(name, { target: { value: '随便改' } })
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
     await waitFor(() => {
-      expect(screen.getByTestId('profile-space-name-error-ent-1').textContent)
-        .toBe(i18n.t('settings.profile.errorForbidden'))
+      expect(screen.getByTestId(NAME_ERROR).textContent).toBe(i18n.t('settings.profile.errorForbidden'))
     }, { timeout: 3000 })
-    expect(screen.getByTestId('profile-space-name-error-ent-1').textContent).not.toContain('membership_denied_for_space_42')
+    expect(screen.getByTestId(NAME_ERROR).textContent).not.toContain('membership_denied_for_space_42')
+    // The old per-row error testids are retired — the red copy lands on the
+    // one shared name field only.
+    expect(screen.queryByTestId('profile-space-name-error-ent-1')).toBeNull()
     expect(screen.queryByTestId('profile-space-name-error-ent-2')).toBeNull()
   })
 
-  it('an account with no enterprise spaces shows the empty note', async () => {
+  it('POO-625 (NM-04): a personal-only account keeps exactly ONE name field with no empty card', async () => {
     profile = { ...baseProfile(), spaces: [] }
     renderPage()
-    expect(await screen.findByTestId('profile-spaces-empty')).toBeTruthy()
+    const name = await screen.findByTestId(NAME_INPUT)
+    expect(screen.getAllByTestId(NAME_INPUT)).toHaveLength(1)
+    expect(screen.getByTestId(NAME_LABEL).textContent).toBe(i18n.t('settings.profile.personalNameLabel'))
+    expect((name as HTMLInputElement).value).toBe('王工')
+    expect(screen.queryByTestId('profile-spaces-empty')).toBeNull()
+    expect(screen.queryByTestId('profile-space-name-row')).toBeNull()
+  })
+
+  it('POO-625 (NM-03): remounting in another space follows its label and value — no draft residue', async () => {
+    activeSpaceSummary = enterpriseSpaceSummary('ent-1', '道客')
+    const first = renderPage()
+    const name = await screen.findByTestId(NAME_INPUT)
+    expect((name as HTMLInputElement).value).toBe('王工（企业端）')
+    // An unsaved draft dies with the mount: a space switch remounts the
+    // whole subtree (TabShellProvider key), the test mirrors that by
+    // unmount + re-mount under the new context value.
+    fireEvent.change(name, { target: { value: '未保存草稿' } })
+    first.unmount()
+    activeSpaceSummary = enterpriseSpaceSummary('ent-2', '另一家')
+    const second = renderPage()
+    const name2 = await screen.findByTestId(NAME_INPUT)
+    expect(screen.getByTestId(NAME_LABEL).textContent)
+      .toBe(i18n.t('settings.profile.enterpriseNameLabel', { name: '另一家' }))
+    // ent-2 的姓名是 null → 基线 ''；上一空间的值与草稿都不残留。
+    expect((name2 as HTMLInputElement).value).toBe('')
+    expect(second.container.textContent).not.toContain('未保存草稿')
+    expect(second.container.textContent).not.toContain('王工（企业端）')
+  })
+
+  it('POO-625: enterprise context with no matching profile row degrades on the ACTIVE id (empty save fails locally; a value rides the real request)', async () => {
+    // 目录缓存领先 profile 读：spaces 还没有 active 空间的行。
+    activeSpaceSummary = enterpriseSpaceSummary('ent-x', '新空间')
+    profile = { ...baseProfile(), spaces: [] }
+    renderPage()
+    const name = await screen.findByTestId(NAME_INPUT)
+    expect(screen.getByTestId(NAME_LABEL).textContent)
+      .toBe(i18n.t('settings.profile.enterpriseNameLabel', { name: '新空间' }))
+    expect((name as HTMLInputElement).value).toBe('')
+    // 空值提交 → 本地空值错误，不发请求、不静默写别处。（基线本为空，
+    // 先打个空格草稿让保存钮出现——与真实用户「清空后保存」同路径。）
+    fireEvent.change(name, { target: { value: '   ' } })
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
+    expect(screen.getByTestId(NAME_ERROR).textContent).toContain("can't be empty")
+    expect(spacePatchCalls).toEqual([])
+    // 有值 → 真实请求按 active enterpriseId 发。
+    fireEvent.change(name, { target: { value: '新空间里的名字' } })
+    fireEvent.click(screen.getByTestId(NAME_SAVE))
+    await waitFor(() => {
+      expect(spacePatchCalls).toEqual([{ enterpriseId: 'ent-x', name: '新空间里的名字' }])
+    }, { timeout: 3000 })
   })
 })
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { AUDIT_PRODUCING_MODES, LEGAL_MODES } from '../release-validation-modes'
 import { findPiAgentImageMarkerProblems } from '../assert-production-electron-output'
 
 const root = join(import.meta.dir, '..', '..')
@@ -536,6 +537,8 @@ describe('Electron final artifact validation pipeline', () => {
     expect(workflow).toContain('previous_release_version:')
     expect(workflow).toContain('previous_release_commit_sha:')
     expect(workflow).toContain('previous_macos_sha256:')
+    expect(workflow).toContain('previous_macos_arm64_name:')
+    expect(workflow).toContain('previous_macos_arm64_sha256:')
     expect(workflow).not.toContain('previous_windows_sha256:')
     expect(workflow).toContain('previous_linux_sha256:')
     expect(workflow).toContain('previous_installer_sha256:')
@@ -543,23 +546,17 @@ describe('Electron final artifact validation pipeline', () => {
     expect(workflow).toContain("inputs.bootstrap && 'bootstrap' || 'full'")
     expect(workflow).toContain('POLO_AI_PREVIOUS_ARTIFACT:')
     expect(workflow).toContain('POLO_AI_PREVIOUS_INSTALL_SCRIPT:')
-    // 2026-12-28 (v0.115.0, user decision): the Intel runner pool kept
-    // cancelling the x64 mac job at queue time, so x64 cross-builds on the
-    // arm runner this version — the upgrade-chain check and the full
-    // (predecessor-fixture) validation are deferred with it. When the Intel
-    // pool recovers, restore `runner: macos-15-intel` + `upgrade_chain_check:
-    // true` on the x64 entry and drop its `validation_mode: signing`
-    // override. The override itself is NOT smoke: smoke produces no signing
-    // audit records, so the unconditional "Require macOS Developer ID
-    // signing audit" step failed this leg on every cross-built release
-    // (v0.116-v0.119 never reached the update channel). `signing` is the
-    // arm64 leg's mode — all its checks inspect signatures, not
-    // architectures, and the CLI smoke already runs the x64 wrapper.
-    expect(workflow).not.toContain('runner: macos-15-intel')
+    // POO-597 (2026-12-29): the 12-28 cross-build switch was based on a
+    // misread — GitHub's run records show the Intel pool landed the x64 mac
+    // job 9/9 on 12-27/12-28 while the arm64 pool took the queue-time
+    // cancellations. x64 is back on macos-15-intel with the upgrade-chain
+    // check restored, and the arm64 leg now runs the same check through its
+    // own predecessor inputs — so no leg carries a validation-mode override
+    // anymore (see the per-architecture routing case below).
+    expect(workflow).toContain('runner: macos-15-intel')
     expect(workflow).toContain('runner: macos-15')
-    expect(workflow).toContain('upgrade_chain_check: false')
-    expect(workflow).toContain('validation_mode: signing')
-    expect(workflow).not.toContain('validation_mode: smoke')
+    expect(workflow).not.toContain('upgrade_chain_check: false')
+    expect(workflow).not.toContain('validation_mode')
     expect(workflow).toContain('runner: windows-latest')
     expect(workflow).toContain('runner: ubuntu-latest')
     const unixPreviousPreflight = read('scripts/preflight-previous-release.sh')
@@ -600,8 +597,10 @@ describe('Electron final artifact validation pipeline', () => {
     expect(workflow).toContain('manual_installer: Polo-AI-arm64.dmg')
     expect(workflow).toContain('manual_installer: Polo-AI-x64.exe')
     expect(workflow).toContain('updater: false')
-    expect(workflow).toContain("matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing'")
-    expect(workflow).toContain("matrix.validation_mode || ((matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing') || (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')) || 'smoke')")
+    expect(workflow).not.toContain("matrix.arch == 'arm64' && 'signing'")
+    // POO-597: the mode expression is exactly the bootstrap/full ladder for
+    // updater legs — no per-leg override, no arm64 signing special case.
+    expect(workflow).toContain("POLO_AI_ARTIFACT_VALIDATION_MODE: ${{ (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')) || 'smoke' }}")
     expect(workflow).toContain('Require macOS Developer ID signing audit')
     expect(workflow).toContain('release-signing-audit-macos-${{ matrix.arch }}.jsonl')
     expect(workflow).toContain('"label":"DMG"')
@@ -652,6 +651,116 @@ describe('Electron final artifact validation pipeline', () => {
     const macValidator = read('apps/electron/scripts/validate-final-artifacts.sh')
     expect(macValidator).toContain('"$MODE" != "signing"')
     expect(macValidator).toContain('platform=macos mode=$MODE')
+    // POO-597: the validator stays architecture-generic so both mac legs —
+    // and the offline rehearsal — share one script: the host arch feeds the
+    // platform key and the predecessor-fixture manifest, overridable via
+    // --arch. A regression toward a hard-coded arch would break the Intel
+    // leg or the arm64 leg silently.
+    expect(macValidator).toContain('case "$(uname -m)" in')
+    expect(macValidator).toContain('arch: $host_arch')
+    expect(macValidator).toContain('Darwin) platform_key="darwin-$ARCH"')
+  })
+
+  it('routes the macOS predecessor artifact per architecture (POO-597)', () => {
+    const workflow = read('.github/workflows/electron-artifact-full.yml')
+    // Assert per matrix ENTRY, not per file: `runner: macos-15` is a substring
+    // of `runner: macos-15-intel`, so file-level assertions cannot tell which
+    // leg carries a key — a dropped arm64 key would otherwise only surface as
+    // a red build minutes deep instead of here.
+    const entries = workflow
+      .slice(workflow.indexOf('matrix:'))
+      .split(/\n          - platform:/)
+      .slice(1)
+    expect(entries).toHaveLength(4)
+    const x64Entry = entries.find((entry) => entry.includes('runner: macos-15-intel'))
+    const arm64Entry = entries.find((entry) => entry.includes('runner: macos-15\n'))
+    const linuxEntry = entries.find((entry) => entry.includes('runner: ubuntu-latest'))
+    const windowsEntry = entries.find((entry) => entry.includes('runner: windows-latest'))
+    expect(x64Entry).toBeDefined()
+    expect(arm64Entry).toBeDefined()
+    expect(linuxEntry).toBeDefined()
+    expect(windowsEntry).toBeDefined()
+    // R6: both mac legs positively carry the upgrade-chain key — losing it on
+    // either entry would skip the predecessor fixture silently.
+    for (const [label, entry] of [['x64', x64Entry!], ['arm64', arm64Entry!]] as const) {
+      expect(entry, `${label} mac leg must run the upgrade-chain check`).toContain(
+        'upgrade_chain_check: true',
+      )
+    }
+    expect(x64Entry).toContain('artifact: Polo-AI-x64.zip')
+    expect(arm64Entry).toContain('artifact: Polo-AI-arm64.zip')
+    // R4: each env clause carries its own full platform+arch guard — no leg
+    // can fall through to another architecture's artifact. The arm64 leg's
+    // keys must be the FIRST mac clause so an empty arm64 input resolves to
+    // '' (fail closed in input validation), never to the x64 predecessor.
+    expect(workflow).toContain(
+      "EXPECTED_PREVIOUS_ARTIFACT_SHA256: ${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.previous_macos_arm64_sha256) || (matrix.platform == 'macos' && matrix.arch != 'arm64' && inputs.previous_macos_sha256) || (matrix.platform != 'macos' && inputs.previous_linux_sha256) || '' }}",
+    )
+    expect(workflow).toContain(
+      "PREVIOUS_ARTIFACT_NAME: ${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.previous_macos_arm64_name) || (matrix.platform == 'macos' && matrix.arch != 'arm64' && inputs.previous_macos_name) || (matrix.platform != 'macos' && inputs.previous_linux_name) || '' }}",
+    )
+    expect(workflow).toContain(
+      "POLO_AI_PREVIOUS_ARTIFACT: ${{ github.workspace }}/previous/${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.previous_macos_arm64_name) || (matrix.platform == 'macos' && matrix.arch != 'arm64' && inputs.previous_macos_name) || (matrix.platform != 'macos' && inputs.previous_linux_name) || '' }}",
+    )
+  })
+
+  // POO-593 U4 漂移钉（风险 5）：验证档的能力表曾是四份重复（workflow 矩阵、
+  // validate-final-artifacts.sh、afterSign.cjs、备用链 resolveMacValidationMode）。
+  // scripts/release-validation-modes.ts 收敛为单一事实源后，本钉比对 shell 与
+  // cjs 里的模式字面量，防止两处字面量漂离能力表。
+  it('keeps validate-final-artifacts.sh and afterSign.cjs mode literals equal to the capability table (POO-593 U4 drift pin)', () => {
+    const validator = read('apps/electron/scripts/validate-final-artifacts.sh')
+    const lines = validator.split('\n')
+
+    // 非法模式检查行必须恰好列 LEGAL_MODES 四个字面量（各一次、无其它模式）。
+    const illegalCheckLines = lines.filter(
+      (line) => (line.match(/\[ "\$MODE" != "/g) ?? []).length >= 2,
+    )
+    expect(illegalCheckLines).toHaveLength(1)
+    const illegalModes = [...illegalCheckLines[0]!.matchAll(/\$MODE" != "([a-z]+)"/g)].map((m) => m[1]!)
+    expect([...illegalModes].sort()).toEqual([...LEGAL_MODES].sort())
+
+    // 审计 OR 链精确钉（POO-593 U4 review 应修2）：含 ≥3 个 `[ "$MODE" =
+    // "<模式>" ]` 相等比较的条件行必须恰好 3 行（46/64/83），每行恰好列
+    // AUDIT_PRODUCING_MODES 三个模式各一次（由导入的能力表推导）。旧钉
+    // 「>0 行含三链子串」会漏掉创建审计文件那一行自身丢模式的漂移：丢模式的
+    // 行不再含完整三链子串，被 filter 滤掉后其余行照旧绿。
+    const auditOrLines = lines.filter(
+      (line) => (line.match(/\[ "\$MODE" = "([a-z]+)" \]/g) ?? []).length >= 3,
+    )
+    expect(auditOrLines).toHaveLength(3)
+    for (const line of auditOrLines) {
+      const modes = [...line.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
+      expect([...modes].sort()).toEqual([...AUDIT_PRODUCING_MODES].sort())
+    }
+    // 创建审计文件的重定向行恰好一处，且它的宿主条件行（向上最近一条含
+    // MODE 相等比较的行）也必须恰好列 AUDIT_PRODUCING_MODES——审计文件只能
+    // 由三模式链创建，不能漂成两模式或单模式（删 signing／只留 full 都在此
+    // 直接红，不靠行数兜底）。
+    const auditRedirectLines = lines.filter((line) => line.includes(': > "$SIGNING_AUDIT_FILE"'))
+    expect(auditRedirectLines).toHaveLength(1)
+    const redirectIndex = lines.indexOf(auditRedirectLines[0]!)
+    expect(redirectIndex).toBeGreaterThan(-1)
+    let auditHostIndex = -1
+    for (let index = redirectIndex - 1; index >= 0; index -= 1) {
+      if (lines[index]!.includes('[ "$MODE"')) {
+        auditHostIndex = index
+        break
+      }
+    }
+    expect(auditHostIndex).toBeGreaterThan(-1)
+    const auditHostModes = [...lines[auditHostIndex]!.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
+    expect([...auditHostModes].sort()).toEqual([...AUDIT_PRODUCING_MODES].sort())
+    // smoke 是唯一不产审计的模式：任何 = 条件行都不得把 smoke 与产审计模式并列。
+    for (const line of lines) {
+      if (!line.includes('[ "$MODE" = "')) continue
+      const modes = [...line.matchAll(/\$MODE" = "([a-z]+)"/g)].map((m) => m[1]!)
+      const mixesSmokeIntoAudit = modes.includes('smoke') && modes.some((m) => (AUDIT_PRODUCING_MODES as readonly string[]).includes(m))
+      expect(mixesSmokeIntoAudit).toBe(false)
+    }
+
+    // afterSign.cjs：smoke 直接返回（不产签名审计记录），与能力表同源。
+    expect(read('apps/electron/scripts/afterSign.cjs')).toContain("if (mode === 'smoke') return;")
   })
 
   it('verifies immutable previous assets before every setup or install write', () => {

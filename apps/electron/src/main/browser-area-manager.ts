@@ -70,6 +70,11 @@ import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaSho
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
 import { buildPoloFileUrl, isBrowserRenderablePath, isFileTabSensitivePath } from './browser-file-protocol'
+// The rendered-document guard is the SAME pure predicate the renderer menu
+// module keys the native-document distinction on (browser-pane-manager
+// imports this module the same way — one source of truth for the polo-file
+// URL shape).
+import { isFileTabRenderedDocument } from '../renderer/components/browser/file-tab-menu-items'
 import { findFileCandidates } from './file-candidates'
 import type { BrowserPaneManager } from './browser-pane-manager'
 
@@ -1784,6 +1789,8 @@ export class BrowserAreaManager {
   /** U7 nudge broadcasts (find bar / address bar) — handlers/browser-area.ts registers. */
   private findRequestedCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void) | null = null
   private focusAddressCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void) | null = null
+  /** POO-585 (plan §2.4): the viewer zoom nudge broadcast — handlers/browser-area.ts registers. */
+  private zoomRequestedCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string; action: 'zoomIn' | 'zoomOut' | 'zoomReset' }) => void) | null = null
 
   onFindRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void): void {
     this.findRequestedCallback = callback
@@ -1791,6 +1798,11 @@ export class BrowserAreaManager {
 
   onFocusAddressRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void): void {
     this.focusAddressCallback = callback
+  }
+
+  /** POO-585 (plan §2.4): registered by handlers/browser-area.ts alongside the other nudges. */
+  onZoomRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string; action: 'zoomIn' | 'zoomOut' | 'zoomReset' }) => void): void {
+    this.zoomRequestedCallback = callback
   }
 
   /** U6/U7: menu accelerators pressed INSIDE the carrier are forwarded to its owning main window. */
@@ -2192,6 +2204,19 @@ export class BrowserAreaManager {
   }
 
   /**
+   * POO-585 (plan §2.4): the viewer zoom nudge — the SAME broadcast shape as
+   * the U7 nudges ({ to: 'all' }, dual-id filter) so the popout carrier's
+   * renderer receives it too.
+   */
+  private emitZoomNudge(action: 'zoomIn' | 'zoomOut' | 'zoomReset', area: BrowserArea): void {
+    try {
+      this.zoomRequestedCallback?.({ workspaceId: area.workspaceId, remoteWorkspaceId: area.remoteWorkspaceId, sessionId: area.sessionId, action })
+    } catch (error) {
+      mainLog.warn(`[browser-area] zoom nudge dispatch failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
    * Dispatch one area shortcut to its area (BPM slot → handlers → here).
    * Zoom never reaches this — BPM zooms the page view directly. ⌘W goes
    * through the SAME closeTab path as the strip's × (assistant tabs confirm).
@@ -2260,13 +2285,26 @@ export class BrowserAreaManager {
         return
       case 'zoomIn':
       case 'zoomOut':
-      case 'zoomReset':
+      case 'zoomReset': {
+        // POO-585 (plan §1-③/§2.4): the zoom OWNER is Main, and the branch is
+        // by TAB KIND. A `file-html` tab hosting a BUILT-IN VIEWER keeps its
+        // page view on a hidden about:blank — setTabZoom would be a no-op on
+        // the wrong page — so the shortcut becomes a zoom NUDGE to the viewer
+        // host (rendered documents — `polo-file://` URLs — and web tabs keep
+        // the existing page-view zoom). `to: 'all'` lets the popout carrier
+        // receive it; the dual-id session filter mirrors use-browser-area-sync.
+        const activeTab = area.activeTabId ? area.tabs.find((tab) => tab.id === area.activeTabId) : undefined
+        if (activeTab?.kind === 'file-html' && !isFileTabRenderedDocument(activeTab.url)) {
+          this.emitZoomNudge(action, area)
+          return
+        }
         // From the CARRIER entry renderer / the canvas guest: zoom the ACTIVE
         // tab's page view (or the guest page — already handled by the caller
         // for canvas guests). Zoom PERSISTENCE is the engine's (a `persist:`
         // partition) — U6U7 r1 removed BPM's parallel per-origin memory.
         if (area.activeTabId) this.bpm.setTabZoom(area.activeTabId, action)
         return
+      }
       default:
         return
     }

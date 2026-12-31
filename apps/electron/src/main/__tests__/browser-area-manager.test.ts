@@ -2557,3 +2557,84 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     expect(lookup('ws-b', 'sess-2')).toBeNull()
   })
 })
+
+describe('POO-585 U3: viewer zoom nudge (plan §1-③/§2.4)', () => {
+  /** A recording stand-in for the page-view zoom (the real one acts on the hidden about:blank view). */
+  function spySetTabZoom(h: Harness): Array<[string, string]> {
+    const calls: Array<[string, string]> = []
+    ;(h.bpm as unknown as { setTabZoom: (id: string, action: string) => number }).setTabZoom = (id, action) => {
+      calls.push([id, action])
+      return 1
+    }
+    return calls
+  }
+
+  it('a BUILT-IN-VIEWER file tab routes ⌘+/−/0 to the zoom NUDGE with the action (to the viewer host), not setTabZoom', () => {
+    const h = createHarness()
+    h.manager.setOpenFileScopeResolver(() => [tempDirForKeys])
+    const doc = join(tempDirForKeys, 'nudge-notes.md')
+    writeFileSync(doc, 'x')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-1', path: doc })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') return
+
+    const tab = h.manager.list().find((a) => a.sessionId === 'sess-1')!.tabs.find((t) => t.id === opened.tabId)!
+    // Premise: a viewer tab's url is the absolute path — NOT a polo-file URL.
+    expect(tab.kind).toBe('file-html')
+    expect(tab.url.startsWith('polo-file://')).toBe(false)
+
+    const nudges: unknown[] = []
+    h.manager.onZoomRequested((payload) => nudges.push(payload))
+    const setTabZoomCalls = spySetTabZoom(h)
+
+    h.manager.handleInstanceShortcut({ instanceId: opened.tabId, workspaceId: 'ws-a', sessionId: 'sess-1', action: 'zoomIn' })
+    h.manager.handleInstanceShortcut({ instanceId: opened.tabId, workspaceId: 'ws-a', sessionId: 'sess-1', action: 'zoomOut' })
+    h.manager.handleInstanceShortcut({ instanceId: opened.tabId, workspaceId: 'ws-a', sessionId: 'sess-1', action: 'zoomReset' })
+
+    // The nudge carries the action AND the dual workspace ids ({ to: 'all' } shape).
+    expect(nudges).toEqual([
+      { workspaceId: 'ws-a', remoteWorkspaceId: 'R-a', sessionId: 'sess-1', action: 'zoomIn' },
+      { workspaceId: 'ws-a', remoteWorkspaceId: 'R-a', sessionId: 'sess-1', action: 'zoomOut' },
+      { workspaceId: 'ws-a', remoteWorkspaceId: 'R-a', sessionId: 'sess-1', action: 'zoomReset' },
+    ])
+    // The hidden about:blank page view is never zoomed for viewer tabs.
+    expect(setTabZoomCalls).toEqual([])
+  })
+
+  it('a RENDERED-DOCUMENT file tab (polo-file://) keeps the existing setTabZoom page-view behavior — no nudge', () => {
+    const h = createHarness()
+    h.manager.setOpenFileScopeResolver(() => [tempDirForKeys])
+    const doc = join(tempDirForKeys, 'nudge-report.html')
+    writeFileSync(doc, '<p>hi</p>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-1', path: doc })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') return
+
+    const tab = h.manager.list().find((a) => a.sessionId === 'sess-1')!.tabs.find((t) => t.id === opened.tabId)!
+    // Premise: an in-scope HTML file renders as a browser document on the polo-file protocol.
+    expect(tab.kind).toBe('file-html')
+    expect(tab.url.startsWith('polo-file://')).toBe(true)
+
+    const nudges: unknown[] = []
+    h.manager.onZoomRequested((payload) => nudges.push(payload))
+    const setTabZoomCalls = spySetTabZoom(h)
+
+    h.manager.handleInstanceShortcut({ instanceId: opened.tabId, workspaceId: 'ws-a', sessionId: 'sess-1', action: 'zoomIn' })
+    h.manager.handleInstanceShortcut({ instanceId: opened.tabId, workspaceId: 'ws-a', sessionId: 'sess-1', action: 'zoomReset' })
+
+    expect(nudges).toEqual([])
+    expect(setTabZoomCalls).toEqual([[opened.tabId, 'zoomIn'], [opened.tabId, 'zoomReset']])
+  })
+
+  it('a WEB tab keeps the existing setTabZoom behavior — the nudge branch is file-tab only', () => {
+    const h = createHarness()
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const nudges: unknown[] = []
+    h.manager.onZoomRequested((payload) => nudges.push(payload))
+    const setTabZoomCalls = spySetTabZoom(h)
+
+    h.manager.handleInstanceShortcut({ instanceId: info.tabs[0].id, workspaceId: 'ws-b', sessionId: 'sess-1', action: 'zoomIn' })
+    expect(nudges).toEqual([])
+    expect(setTabZoomCalls).toEqual([[info.tabs[0].id, 'zoomIn']])
+  })
+})
