@@ -34,7 +34,7 @@ import { ownerClaimCodeStore } from '../connectors/owner-claim-codes'
 import { getFeishuChannelOrchestrator } from '../connectors/feishu-channel-orchestrator'
 import type { ConnectorAuthFlow } from '@polo-ai/shared/connectors'
 import type { HandlerDeps } from './handler-deps'
-import { deriveTrustedScopeTriple } from './tab-browser'
+import { deriveTrustedScopeTriple, type TrustedScopeTriple } from './tab-browser'
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.connectors.GET,
@@ -905,26 +905,7 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
     // Signed-out local-account window: no account → no store, all cards idle.
     if (!triple) return []
-    const instances = readConnectorInstances(triple.accountId, triple.productSpaceId)
-    // POO-516 V12 (SETUP-12): the lazy connected-once backfill — the first
-    // connectors:GET that observes a CONNECTED row for this space records
-    // connectedOnceAt (once; never rewrites an existing marker), so upgrade
-    // users who already connected never see the first-run SETUP window.
-    // POO-635/636: MESSAGING rows only — an 应用连接 (tool seat) never counts
-    // as「连过消息通道」, the first-run SETUP window stays for them (TCB-03).
-    if (instances.some(row => row.status === 'connected' && isMessagingConnectorId(row.connectorId))) {
-      try {
-        const key = createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
-        if (getSetupEntry(key).connectedOnceAt === undefined) {
-          updateSetupEntry(key, { connectedOnceAt: Date.now() })
-        }
-      } catch (error) {
-        // The backfill is best-effort; a failed marker write never blocks
-        // the instances read (the next GET retries).
-        console.warn('[connectors] SETUP-12 connectedOnceAt backfill failed:', error)
-      }
-    }
-    return instances
+    return connectorGet(deps, triple)
   })
 
   server.handle(RPC_CHANNELS.connectors.CONNECT, async (ctx, rawConnectorId: unknown) => {
@@ -933,185 +914,7 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     }
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
     if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
-    const connectorId = rawConnectorId
-    // Catalog proof (defense in depth — isConnectorId already implies this).
-    if (!getConnectorCatalogEntry(connectorId)) throw new Error('CONNECTORS_ID_INVALID')
-    // POO-578 U6: the manual-credential connect path is GONE from the wire —
-    // every connect is credential-free. A legacy client's extra payload is
-    // simply ignored (no dedicated error branch).
-    // POO-486 U4: the WeChat channel runs in the workspace messaging
-    // gateway — without it (headless/test hosts) the connect fails closed
-    // BEFORE the row flips.
-    if (connectorId === 'wechat' && !deps.messagingRegistry) {
-      throw new Error('CONNECTORS_WECHAT_UNAVAILABLE')
-    }
-    // P1-5: each branch creates its driver session FIRST — a synchronous
-    // driver failure (CLI missing / session whitelist) throws with the row
-    // untouched, so the RPC fails closed WITHOUT a stuck 'connecting' card.
-    // Only a successfully started flow flips the row.
-    // POO-513 U7: the four connect bodies route by the PACKAGE's declared
-    // auth.flow (the packages own the per-bundle truth; the handler never
-    // per-id branches at the ROUTING layer). Bodies unchanged.
-    const flow: ConnectorAuthFlow | undefined = CONNECTOR_PACKAGES
-      .find(candidate => candidate.id === connectorId)?.auth.flow
-    // Exhaustiveness guard: every declared flow MUST have a body here — a
-    // new package without a handler body fails closed instead of falling
-    // into a wrong branch.
-    if (!flow) throw new Error('CONNECTORS_ID_INVALID')
-    let instances: ConnectionInstance[]
-    if (connectorId === 'wechat') {
-      // POO-486 U4: the REAL ClawBot/iLink flow. The gateway spawns the
-      // worker and drives the QR pairing; outcomes come back through the
-      // reconcile translation below (rows) and the WECHAT_UI_EVENT
-      // broadcast (the modal's QR + status lines). Credentials are
-      // persisted gateway-side per workspace
-      // (messaging_bearer::{workspaceId}::wechat) and a saved grant makes
-      // the next connect resume WITHOUT a new scan.
-      instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
-        connectorId,
-        status: 'connecting',
-      })
-      pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      const registry = deps.messagingRegistry!
-      wechatWorkspaceSpaces.set(triple.workspaceId, {
-        accountId: triple.accountId,
-        productSpaceId: triple.productSpaceId,
-      })
-      writeDiagEvent({ event: 'connector_connect_started', connector: 'wechat' })
-      void registry.startWechatConnect(triple.workspaceId).catch((err) => {
-        // The flow never started (worker missing, no gateway) — return the
-        // card to「未连接」honestly instead of a stuck spinner.
-        try {
-          const rows = removeConnectorInstance(triple.accountId, triple.productSpaceId, 'wechat')
-          pushInstancesChanged(server, triple.accountId, triple.productSpaceId, rows)
-        } catch {
-          // Same store-vanished tolerance as above.
-        }
-        writeDiagEvent({
-          event: 'connector_connect_finished',
-          connector: 'wechat',
-          ok: false,
-          reason: err instanceof Error ? err.message : String(err),
-        })
-      })
-    } else if (connectorId === 'feishu') {
-      // POO-486 U2: the REAL device-code flow. The session whitelist lives in
-      // the driver (one live session per instance); a second click on the
-      // card while one is running fails closed BEFORE the row flips.
-      const feishuDriver = getFeishuConnectorDriver()
-      if (feishuDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
-        const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'feishu')
-        if (liveRow?.status === 'connecting') {
-          // POO-577 U4-C-1: the「重新打开授权页」click — focus the window
-          // without reloading; the session, its CLI and the row stay
-          // untouched. No URL yet (still preparing) → the click is ignored.
-          reopenConnectorAuthWindow(deps, 'feishu', feishuDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId))
-          return liveRow
-        }
-        // POO-577 U4-C-2: a live session behind a NON-connecting card is
-        // residual — settle it, close the window, start over from step one.
-        settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::feishu`, 'feishu')
-      }
-      const orchestrator = getFeishuChannelOrchestrator()
-      // POO-513 U6 交接 (U7 fix): the channel-deps resolveScope reads THIS
-      // map for BOTH lark and wechat — without the feishu entry the gateway's
-      // isManaged('lark') never engages and the owner gate silently no-ops.
-      wechatWorkspaceSpaces.set(triple.workspaceId, {
-        accountId: triple.accountId,
-        productSpaceId: triple.productSpaceId,
-      })
-      const session = startFeishuSession(deps, triple.accountId, triple.productSpaceId, orchestrator.wantsMessagingStage()
-        ? orchestrator.feishuConnectHooks(triple.workspaceId, {
-            accountId: triple.accountId,
-            productSpaceId: triple.productSpaceId,
-          })
-        : {})
-      instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
-        connectorId,
-        status: 'connecting',
-      })
-      pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      wireFeishuOutcome(deps, server, triple.workspaceId, triple.accountId, triple.productSpaceId, session)
-    } else if (connectorId === 'dingtalk') {
-      // POO-486 U3: the REAL dws device-code flow (admin-approval aware).
-      // The row flips FIRST (P1-5's sanctioned alternative: catch → remove +
-      // push) because the onAdminPending hook WRITES the row — a session
-      // created before the flip could have its「等待管理员确认」marker
-      // overwritten by this plain 'connecting' upsert. A synchronous driver
-      // failure removes the row again; no stuck spinner either way.
-      const dingtalkDriver = getDingtalkConnectorDriver()
-      if (dingtalkDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
-        const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'dingtalk')
-        if (liveRow?.status === 'connecting') {
-          // POO-577 U4-C-1: same discipline as the Feishu branch — focus
-          // without reload; ignore the click while no URL has surfaced.
-          reopenConnectorAuthWindow(deps, 'dingtalk', dingtalkDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId))
-          return liveRow
-        }
-        // POO-577 U4-C-2: residual session cleanup (same as Feishu).
-        settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::dingtalk`, 'dingtalk')
-      }
-      instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
-        connectorId,
-        status: 'connecting',
-      })
-      pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      let session: DingtalkConnectSession
-      try {
-        session = startDingtalkSession(server, deps, triple.accountId, triple.productSpaceId)
-      } catch (error) {
-        const rows = removeConnectorInstance(triple.accountId, triple.productSpaceId, 'dingtalk')
-        pushInstancesChanged(server, triple.accountId, triple.productSpaceId, rows)
-        throw error
-      }
-      wireDingtalkOutcome(deps, server, triple.accountId, triple.productSpaceId, session)
-    } else if (connectorId === 'wecom') {
-      // POO-578 U6 (定案): wecom connects ONLY through the QR pairing session
-      // (the official「扫码接入智能机器人」open channel): the wizard page
-      // opens in Polo's window, the user scans → 一键创建 → whole-capability
-      // grant on their phone, and the poll hands back the BotID+Secret which
-      // get stored and feed the same long connection. Saved credentials no
-      // longer short-circuit the scan — the pairing wizard is the single
-      // entry (the manual credentials modal is removed from the wire, U6-2).
-      const wecomDriver = getWecomConnectorDriver()
-      if (wecomDriver.hasActiveQrPairing(triple.accountId, triple.productSpaceId)) {
-        const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'wecom')
-        if (liveRow?.status === 'connecting') {
-          // POO-577 U4-C-3: the QR wizard is live — focus the window without
-          // reloading; open a fresh window from the known wizard URL when
-          // the window is gone; ignore the click while the URL is still
-          // minting.
-          reopenConnectorAuthWindow(deps, 'wecom', wecomDriver.lastQrVerificationUrl(triple.accountId, triple.productSpaceId))
-          return liveRow
-        }
-        // POO-577 U4-C-2: residual QR pairing behind a non-connecting card.
-        settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::wecom`, 'wecom')
-      }
-      // POO-578 跨线协调: the manual credentials path stays DELETED on
-      // forward dev (readStoredWecomCredentials was restored by a release
-      // sync that predated the POO-578 decision — re-removed here). WeCom
-      // always walks the QR pairing flow.
-      const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
-        onVerificationUrl: (url) => {
-          const wm = deps.windowManager
-          if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'wecom')
-          else wm?.openExternalUrl(url, 'connector-wecom')
-        },
-      })
-      wireWecomQrOutcome(deps, server, triple.accountId, triple.productSpaceId, qrSession, triple.workspaceId)
-      instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
-        connectorId,
-        status: 'connecting',
-      })
-      pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      return instances.find(row => row.connectorId === connectorId) ?? null
-    } else {
-      // Unreachable: every catalog connector has a real flow above and the
-      // id+catalog guards closed the rest. Kept as a typed exhaustiveness
-      // guard, NOT a stub.
-      throw new Error('CONNECTORS_ID_INVALID')
-    }
-    return instances.find(row => row.connectorId === connectorId) ?? null
+    return connectorConnect(deps, server, triple, rawConnectorId)
   })
 
   // POO-513 U6 / POO-578 U7 (FCHAT-04): the pairing prompt's code — a
@@ -1171,87 +974,7 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     }
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
     if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
-    clearPendingConnect(`${triple.accountId}::${triple.productSpaceId}::${rawConnectorId}`)
-    // POO-637 评审修复 (P3-2): a tool seat's DISCONNECT also cancels its
-    // in-flight oauth sub-flow — a teardown must not leave a parked
-    // START_TOOL_OAUTH awaiting an authorization nobody will grant.
-    // Idempotent: no live flow is a no-op.
-    if (isToolConnectorId(rawConnectorId)) {
-      cancelToolOAuth(triple.accountId, triple.productSpaceId, rawConnectorId)
-    }
-    if (rawConnectorId === 'feishu') {
-      // POO-513 U7 (FCHAT-09 / 易错清单): the channel stop sequence runs
-      // FIRST and in the fixed order — consumer stdin → event stop daemon →
-      // adapter unregister → manual-channel restore — BEFORE the row/burn
-      // below. The disconnect RPC awaits it so the quit path can't race.
-      if (getFeishuChannelOrchestrator().wantsMessagingStage()) {
-        await getFeishuChannelOrchestrator().disconnectFeishuChannel(
-          triple.workspaceId,
-          { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
-        )
-      }
-      // 断开 = 取消活会话 + 烧掉实例 config 目录（token 只活在里面）。
-      getFeishuConnectorDriver().removeInstanceHome(triple.accountId, triple.productSpaceId)
-    } else if (rawConnectorId === 'dingtalk') {
-      // POO-486 U3 + P1-3: same scorched-earth discipline as Feishu, with a
-      // logout FIRST — dws persists its token into the OS keychain when
-      // keychain isolation was off (legacy rows), and a bare directory
-      // delete would strand that credential. Best-effort; the config home
-      // burns either way, and new sessions (DWS_DISABLE_KEYCHAIN=1) never
-      // write a keychain token at all.
-      await getDingtalkConnectorDriver().logoutInstance(triple.accountId, triple.productSpaceId)
-      getDingtalkConnectorDriver().removeInstanceHome(triple.accountId, triple.productSpaceId)
-    } else if (rawConnectorId === 'wecom') {
-      // POO-486 U3: the long connection closes (the stored BotID/Secret
-      // credential burns in the unified tail delete below)。
-      getWecomConnectorDriver().cancelActiveSession(triple.accountId, triple.productSpaceId)
-    } else if (rawConnectorId === 'wechat') {
-      // POO-486 U4: 断开 = 关 worker 长连接 + 卡回未连接。pairing grant 保留
-      // （重新连接免扫码）；彻底清除走 Settings 的 forget（删 grant + 游标
-      // 目录）。本通道的凭据行在 gateway 侧按 workspace 存
-      // （messaging_bearer::{workspaceId}::wechat），不占 connector 凭据键。
-      const registry = deps.messagingRegistry
-      if (registry) {
-        await registry.disconnectPlatform(triple.workspaceId, 'wechat').catch(() => {})
-      }
-      wechatWorkspaceSpaces.delete(triple.workspaceId)
-    }
-    // POO-635 card B (易错②): the three per-branch credential deletes folded
-    // into ONE tail delete that runs AFTER the teardown chain — EVERY
-    // connector EXCEPT wechat burns its connector-scoped credential (wechat's
-    // pairing grant rides the gateway's workspace-scoped messaging_bearer key
-    // and is deliberately KEPT so a reconnect resumes without a new scan).
-    // Tool seats hit the same delete with their seat id. A missing key is a
-    // no-op and never fails the disconnect.
-    if (rawConnectorId !== 'wechat') {
-      try {
-        await getCredentialManager().delete({
-          type: 'connector',
-          accountId: triple.accountId,
-          spaceId: triple.productSpaceId,
-          connectorId: rawConnectorId,
-        })
-      } catch {
-        // A missing key must not fail the disconnect.
-      }
-    }
-    const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
-    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-    // POO-635 card B: tool seats ride MCP sources inside LIVE sessions —
-    // reload the scope so running sessions drop the disconnected seat at
-    // once. POO-637 评审修复 P2-3: this runs AFTER the row delete + push and
-    // fire-and-forget (never blocking the RPC return) — the reload READS the
-    // store, and running it before the delete raced a fresh read of
-    // "row still present, credential already gone". Messaging bundles keep
-    // their own channel teardown above; a reload hiccup never fails the
-    // disconnect.
-    const sessionManager = deps.sessionManager
-    if (isToolConnectorId(rawConnectorId) && sessionManager
-      && typeof sessionManager.reloadSourcesForScope === 'function') {
-      void sessionManager
-        .reloadSourcesForScope({ accountId: triple.accountId, productSpaceId: triple.productSpaceId })
-        .catch(() => {})
-    }
+    return connectorDisconnect(deps, server, triple, rawConnectorId)
   })
 
   // ---------------------------------------------------------------------------
@@ -1312,6 +1035,322 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
     cancelToolOAuth(triple.accountId, triple.productSpaceId, rawConnectorId)
   })
+}
+
+// ---------------------------------------------------------------------------
+// POO-672 (能力直通 C5) — the GET/CONNECT/DISCONNECT handler bodies,
+// extracted VERBATIM after the trusted-triple derivation so the connector
+// lifecycle capability executors (connectors/connector-lifecycle-facade.ts)
+// can drive the same flows. PURE MOVE: the bodies are byte-identical to the
+// pre-extraction handlers (the only textual deltas are the de-indent and
+// the rawConnectorId→connectorId parameter naming); the wire handlers above
+// stay thin wrappers (id guard → triple derivation → delegate), so behavior
+// is unchanged and the isolated guard tests (connectors-handler.isolated.ts)
+// keep passing untouched.
+// ---------------------------------------------------------------------------
+
+/** POO-672: the connectors:GET body (pure move — see the block comment above). */
+export async function connectorGet(
+  deps: ConnectorHandlerDeps,
+  triple: TrustedScopeTriple,
+): Promise<ConnectionInstance[]> {
+  const instances = readConnectorInstances(triple.accountId, triple.productSpaceId)
+  // POO-516 V12 (SETUP-12): the lazy connected-once backfill — the first
+  // connectors:GET that observes a CONNECTED row for this space records
+  // connectedOnceAt (once; never rewrites an existing marker), so upgrade
+  // users who already connected never see the first-run SETUP window.
+  // POO-635/636: MESSAGING rows only — an 应用连接 (tool seat) never counts
+  // as「连过消息通道」, the first-run SETUP window stays for them (TCB-03).
+  if (instances.some(row => row.status === 'connected' && isMessagingConnectorId(row.connectorId))) {
+    try {
+      const key = createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
+      if (getSetupEntry(key).connectedOnceAt === undefined) {
+        updateSetupEntry(key, { connectedOnceAt: Date.now() })
+      }
+    } catch (error) {
+      // The backfill is best-effort; a failed marker write never blocks
+      // the instances read (the next GET retries).
+      console.warn('[connectors] SETUP-12 connectedOnceAt backfill failed:', error)
+    }
+  }
+  return instances
+}
+
+/** POO-672: the connectors:CONNECT body (pure move — see the block comment above). */
+export async function connectorConnect(
+  deps: ConnectorHandlerDeps,
+  server: RpcServer,
+  triple: TrustedScopeTriple,
+  connectorId: ConnectorId,
+): Promise<ConnectionInstance | null> {
+  // Catalog proof (defense in depth — isConnectorId already implies this).
+  if (!getConnectorCatalogEntry(connectorId)) throw new Error('CONNECTORS_ID_INVALID')
+  // POO-578 U6: the manual-credential connect path is GONE from the wire —
+  // every connect is credential-free. A legacy client's extra payload is
+  // simply ignored (no dedicated error branch).
+  // POO-486 U4: the WeChat channel runs in the workspace messaging
+  // gateway — without it (headless/test hosts) the connect fails closed
+  // BEFORE the row flips.
+  if (connectorId === 'wechat' && !deps.messagingRegistry) {
+    throw new Error('CONNECTORS_WECHAT_UNAVAILABLE')
+  }
+  // P1-5: each branch creates its driver session FIRST — a synchronous
+  // driver failure (CLI missing / session whitelist) throws with the row
+  // untouched, so the RPC fails closed WITHOUT a stuck 'connecting' card.
+  // Only a successfully started flow flips the row.
+  // POO-513 U7: the four connect bodies route by the PACKAGE's declared
+  // auth.flow (the packages own the per-bundle truth; the handler never
+  // per-id branches at the ROUTING layer). Bodies unchanged.
+  const flow: ConnectorAuthFlow | undefined = CONNECTOR_PACKAGES
+    .find(candidate => candidate.id === connectorId)?.auth.flow
+  // Exhaustiveness guard: every declared flow MUST have a body here — a
+  // new package without a handler body fails closed instead of falling
+  // into a wrong branch.
+  if (!flow) throw new Error('CONNECTORS_ID_INVALID')
+  let instances: ConnectionInstance[]
+  if (connectorId === 'wechat') {
+    // POO-486 U4: the REAL ClawBot/iLink flow. The gateway spawns the
+    // worker and drives the QR pairing; outcomes come back through the
+    // reconcile translation below (rows) and the WECHAT_UI_EVENT
+    // broadcast (the modal's QR + status lines). Credentials are
+    // persisted gateway-side per workspace
+    // (messaging_bearer::{workspaceId}::wechat) and a saved grant makes
+    // the next connect resume WITHOUT a new scan.
+    instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
+      connectorId,
+      status: 'connecting',
+    })
+    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
+    const registry = deps.messagingRegistry!
+    wechatWorkspaceSpaces.set(triple.workspaceId, {
+      accountId: triple.accountId,
+      productSpaceId: triple.productSpaceId,
+    })
+    writeDiagEvent({ event: 'connector_connect_started', connector: 'wechat' })
+    void registry.startWechatConnect(triple.workspaceId).catch((err) => {
+      // The flow never started (worker missing, no gateway) — return the
+      // card to「未连接」honestly instead of a stuck spinner.
+      try {
+        const rows = removeConnectorInstance(triple.accountId, triple.productSpaceId, 'wechat')
+        pushInstancesChanged(server, triple.accountId, triple.productSpaceId, rows)
+      } catch {
+        // Same store-vanished tolerance as above.
+      }
+      writeDiagEvent({
+        event: 'connector_connect_finished',
+        connector: 'wechat',
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      })
+    })
+  } else if (connectorId === 'feishu') {
+    // POO-486 U2: the REAL device-code flow. The session whitelist lives in
+    // the driver (one live session per instance); a second click on the
+    // card while one is running fails closed BEFORE the row flips.
+    const feishuDriver = getFeishuConnectorDriver()
+    if (feishuDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
+      const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'feishu')
+      if (liveRow?.status === 'connecting') {
+        // POO-577 U4-C-1: the「重新打开授权页」click — focus the window
+        // without reloading; the session, its CLI and the row stay
+        // untouched. No URL yet (still preparing) → the click is ignored.
+        reopenConnectorAuthWindow(deps, 'feishu', feishuDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId))
+        return liveRow
+      }
+      // POO-577 U4-C-2: a live session behind a NON-connecting card is
+      // residual — settle it, close the window, start over from step one.
+      settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::feishu`, 'feishu')
+    }
+    const orchestrator = getFeishuChannelOrchestrator()
+    // POO-513 U6 交接 (U7 fix): the channel-deps resolveScope reads THIS
+    // map for BOTH lark and wechat — without the feishu entry the gateway's
+    // isManaged('lark') never engages and the owner gate silently no-ops.
+    wechatWorkspaceSpaces.set(triple.workspaceId, {
+      accountId: triple.accountId,
+      productSpaceId: triple.productSpaceId,
+    })
+    const session = startFeishuSession(deps, triple.accountId, triple.productSpaceId, orchestrator.wantsMessagingStage()
+      ? orchestrator.feishuConnectHooks(triple.workspaceId, {
+          accountId: triple.accountId,
+          productSpaceId: triple.productSpaceId,
+        })
+      : {})
+    instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
+      connectorId,
+      status: 'connecting',
+    })
+    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
+    wireFeishuOutcome(deps, server, triple.workspaceId, triple.accountId, triple.productSpaceId, session)
+  } else if (connectorId === 'dingtalk') {
+    // POO-486 U3: the REAL dws device-code flow (admin-approval aware).
+    // The row flips FIRST (P1-5's sanctioned alternative: catch → remove +
+    // push) because the onAdminPending hook WRITES the row — a session
+    // created before the flip could have its「等待管理员确认」marker
+    // overwritten by this plain 'connecting' upsert. A synchronous driver
+    // failure removes the row again; no stuck spinner either way.
+    const dingtalkDriver = getDingtalkConnectorDriver()
+    if (dingtalkDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
+      const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'dingtalk')
+      if (liveRow?.status === 'connecting') {
+        // POO-577 U4-C-1: same discipline as the Feishu branch — focus
+        // without reload; ignore the click while no URL has surfaced.
+        reopenConnectorAuthWindow(deps, 'dingtalk', dingtalkDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId))
+        return liveRow
+      }
+      // POO-577 U4-C-2: residual session cleanup (same as Feishu).
+      settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::dingtalk`, 'dingtalk')
+    }
+    instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
+      connectorId,
+      status: 'connecting',
+    })
+    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
+    let session: DingtalkConnectSession
+    try {
+      session = startDingtalkSession(server, deps, triple.accountId, triple.productSpaceId)
+    } catch (error) {
+      const rows = removeConnectorInstance(triple.accountId, triple.productSpaceId, 'dingtalk')
+      pushInstancesChanged(server, triple.accountId, triple.productSpaceId, rows)
+      throw error
+    }
+    wireDingtalkOutcome(deps, server, triple.accountId, triple.productSpaceId, session)
+  } else if (connectorId === 'wecom') {
+    // POO-578 U6 (定案): wecom connects ONLY through the QR pairing session
+    // (the official「扫码接入智能机器人」open channel): the wizard page
+    // opens in Polo's window, the user scans → 一键创建 → whole-capability
+    // grant on their phone, and the poll hands back the BotID+Secret which
+    // get stored and feed the same long connection. Saved credentials no
+    // longer short-circuit the scan — the pairing wizard is the single
+    // entry (the manual credentials modal is removed from the wire, U6-2).
+    const wecomDriver = getWecomConnectorDriver()
+    if (wecomDriver.hasActiveQrPairing(triple.accountId, triple.productSpaceId)) {
+      const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'wecom')
+      if (liveRow?.status === 'connecting') {
+        // POO-577 U4-C-3: the QR wizard is live — focus the window without
+        // reloading; open a fresh window from the known wizard URL when
+        // the window is gone; ignore the click while the URL is still
+        // minting.
+        reopenConnectorAuthWindow(deps, 'wecom', wecomDriver.lastQrVerificationUrl(triple.accountId, triple.productSpaceId))
+        return liveRow
+      }
+      // POO-577 U4-C-2: residual QR pairing behind a non-connecting card.
+      settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::wecom`, 'wecom')
+    }
+    // POO-578 跨线协调: the manual credentials path stays DELETED on
+    // forward dev (readStoredWecomCredentials was restored by a release
+    // sync that predated the POO-578 decision — re-removed here). WeCom
+    // always walks the QR pairing flow.
+    const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
+      onVerificationUrl: (url) => {
+        const wm = deps.windowManager
+        if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'wecom')
+        else wm?.openExternalUrl(url, 'connector-wecom')
+      },
+    })
+    wireWecomQrOutcome(deps, server, triple.accountId, triple.productSpaceId, qrSession, triple.workspaceId)
+    instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
+      connectorId,
+      status: 'connecting',
+    })
+    pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
+    return instances.find(row => row.connectorId === connectorId) ?? null
+  } else {
+    // Unreachable: every catalog connector has a real flow above and the
+    // id+catalog guards closed the rest. Kept as a typed exhaustiveness
+    // guard, NOT a stub.
+    throw new Error('CONNECTORS_ID_INVALID')
+  }
+  return instances.find(row => row.connectorId === connectorId) ?? null
+}
+
+/** POO-672: the connectors:DISCONNECT body (pure move — see the block comment above). */
+export async function connectorDisconnect(
+  deps: ConnectorHandlerDeps,
+  server: RpcServer,
+  triple: TrustedScopeTriple,
+  connectorId: AnyConnectorId,
+): Promise<void> {
+  clearPendingConnect(`${triple.accountId}::${triple.productSpaceId}::${connectorId}`)
+  // POO-637 评审修复 (P3-2): a tool seat's DISCONNECT also cancels its
+  // in-flight oauth sub-flow — a teardown must not leave a parked
+  // START_TOOL_OAUTH awaiting an authorization nobody will grant.
+  // Idempotent: no live flow is a no-op.
+  if (isToolConnectorId(connectorId)) {
+    cancelToolOAuth(triple.accountId, triple.productSpaceId, connectorId)
+  }
+  if (connectorId === 'feishu') {
+    // POO-513 U7 (FCHAT-09 / 易错清单): the channel stop sequence runs
+    // FIRST and in the fixed order — consumer stdin → event stop daemon →
+    // adapter unregister → manual-channel restore — BEFORE the row/burn
+    // below. The disconnect RPC awaits it so the quit path can't race.
+    if (getFeishuChannelOrchestrator().wantsMessagingStage()) {
+      await getFeishuChannelOrchestrator().disconnectFeishuChannel(
+        triple.workspaceId,
+        { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
+      )
+    }
+    // 断开 = 取消活会话 + 烧掉实例 config 目录（token 只活在里面）。
+    getFeishuConnectorDriver().removeInstanceHome(triple.accountId, triple.productSpaceId)
+  } else if (connectorId === 'dingtalk') {
+    // POO-486 U3 + P1-3: same scorched-earth discipline as Feishu, with a
+    // logout FIRST — dws persists its token into the OS keychain when
+    // keychain isolation was off (legacy rows), and a bare directory
+    // delete would strand that credential. Best-effort; the config home
+    // burns either way, and new sessions (DWS_DISABLE_KEYCHAIN=1) never
+    // write a keychain token at all.
+    await getDingtalkConnectorDriver().logoutInstance(triple.accountId, triple.productSpaceId)
+    getDingtalkConnectorDriver().removeInstanceHome(triple.accountId, triple.productSpaceId)
+  } else if (connectorId === 'wecom') {
+    // POO-486 U3: the long connection closes (the stored BotID/Secret
+    // credential burns in the unified tail delete below)。
+    getWecomConnectorDriver().cancelActiveSession(triple.accountId, triple.productSpaceId)
+  } else if (connectorId === 'wechat') {
+    // POO-486 U4: 断开 = 关 worker 长连接 + 卡回未连接。pairing grant 保留
+    // （重新连接免扫码）；彻底清除走 Settings 的 forget（删 grant + 游标
+    // 目录）。本通道的凭据行在 gateway 侧按 workspace 存
+    // （messaging_bearer::{workspaceId}::wechat），不占 connector 凭据键。
+    const registry = deps.messagingRegistry
+    if (registry) {
+      await registry.disconnectPlatform(triple.workspaceId, 'wechat').catch(() => {})
+    }
+    wechatWorkspaceSpaces.delete(triple.workspaceId)
+  }
+  // POO-635 card B (易错②): the three per-branch credential deletes folded
+  // into ONE tail delete that runs AFTER the teardown chain — EVERY
+  // connector EXCEPT wechat burns its connector-scoped credential (wechat's
+  // pairing grant rides the gateway's workspace-scoped messaging_bearer key
+  // and is deliberately KEPT so a reconnect resumes without a new scan).
+  // Tool seats hit the same delete with their seat id. A missing key is a
+  // no-op and never fails the disconnect.
+  if (connectorId !== 'wechat') {
+    try {
+      await getCredentialManager().delete({
+        type: 'connector',
+        accountId: triple.accountId,
+        spaceId: triple.productSpaceId,
+        connectorId: connectorId,
+      })
+    } catch {
+      // A missing key must not fail the disconnect.
+    }
+  }
+  const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, connectorId)
+  pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
+  // POO-635 card B: tool seats ride MCP sources inside LIVE sessions —
+  // reload the scope so running sessions drop the disconnected seat at
+  // once. POO-637 评审修复 P2-3: this runs AFTER the row delete + push and
+  // fire-and-forget (never blocking the RPC return) — the reload READS the
+  // store, and running it before the delete raced a fresh read of
+  // "row still present, credential already gone". Messaging bundles keep
+  // their own channel teardown above; a reload hiccup never fails the
+  // disconnect.
+  const sessionManager = deps.sessionManager
+  if (isToolConnectorId(connectorId) && sessionManager
+    && typeof sessionManager.reloadSourcesForScope === 'function') {
+    void sessionManager
+      .reloadSourcesForScope({ accountId: triple.accountId, productSpaceId: triple.productSpaceId })
+      .catch(() => {})
+  }
 }
 
 /**

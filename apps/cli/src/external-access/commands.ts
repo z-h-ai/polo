@@ -16,8 +16,9 @@
  *   --wait 只输出终态探针结果（审查 P2-6），失败只有 stderr 单行 JSON；
  *   --wait 探针与主调用同一 workspace 表达式（审查 P2-1）且感知断连
  *   （POLO_NOT_RUNNING 退 6，审查 P2-2）；不调 resolveWorkspace
- *   （workspaceId 取 --workspace → pair 文件，缺失时由服务端裁
- *   EXT_ACCESS_WORKSPACE_REQUIRED）。
+ *   （workspaceId 取 --workspace → pair 文件随 invoke 声明，与活动工作区
+ *   不一致由服务端裁 EXT_ACCESS_WORKSPACE_REQUIRED 退 5——POO-671
+ *   审查 P3-1 落地总闸比对；缺失时落在桌面活动工作区执行）。
  * - 三条命令都不调 window:switchWorkspace（AC-C2-15；通道字面量 ⊆
  *   冻结清单 ∪ extAccess 预授权三通道 ∪ {extAccess:invoke,
  *   extAccess:revokePair}，由 check-capability-manifest 钉住）。

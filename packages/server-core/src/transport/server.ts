@@ -24,7 +24,8 @@ import {
   type PushTarget,
   type ErrorCode,
 } from '@polo-ai/shared/protocol'
-import type { RpcServer, HandlerFn, RequestContext } from './types'
+import type { RpcServer, HandlerFn, RequestContext, TokenIdentity, AuthorizeVerdict, RequestContextCaller } from './types'
+import { classifyRpcCaller } from './caller'
 import { serializeEnvelope, deserializeEnvelope } from './codec'
 import { createLogger } from '@polo-ai/shared/utils'
 
@@ -45,6 +46,8 @@ interface ClientConnection {
   workspaceId: string | null
   webContentsId: number | null
   localSocket: boolean
+  /** POO-668 C1: caller class derived from transport facts at handshake. */
+  caller: RequestContextCaller
   capabilities: Set<string>
   missedPongs: number
   alive: boolean
@@ -87,6 +90,25 @@ export interface WsRpcServerOptions {
   requireAuth?: boolean
   /** Token validator. Called when requireAuth is true. */
   validateToken?: (token: string) => Promise<boolean>
+  /**
+   * POO-668 C1 (patch 16): identity resolver — when provided the transport
+   * calls ONLY this (validateToken is not consulted). Answers "is this
+   * token a server token or an active pair secret hash" as a TokenIdentity.
+   * Pair identities are honored only on loopback connections without an
+   * Origin header (transport-enforced); anything else rejects AUTH_FAILED.
+   * Absent = today's boolean validateToken behavior (identity reads
+   * {kind:'server'} when authenticated).
+   */
+  resolveTokenIdentity?: (token: string) => Promise<TokenIdentity | null>
+  /**
+   * POO-668 C1 (patch 19): per-request caller policy (the strategy table).
+   * Executed in onRequest AFTER handler lookup, BEFORE the handler runs;
+   * a refusal answers the wire with the policy code and logs a warn line
+   * (channel / caller class / pairId presence). Absent = no per-request
+   * gate (today's behavior; the one-shot and standalone servers stay
+   * un-gated — only the Electron assembly installs the table).
+   */
+  authorizeRequest?: (client: RequestContextCaller, channel: string) => AuthorizeVerdict
   /**
    * Optional cookie-based session validator (for web UI auth).
    * Called with the Cookie header from the HTTP upgrade request.
@@ -141,6 +163,8 @@ export class WsRpcServer implements RpcServer {
   private readonly requestedPort: number
   private readonly requireAuth: boolean
   private readonly validateToken: ((token: string) => Promise<boolean>) | null
+  private readonly resolveTokenIdentity: WsRpcServerOptions['resolveTokenIdentity']
+  private readonly authorizeRequest: WsRpcServerOptions['authorizeRequest']
   private readonly validateSessionCookie: ((cookieHeader: string | null) => Promise<boolean>) | null
   private readonly serverId: string
   private readonly tlsOptions: WsRpcTlsOptions | null
@@ -157,6 +181,8 @@ export class WsRpcServer implements RpcServer {
     this.requestedPort = opts?.port ?? 0
     this.requireAuth = opts?.requireAuth ?? false
     this.validateToken = opts?.validateToken ?? null
+    this.resolveTokenIdentity = opts?.resolveTokenIdentity
+    this.authorizeRequest = opts?.authorizeRequest
     this.validateSessionCookie = opts?.validateSessionCookie ?? null
     this.serverId = opts?.serverId ?? 'local'
     this.serverVersion = opts?.serverVersion ?? ''
@@ -337,7 +363,12 @@ export class WsRpcServer implements RpcServer {
       }
 
       this.wss.on('connection', (ws, req) => {
-        this.onConnection(ws, req.headers.cookie ?? null, req.headers.origin === undefined && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? ''))
+        // POO-668 C1 (patch 16): keep the two transport facts SEPARATE — the
+        // caller classification table needs each of them, not the folded
+        // loopbackWithoutOrigin boolean (r2.1 轻审: 分类表压在这条上).
+        const hasOrigin = req.headers.origin !== undefined
+        const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')
+        this.onConnection(ws, req.headers.cookie ?? null, loopback, hasOrigin)
       })
     })
   }
@@ -376,7 +407,7 @@ export class WsRpcServer implements RpcServer {
   // Connection handling
   // -------------------------------------------------------------------------
 
-  private onConnection(ws: WebSocket, upgradeRequestCookie: string | null, loopbackWithoutOrigin: boolean): void {
+  private onConnection(ws: WebSocket, upgradeRequestCookie: string | null, loopback: boolean, hasOrigin: boolean): void {
     // Reject if at capacity
     if (this.maxClients > 0 && this.clients.size >= this.maxClients) {
       transportLog.warn('Connection rejected: at capacity', {
@@ -387,7 +418,11 @@ export class WsRpcServer implements RpcServer {
       return
     }
 
+    // Today's folded fact — kept verbatim for localSocket semantics (zero change).
+    const loopbackWithoutOrigin = loopback && !hasOrigin
+
     let bearerAuthenticated = false
+    let tokenIdentity: TokenIdentity | null = null
     let handshakeCompleted = false
     let handshakeTimeout: ReturnType<typeof setTimeout> | null = null
 
@@ -438,10 +473,18 @@ export class WsRpcServer implements RpcServer {
         // Auth check — bearer token OR session cookie (web UI)
         if (this.requireAuth) {
           let authenticated = false
+          tokenIdentity = null
 
-          // 1. Try bearer token (standard path)
-          if (envelope.token && this.validateToken) {
+          // 1. Try bearer token. With an identity resolver the transport
+          // consults ONLY it (patch 16 ⑫: validateToken is NOT called when
+          // resolveTokenIdentity is provided — the dual-source server-token
+          // branch must be combined into the injected hook by the host).
+          if (envelope.token && this.resolveTokenIdentity) {
+            tokenIdentity = await this.resolveTokenIdentity(envelope.token)
+            authenticated = tokenIdentity !== null
+          } else if (envelope.token && this.validateToken) {
             authenticated = await this.validateToken(envelope.token)
+            tokenIdentity = authenticated ? { kind: 'server' } : null
           }
 
           bearerAuthenticated = authenticated
@@ -457,7 +500,25 @@ export class WsRpcServer implements RpcServer {
             ws.close(4005, 'Auth failed')
             return
           }
+
+          // Patch 16 transport enforcement: a PAIR identity is honored only
+          // on a loopback connection without an Origin header. The same
+          // secret over a browser-Origin or non-loopback socket rejects
+          // AUTH_FAILED (AC-C1-13).
+          if (tokenIdentity?.kind === 'pair' && !loopbackWithoutOrigin) {
+            this.sendError(ws, envelope.id, 'AUTH_FAILED', 'Pair identity requires a loopback connection without an Origin header')
+            ws.close(4005, 'Auth failed')
+            return
+          }
         }
+
+        // Caller class from the transport facts (patch 16 table).
+        const caller = classifyRpcCaller({
+          identity: tokenIdentity,
+          loopback,
+          hasOrigin,
+          webContentsId: envelope.webContentsId ?? null,
+        })
 
         // ── Reconnect attempt ──
         if (envelope.reconnectClientId && envelope.lastSeq != null) {
@@ -465,11 +526,16 @@ export class WsRpcServer implements RpcServer {
           if (entry) {
             const prevClient = entry.client
 
-            // Identity must match (workspace + webContentsId)
+            // Identity must match (workspace + webContentsId + caller class —
+            // POO-668 C1 patch 16: a pair secret may not silently take over a
+            // server-token connection slot or vice versa; kind+pairId both join
+            // the comparison).
             const identityMatch =
               prevClient.workspaceId === (envelope.workspaceId ?? null) &&
               prevClient.webContentsId === (envelope.webContentsId ?? null)
               && prevClient.localSocket === (loopbackWithoutOrigin && bearerAuthenticated)
+              && prevClient.caller.kind === caller.kind
+              && (prevClient.caller.pairId ?? null) === (caller.pairId ?? null)
 
             if (identityMatch) {
               // Valid reconnect — prepare client state but do NOT add to
@@ -574,6 +640,7 @@ export class WsRpcServer implements RpcServer {
           workspaceId: envelope.workspaceId ?? null,
           webContentsId: envelope.webContentsId ?? null,
           localSocket: loopbackWithoutOrigin && bearerAuthenticated,
+          caller,
           capabilities: new Set(envelope.clientCapabilities ?? []),
           missedPongs: 0,
           alive: true,
@@ -663,12 +730,37 @@ export class WsRpcServer implements RpcServer {
       return
     }
 
+    // POO-668 C1 (patch 16): the host's caller policy gate — executed AFTER
+    // the handler lookup (a channel nobody registered still answers
+    // CHANNEL_NOT_FOUND, which keeps the standalone/one-shot servers'
+    // unregistered extAccess surface at CHANNEL_NOT_FOUND) and BEFORE the
+    // handler runs. A refusal answers with the POLICY code (whitelisted
+    // EXT_ACCESS_* codes pass through verbatim) and logs a warn line with
+    // channel / class / pairId presence for diagnosis (patch 19).
+    if (this.authorizeRequest) {
+      const verdict = this.authorizeRequest(client.caller, channel)
+      if (!verdict.ok) {
+        transportLog.warn('Request denied by caller policy', {
+          channel,
+          callerClass: client.caller.kind,
+          hasPairId: client.caller.pairId != null,
+          code: verdict.code,
+        })
+        const policyCode = isErrorCode(verdict.code) ? verdict.code : 'HANDLER_ERROR'
+        this.sendResponseError(client.ws, id, channel, policyCode, verdict.message)
+        return
+      }
+    }
+
     const handlerAbortController = new AbortController()
     const ctx: RequestContext = {
       clientId: client.id,
       workspaceId: client.workspaceId,
       webContentsId: client.webContentsId,
       localSocket: client.localSocket,
+      // Patch 20: transport always sets the caller for real connections;
+      // the field stays optional so hand-built test contexts are untouched.
+      caller: client.caller,
       signal: handlerAbortController.signal,
     }
 
@@ -841,6 +933,23 @@ export class WsRpcServer implements RpcServer {
     if (client) {
       client.workspaceId = workspaceId
     }
+  }
+
+  /**
+   * POO-668 C1 (patch 17): terminate every active connection authenticated
+   * by the given pair — the revoke path closes online connections
+   * immediately (a later reconnect fails AUTH: the identity resolver no
+   * longer answers for a revoked pair). Returns the closed count.
+   */
+  disconnectPairClients(pairId: string): number {
+    let closed = 0
+    for (const client of this.clients.values()) {
+      if (client.caller.kind === 'paired' && client.caller.pairId === pairId) {
+        client.ws.terminate()
+        closed++
+      }
+    }
+    return closed
   }
 
   private findClientByWs(ws: WebSocket): ClientConnection | undefined {
