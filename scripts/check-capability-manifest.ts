@@ -390,15 +390,19 @@ function collectLocales(localesDir: string): Record<string, Record<string, strin
  * 那会与规则对表同源、规则恒真。文件须真的落 id 字面量（数组/`as const`
  * 行内均可）；注释里顺带出现裸 id 也会被计入，写这份文件时避免。
  */
-function probeCliCapabilityIds(): ReadonlySet<string> | null {
-  const probePath = join(REPO_ROOT, 'apps', 'cli', 'src', 'external-access', 'capability-ids.ts')
-  if (!existsSync(probePath)) return null
-  const source = readFileSync(probePath, 'utf8')
+/** dotted-id 字面量提取（含三段式如 connector.feishu.connect——POO-667 审查后修正）。 */
+export function extractDottedIdLiterals(source: string): ReadonlySet<string> {
   const literals = new Set<string>()
-  for (const match of source.matchAll(/['"]([a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*)['"]/g)) {
+  for (const match of source.matchAll(/['"]([a-z][a-zA-Z0-9]*(?:\.[a-zA-Z0-9]+)+)['"]/g)) {
     literals.add(match[1])
   }
   return literals
+}
+
+function probeCliCapabilityIds(): ReadonlySet<string> | null {
+  const probePath = join(REPO_ROOT, 'apps', 'cli', 'src', 'external-access', 'capability-ids.ts')
+  if (!existsSync(probePath)) return null
+  return extractDottedIdLiterals(readFileSync(probePath, 'utf8'))
 }
 
 export async function collectManifestCheckInputs(): Promise<ManifestCheckInputs> {

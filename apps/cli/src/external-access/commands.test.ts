@@ -11,7 +11,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, exis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { setupI18n } from '@polo-ai/shared/i18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
   readElectronRuntimeDiscovery,
   writeElectronRuntimeDiscovery,
@@ -32,7 +32,7 @@ import {
   type CliPairFile,
 } from './pair-store.ts'
 import { computeInvokeTimeoutMs, buildInvokeArgs, parseTimeoutSeconds, CAP_USAGE_MESSAGE } from './commands.ts'
-import { ensurePoloEndpoint, setTestLaunchOverride } from './polo-launch.ts'
+import { defaultLaunch, ensurePoloEndpoint, setTestLaunchOverride } from './polo-launch.ts'
 import { createFakePoloServer, type FakePoloServer } from './__fixtures__/fake-polo-server.ts'
 import { CLI_CAPABILITY_IDS } from './capability-ids.ts'
 import { CAPABILITY_MANIFEST } from '@polo-ai/shared/capabilities'
@@ -103,6 +103,15 @@ function parseLastError(stderr: string): { code: string; message: string; hint?:
   const lines = stderr.trim().split('\n').filter(Boolean)
   const line = lines[lines.length - 1]!
   return JSON.parse(line).error
+}
+
+/** 轮询等待测试侧条件成立（fake server 的异步记录）。 */
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor: condition not met in time')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,6 +219,10 @@ describe('exit code mapping (patch 24 + r2.1 fix 3)', () => {
     }
   })
 
+  it('maps client-side request timeouts to 5 (review P2-2, not INTERNAL_ERROR 1)', () => {
+    expect(extAccessExitForCode('REQUEST_TIMEOUT')).toBe(5)
+  })
+
   it('maps conflict and service passthrough codes to 6', () => {
     expect(extAccessExitForCode('EXT_ACCESS_CONFLICT')).toBe(6)
     expect(extAccessExitForCode('pm_scope_changed')).toBe(6)
@@ -309,6 +322,22 @@ describe('cli-pair file store (patch 26)', () => {
     expect(removeCliPairFile()).toBe(true)
     expect(removeCliPairFile()).toBe(false)
     expect(readCliPairFile().pair).toBeNull()
+  })
+
+  it('does not tighten permissions of a pre-existing directory (review P3 chmod)', () => {
+    if (process.platform === 'win32') return
+    const sharedDir = join(tempRoot, 'shared-existing')
+    mkdirSync(sharedDir, { recursive: true })
+    chmodSync(sharedDir, 0o755)
+    const path = writeCliPairFile(samplePairFile(), { path: join(sharedDir, 'cli-pair.json') })
+    // 已存在的目录保持原权限（可能共享），只收紧本进程新建的目录。
+    expect(statSync(sharedDir).mode & 0o777).toBe(0o755)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    // 新建目录仍是 0700。
+    const freshDir = join(tempRoot, 'fresh-nested', 'leaf')
+    const freshPath = writeCliPairFile(samplePairFile(), { path: join(freshDir, 'cli-pair.json') })
+    expect(statSync(freshDir).mode & 0o777).toBe(0o700)
+    expect(statSync(freshPath).mode & 0o777).toBe(0o600)
   })
 })
 
@@ -435,6 +464,36 @@ describe('polo pair', () => {
     const error = parseLastError(stderr)
     expect(error.code).toBe('POLO_NOT_RUNNING')
   }, 30_000)
+
+  it('Polo exits mid-pairing → exit 4 POLO_NOT_RUNNING, no PAIR_TIMEOUT spin (review P2-2)', async () => {
+    server = createFakePoloServer({ serverToken: SERVER_TOKEN, pairMode: 'never' })
+    writeDiscovery(server.url, SERVER_TOKEN)
+
+    const run = captureOutputs(() =>
+      runExternalAccessCommand(baseArgs({ command: 'pair', approveTimeout: 30 })),
+    )
+    await waitFor(() => server!.records.pairRequests.length > 0)
+    server.closeConnections()
+    const { code, stderr } = await run
+
+    expect(code).toBe(4)
+    expect(parseLastError(stderr).code).toBe('POLO_NOT_RUNNING')
+  }, 30_000)
+
+  it('explicit --url to a version-less server writes a readable pair file (review P3 sentinel)', async () => {
+    server = createFakePoloServer({
+      serverToken: SERVER_TOKEN,
+      pairMode: 'approve-immediately',
+      omitServerVersion: true,
+    })
+    const { code, stderr } = await captureOutputs(() =>
+      runExternalAccessCommand(baseArgs({ command: 'pair', url: server.url, token: SERVER_TOKEN })),
+    )
+    expect(code).toBe(0)
+    expect(stderr).not.toContain('Error')
+    const stored = readCliPairFile().pair!
+    expect(stored.poloVersion).toBe('unknown')
+  }, 30_000)
 })
 
 // ---------------------------------------------------------------------------
@@ -557,6 +616,32 @@ describe('polo cap list', () => {
     const rows = JSON.parse(stdout) as Array<{ id: string; status: string }>
     expect(rows.map((row) => row.id)).toEqual(['project.list', 'project.delete'])
     expect(rows[1]!.status).toBe('not_exposed')
+  }, 30_000)
+
+  it('summary: i18n via summaryKey, legacy summary-string fallback (review i18n summaryKey)', async () => {
+    server = createFakePoloServer({
+      serverToken: SERVER_TOKEN,
+      capabilities: [
+        CAPABILITY_ENTRY(),
+        {
+          ...CAPABILITY_ENTRY({ id: 'library.search', domain: 'library', chat: false }),
+          summaryKey: '',
+          summary: 'Search the library (legacy text)',
+        } as unknown as CapabilityListEntry,
+      ],
+    })
+    writeDiscovery(server.url, SERVER_TOKEN)
+
+    const { code, stdout } = await captureOutputs(() =>
+      runExternalAccessCommand(baseArgs({ command: 'cap', rest: ['list'], json: true })),
+    )
+    expect(code).toBe(0)
+    const rows = JSON.parse(stdout) as Array<{ id: string; summary: string }>
+    // 有 key 用 key（i18n 渲染，不透出键名）。
+    expect(rows[0]!.summary).not.toBe('capability.project.list.title')
+    expect(rows[0]!.summary).toBe(i18n.t('capability.project.list.title'))
+    // 无 key 回退旧 summary 字符串字段。
+    expect(rows[1]!.summary).toBe('Search the library (legacy text)')
   }, 30_000)
 
   it('old Polo (CHANNEL_NOT_FOUND) → exit 4 with upgrade hint (AC-C2-14 row 3)', async () => {
@@ -792,7 +877,7 @@ describe('polo cap <id>', () => {
 // ---------------------------------------------------------------------------
 
 describe('polo cap --wait', () => {
-  it('reaches connected → exit 0, prints invoke result then probe result (AC-C2-13)', async () => {
+  it('reaches connected → exit 0, stdout is ONE CapabilityInvokeResult JSON (AC-C2-13 / review P2-6)', async () => {
     server = createFakePoloServer({
       serverToken: SERVER_TOKEN,
       pairSecret: PAIR_SECRET,
@@ -809,13 +894,66 @@ describe('polo cap --wait', () => {
     )
 
     expect(code).toBe(0)
-    expect(stdout).toContain('"started"')
-    expect(stdout).toContain('"connected"')
+    // P2-6：stdout 恒一份 JSON 文档（终态探针结果），可整体 JSON.parse。
+    const finalResult = JSON.parse(stdout) as CapabilityInvokeResult
+    expect(finalResult.ok).toBe(true)
+    expect((finalResult.data as { state?: string }).state).toBe('connected')
+    // 中途主结果不再进 stdout。
+    expect(stdout).not.toContain('"started"')
     expect(stderr).toContain('connecting')
     // 探针走 extAccess:invoke，每次 standard 超时。
     const probeCalls = server.records.requests.filter((request) =>
       (request.args[0] as { capabilityId?: string })?.capabilityId === 'connector.feishu.status')
     expect(probeCalls.length).toBeGreaterThanOrEqual(2)
+  }, 40_000)
+
+  it('--wait probe rides the same workspace as the main invoke (review P2-1)', async () => {
+    server = createFakePoloServer({
+      serverToken: SERVER_TOKEN,
+      pairSecret: PAIR_SECRET,
+      invokeResults: { 'connector.feishu.connect': { ok: true, data: { started: true }, message: 'started' } },
+      statusStates: ['connected'],
+    })
+    writeDiscovery(server.url, SERVER_TOKEN)
+    writeCliPairFile(samplePairFile()) // pair 文件 workspaceId = ws-approved
+
+    const { code } = await captureOutputs(() =>
+      runExternalAccessCommand(baseArgs({
+        command: 'cap', rest: ['connector.feishu.connect'], wait: true, waitTimeout: 10, workspace: 'ws-explicit',
+      })),
+    )
+    expect(code).toBe(0)
+    const probeCalls = server.records.requests.filter((request) =>
+      (request.args[0] as { capabilityId?: string })?.capabilityId === 'connector.feishu.status')
+    expect(probeCalls.length).toBeGreaterThan(0)
+    for (const call of probeCalls) {
+      expect((call.args[0] as { workspaceId?: string }).workspaceId).toBe('ws-explicit')
+    }
+  }, 40_000)
+
+  it('Polo exits mid-wait → exit 6 with POLO_NOT_RUNNING, no WAIT_TIMEOUT spin (review P2-2)', async () => {
+    server = createFakePoloServer({
+      serverToken: SERVER_TOKEN,
+      pairSecret: PAIR_SECRET,
+      invokeResults: { 'connector.feishu.connect': { ok: true, data: { started: true }, message: 'started' } },
+      statusStates: ['connecting'],
+    })
+    writeDiscovery(server.url, SERVER_TOKEN)
+    writeCliPairFile(samplePairFile())
+
+    const run = captureOutputs(() =>
+      runExternalAccessCommand(baseArgs({
+        command: 'cap', rest: ['connector.feishu.connect'], wait: true, waitTimeout: 30,
+      })),
+    )
+    await waitFor(() => server!.records.requests.some((request) =>
+      (request.args[0] as { capabilityId?: string })?.capabilityId === 'connector.feishu.status'))
+    server.closeConnections()
+    const { code, stdout, stderr } = await run
+
+    expect(code).toBe(6)
+    expect(stdout).toBe('')
+    expect(parseLastError(stderr).code).toBe('POLO_NOT_RUNNING')
   }, 40_000)
 
   it('failed state → exit 6 (AC-C2-13)', async () => {
@@ -966,6 +1104,20 @@ describe('Polo not-running three states (patch 22 / AC-C2-17)', () => {
     expect(stderrText).toContain('not running')
     expect(stderrText).toContain('Launching')
   }, 30_000)
+
+  // darwin `open` 语义：仅在 darwin 上跑（其余平台无 `open`）。
+  it.skipIf(process.platform !== 'darwin')('darwin `open` failure → LAUNCH_UNAVAILABLE immediately (review P2-3)', async () => {
+    // open -a 找不到应用：非零退出 → 不再空等就绪窗口后误报 POLO_STARTING。
+    let caught: unknown
+    try {
+      defaultLaunch(['open', '-a', 'Polo AI __Poo669ReviewNoSuchApp__'])
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(PoloUnavailableError)
+    expect((caught as PoloUnavailableError).code).toBe('LAUNCH_UNAVAILABLE')
+    expect((caught as PoloUnavailableError).message).toContain('open')
+  })
 
   it('continues once discovery appears within the window (AC-C2-4)', async () => {
     server = createFakePoloServer({ serverToken: SERVER_TOKEN, serverVersion: cliVersion })

@@ -15,6 +15,7 @@ import {
   readElectronRuntimeDiscovery,
   writeElectronRuntimeDiscovery,
 } from '@polo-ai/shared/runtime-discovery'
+import type { CapabilityInvokeResult } from '@polo-ai/shared/protocol'
 import { version as cliVersion } from '../../package.json'
 import {
   createFakePoloServer,
@@ -266,7 +267,47 @@ describe('real CLI process smoke (fake Polo server)', () => {
       'cap', 'connector.feishu.connect', '--wait', '--wait-timeout', '10',
     ])
     expect(exitCode).toBe(0)
-    expect(stdout).toContain('"started"')
-    expect(stdout).toContain('"connected"')
+    // P2-6：--wait 的 stdout 只有一份终态 CapabilityInvokeResult JSON，
+    // 可整体 JSON.parse（中途主结果不进 stdout）。
+    const finalResult = JSON.parse(stdout) as CapabilityInvokeResult
+    expect(finalResult.ok).toBe(true)
+    expect((finalResult.data as { state?: string }).state).toBe('connected')
+  }, 60_000)
+
+  it('P1-1: send with explicit --url never consumes or deletes the local pair file', async () => {
+    // 远端不认识本机 pair secret：pair secret 绝不发过去，其 AUTH_FAILED
+    // 也绝不删本地凭据（配对文件原样保留）。
+    freshServer({ pairSecret: 'a-different-remote-secret', pairId: 'other-pair-id' })
+    writePairFile()
+
+    const { exitCode, stderr } = await runCli([
+      'send', 'sess-1', 'hello', '--url', server.url, '--no-launch',
+    ])
+    expect(exitCode).not.toBe(0)
+    expect(stderr.trim().length).toBeGreaterThan(0)
+    expect(existsSync(pairPath)).toBe(true)
+    for (const handshake of server.records.handshakes) {
+      expect(handshake.token).not.toBe(PAIR_SECRET)
+    }
+    const stored = JSON.parse(readFileSync(pairPath, 'utf8')) as Record<string, unknown>
+    expect(stored.secret).toBe(PAIR_SECRET)
+    // discovery 记录不被 send 的 --url 路径牵连（本用例根本不读它）。
+    expect(readElectronRuntimeDiscovery({ expectedVersion: cliVersion, cleanupStale: false }).status).toBe('available')
+  }, 60_000)
+
+  it('P1-1: send with POLO_AI_SERVER_URL env never consumes or deletes the local pair file', async () => {
+    freshServer({ pairSecret: 'a-different-remote-secret', pairId: 'other-pair-id' })
+    writePairFile()
+
+    const { exitCode, stderr } = await runCli(['send', 'sess-1', 'hello', '--no-launch'], {
+      POLO_AI_SERVER_URL: server.url,
+      POLO_AI_SERVER_TOKEN: '',
+    })
+    expect(exitCode).not.toBe(0)
+    expect(stderr.trim().length).toBeGreaterThan(0)
+    expect(existsSync(pairPath)).toBe(true)
+    for (const handshake of server.records.handshakes) {
+      expect(handshake.token).not.toBe(PAIR_SECRET)
+    }
   }, 60_000)
 })

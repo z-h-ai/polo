@@ -296,6 +296,13 @@ describe('CliRpcClient', () => {
     const client = new CliRpcClient(`ws://127.0.0.1:${silentServer.port}`, { requestTimeout: 200 })
     await client.connect()
     await expect(client.invoke('system:homeDir')).rejects.toThrow('Request timeout')
+    // 审查 P2-2：超时错误带 REQUEST_TIMEOUT 码（extAccess 映射退 5，不再
+    // 无码落 INTERNAL_ERROR 退 1）。
+    const timeoutError = await client.invoke('system:homeDir').then(
+      () => { throw new Error('expected a timeout rejection') },
+      (error) => error,
+    )
+    expect((timeoutError as Error & { code?: string }).code).toBe('REQUEST_TIMEOUT')
     client.destroy()
     silentServer.stop(true)
   })

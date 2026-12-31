@@ -2,8 +2,8 @@
  * 能力直通（POO-669 C2）— CLI 侧配对凭据文件。
  *
  * `~/.polo-ai/external-access/cli-pair.json`（补丁 26）：
- * 文件 0600、目录 0700、原子写（临时文件 wx + rename，与
- * runtime-discovery 的 writeElectronRuntimeDiscovery 同纪律）。
+ * 文件 0600、目录 0700（仅本进程新建的目录，审查 P3）、原子写（临时文件
+ * wx + rename，与 runtime-discovery 的 writeElectronRuntimeDiscovery 同纪律）。
  * `POLO_AI_PAIR_FILE` 覆盖整条路径（一份配对文件多 agent 共用时分开，
  * 裁决 J3）。只在批准后写入；拒绝、超时不写文件也不动旧文件。
  *
@@ -115,8 +115,11 @@ export function readCliPairFile(): ReadPairResult {
 export function writeCliPairFile(pair: CliPairFile, options?: { path?: string }): string {
   const path = options?.path ?? getCliPairFilePath()
   const dir = dirname(path)
+  // 审查 P3：只对本进程新建的目录收紧到 0700；已存在的目录（POLO_AI_PAIR_FILE
+  // 可能落在共享目录）不改权限。
+  const dirExisted = existsSync(dir)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  if (!dirExisted && process.platform !== 'win32') chmodSync(dir, 0o700)
 
   const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {

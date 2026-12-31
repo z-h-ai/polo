@@ -3,17 +3,21 @@
  *
  * 依据：plan.md C2 接口 + 补丁 07/22/23/24/25/26 + r2.1 修正 3。
  * - pair：discovery token（legacy-cli）；生成 pairId+32B secret，只上传
- *   sha256(secret)；订阅 pairResolved + 每 2s pairStatus 兜底；批准后写
- *   cli-pair.json（0600/0700/原子写）。退出码 0/2/3/4/5。
+ *   sha256(secret)；订阅 pairResolved + 每 2s pairStatus 兜底（断连即
+ *   POLO_NOT_RUNNING 退 4，审查 P2-2）；批准后写 cli-pair.json
+ *   （0600/0700/原子写）。退出码 0/2/3/4/5。
  * - unpair：pair secret（paired）；服务端 revokePair + 删本地；Polo 不在
  *   跑 = 只删本地 + stderr 注明 + 退 0；握手 AUTH_FAILED = 删本地 + 注明
  *   + 退 0（r2.1 修正 3）。
  * - cap list：discovery token，未配对可用。
  * - cap <id>：pair secret（无本地文件不连接，直接退 3）；invokeWithTimeout
  *   逐次超时（standard ≥60s、high +confirm-timeout、library.upload 600s、
- *   --wait 探针 standard）；stdout 恒 CapabilityInvokeResult JSON，失败只有
- *   stderr 单行 JSON；不调 resolveWorkspace（workspaceId 取 --workspace →
- *   pair 文件，缺失时由服务端裁 EXT_ACCESS_WORKSPACE_REQUIRED）。
+ *   --wait 探针 standard）；stdout 恒一份 CapabilityInvokeResult JSON——
+ *   --wait 只输出终态探针结果（审查 P2-6），失败只有 stderr 单行 JSON；
+ *   --wait 探针与主调用同一 workspace 表达式（审查 P2-1）且感知断连
+ *   （POLO_NOT_RUNNING 退 6，审查 P2-2）；不调 resolveWorkspace
+ *   （workspaceId 取 --workspace → pair 文件，缺失时由服务端裁
+ *   EXT_ACCESS_WORKSPACE_REQUIRED）。
  * - 三条命令都不调 window:switchWorkspace（AC-C2-15；通道字面量 ⊆
  *   冻结清单 ∪ extAccess 预授权三通道 ∪ {extAccess:invoke,
  *   extAccess:revokePair}，由 check-capability-manifest 钉住）。
@@ -85,6 +89,8 @@ export const CONFIRM_TIMEOUT_DEFAULT_SEC = 150
 export const CONFIRM_TIMEOUT_MAX_SEC = 600
 export const WAIT_TIMEOUT_DEFAULT_SEC = 180
 export const APPROVE_TIMEOUT_DEFAULT_SEC = 300
+/** cli-pair.json 的 poloVersion 哨兵（审查 P3）：服务端不报版本时的写侧值。 */
+const PAIR_POLO_VERSION_SENTINEL = 'unknown'
 /** 补丁 23：pairResolved 为主、每 2s pairStatus 兜底。 */
 export const PAIR_STATUS_POLL_INTERVAL_MS = 2_000
 /** 补丁 23：standard 能力的 request 超时下限。 */
@@ -285,6 +291,11 @@ async function runPairCommand(args: ExternalAccessArgs): Promise<number> {
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, PAIR_STATUS_POLL_INTERVAL_MS))
       if (resolution) break
+      // 断连感知（审查 P2-2）：Polo 中途退出按 POLO_NOT_RUNNING 退 4，不再
+      // 空转到 PAIR_TIMEOUT（待确认请求也随连接一起消失了）。
+      if (!client.isConnected) {
+        throw new PoloUnavailableError('POLO_NOT_RUNNING', i18n.t('cli.externalAccess.notRunning'))
+      }
       try {
         const status = (await client.invokeWithTimeout(args.timeout, RPC_CHANNELS.extAccess.PAIR_STATUS, {
           pairId,
@@ -331,7 +342,9 @@ async function runPairCommand(args: ExternalAccessArgs): Promise<number> {
 
     // approved：写凭据（0600/0700/原子写；只在此刻写，拒绝/超时不动旧文件）。
     const pairedAt = new Date().toISOString()
-    const serverVersion = client.serverVersion ?? ''
+    // 哨兵值（审查 P3）：显式 --url 对不报版本的服务端配对时读侧要求非空，
+    // 空串会写出一个自己读不回的文件。
+    const serverVersion = client.serverVersion ?? PAIR_POLO_VERSION_SENTINEL
     writeCliPairFile({
       v: 1,
       pairId,
@@ -452,16 +465,28 @@ async function runCapListCommand(args: ExternalAccessArgs): Promise<number> {
     const visible = args.rest.includes('--all')
       ? entries
       : entries.filter((entry) => entry.cli && entry.status === 'exposed')
-    const rows = visible.map((entry) => ({
-      id: entry.id,
-      domain: entry.domain,
-      risk: entry.risk,
-      chat: entry.chat,
-      cli: entry.cli,
-      status: entry.status,
-      supportsWait: entry.supportsWait,
-      summary: i18n.t(entry.summaryKey),
-    }))
+    // summary 宽容读法（审查 i18n summaryKey）：清单条目带 summaryKey 用
+    // i18n 渲染（summaryParams 为 C0 修复卡将加的可选字段，直接透传）；
+    // 无 key 回退旧 summary 字符串字段——不阻塞于 C0 修复时点。
+    const rows = visible.map((entry) => {
+      const legacy = entry as CapabilityListEntry & {
+        summaryParams?: Record<string, unknown>
+        summary?: string
+      }
+      const summary = entry.summaryKey
+        ? i18n.t(entry.summaryKey, legacy.summaryParams ?? {})
+        : legacy.summary ?? ''
+      return {
+        id: entry.id,
+        domain: entry.domain,
+        risk: entry.risk,
+        chat: entry.chat,
+        cli: entry.cli,
+        status: entry.status,
+        supportsWait: entry.supportsWait,
+        summary,
+      }
+    })
 
     if (args.json) {
       process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`)
@@ -501,6 +526,15 @@ function emitInvokeFailure(result: { error: string; message: string; data?: unkn
 
 interface WaitProbeOutcome {
   exitCode: number
+}
+
+/**
+ * invoke 与 --wait 探针共用的 workspaceId 载荷（补丁 25 取值顺序
+ * --workspace → pair 文件；审查 P2-1：探针必须与主调用同一表达式）。
+ */
+function invokeWorkspacePayload(args: ExternalAccessArgs, pair: { workspaceId: string }): { workspaceId?: string } {
+  if (!args.workspace && !pair.workspaceId) return {}
+  return { workspaceId: args.workspace ?? pair.workspaceId }
 }
 
 async function runCapInvokeCommand(args: ExternalAccessArgs, capabilityId: string): Promise<number> {
@@ -586,7 +620,7 @@ async function runCapInvokeCommand(args: ExternalAccessArgs, capabilityId: strin
       result = (await client.invokeWithTimeout(requestTimeoutMs, RPC_CHANNELS.extAccess.INVOKE, {
         capabilityId,
         args: invokeArgs,
-        ...(args.workspace || pair.workspaceId ? { workspaceId: args.workspace ?? pair.workspaceId } : {}),
+        ...invokeWorkspacePayload(args, pair),
       })) as CapabilityInvokeResult
     } catch (error) {
       throwIfUnavailable(error)
@@ -616,9 +650,13 @@ async function runCapInvokeCommand(args: ExternalAccessArgs, capabilityId: strin
       return emitInvokeFailure(result)
     }
 
-    // stdout 恒 CapabilityInvokeResult JSON（2 空格缩进）；进度只在 stderr。
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
-    if (!args.wait || !waitProbe) return EXT_ACCESS_EXIT.ok
+    // stdout 恒一份 CapabilityInvokeResult JSON（2 空格缩进；审查 P2-6）：
+    // 非 --wait 输出主结果；--wait 只输出终态探针结果一份，中途主结果不进
+    // stdout（消费者 JSON.parse(stdout) 不再遇到两个文档）。进度只在 stderr。
+    if (!args.wait || !waitProbe) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+      return EXT_ACCESS_EXIT.ok
+    }
 
     const waitOutcome = await pollWaitProbe(client, args, waitProbe, waitTimeoutSec, pair)
     return waitOutcome.exitCode
@@ -641,12 +679,22 @@ async function pollWaitProbe(
 
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, waitProbe.intervalMs))
+    // 断连感知（审查 P2-2）：Polo 中途退出按 POLO_NOT_RUNNING 退 6（wait
+    // 阶段已不是「Polo 不可用」的连接期），不再空转到 WAIT_TIMEOUT。
+    if (!client.isConnected) {
+      emitCliError({
+        code: 'POLO_NOT_RUNNING',
+        message: i18n.t('cli.externalAccess.notRunning'),
+        hint: extAccessHintForCode('POLO_NOT_RUNNING'),
+      })
+      return { exitCode: EXT_ACCESS_EXIT.failed }
+    }
     let probeResult: CapabilityInvokeResult
     try {
       probeResult = (await client.invokeWithTimeout(probeTimeoutMs, RPC_CHANNELS.extAccess.INVOKE, {
         capabilityId: waitProbe.probe,
         args: {},
-        ...(pair.workspaceId ? { workspaceId: pair.workspaceId } : {}),
+        ...invokeWorkspacePayload(args, pair),
       })) as CapabilityInvokeResult
     } catch (error) {
       const code = errorCodeOf(error)
@@ -660,7 +708,9 @@ async function pollWaitProbe(
         return { exitCode: EXT_ACCESS_EXIT.pairing }
       }
       throwIfUnavailable(error)
-      if (code && code !== 'EXT_ACCESS_PAIR_PENDING') {
+      // 容忍项保持轮询：探针 pending 与单次请求超时（审查 P2-2 给超时赋码
+      // 后，探针超时不改变等待语义）。
+      if (code && code !== 'EXT_ACCESS_PAIR_PENDING' && code !== 'REQUEST_TIMEOUT') {
         emitCliError({
           code,
           message: error instanceof Error ? error.message : String(error),

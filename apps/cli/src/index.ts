@@ -743,9 +743,17 @@ function handshakeFailureMessage(
  * server. Discovery cleanup is deliberately confined to this handshake phase:
  * once this function returns, RPC/argument/permission/business failures must
  * not invalidate a healthy Electron discovery record.
+ *
+ * `appliedDiscovery` lets an already-resolved discovery record be carried
+ * through (send 的 pair 回退路径复用首次解析结果，审查 P3：否则二次
+ * applyRuntimeDiscovery 因 args.url 已置返回 undefined，会跳过版本兼容门
+ * 与握手失败清理)。
  */
-export async function connectForCommand(args: CliArgs): Promise<CliRpcClient> {
-  const discovery = applyRuntimeDiscovery(args)
+export async function connectForCommand(
+  args: CliArgs,
+  appliedDiscovery?: AppliedRuntimeDiscovery,
+): Promise<CliRpcClient> {
+  const discovery = appliedDiscovery ?? applyRuntimeDiscovery(args)
   if (!args.url) {
     throw new Error(
       'Polo App is not running. Start it with `polo app`, '
@@ -767,28 +775,36 @@ export async function connectForCommand(args: CliArgs): Promise<CliRpcClient> {
 }
 
 /**
- * send 的逐命令 token 规则（POO-669 补丁 25 + r2.1 修正 3）：有本地配对
- * 用 pair secret（paired 类），否则走既有 discovery 路径（legacy-cli）。
- * 握手 AUTH_FAILED（pair）→ 删本地 pair 文件 → 回退 discovery 重连一次
- * （stderr 提示一次）→ 按回退结果退出；discovery 的握手 AUTH_FAILED 保持
- * 今日行为。workspaceId 顺序：--workspace → pair 文件 → resolveWorkspace
- * （后者仅 discovery 回退路径里既有逻辑使用）。
+ * send 的逐命令 token 规则（POO-669 补丁 25 + r2.1 修正 3；审查 P1-1 收紧
+ * 端点门）：pair secret 只允许发给本机 discovery 端点——先读本地配对文件，
+ * 再解析 discovery，两者都可用才用 pair secret 握手。显式 --url、env
+ * POLO_AI_SERVER_URL（applyRuntimeDiscovery 直接返回 undefined）与任何显式
+ * token（--token 或 env，含空值判断）路径绝不发 pair secret，其握手
+ * AUTH_FAILED 也绝不删本地 pair 文件。pair 握手 AUTH_FAILED（仅 discovery
+ * 端点可达）→ 删本地 pair 文件 → 回退 discovery 重连一次（stderr 提示一
+ * 次）→ 按回退结果退出，回退把首次解析出的 discovery 传下去（保版本兼容
+ * 门与失败清理，审查 P3）；discovery 的握手 AUTH_FAILED 保持今日行为。
+ * workspaceId 顺序：--workspace → pair 文件 → resolveWorkspace（后者仅
+ * discovery 回退路径里既有逻辑使用）。
  */
 export async function connectSendClient(args: CliArgs): Promise<CliRpcClient> {
-  if (args.explicitToken) return connectForCommand(args)
+  // 显式 token（--token 或 env POLO_AI_SERVER_TOKEN）绝不消费配对文件。
+  if (args.explicitToken || args.token) return connectForCommand(args)
   const { pair, warning } = readCliPairFile()
   if (warning) process.stderr.write(`Warning: ${warning}\n`)
   if (!pair) return connectForCommand(args)
 
+  // 端点门（审查 P1-1）：只有 discovery 真值（本机发现端点）才允许用
+  // pair secret；--url / env URL 在这里拿不到 discovery，直接走既有连接。
   const discovery = applyRuntimeDiscovery(args)
-  if (!args.url) return connectForCommand(args)
+  if (!discovery) return connectForCommand(args)
 
   const client = new CliRpcClient(args.url, {
     token: pair.secret,
     workspaceId: args.workspace ?? (pair.workspaceId || undefined),
     requestTimeout: args.timeout,
     connectTimeout: args.timeout,
-    expectedServerVersion: discovery ? cliVersion : undefined,
+    expectedServerVersion: cliVersion,
   })
   try {
     await client.connect()
@@ -798,7 +814,7 @@ export async function connectSendClient(args: CliArgs): Promise<CliRpcClient> {
     if (isAuthFailedError(error)) {
       removeCliPairFile()
       writeProgress(i18n.t('cli.externalAccess.hint.sendFallback'), { quiet: args.quiet })
-      return connectForCommand(args)
+      return connectForCommand(args, discovery)
     }
     throw new Error(handshakeFailureMessage(error, discovery))
   }

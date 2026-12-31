@@ -279,3 +279,20 @@ describe('extractInvokeChannelLiterals (review P2-5: invokeWithTimeout shapes)',
     expect(extractInvokeChannelLiterals(snippet)).toEqual([])
   })
 })
+
+describe('extractDottedIdLiterals（POO-667 审查后修正：三段式 id 必须被吃进去）', () => {
+  it('two- and three-segment ids both extracted; prose ids in comments also count (documented)', async () => {
+    const { extractDottedIdLiterals } = await import('../check-capability-manifest.ts')
+    const source = [
+      "export const CLI_CAPABILITY_IDS = [",
+      "  'project.list',",
+      "  'connector.feishu.connect',",
+      "  'library.upload',",
+      "] as const",
+    ].join('\n')
+    const ids = extractDottedIdLiterals(source)
+    expect(ids.has('project.list')).toBe(true)
+    expect(ids.has('connector.feishu.connect')).toBe(true)
+    expect(ids.has('library.upload')).toBe(true)
+  })
+})
