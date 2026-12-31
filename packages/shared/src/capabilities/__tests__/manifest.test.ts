@@ -32,7 +32,8 @@ import {
 const LOCALES = ['de', 'en', 'es', 'hu', 'ja', 'pl', 'zh-Hans'] as const
 
 function loadLocale(code: (typeof LOCALES)[number]): Record<string, string> {
-  const path = join(import.meta.dir, '..', '..', '..', 'i18n', 'locales', `${code}.json`)
+  // __tests__ → capabilities → src → packages/shared/src/i18n/locales
+  const path = join(import.meta.dir, '..', '..', '..', 'src', 'i18n', 'locales', `${code}.json`)
   return JSON.parse(readFileSync(path, 'utf8')) as Record<string, string>
 }
 
