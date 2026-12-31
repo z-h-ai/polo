@@ -123,10 +123,19 @@ export type PairStatusOutcome =
  */
 export class PairStore {
   private readonly path: string
+  private readonly clock: () => Date
   private cached: PairFile | null = null
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options?: { now?: () => Date }) {
     this.path = filePath
+    // 可注入时钟：过期清扫/lastSeen/撤销的时间基准与「记录字段写入的
+    // now 参数」同源——混用真实时钟会把测试注入的历史时刻立刻判过期。
+    this.clock = options?.now ?? (() => new Date())
+  }
+
+  /** 统一时钟入口（注入点；生产=真实时间）。 */
+  private clockNow(): Date {
+    return this.clock()
   }
 
   /** 测试隔离用。 */
@@ -183,9 +192,10 @@ export class PairStore {
   private sweepExpired(): void {
     const file = this.cached
     if (!file) return
+    const now = this.clockNow().getTime()
     let changed = false
     for (const pair of file.pairs) {
-      if (pair.status === 'pending' && pair.expiresAt && Date.parse(pair.expiresAt) <= Date.now()) {
+      if (pair.status === 'pending' && pair.expiresAt && Date.parse(pair.expiresAt) <= now) {
         pair.status = 'expired'
         changed = true
       }
@@ -229,7 +239,7 @@ export class PairStore {
   touchLastSeen(pairId: string, now?: Date): void {
     const pair = this.findPair(pairId)
     if (!pair) return
-    const stamp = (now ?? new Date()).toISOString()
+    const stamp = (now ?? this.clockNow()).toISOString()
     if (pair.lastSeenAt === stamp) return
     pair.lastSeenAt = stamp
     this.save()
@@ -263,7 +273,7 @@ export class PairStore {
       // 第 4 条：RATE_LIMITED，不建立记录（AC-C1-21）。
       return { ok: false, error: 'EXT_ACCESS_RATE_LIMITED' }
     }
-    const now = input.now ?? new Date()
+    const now = input.now ?? this.clockNow()
     const expiresAt = new Date(now.getTime() + PAIR_REQUEST_TTL_MS)
     file.pairs.push({
       pairId: input.pairId,
@@ -282,7 +292,7 @@ export class PairStore {
     const pair = this.findPair(pairId)
     if (!pair || pair.status !== 'pending') return false
     pair.status = 'approved'
-    pair.approvedAt = (now ?? new Date()).toISOString()
+    pair.approvedAt = (now ?? this.clockNow()).toISOString()
     pair.approvedByAccountId = approvedBy.accountId
     pair.approvedByWorkspaceId = approvedBy.workspaceId
     this.save()
@@ -304,7 +314,7 @@ export class PairStore {
     if (!pair) return false
     if (pair.status === 'revoked') return false
     pair.status = 'revoked'
-    pair.revokedAt = (now ?? new Date()).toISOString()
+    pair.revokedAt = (now ?? this.clockNow()).toISOString()
     this.save()
     return true
   }

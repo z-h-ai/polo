@@ -1,0 +1,300 @@
+/**
+ * POO-668 C1 — invokeCapability 总闸单测。
+ *
+ * 覆盖：清单与出口校验（UNKNOWN/UNAVAILABLE/未装配）、cli 配对在途复核
+ * （disabled/revoked/pending/missing）、计划模式拒写与只读放行
+ * （AC-C1-9/10）、desktop-turn 高危确认三路（approved/denied/unavailable）、
+ * app-level 三路（approved/denied/timeout/unavailable——AC-C1-5）、
+ * 可信 scope 缺失（SCOPE_REQUIRED）、执行器抛错兜底、审计 outcome 单行。
+ */
+
+import { describe, expect, it, beforeEach, afterEach } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { invokeCapability, registerCapabilityExecutor, unregisterCapabilityExecutor, registeredCapabilityExecutorIds, configureCapabilityGate, resetCapabilityGate, READ_ONLY_CAPABILITY_IDS } from '../capability-registry'
+import type { CapabilityCaller, CapabilityConfirmContext, CapabilityInvokeInput } from '../types'
+import { PairStore } from '../pair-store'
+import { hashPairSecret } from '../pair-store'
+import { AuditLog } from '../audit'
+import { AppLevelConfirmationService } from '../confirmation'
+import type { AuditLine } from '@polo-ai/shared/protocol'
+
+function chatCaller(overrides: Partial<Extract<CapabilityCaller, { kind: 'chat' }>> = {}): CapabilityCaller {
+  return { kind: 'chat', sessionId: 'sess-1', turnSource: 'desktop', pairedCaller: false, planMode: false, ...overrides }
+}
+
+function cliCaller(pairId = 'pair-1'): CapabilityCaller {
+  return { kind: 'cli', pairId, clientId: 'client-1' }
+}
+
+const desktopConfirm = (fn: () => Promise<boolean>): CapabilityConfirmContext => ({
+  kind: 'desktop-turn',
+  sessionId: 'sess-1',
+  request: fn,
+})
+const appConfirm = (signal?: AbortSignal): CapabilityConfirmContext => ({
+  kind: 'app-level',
+  signal,
+  callerClientId: 'client-1',
+})
+
+describe('invokeCapability 总闸', () => {
+  let root: string
+  let pairStore: PairStore
+  let audit: AuditLog
+  const auditLines: AuditLine[] = []
+  // 审计落盘替身：直接观测 append 返回行。
+  let auditAppendSpy: AuditLog
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'extaccess-registry-'))
+    pairStore = new PairStore(join(root, 'external-access', 'pairs.json'), { now: () => new Date('2026-01-01T00:00:00Z') })
+    auditAppendSpy = new AuditLog(join(root, 'external-access', 'audit.jsonl'))
+    const realAppend = auditAppendSpy.append.bind(auditAppendSpy)
+    auditAppendSpy.append = (input: Parameters<AuditLog['append']>[0]) => {
+      const line = realAppend(input)
+      if (line) auditLines.push(line)
+      return line
+    }
+    audit = auditAppendSpy
+    auditLines.length = 0
+    configureCapabilityGate({
+      pairStore,
+      audit,
+      resolveScope: () => ({ accountId: 'acc-1', productSpaceId: 'space-1', workspaceId: 'ws-1' }),
+      resolveChatProjectId: () => 'proj-1',
+    })
+  })
+
+  afterEach(() => {
+    // 注册表是模块级的：逐个卸载，测试间不互相污染。
+    for (const id of registeredCapabilityExecutorIds()) {
+      unregisterCapabilityExecutor(id)
+    }
+    resetCapabilityGate()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  function registerEcho(id: string): void {
+    registerCapabilityExecutor(id, async args => ({ ok: true, data: args, message: 'done' }))
+  }
+
+  function seedApprovedPair(pairId = 'pair-1'): void {
+    pairStore.requestPair({ pairId, name: 'dev-cli', secretHash: hashPairSecret(`secret-${pairId}`), workspaceId: 'ws-1' })
+    pairStore.approvePair(pairId, { accountId: 'acc-1', workspaceId: 'ws-1' })
+  }
+
+  const invoke = (input: Partial<CapabilityInvokeInput>): ReturnType<typeof invokeCapability> =>
+    invokeCapability({
+      id: 'project.list',
+      args: {},
+      caller: chatCaller(),
+      confirm: desktopConfirm(async () => true),
+      ...input,
+    } as CapabilityInvokeInput)
+
+  // ---- 清单与出口 -----------------------------------------------------------
+
+  it('未登记 id → CAPABILITY_UNKNOWN + 审计 denied', async () => {
+    const result = await invoke({ id: 'nope.nope' })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_CAPABILITY_UNKNOWN' })
+    expect(auditLines[0]).toMatchObject({ outcome: 'denied', errorCode: 'EXT_ACCESS_CAPABILITY_UNKNOWN', source: 'chat' })
+  })
+
+  it('not_exposed / 执行器未装配 → CAPABILITY_UNAVAILABLE', async () => {
+    const blocked = await invoke({ id: 'project.delete' })
+    expect(blocked).toMatchObject({ ok: false, error: 'EXT_ACCESS_CAPABILITY_UNAVAILABLE' })
+    const unregistered = await invoke({ id: 'project.list' })
+    expect(unregistered).toMatchObject({ ok: false, error: 'EXT_ACCESS_CAPABILITY_UNAVAILABLE' })
+  })
+
+  // ---- cli 配对在途复核 -----------------------------------------------------
+
+  it('cli：撤销后放行前/执行前复核 → PAIR_REVOKED（AC-C1-4 在途被拒）', async () => {
+    seedApprovedPair()
+    registerEcho('project.list')
+    const okResult = await invoke({ caller: cliCaller(), confirm: appConfirm() })
+    expect(okResult.ok).toBe(true)
+    pairStore.revokePair('pair-1')
+    const revoked = await invoke({ caller: cliCaller(), confirm: appConfirm() })
+    expect(revoked).toMatchObject({ ok: false, error: 'EXT_ACCESS_PAIR_REVOKED' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'denied', errorCode: 'EXT_ACCESS_PAIR_REVOKED', pairId: 'pair-1' })
+  })
+
+  it('cli：pending / 不存在 → PAIR_REQUIRED；总开关关 → DISABLED', async () => {
+    registerEcho('project.list')
+    pairStore.requestPair({ pairId: 'pair-p', name: 'n', secretHash: hashPairSecret('s'), workspaceId: 'ws-1' })
+    // registry 层把 pending 并入 PAIR_REQUIRED（PAIR_PENDING 由 invoke handler
+    // 在放行前细分——补丁 36 的 pairStatus 才回 pending 态）。
+    const pending = await invoke({ id: 'project.list', caller: cliCaller('pair-p'), confirm: appConfirm() })
+    expect(pending).toMatchObject({ ok: false, error: 'EXT_ACCESS_PAIR_REQUIRED' })
+    const missing = await invoke({ id: 'project.list', caller: cliCaller('pair-x'), confirm: appConfirm() })
+    expect(missing).toMatchObject({ ok: false, error: 'EXT_ACCESS_PAIR_REQUIRED' })
+    pairStore.setEnabled(false)
+    seedApprovedPair()
+    const disabled = await invoke({ id: 'project.list', caller: cliCaller(), confirm: appConfirm() })
+    expect(disabled).toMatchObject({ ok: false, error: 'EXT_ACCESS_DISABLED' })
+  })
+
+  // ---- 计划模式（AC-C1-9/10）-----------------------------------------------
+
+  it('计划模式：写工具被拒（无卡——不触确认回调）；只读工具可用（AC-C1-10）', async () => {
+    let confirmCalls = 0
+    registerEcho('project.create')
+    const writeDenied = await invoke({
+      id: 'project.create',
+      caller: chatCaller({ planMode: true }),
+      confirm: desktopConfirm(async () => { confirmCalls++; return true }),
+    })
+    expect(writeDenied).toMatchObject({ ok: false, error: 'plan_mode_read_only' })
+    expect(writeDenied.message).toContain('只读')
+    // 确认从未被触发（先拒写后确认）。
+    expect(confirmCalls).toBe(0)
+    registerEcho('project.list')
+    const readOk = await invoke({ caller: chatCaller({ planMode: true }) })
+    expect(readOk.ok).toBe(true)
+    expect(READ_ONLY_CAPABILITY_IDS.has('project.list')).toBe(true)
+  })
+
+  it('非计划模式 high 工具照常走确认（AC-C1-9 allow-all 弹卡）', async () => {
+    registerEcho('connector.feishu.connect')
+    let confirmCalls = 0
+    const result = await invoke({
+      id: 'connector.feishu.connect',
+      confirm: desktopConfirm(async () => { confirmCalls++; return true }),
+    })
+    expect(result.ok).toBe(true)
+    expect(confirmCalls).toBe(1)
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_approved', capability: 'connector.feishu.connect', source: 'chat' })
+  })
+
+  // ---- desktop-turn 确认（AC-C1-9）----------------------------------------
+
+  it('desktop-turn：拒绝与不可用两路（denied / confirm_unavailable）', async () => {
+    registerEcho('connector.feishu.connect')
+    const denied = await invoke({
+      id: 'connector.feishu.connect',
+      confirm: desktopConfirm(async () => false),
+    })
+    expect(denied).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_DENIED' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_denied' })
+    const unavailable = await invoke({
+      id: 'connector.feishu.connect',
+      confirm: desktopConfirm(async () => { throw new Error('no interactive turn') }),
+    })
+    expect(unavailable).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_unavailable' })
+  })
+
+  it('desktop-turn：request 载荷带能力 id/标题键/摘要（卡面素材）', async () => {
+    registerEcho('connector.feishu.connect')
+    let captured: { capabilityId: string; titleKey: string; summary: string } | null = null
+    await invoke({
+      id: 'connector.feishu.connect',
+      confirm: desktopConfirm(async req => {
+        captured = req
+        return true
+      }),
+    })
+    expect(captured!.capabilityId).toBe('connector.feishu.connect')
+    expect(captured!.titleKey).toBe('capability.connector.feishu.connect.title')
+    expect(captured!.summary).toContain('飞书')
+  })
+
+  // ---- app-level 确认（AC-C1-5 三路径）------------------------------------
+
+  it('app-level 完整批准流：present → resolveConfirm(true) → 执行 → confirm_approved', async () => {
+    seedApprovedPair()
+    const pendingIds: string[] = []
+    const confirmations = new AppLevelConfirmationService({
+      present: presentation => { pendingIds.push(presentation.requestId) },
+    })
+    configureCapabilityGate({ confirmations })
+    registerEcho('connector.feishu.connect')
+    const pending = invoke({ id: 'connector.feishu.connect', caller: cliCaller(), confirm: appConfirm() })
+    await new Promise(r => setTimeout(r, 10))
+    expect(pendingIds).toHaveLength(1)
+    expect(confirmations.resolveConfirm(pendingIds[0]!, true)).toBe(true)
+    const result = await pending
+    expect(result.ok).toBe(true)
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_approved', source: 'cli-direct', pairId: 'pair-1' })
+  })
+
+  it('app-level 拒绝流：present → resolveConfirm(false) → confirm_denied', async () => {
+    seedApprovedPair()
+    const pendingIds: string[] = []
+    const confirmations = new AppLevelConfirmationService({
+      present: presentation => { pendingIds.push(presentation.requestId) },
+    })
+    configureCapabilityGate({ confirmations })
+    registerEcho('connector.feishu.connect')
+    const pending = invoke({ id: 'connector.feishu.connect', caller: cliCaller(), confirm: appConfirm() })
+    await new Promise(r => setTimeout(r, 10))
+    confirmations.resolveConfirm(pendingIds[0]!, false)
+    const result = await pending
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_DENIED' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_denied' })
+  })
+
+  it('app-level 断连：cancelConfirmsForClient → confirm_unavailable 不执行（AC-C1-19）', async () => {
+    seedApprovedPair()
+    const confirmations = new AppLevelConfirmationService({ present: () => {} })
+    configureCapabilityGate({ confirmations })
+    registerEcho('connector.feishu.connect')
+    const pending = invoke({ id: 'connector.feishu.connect', caller: cliCaller(), confirm: appConfirm() })
+    await new Promise(r => setTimeout(r, 10))
+    confirmations.cancelConfirmsForClient('client-1')
+    const result = await pending
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'confirm_unavailable' })
+  })
+
+  it('app-level 呈现器缺失（未装配 confirmations）→ confirm_unavailable', async () => {
+    seedApprovedPair()
+    configureCapabilityGate({ confirmations: undefined })
+    registerEcho('connector.feishu.connect')
+    const result = await invoke({ id: 'connector.feishu.connect', caller: cliCaller(), confirm: appConfirm() })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_CONFIRM_UNAVAILABLE' })
+  })
+
+  // ---- scope 与执行 ---------------------------------------------------------
+
+  it('可信 scope 缺失 → SCOPE_REQUIRED（denied 审计）', async () => {
+    registerEcho('project.list')
+    configureCapabilityGate({ resolveScope: () => null })
+    const result = await invoke({})
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_SCOPE_REQUIRED' })
+  })
+
+  it('执行器拿到可信 scope 与会话项目绑定；抛错兜成 ok:false（failed 审计）', async () => {
+    registerCapabilityExecutor('project.list', async (_args, execCtx) => {
+      expect(execCtx.scope).toEqual({ accountId: 'acc-1', productSpaceId: 'space-1', workspaceId: 'ws-1' })
+      expect(execCtx.projectId).toBe('proj-1')
+      return { ok: true, data: null, message: 'ok' }
+    })
+    const okResult = await invoke({})
+    expect(okResult.ok).toBe(true)
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'allowed' })
+
+    registerCapabilityExecutor('project.archive', async () => { throw new Error('boom') })
+    const failed = await invoke({ id: 'project.archive' })
+    expect(failed).toMatchObject({ ok: false, error: 'EXT_ACCESS_CAPABILITY_UNAVAILABLE' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'failed' })
+  })
+
+  it('standard 业务失败 → ok:false 透传 + failed 审计（AC-C1-5 审计含失败）', async () => {
+    registerCapabilityExecutor('project.list', async () => ({ ok: false, error: 'pm_forbidden', message: '非管理员' }))
+    const result = await invoke({})
+    expect(result).toMatchObject({ ok: false, error: 'pm_forbidden', message: '非管理员' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'failed', errorCode: 'pm_forbidden', capability: 'project.list' })
+  })
+
+  it('重复注册抛错；清单外 id 拒注册（装配期暴露拼错）', () => {
+    registerEcho('project.list')
+    expect(() => registerEcho('project.list')).toThrow(/already registered/)
+    expect(() => registerCapabilityExecutor('nope.nope', async () => ({ ok: true, data: null, message: '' }))).toThrow(/not in manifest/)
+    unregisterCapabilityExecutor('project.list')
+    expect(invokeCapability({ id: 'project.list', args: {}, caller: chatCaller(), confirm: desktopConfirm(async () => true) })).toBeInstanceOf(Promise)
+  })
+})

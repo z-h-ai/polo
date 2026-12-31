@@ -90,19 +90,28 @@ function coded(code: string, message: string): Error {
  * 预授权通道收 legacy-cli/paired/renderer/browser；invoke 只收 paired；
  * 管理通道只收 renderer（外加窗口解析）。失败一律抛 coded error：
  * caller 缺失按 missingCode（invoke=PAIR_REQUIRED、管理=RENDERER_REQUIRED、
- * 预授权=CHANNEL_NOT_ALLOWED）；remote 一律 CHANNEL_NOT_ALLOWED。
+ * 预授权=CHANNEL_NOT_ALLOWED）；remote 一律 CHANNEL_NOT_ALLOWED；
+ * 其余类别默认 CHANNEL_NOT_ALLOWED，kindCodes 可逐类覆写（补丁 19 表：
+ * 管理通道 paired/legacy-cli → RENDERER_REQUIRED）。
  */
 function selfCheckCaller(
   ctx: RequestContext,
-  opts: { allowed: (kind: RequestContextCaller['kind']) => boolean; missingCode: string; missingMessage?: string },
+  opts: {
+    allowed: (kind: RequestContextCaller['kind']) => boolean
+    missingCode: string
+    missingMessage?: string
+    /** 逐类覆写拒绝码（与补丁 19 策略表对齐）。 */
+    kindCodes?: Partial<Record<RequestContextCaller['kind'], string>>
+  },
 ): { caller: RequestContextCaller } {
   const caller = ctx.caller
   if (!caller) throw coded(opts.missingCode, opts.missingMessage ?? '调用方身份缺失（外部访问通道需要经 WS 握手调用）')
   if (caller.kind === 'remote') throw coded('EXT_ACCESS_CHANNEL_NOT_ALLOWED', '外部访问通道不接受远程连接')
   if (!opts.allowed(caller.kind)) {
-    const code = caller.kind === 'legacy-cli' && opts.missingCode === 'EXT_ACCESS_PAIR_REQUIRED'
-      ? 'EXT_ACCESS_PAIR_REQUIRED'
-      : 'EXT_ACCESS_CHANNEL_NOT_ALLOWED'
+    const code = opts.kindCodes?.[caller.kind]
+      ?? (caller.kind === 'legacy-cli' && opts.missingCode === 'EXT_ACCESS_PAIR_REQUIRED'
+        ? 'EXT_ACCESS_PAIR_REQUIRED'
+        : 'EXT_ACCESS_CHANNEL_NOT_ALLOWED')
     throw coded(code, `该通道不允许 ${caller.kind} 类调用方`)
   }
   return { caller }
@@ -286,7 +295,11 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
 
   // ---- pairRespond（渲染方批准/拒绝） -------------------------------------
   server.handle(CH.PAIR_RESPOND, async (ctx, pairId: string, allow: boolean) => {
-    selfCheckCaller(ctx, { allowed: kind => kind === 'renderer', missingCode: 'EXT_ACCESS_RENDERER_REQUIRED' })
+    selfCheckCaller(ctx, {
+      allowed: kind => kind === 'renderer',
+      missingCode: 'EXT_ACCESS_RENDERER_REQUIRED',
+      kindCodes: { paired: 'EXT_ACCESS_RENDERER_REQUIRED', 'legacy-cli': 'EXT_ACCESS_RENDERER_REQUIRED' },
+    })
     assertRendererWindow(ctx, deps)
     if (typeof pairId !== 'string' || typeof allow !== 'boolean') {
       throw coded('validation_error', 'pairRespond 需要 (pairId: string, allow: boolean)')
@@ -315,7 +328,11 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
 
   // ---- listPairs（渲染方设置页） ------------------------------------------
   server.handle(CH.LIST_PAIRS, async (ctx) => {
-    selfCheckCaller(ctx, { allowed: kind => kind === 'renderer', missingCode: 'EXT_ACCESS_RENDERER_REQUIRED' })
+    selfCheckCaller(ctx, {
+      allowed: kind => kind === 'renderer',
+      missingCode: 'EXT_ACCESS_RENDERER_REQUIRED',
+      kindCodes: { paired: 'EXT_ACCESS_RENDERER_REQUIRED', 'legacy-cli': 'EXT_ACCESS_RENDERER_REQUIRED' },
+    })
     assertRendererWindow(ctx, deps)
     return { enabled: deps.pairStore.isEnabled(), pairs: deps.pairStore.listPairs() }
   })
@@ -352,7 +369,11 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
 
   // ---- setEnabled（渲染方总开关） -----------------------------------------
   server.handle(CH.SET_ENABLED, async (ctx, enabled: boolean) => {
-    selfCheckCaller(ctx, { allowed: kind => kind === 'renderer', missingCode: 'EXT_ACCESS_RENDERER_REQUIRED' })
+    selfCheckCaller(ctx, {
+      allowed: kind => kind === 'renderer',
+      missingCode: 'EXT_ACCESS_RENDERER_REQUIRED',
+      kindCodes: { paired: 'EXT_ACCESS_RENDERER_REQUIRED', 'legacy-cli': 'EXT_ACCESS_RENDERER_REQUIRED' },
+    })
     assertRendererWindow(ctx, deps)
     if (typeof enabled !== 'boolean') {
       throw coded('validation_error', 'setEnabled 需要 (enabled: boolean)')
@@ -364,7 +385,11 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
 
   // ---- confirmRespond（渲染方回应应用级高危确认） --------------------------
   server.handle(CH.CONFIRM_RESPOND, async (ctx, requestId: string, allow: boolean) => {
-    selfCheckCaller(ctx, { allowed: kind => kind === 'renderer', missingCode: 'EXT_ACCESS_RENDERER_REQUIRED' })
+    selfCheckCaller(ctx, {
+      allowed: kind => kind === 'renderer',
+      missingCode: 'EXT_ACCESS_RENDERER_REQUIRED',
+      kindCodes: { paired: 'EXT_ACCESS_RENDERER_REQUIRED', 'legacy-cli': 'EXT_ACCESS_RENDERER_REQUIRED' },
+    })
     assertRendererWindow(ctx, deps)
     if (typeof requestId !== 'string' || typeof allow !== 'boolean') {
       throw coded('validation_error', 'confirmRespond 需要 (requestId: string, allow: boolean)')
@@ -375,7 +400,11 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
 
   // ---- auditTail（渲染方审计区块） ----------------------------------------
   server.handle(CH.AUDIT_TAIL, async (ctx, limit?: number) => {
-    selfCheckCaller(ctx, { allowed: kind => kind === 'renderer', missingCode: 'EXT_ACCESS_RENDERER_REQUIRED' })
+    selfCheckCaller(ctx, {
+      allowed: kind => kind === 'renderer',
+      missingCode: 'EXT_ACCESS_RENDERER_REQUIRED',
+      kindCodes: { paired: 'EXT_ACCESS_RENDERER_REQUIRED', 'legacy-cli': 'EXT_ACCESS_RENDERER_REQUIRED' },
+    })
     assertRendererWindow(ctx, deps)
     const capped = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
       ? Math.min(Math.trunc(limit), 200)
