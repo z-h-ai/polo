@@ -710,23 +710,32 @@ async function main() {
   ;(result.mockMcp as { port: number }).port = mockMcp.port
   const originalFetch = globalThis.fetch
   originalFetchRef = originalFetch
+  // 评审修复 P3: the zero-real-network fence is now REAL prevention — only
+  // the loopback mock may pass. A seat host the redirect list misses (or any
+  // stray fetch to an internet host) throws here, so a leak fails the
+  // journey loudly instead of silently leaving the machine.
+  const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
   const redirectingFetch = (input: unknown, init?: unknown): Promise<Response> => {
+    const href = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.href
+        : typeof input === 'object' && input !== null && 'url' in input
+          ? String((input as { url: unknown }).url)
+          : null
+    let parsed: URL | null = null
     try {
-      const href = typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.href
-          : typeof input === 'object' && input !== null && 'url' in input
-            ? String((input as { url: unknown }).url)
-            : null
-      const parsed = href !== null ? new URL(href) : null
-      if (parsed !== null && MOCK_MCP_HOSTS.includes(parsed.hostname)) {
-        // Encode the ORIGINAL host as the first path segment — the loopback
-        // request's Host header would be 127.0.0.1, and the mock routes the
-        // MCP host vs the OAuth-discovery host by that segment.
-        return originalFetch(`http://127.0.0.1:${mockMcp.port}/${parsed.hostname}${parsed.pathname}${parsed.search}`, init as RequestInit | undefined)
-      }
-    } catch { /* fall through to the untouched fetch */ }
+      parsed = href !== null ? new URL(href) : null
+    } catch { parsed = null }
+    if (parsed !== null && MOCK_MCP_HOSTS.includes(parsed.hostname)) {
+      // Encode the ORIGINAL host as the first path segment — the loopback
+      // request's Host header would be 127.0.0.1, and the mock routes the
+      // MCP host vs the OAuth-discovery host by that segment.
+      return originalFetch(`http://127.0.0.1:${mockMcp.port}/${parsed.hostname}${parsed.pathname}${parsed.search}`, init as RequestInit | undefined)
+    }
+    if (parsed === null || !LOOPBACK_HOSTS.has(parsed.hostname)) {
+      throw new Error(`poo486-connectors harness refused a non-loopback fetch (zero real network): ${href ?? '<unparseable request input>'}`)
+    }
     return originalFetch(input as RequestInfo | URL, init as RequestInit | undefined)
   }
   globalThis.fetch = redirectingFetch as typeof globalThis.fetch
@@ -742,13 +751,16 @@ async function main() {
   }
 
   // ── REAL RPC transport: WsRpcServer + REAL connectors handler glue ──
+  // 评审修复 P3: no explicit handlerTimeoutMs override — the harness rides
+  // the PRODUCTION per-channel timeouts (getRpcRequestTimeoutMs; the OAuth
+  // channel rides the relaxed 10-minute box), so a future OAuth success
+  // journey is never fenced into the default 30s.
   rpcServer = new WsRpcServer({
     port: RPC_PORT,
     host: '127.0.0.1',
     requireAuth: false,
     serverId: 'poo486-harness',
     serverVersion: 'poo486-harness',
-    handlerTimeoutMs: 30000,
   })
   await rpcServer.listen()
   // POO-513 U8: record auth-window/external opens (C9's 补开页 assertion) —

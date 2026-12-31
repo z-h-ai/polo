@@ -34,7 +34,7 @@
  * discipline (1260px canvas, 44px side padding).
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { useAtomValue } from 'jotai'
@@ -175,6 +175,15 @@ export function ConnectorMarketView() {
     ? getToolConnectorPackage(toolWizardConnectorId) ?? null
     : null
 
+  // 评审修复 P3: a STABLE onOpenChange for the wizard — its success-linger
+  // timer effect depends on this callback, and an inline arrow (a fresh
+  // identity per render) would reset the 1.2s linger timer on every
+  // re-render (a CHANGED push during the linger could starve the auto-close).
+  // dismissToolWizard is referentially stable (useCallback in the hook).
+  const handleWizardOpenChange = useCallback((open: boolean): void => {
+    if (!open) dismissToolWizard()
+  }, [dismissToolWizard])
+
   return (
     <div className="h-full min-h-0 overflow-y-auto" data-testid="connector-market-view">
       <div className="mx-auto flex min-h-full w-full max-w-[1260px] flex-col px-[44px] pb-[46px] pt-[40px]">
@@ -261,7 +270,7 @@ export function ConnectorMarketView() {
         open={toolWizardConnectorId !== null}
         pkg={toolWizardPkg}
         failure={lastToolFailure}
-        onOpenChange={(open) => { if (!open) dismissToolWizard() }}
+        onOpenChange={handleWizardOpenChange}
       />
 
       <WechatConnectModal

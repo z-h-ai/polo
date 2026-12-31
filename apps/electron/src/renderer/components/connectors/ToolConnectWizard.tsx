@@ -26,6 +26,14 @@
  *
  * Cancel is not a failure: a user cancel surfaces nothing and returns the
  * wizard to its credentials step (the messaging flows' U4-D-2 discipline).
+ *
+ * 评审修复 (P2-1/P2-2/P2-3): both async continuations (connect + oauth) are
+ * generation-guarded — every open starts a NEW session and a settle landing
+ * after a close/seat-switch is dropped, so a cancelled→re-opened wizard never
+ * inherits the stale session's phase or copy. Leaving oauth-waiting by ANY
+ * path (not just the button) cancels the flow Main-side, and a cancel THIS
+ * session initiated silences the settle regardless of the reject's copy (the
+ * literal match stays only the backstop for a flow-side cancel).
  */
 
 import * as React from 'react'
@@ -99,12 +107,21 @@ export function ToolConnectWizard({ open, pkg, failure, onOpenChange }: ToolConn
   const failureRef = React.useRef<ToolConnectFailure | null>(null)
   failureRef.current = failure
 
-  // Every open/close (or seat switch) resets the machine — closing RESETS
-  // too, so a later re-open never paints one stale frame of the previous
-  // session's phase (e.g. its success box). A re-open into a seat whose
-  // connect RPC is still in flight stays on the credentials step — the
-  // card/push re-syncs the outcome (WechatConnectModal discipline).
+  // Every open/close (or seat switch) starts a NEW session: the machine
+  // resets — closing RESETS too, so a later re-open never paints one stale
+  // frame of the previous session's phase (e.g. its success box); a re-open
+  // into a seat whose connect RPC is still in flight stays on the
+  // credentials step, the card/push re-syncs the outcome
+  // (WechatConnectModal discipline) — AND the generation ticks, so an async
+  // continuation of a PREVIOUS session (评审修复 P2-1: its connect/oauth
+  // settle landing after the close) drops its outcome instead of rewriting
+  // the new session's phase. The cancel intent is a per-session fact and
+  // resets with it.
+  const openGenerationRef = React.useRef(0)
+  const cancelIntentRef = React.useRef(false)
   React.useEffect(() => {
+    openGenerationRef.current += 1
+    cancelIntentRef.current = false
     setPhase('credentials')
     setValues({})
     setErrorText(null)
@@ -126,23 +143,46 @@ export function ToolConnectWizard({ open, pkg, failure, onOpenChange }: ToolConn
     return () => window.clearTimeout(timer)
   }, [open, phase, onOpenChange])
 
+  // 评审修复 P2-2: leaving the oauth-waiting step by ANY path — the wizard's
+  // own cancel button, a close, a seat/scope switch (open or connectorId
+  // flips) or a full unmount (⌘W) — must cancel the in-flight OAuth
+  // Main-side, or the main process keeps an orphan browser page until its
+  // watchdog fires a surprise toast. The mirror ref (plain render-body
+  // assignment, refreshed before effects rerun) dodges the cleanup effect's
+  // stale closure; the button path simply double-sends — cancelToolOAuth is
+  // idempotent (card B).
+  const oauthWaitingRef = React.useRef(false)
+  oauthWaitingRef.current = phase === 'oauth-waiting'
+  React.useEffect(() => {
+    return () => {
+      if (!oauthWaitingRef.current || !connectorId) return
+      void window.electronAPI.connectorsCancelToolOAuth(connectorId).catch(() => {})
+    }
+  }, [open, connectorId])
+
   if (!open || !pkg || !auth) return null
 
   const pkgName = t(pkg.nameKey)
 
   /** The connect RPC: resolve → success, reject → inline error (the CHANGED
-   * push failure names the honest bucket; the opaque code never renders). */
+   * push failure names the honest bucket; the opaque code never renders).
+   * The continuation is generation-guarded (评审修复 P2-1): a settle landing
+   * after a close/seat-switch belongs to a STALE session and is dropped —
+   * the push/store re-sync the truth. */
   const runConnect = async (): Promise<void> => {
+    const generation = openGenerationRef.current
     setPhase('validating')
     try {
       const row = await window.electronAPI.connectorsConnectTool({
         connectorId: pkg.id,
         ...(auth.kind === 'apikey' ? { fields: values } : {}),
       })
+      if (generation !== openGenerationRef.current) return
       // 连接成功才写行 (card B) — a resolved call means the row is connected.
       if (!row) throw new Error('CONNECTORS_TOOL_CONNECT_FAILED')
       setPhase('success')
     } catch {
+      if (generation !== openGenerationRef.current) return
       setErrorText(wizardErrorCopy(failureRef.current, pkgName, t))
       setPhase('credentials')
     }
@@ -155,19 +195,28 @@ export function ToolConnectWizard({ open, pkg, failure, onOpenChange }: ToolConn
   }
 
   /** The oauth sub-flow: waiting step is cancellable (cancelToolOAuth), the
-   * promise settles the step exactly per card B's semantics (评审修订 8). */
+   * promise settles the step exactly per card B's semantics (评审修订 8).
+   * Generation-guarded like runConnect (评审修复 P2-1). */
   const handleOAuthStart = (): void => {
     setErrorText(null)
     setPhase('oauth-waiting')
+    const generation = openGenerationRef.current
     void (async () => {
       try {
         await window.electronAPI.connectorsStartToolOAuth(pkg.id)
+        if (generation !== openGenerationRef.current) return
         // resolve = 授权完成 → the validation step (connectTool consumes the
         // token handoff Main-side).
         await runConnect()
       } catch (error) {
+        if (generation !== openGenerationRef.current) return
         const message = error instanceof Error ? error.message : String(error)
-        if (message === OAUTH_CANCELLED_MESSAGE) {
+        // 评审修复 P2-3: a cancel THIS session recorded (its own 取消 button)
+        // is the primary criterion — whatever the torn-down flow rejects
+        // with, the settle is a cancel and surfaces nothing. The literal
+        // match stays only the backstop for a flow-side cancel whose copy
+        // may drift (card B's PoloOAuth contract today).
+        if (cancelIntentRef.current || message === OAUTH_CANCELLED_MESSAGE) {
           // A user cancel is not a failure — back to the credentials step,
           // nothing surfaced (U4-D-2 discipline).
           setPhase('credentials')
@@ -181,8 +230,12 @@ export function ToolConnectWizard({ open, pkg, failure, onOpenChange }: ToolConn
 
   const handleCancel = (): void => {
     // Closing during the oauth wait cancels the in-flight flow Main-side
-    // (best-effort) so no orphan browser/flow outlives the modal.
+    // (best-effort) so no orphan browser/flow outlives the modal — and
+    // records the intent: whatever the torn-down flow rejects with after
+    // this, the session treats the settle as a cancel (零文案; the catch's
+    // literal match is only the backstop).
     if (phase === 'oauth-waiting') {
+      cancelIntentRef.current = true
       void window.electronAPI.connectorsCancelToolOAuth(pkg.id).catch(() => {})
     }
     onOpenChange(false)

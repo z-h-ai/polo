@@ -396,6 +396,44 @@ describe('POO-638 TCC-04 ToolConnectWizard OAuth 等待步', () => {
     expect(error.textContent).toBe(i18n.t('connector.fail.reason.toolOauthFailed'))
     expect(screen.getByTestId('tool-wizard-oauth-start')).toBeTruthy()
   })
+
+  it('oauth resolve（授权完成）→ CONNECT_TOOL {connectorId}（零 fields）→ success（OAuth 席 happy path，TC05 对齐）', async () => {
+    // The flow pends on the waiting step until card B's token handoff
+    // resolves it Main-side.
+    const gate: { release: (() => void) | null } = { release: null }
+    connectorsStartToolOAuth.mockImplementation(async () => new Promise<void>(resolve => { gate.release = resolve }))
+    connectorsConnectTool.mockImplementation(async () => row('github', 'connected'))
+    render(wizardTree(GITHUB))
+    fireEvent.click(screen.getByTestId('tool-wizard-oauth-start'))
+    await screen.findByTestId('tool-wizard-oauth-waiting')
+    // Card B resolves → the wizard drives the connect RPC itself with the
+    // bare seat id (an oauth seat carries no fields).
+    await act(async () => { gate.release?.() })
+    await waitFor(() => expect(connectorsConnectTool).toHaveBeenCalledWith({ connectorId: 'github' }))
+    await waitFor(() => expect(screen.getByTestId('tool-wizard-success')).toBeTruthy())
+    // Nothing was cancelled — the flow completed.
+    expect(connectorsCancelToolOAuth).not.toHaveBeenCalled()
+  })
+
+  it('取消意图已置 → reject 文案任意也零文案回表单（意图判据首选，字面量仅兜底）', async () => {
+    const gate: { reject: ((error: Error) => void) | null } = { reject: null }
+    connectorsStartToolOAuth.mockImplementation(async () => new Promise<void>((_resolve, reject) => { gate.reject = reject }))
+    render(wizardTree(GITHUB))
+    fireEvent.click(screen.getByTestId('tool-wizard-oauth-start'))
+    await screen.findByTestId('tool-wizard-oauth-waiting')
+    // The user cancels: the intent is recorded and the cancel RPC rides
+    // (the isolated mount keeps the open prop true, so the reject lands in
+    // the SAME session — as it can in the real close window before the
+    // parent's state update re-renders).
+    fireEvent.click(screen.getByTestId('tool-wizard-cancel'))
+    await waitFor(() => expect(connectorsCancelToolOAuth).toHaveBeenCalledWith('github'))
+    // Card B tears the flow down with an ARBITRARY copy — the intent
+    // criterion, not the literal, must keep this silent.
+    await act(async () => { gate.reject?.(new Error('flow torn down (host id 42)')) })
+    expect(screen.queryByTestId('tool-wizard-error')).toBeNull()
+    expect(screen.getByTestId('tool-wizard-oauth-start')).toBeTruthy()
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
 })
 
 // ---------------------------------------------------------------------------

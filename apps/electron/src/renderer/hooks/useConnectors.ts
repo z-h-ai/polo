@@ -50,7 +50,8 @@ export interface ConnectorsApi {
   lastToolFailure: ToolConnectFailure | null
   /** Opens the credential wizard for ONE tool seat (card or toast retry). */
   requestToolConnect: (connectorId: ToolConnectorId) => void
-  /** Closes the credential wizard (and clears the transient failure view). */
+  /** Closes the credential wizard (clears the wizard seat; the recorded
+   * failure view clears with the next open or a scope change). */
   dismissToolWizard: () => void
 }
 
