@@ -5,7 +5,6 @@ import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
   getToolConnectorPackage,
-  LISTED_TOOL_CONNECTOR_PACKAGES,
   type ConnectionInstance,
   type ToolConnectorPackage,
 } from '@polo-ai/shared/connectors'
@@ -196,15 +195,21 @@ describe('POO-638 TCC-01 市场页双区', () => {
     }
   })
 
-  it('应用连接区标题渲染；生产数据 LISTED 为空 → 空态文案、零工具卡', async () => {
+  it('应用连接区标题渲染；LISTED 含已 verified 席（kdocs）→ 工具卡渲染、无空态行', async () => {
+    // Card E flipped kdocs (TC06 acceptance record), so production LISTED is
+    // now exactly [kdocs] — pinned by the shared tool-package-consistency
+    // tripwire, not here. This test mounts the market against that production
+    // truth and asserts the non-empty branch: the kdocs tool card renders and
+    // the empty-state line does not. The empty branch (LISTED.length === 0)
+    // is the ternary's else arm; its copy is pinned by locale parity.
     await renderMarket([])
     const apps = screen.getByTestId('connector-market-section-apps')
     expect(apps.textContent).toContain(i18n.t('connector.market.section.apps'))
-    expect(screen.getByTestId('connector-market-section-apps-empty').textContent)
-      .toBe(i18n.t('connector.market.section.apps.empty'))
-    expect(document.querySelectorAll('[data-tool-connector-id]').length).toBe(0)
-    // The shared truth: LISTED is empty until card E flips a probe.
-    expect(LISTED_TOOL_CONNECTOR_PACKAGES).toEqual([])
+    expect(screen.queryByTestId('connector-market-section-apps-empty')).toBeNull()
+    const toolCards = document.querySelectorAll('[data-tool-connector-id]')
+    expect(Array.from(toolCards).map(el => el.getAttribute('data-tool-connector-id'))).toEqual(['kdocs'])
+    // The messaging enumeration never widens into the tool-card selector.
+    expect(document.querySelectorAll('[data-connector-id]').length).toBe(4)
   })
 })
 
