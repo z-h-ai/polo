@@ -904,6 +904,52 @@ export function FreeFormInput({
   // Track last caret position for focus restoration (e.g., after permission mode popover closes)
   const lastCaretPositionRef = React.useRef<number | null>(null)
 
+  // POO-620 PSH-01 — the open composer float reports its highlighted row
+  // (listbox id + option id) here; the editor div points at both through
+  // aria-controls / aria-activedescendant so screen readers follow the
+  // highlight while the caret stays in the input. Null whenever no float is
+  // open (each float reports null on close) → no attributes on the editor.
+  // POO-620 审查 P3-3: while a float is OPEN its listId is always reported —
+  // only optionId may be null (the zero-row faces keep aria-controls alive).
+  const [composerAriaActive, setComposerAriaActive] = React.useState<{ listId: string; optionId: string | null } | null>(null)
+  // POO-620 审查 P3-1 — per-instance list ids: two same-screen composers (a
+  // second docked input) must not render duplicate listbox ids. React.useId()
+  // supplies the instance suffix; the stable prefix stays the anchor for
+  // tests and readers.
+  const mentionListId = `composer-mention-list-${React.useId()}`
+  const assetListId = `composer-asset-list-${React.useId()}`
+  const labelListId = `composer-label-list-${React.useId()}`
+  const handleComposerActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null, listId: string) => {
+      setComposerAriaActive(prev => {
+        // POO-620 审查 P3-4 — an identical report keeps the previous object
+        // identity, so React bails out of the needless re-render.
+        if (active && prev && prev.listId === active.listId && prev.optionId === active.optionId) return prev
+        // POO-620 审查 P3-2 — a live report always wins; a close (null) clears
+        // only when the CLOSING list owns the current report. Otherwise the
+        // later-in-JSX float's stale null landed after an earlier float's
+        // fresh report in the same commit and wiped the live aria wiring
+        // (last-writer-wins: # → @ left the editor without aria-controls
+        // while the @ menu was open).
+        if (active) return active
+        return prev?.listId === listId ? null : prev
+      })
+    },
+    [],
+  )
+  const handleMentionActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, mentionListId),
+    [handleComposerActiveOptionChange, mentionListId],
+  )
+  const handleAssetActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, assetListId),
+    [handleComposerActiveOptionChange, assetListId],
+  )
+  const handleLabelActiveOptionChange = React.useCallback(
+    (active: { listId: string; optionId: string | null } | null) => handleComposerActiveOptionChange(active, labelListId),
+    [handleComposerActiveOptionChange, labelListId],
+  )
+
   // Listen for craft:insert-text events (generic mechanism for inserting text into input)
   // Used by components that want to pre-fill the input with text.
   // POO-567 review P1-4: `mode: 'if-empty'` — the plan card's revise prefill.
@@ -2030,6 +2076,37 @@ export function FreeFormInput({
     return () => window.removeEventListener('craft:submit-input', handleSubmitInput as EventListener)
   }, [sessionId, isFocusedPanel, submitMessage])
 
+  // POO-618 staging CM-06 (验收 3 次复现) — Q5 的最后一块：「+」面板开着时焦点
+  // 被移进面板（composer-plus-menu 的 open effect → panelRef.focus()），keydown
+  // 的目标是面板而非编辑器，编辑器的 React onKeyDown（上面 handleKeyDown，唯一
+  // 的 ⌘Enter 发送处理器）收不到；面板自己的 useFlatPanelKeyboard 对修饰键组合
+  // （L4 守卫）直接放行不拦截——放行后没人接，⌘Enter 就此蒸发，发送死锁。
+  // 修法：任一浮层打开时，在 document 捕获阶段接住 ⌘/Ctrl+Enter，直接进发送门
+  // （菜单让路，Q5：任何时刻直接发送）。compact 的 Drawer 打开同理覆盖
+  // （plusDrawerOpen）。
+  // 防双发：编辑器仍握有事件时不接——焦点在编辑器（activeElement 是编辑器元素）
+  // 或事件目标落在编辑器内，都由 handleKeyDown 的发送分支负责，同一次按键只发
+  // 一次。IME 组字期间的按键属于输入法，不路由。浮层全关即卸载监听（依赖收口）。
+  React.useEffect(() => {
+    const overlayOpen = plusMenuOpen || plusDrawerOpen
+      || assetMention.isOpen || inlineMention.isOpen
+      || inlineSlash.isOpen || inlineLabel.isOpen || inlineSkill.isOpen
+    if (!overlayOpen) return
+    const handleCmdEnter = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey)) return
+      if (e.isComposing) return
+      const editorElement = richInputRef.current?.element
+      if (editorElement) {
+        if (document.activeElement === editorElement) return
+        if (editorElement.contains(e.target as Node)) return
+      }
+      e.preventDefault()
+      submitMessage()
+    }
+    document.addEventListener('keydown', handleCmdEnter, true)
+    return () => document.removeEventListener('keydown', handleCmdEnter, true)
+  }, [plusMenuOpen, plusDrawerOpen, assetMention.isOpen, inlineMention.isOpen, inlineSlash.isOpen, inlineLabel.isOpen, inlineSkill.isOpen, submitMessage, richInputRef])
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     submitMessage()
@@ -2509,6 +2586,8 @@ export function FreeFormInput({
           composerWidth={composerWidth}
           basePath={workingDirectory}
           onOpenWorkingDirectory={onWorkingDirectoryChange ? openWorkingDirectoryFromMentionMenu : undefined}
+          listId={mentionListId}
+          onActiveOptionChange={handleMentionActiveOptionChange}
         />
 
         {/* POO-196: @ project-asset mention popover (project sessions only) —
@@ -2521,6 +2600,8 @@ export function FreeFormInput({
           onOpenLibrary={onOpenProjectFilesView}
           composerRef={containerRef}
           composerWidth={composerWidth}
+          listId={assetListId}
+          onActiveOptionChange={handleAssetActiveOptionChange}
         />
 
         {/* POO-402 U3: the inline `$` skill panel (project composer only —
@@ -2622,6 +2703,8 @@ export function FreeFormInput({
           onSelectState={handleInlineStateSelect}
           composerRef={containerRef}
           composerWidth={composerWidth}
+          listId={labelListId}
+          onActiveOptionChange={handleLabelActiveOptionChange}
         />
 
         {/* Controlled EditPopover for "Add New Label" — opens when user selects
@@ -2841,6 +2924,12 @@ export function FreeFormInput({
           style={{ maxHeight: inputMaxHeight }}
           data-tutorial="chat-input"
           spellCheck={spellCheck}
+          // POO-620 PSH-01 — the editor stays the single focus point; the open
+          // float's highlighted row rides aria-activedescendant (and the list
+          // via aria-controls) so screen readers announce highlight moves.
+          // optionId is null on the zero-row faces — the attribute goes away.
+          aria-controls={composerAriaActive?.listId}
+          aria-activedescendant={composerAriaActive?.optionId ?? undefined}
         />
         )}
 

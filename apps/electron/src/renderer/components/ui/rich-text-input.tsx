@@ -2,7 +2,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { coerceInputText } from '@/lib/input-text'
 import { cn } from '@/lib/utils'
-import { findMentionMatches, parseMentions, type MentionMatch } from '@/lib/mentions'
+import { findMentionMatches } from '@/lib/mentions'
 import {
   loadSourceIcon,
   loadSkillIcon,
@@ -19,6 +19,15 @@ import type { MentionItemType } from './mention-menu'
 
 /** Line count threshold for auto-converting pasted text to file attachment */
 const LONG_TEXT_LINE_THRESHOLD = 100
+
+/**
+ * POO-620 — `defaultParagraphSeparator` is a DOCUMENT-global command: running
+ * it on every focus reached every editable area on the page. The editor is
+ * mounted for the app's lifetime and the setting persists on the document,
+ * so one application per JS context is enough (a module-level flag — the
+ * conservative option; no queryCommand* probe exists for this command).
+ */
+let defaultParagraphSeparatorApplied = false
 
 export interface EscapeCompositionEventLike {
   key?: string
@@ -195,7 +204,6 @@ function renderBadgeHTML(
   const escapedLabel = label.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const titleAttr = tooltip ? ` title="${tooltip.replace(/"/g, '&quot;')}"` : ''
 
-  // Line height is increased when badges are present (see hasMentions in component)
   // Use transform for upward shift - doesn't affect layout flow (works even at start of line)
   return `<span contenteditable="false" data-mention="true"${titleAttr} class="mention-badge inline-flex items-center gap-1 h-[22px] px-1.5 mx-1 rounded-md bg-background shadow-minimal text-[14px] text-foreground select-none [&_*]:selection:bg-transparent selection:bg-transparent" style="vertical-align: middle; transform: translateY(-1px)">${iconHtml}<span class="truncate max-w-[200px]">${escapedLabel}</span></span>`
 }
@@ -419,6 +427,29 @@ function readRenderedText(element: HTMLElement): string {
   return isSingleBreak ? '' : getTextFromElement(element)
 }
 
+/**
+ * POO-620 (W2 review fix) — Chromium's undo of an execCommand edit (the
+ * undo-able badge insert, auto-capitalize, smart typography) restores the
+ * replaced text as a SELECTED range. Left selected, the next keystroke
+ * REPLACES the restored text (实测：⌘Z 后还原的样式/字符呈选中态，接着打字会被
+ * 整段替换掉). On a history frame the selection is therefore collapsed to
+ * the range's END — where typing continues. Plain-typing undo restores an
+ * already-collapsed caret and passes through untouched. POO-620 审查口径修正:
+ * this equally covers the NATIVE undo of a plain 选中→删除→⌘Z (no execCommand
+ * involved — Chromium restores the deleted text selected the same way), so
+ * the collapse is a W2-scope superset, not an execCommand-only rule.
+ */
+function collapseHistorySelection(element: HTMLElement): void {
+  const selection = window.getSelection()
+  if (!selection || selection.rangeCount === 0) return
+  const range = selection.getRangeAt(0)
+  if (range.collapsed) return
+  if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return
+  range.collapse(false)
+  selection.removeAllRanges()
+  selection.addRange(range)
+}
+
 // ============================================================================
 // Convert text with mentions to HTML
 // ============================================================================
@@ -535,6 +566,10 @@ function RotatingPlaceholder({
 }: RotatingPlaceholderProps) {
   const [currentIndex, setCurrentIndex] = React.useState(0)
   const [opacity, setOpacity] = React.useState(1)
+  // POO-620: the overlay unmounts the moment the placeholder hides (the user
+  // typed). The swap timer inside the 300ms fade must not fire setState after
+  // that — track and clear it with the interval on unmount.
+  const swapTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
 
   React.useEffect(() => {
     // Don't rotate if only one placeholder
@@ -545,13 +580,21 @@ function RotatingPlaceholder({
       setOpacity(0)
 
       // After fade out (300ms), swap text and fade back in
-      setTimeout(() => {
+      if (swapTimeoutRef.current) clearTimeout(swapTimeoutRef.current)
+      swapTimeoutRef.current = setTimeout(() => {
+        swapTimeoutRef.current = null
         setCurrentIndex((prev) => (prev + 1) % placeholders.length)
         setOpacity(1)
       }, 300)
     }, intervalMs)
 
-    return () => clearInterval(interval)
+    return () => {
+      clearInterval(interval)
+      if (swapTimeoutRef.current) {
+        clearTimeout(swapTimeoutRef.current)
+        swapTimeoutRef.current = null
+      }
+    }
   }, [placeholders.length, intervalMs])
 
   return (
@@ -781,6 +824,10 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       if (!divRef.current) return
 
       const inputType = (event?.nativeEvent as InputEvent | undefined)?.inputType ?? ''
+      const isHistoryRestore = inputType === 'historyUndo' || inputType === 'historyRedo'
+      // POO-620 (W2 review fix): collapse the post-undo selected range BEFORE
+      // the caret read, so cursorPos reflects the collapsed caret.
+      if (isHistoryRestore) collapseHistorySelection(divRef.current)
       const isSingleBreak = divRef.current.childNodes.length === 1
         && divRef.current.firstChild?.nodeName === 'BR'
       // A lone BR is ambiguous: Chromium's empty caret host or a real newline.
@@ -807,7 +854,6 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       // badges included. Rebuilding innerHTML on a history frame would wipe
       // Chromium's native undo stack MID-history (the second ⌘Z dies). The
       // signature still tracks the restored DOM; only the rebuild is skipped.
-      const isHistoryRestore = inputType === 'historyUndo' || inputType === 'historyRedo'
       // Check if mentions changed - if so, we need to re-render HTML
       const newSignature = getMentionSignature(newText, skillSlugs, sourceSlugs)
       if (newSignature !== lastMentionSignatureRef.current) {
@@ -880,7 +926,12 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       setIsFocused(true)
       // Tell browser to use <br> instead of <div> for line breaks.
       // This prevents div-wrapping when typing before non-editable spans (badges).
-      document.execCommand('defaultParagraphSeparator', false, 'br')
+      // POO-620: applied once per document (see defaultParagraphSeparatorApplied)
+      // instead of on every focus — the command is document-global.
+      if (!defaultParagraphSeparatorApplied) {
+        defaultParagraphSeparatorApplied = true
+        document.execCommand('defaultParagraphSeparator', false, 'br')
+      }
       onFocus?.(e)
     }, [onFocus])
 
@@ -985,12 +1036,6 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       if (!placeholder) return [t("chatInput.placeholder.typeMessage")]
       return Array.isArray(placeholder) ? placeholder : [placeholder]
     }, [placeholder])
-
-    // Check if value contains any mentions (badges) to adjust line height
-    const hasMentions = React.useMemo(() => {
-      const mentions = parseMentions(safeValue, skillSlugs, sourceSlugs)
-      return mentions.skills.length > 0 || mentions.sources.length > 0 || mentions.files.length > 0 || mentions.folders.length > 0
-    }, [safeValue, skillSlugs, sourceSlugs])
 
     return (
       <div className="relative">
