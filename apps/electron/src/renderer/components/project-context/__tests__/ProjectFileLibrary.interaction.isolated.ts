@@ -1280,7 +1280,11 @@ describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
   it('首载（无借用内容）渲染 5 条固定行高骨架行，而非「加载中」文字', async () => {
     const harness = makeHarness({ listDelayMs: 250 })
     renderLibrary(harness)
-    const loading = await screen.findByTestId('pc-loading')
+    // POO-628 终轮分层校准（与 2px 线用例同族）：CNB runner 渲染 swap 慢于本机
+    // 一个量级（run cnb-3al-1kb4u54nq 实录本用例 5194ms 红＝首载 swap 超 3s
+    // 内层；同 build 的 2px 线 swap 段实测 ~6.9s）——内层统一 15s，断言语义
+    // 不变。
+    const loading = await screen.findByTestId('pc-loading', {}, { timeout: 15000 })
     expect(loading.children).toHaveLength(5)
     for (const child of Array.from(loading.children)) {
       expect(child.className).toContain('animate-pulse')
@@ -1289,8 +1293,8 @@ describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
     }
     // No 「加载中」 text — the skeleton IS the status face (role=status stays).
     expect(loading.textContent).toBe('')
-    await waitFor(() => expect(screen.queryByTestId('pc-loading')).toBeNull(), { timeout: 3000 })
-    await screen.findByTestId('pc-asset-row-a-1')
+    await waitFor(() => expect(screen.queryByTestId('pc-loading')).toBeNull(), { timeout: 15000 })
+    await screen.findByTestId('pc-asset-row-a-1', {}, { timeout: 15000 })
   })
 })
 
