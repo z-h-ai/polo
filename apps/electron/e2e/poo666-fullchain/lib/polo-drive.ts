@@ -29,7 +29,10 @@ export const POLO_SELECTORS = {
   /** setup 形态的连接按钮（平台被声明过时出现）。 */
   cardSetupConnect: '[data-testid="connector-setup-connect-feishu"]',
   disconnect: '[data-testid="connector-card-disconnect-feishu"]',
+  /** 断开确认弹层（容器 testid；开没开用它等）。 */
   disconnectConfirm: '[data-testid="connector-disconnect-confirm"]',
+  /** 弹层里的真实「断开」动作按钮（confirm-dialog.tsx 的 confirm-dialog-action；点它才确认）。 */
+  disconnectConfirmAction: '[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]',
   /** 连上即认主断言面：pair 按钮只在 owner===undefined 时出现（出现=未认主=红）。 */
   pair: '[data-testid="connector-card-pair-feishu"]',
   spaceScreen: '[data-testid="product-space-select-screen"]',
@@ -134,14 +137,37 @@ export interface DisconnectOutcome {
 }
 
 /**
- * 产品内「断开连接」：hover 显形 → 点断开 → 确认框 → 等卡片回 idle。
- * （新建路起步烧播种身份、收尾烧测试机器人身份，都走这条真实用户路径。）
+ * 等元素不遮挡再点（弹层专用）：clickSelector 对「元素存在但首次采样 covered」直接
+ * 抛错（waitFor 见真值即返）——确认弹层是 popover，开场 animate-in 期间中心点的
+ * elementFromPoint 落在锚点/过渡层上，必须自轮询到 covered=false 再点。
+ */
+async function clickUncovered(main: CdpSession, selector: string, timeoutMs: number): Promise<void> {
+  const expr = `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+    const hit = document.elementFromPoint(x, y);
+    const covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el)));
+    return covered ? null : { x, y };
+  })()`
+  const point = await waitFor<{ x: number; y: number }>(main, `未被遮挡的 ${selector}`, timeoutMs, expr, 250)
+  await clickAt(main, point.x, point.y)
+}
+
+/**
+ * 产品内「断开连接」：hover 显形 → 点断开 → 等确认弹层出现 → 弹层动画落定后点其中
+ * 的真实「断开」动作按钮（confirm-dialog-action；容器 testid 只证明弹层开着）→
+ * 等卡片回 idle。（新建路起步烧播种身份、收尾烧测试机器人身份，都走这条真实用户路径。）
  */
 export async function disconnectInProduct(main: CdpSession, timeoutMs = 30_000): Promise<DisconnectOutcome> {
   await hoverCardToRevealDisconnect(main, timeoutMs)
   await clickSelector(main, POLO_SELECTORS.disconnect, 5_000)
-  // 确认框（ConnectorMarketView.tsx:127）。
-  await clickSelector(main, POLO_SELECTORS.disconnectConfirm, 10_000)
+  // 弹层出现（容器 testid，ConnectorMarketView.tsx:127）+ 其动作按钮不遮挡后真实点击。
+  await waitFor(main, '断开确认弹层出现', 10_000,
+    `Boolean(document.querySelector(${JSON.stringify(POLO_SELECTORS.disconnectConfirm)}))`, 250)
+  await clickUncovered(main, POLO_SELECTORS.disconnectConfirmAction, 10_000)
   await waitForCardStatus(main, 'idle', timeoutMs)
   return { ok: true, detail: '卡片已回 idle（断开完成）' }
 }

@@ -192,6 +192,10 @@ describe('polo-drive 选择器与产品源码一致（防 testid 漂移）', () 
     join(fileURLToPath(import.meta.url), '..', '..', '..', '..', 'src', 'renderer', 'components', 'connectors', 'ConnectorMarketView.tsx'),
     'utf8',
   )
+  const confirmDialog = readFileSync(
+    join(fileURLToPath(import.meta.url), '..', '..', '..', '..', 'src', 'renderer', 'components', 'ui', 'confirm-dialog.tsx'),
+    'utf8',
+  )
 
   it('连接器行 testid（HomePage.tsx 3432 行钉死）', () => {
     expect(POLO_SELECTORS.connectorRow).toBe('[data-testid="home-apps-strip-item-connector"]')
@@ -205,5 +209,10 @@ describe('polo-drive 选择器与产品源码一致（防 testid 漂移）', () 
     expect(connectCard).toContain('`connector-card-pair-${pkg.id}`')
     expect(POLO_SELECTORS.disconnectConfirm).toBe('[data-testid="connector-disconnect-confirm"]')
     expect(marketView).toContain("'connector-disconnect-confirm'")
+    // U8 联调实证：确认弹层是 popover（animate-in 期间首次采样恒 covered），真实动作
+    // 按钮是弹层内的 confirm-dialog-action——旅程点它，不点容器。
+    expect(POLO_SELECTORS.disconnectConfirmAction)
+      .toBe('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]')
+    expect(confirmDialog).toContain('data-testid="confirm-dialog-action"')
   })
 })
