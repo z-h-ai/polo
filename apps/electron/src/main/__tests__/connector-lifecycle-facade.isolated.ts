@@ -444,7 +444,7 @@ describe('POO-672 facade: wiring (AC-C5-6 接线半边 / AC-C5-8)', () => {
     expect(ids).toContain(CONNECTOR_FEISHU_DISCONNECT_CAPABILITY_ID)
   })
 
-  test('AC-C5-6: 骨架总闸对已登记 id 返回 CAPABILITY_UNAVAILABLE（非 UNKNOWN，注册表同源可辨）', async () => {
+  test('AC-C5-6: 全量总闸对已登记 id 先走 cli 配对复核（本文件未装 gate deps → EXT_ACCESS_DISABLED，非 UNKNOWN，注册表同源可辨）', async () => {
     const known = await invokeCapability({
       id: CONNECTOR_FEISHU_STATUS_CAPABILITY_ID,
       args: {},
@@ -452,7 +452,11 @@ describe('POO-672 facade: wiring (AC-C5-6 接线半边 / AC-C5-8)', () => {
       confirm: { kind: 'app-level' },
     })
     expect(known.ok).toBe(false)
-    expect((known as { ok: false; error: string }).error).toBe('EXT_ACCESS_CAPABILITY_UNAVAILABLE')
+    // 换基重钉（POO-668 二轮 P1-1）：骨架期注册表在配对复核之前先回
+    // CAPABILITY_UNAVAILABLE；全量总闸把 cli 配对复核放在执行器解析之后
+    // ——未装 pairStore 即 EXT_ACCESS_DISABLED。下面的 UNKNOWN 对照不变，
+    // 「已登记 id 与未登记 id 经注册表可辨」的意图保持。
+    expect((known as { ok: false; error: string }).error).toBe('EXT_ACCESS_DISABLED')
     // 对照：未登记 id → CAPABILITY_UNKNOWN（证明上面走的是注册表解析）。
     const unknown = await invokeCapability({
       id: 'connector.feishu.nonexistent',
