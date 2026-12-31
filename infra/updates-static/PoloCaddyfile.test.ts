@@ -129,9 +129,13 @@ describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
         else if (side === 'b') mountSource = rootPhys
       } catch (err) {
         // docker 报错 → mountSource 保持空串，走下方显式红路径；但保留错误原文
-        // （截断防 stderr 刷屏），与真 none 区分开，泳道日志 grep [MOUNT-FORM]
-        // 直接可判病因。
-        canaryError = err instanceof Error ? err.message : String(err)
+        // （滤掉镜像平台 WARNING 前置行再截断，防真病因被头部截断吃掉——
+        // 审查 R2 nit：挂载源被拒报错 396 字里 WARNING 行占 141 字前置），
+        // 与真 none 区分开，泳道日志 grep [MOUNT-FORM] 直接可判病因。
+        canaryError = (err instanceof Error ? err.message : String(err))
+          .split('\n')
+          .filter((line) => !line.includes("WARNING: The requested image's platform"))
+          .join('\n')
       }
       if (!mountSource) {
         if (canaryError) {
