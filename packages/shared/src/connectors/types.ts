@@ -11,7 +11,17 @@
  * credential store under the `connector` key type
  * (`connector::{accountId}::{spaceId}::{connectorId}`, credentials/types.ts).
  * This module carries the non-secret instance/status model only.
+ *
+ * POO-635/636: the instance-row id widens to AnyConnectorId
+ * (ConnectorId | ToolConnectorId) so the SAME store and the SAME
+ * connectors:changed push carry 应用连接 rows; the messaging four-id world
+ * itself stays untouched (isConnectorId still guards CONNECT/CLAIM_CODE).
  */
+
+import type { AnyConnectorId } from './tool-package'
+
+/** POO-635/636: re-exported so the widened row id rides the types module too. */
+export type { AnyConnectorId }
 
 /** The four built-in cloud connector bundles (POO-486 U0 catalog). */
 export type ConnectorId =
@@ -29,7 +39,12 @@ export type ConnectorStatus = 'idle' | 'connecting' | 'connected'
  * ('connecting'/'connected') and treat a missing row as idle.
  */
 export interface ConnectionInstance {
-  connectorId: ConnectorId
+  /**
+   * POO-635/636: AnyConnectorId — messaging rows keep their four ids, tool
+   * rows carry their seat id. The on-disk check stays `typeof string`, so
+   * existing rows need no migration.
+   */
+  connectorId: AnyConnectorId
   status: ConnectorStatus
   /** ISO timestamp of the moment the instance reached 'connected'. */
   connectedAt?: string
@@ -90,7 +105,7 @@ export interface ConnectorScope {
 export function connectorInstanceKey(
   accountId: string,
   productSpaceId: string,
-  connectorId: ConnectorId,
+  connectorId: AnyConnectorId,
 ): string {
   return `${accountId}::${productSpaceId}::${connectorId}`
 }
@@ -149,6 +164,14 @@ export type ConnectorConnectFailureReason =
   | WecomConnectFailureReason
   | ConnectorMessagingFailureReason
   | 'cli_exit'
+  /**
+   * POO-635/636: the tool-connector families. `tool_oauth_failed` = the
+   * oauth sub-flow for a tool seat never produced a token, `auth_expired` =
+   * a stored token expired and the read-time refresh failed (the row and the
+   * credential go, the push explains why).
+   */
+  | 'tool_oauth_failed'
+  | 'auth_expired'
 
 /**
  * POO-576/579: WHY a connect attempt ended without 'connected', in the
@@ -167,6 +190,11 @@ export type ConnectorFailureDetail =
   | 'tool_error'
   | 'path_too_long'
   | 'qr_expired'
+  /**
+   * POO-635/636: the API key an application connection presented was
+   * rejected (七语桶 connector.fail.detail.keyInvalid).
+   */
+  | 'key_invalid'
 
 /** Payload of the `connectors:changed` push (main → every renderer). */
 export interface ConnectorInstancesChanged {
@@ -182,7 +210,8 @@ export interface ConnectorInstancesChanged {
    * so the toast can explain WHY (absent = the generic copy).
    */
   lastConnectFailure?: {
-    connectorId: ConnectorId
+    /** POO-635/636: AnyConnectorId — tool seats ride the same failure push. */
+    connectorId: AnyConnectorId
     reason: ConnectorConnectFailureReason
     detail?: ConnectorFailureDetail
   }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import type { ConnectionInstance, ConnectorFailureDetail, ConnectorId } from '@polo-ai/shared/connectors'
+import { isToolConnectorId, type AnyConnectorId, type ConnectionInstance, type ConnectorFailureDetail, type ConnectorId } from '@polo-ai/shared/connectors'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 
 /**
@@ -67,6 +67,8 @@ const DETAIL_TOAST_KEY_SUFFIX: Record<ConnectorFailureDetail, string> = {
   tool_error: 'toolError',
   path_too_long: 'pathTooLong',
   qr_expired: 'qrExpired',
+  // POO-635/636: the application-connection「密钥无效/过期」bucket.
+  key_invalid: 'keyInvalid',
 }
 
 /** POO-577 U5: the failure toast stays 8s (default 4s is too fast for a toast with an action). */
@@ -178,7 +180,12 @@ export function useConnectors(): ConnectorsApi {
   // (ConnectorMarketView.handleConnect): no RPC when the card is already
   // connected, and a rejected connect surfaces the SAME honest per-connector
   // copy instead of dying as an unhandled rejection.
-  const retryFromToast = useCallback((connectorId: ConnectorId): void => {
+  // POO-635/636 评审修订 2: the failure push's connectorId widened to
+  // AnyConnectorId, so the param widens too — a TOOL id early-returns here
+  // (tool seats never ride connectorsConnect; card C's wizard re-connects
+  // them instead of this messaging retry path).
+  const retryFromToast = useCallback((connectorId: AnyConnectorId): void => {
+    if (isToolConnectorId(connectorId)) return
     if (instancesRef.current.some(row => row.connectorId === connectorId && row.status === 'connected')) return
     void connect(connectorId).catch(() => {
       if (connectorId === 'feishu') toast.error(t('connector.feishu.connectFailed'))

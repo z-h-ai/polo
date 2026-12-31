@@ -10,6 +10,7 @@
  */
 export {
   connectorInstanceKey,
+  type AnyConnectorId,
   type ConnectionInstance,
   type ConnectorConnectFailureReason,
   type ConnectorFailureDetail,
@@ -37,3 +38,33 @@ export {
   type ConnectorPackage,
 } from './package'
 export { CONNECTOR_PACKAGES, RECOMMENDED_CONNECTOR_IDS } from './packages'
+export {
+  connectorKind,
+  getToolConnectorPackage,
+  isAnyConnectorId,
+  isMessagingConnectorId,
+  isToolConnectorId,
+  LISTED_TOOL_CONNECTOR_PACKAGES,
+  materializeRequest,
+  TOOL_CONNECTOR_ICON_IDS,
+  TOOL_CONNECTOR_OAUTH_TOKEN_FIELD,
+  TOOL_CONNECTOR_PACKAGES,
+  type ToolConnectorAuth,
+  type ToolConnectorCredentialValues,
+  type ToolConnectorEndpoint,
+  type ToolConnectorField,
+  type ToolConnectorId,
+  type ToolConnectorInjection,
+  type ToolConnectorIconId,
+  type ToolConnectorOAuthProbe,
+  type ToolConnectorPackage,
+  type ToolConnectorRequest,
+  type ToolConnectorTrustOrigin,
+  type ToolConnectorValidationError,
+  validateToolConnectorPackage,
+} from './tool-package'
+export {
+  TOOL_CONNECTOR_I18N_KEYS,
+  TOOL_CONNECTOR_UI_I18N_KEYS,
+  toolConnectorPackageI18nKeys,
+} from './tool-package-i18n-keys'
