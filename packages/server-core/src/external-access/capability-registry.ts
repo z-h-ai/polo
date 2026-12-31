@@ -122,12 +122,22 @@ const failResult = (error: string, message: string, data?: unknown): CapabilityF
 export async function invokeCapability(input: CapabilityInvokeInput): Promise<CapabilityInvokeResult> {
   const startedAt = Date.now()
 
+  // 调用方来源单源推导（补丁 32 推送载荷与审计行共用；POO-671 C4 契约）：
+  // cli 直调 → 'cli-direct'；chat + app-level（配对 headless 回合）→
+  // 'cli-turn'；chat + 桌面回合确认 → 'chat'。
+  const executorSource: import('@polo-ai/shared/protocol').CapabilitySource =
+    input.caller.kind === 'cli'
+      ? 'cli-direct'
+      : input.confirm.kind === 'app-level'
+        ? 'cli-turn'
+        : 'chat'
+
   const auditRow = (
     outcome: AuditAppendInput['outcome'],
     extra?: { errorCode?: string },
   ): void => {
     gateDeps.audit?.append({
-      source: input.caller.kind === 'chat' ? 'chat' : 'cli-direct',
+      source: executorSource,
       capability: input.id,
       args: input.args,
       outcome,
@@ -292,6 +302,7 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
       scope,
       projectId,
       signal: input.confirm.kind === 'app-level' ? input.confirm.signal : undefined,
+      source: executorSource,
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

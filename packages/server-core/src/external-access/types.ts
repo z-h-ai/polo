@@ -78,6 +78,15 @@ export interface CapabilityExecutorContext {
   scope: { accountId: string; productSpaceId: string; workspaceId: string }
   projectId: string | null
   signal?: AbortSignal
+  /**
+   * 调用方来源（补丁 32 推送载荷的 `source`，POO-671 C4 交活带出的字段；
+   * 本文件与 C4 分支的同名文件换基时按此形状会合）：由 invokeCapability
+   * 从 CapabilityCaller 推导——chat + 桌面回合确认 → 'chat'；chat +
+   * app-level（配对 headless 回合）→ 'cli-turn'；cli → 'cli-direct'。
+   * 可选以兼容既有构造点（{scope, projectId, signal}）：总闸接线该字段
+   * 前，执行器按 'cli-direct' 兜底。
+   */
+  source?: import('@polo-ai/shared/protocol').CapabilitySource
 }
 
 /**

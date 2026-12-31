@@ -319,7 +319,7 @@ describe('invokeCapability 总闸', () => {
     })
     const okResult = await invoke({})
     expect(okResult.ok).toBe(true)
-    expect(auditLines.at(-1)).toMatchObject({ outcome: 'allowed' })
+    expect(auditLines.at(-1)).toMatchObject({ outcome: 'allowed', source: 'chat' })
 
     registerCapabilityExecutor('project.archive', async () => { throw new Error('boom') })
     const failed = await invoke({ id: 'project.archive' })
@@ -332,6 +332,28 @@ describe('invokeCapability 总闸', () => {
     const result = await invoke({})
     expect(result).toMatchObject({ ok: false, error: 'pm_forbidden', message: '非管理员' })
     expect(auditLines.at(-1)).toMatchObject({ outcome: 'failed', errorCode: 'pm_forbidden', capability: 'project.list' })
+  })
+
+  it('execCtx.source 三态（补丁 32/POO-671 C4）：cli 直调 cli-direct、chat 桌面回合 chat、chat+app-level cli-turn', async () => {
+    const seen: Array<string | undefined> = []
+    registerCapabilityExecutor('project.list', async (_args, execCtx) => {
+      seen.push(execCtx.source)
+      return { ok: true, data: null, message: 'ok' }
+    })
+    seedApprovedPair()
+    // cli 直调 → cli-direct。
+    await invoke({ caller: cliCaller(), confirm: appConfirm() })
+    // chat + desktop-turn → chat。
+    await invoke({ caller: chatCaller() })
+    // chat + app-level（配对 headless 回合的确认形态）→ cli-turn。
+    // （project.list 是 standard：无确认步，执行器直接跑；high 风险走
+    // app-level 时 chat caller 无 pairId 会 fail-closed——归 facade 待决。）
+    await invoke({ caller: chatCaller(), confirm: appConfirm() })
+    expect(seen).toEqual(['cli-direct', 'chat', 'cli-turn'])
+    // 审计行与 execCtx.source 同源：三行各带自己的 source。
+    expect(auditLines.filter(l => l.capability === 'project.list').map(l => l.source)).toEqual([
+      'cli-direct', 'chat', 'cli-turn',
+    ])
   })
 
   it('重复注册抛错；清单外 id 拒注册（装配期暴露拼错）', () => {
