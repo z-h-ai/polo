@@ -430,6 +430,10 @@ const KNOWN_ON = new Set([
   'onMessagingPlatformStatus', 'onNotificationNavigate', 'onReconnected', 'onSessionEvent',
   'onSessionFilesChanged', 'onSkillsChanged', 'onSourcesChanged', 'onStatusesChanged',
   'onSystemThemeChange', 'onThemePreferencesChange', 'onTransferProgress',
+  // POO-670 C3: the external-access overlay host + directory bridge subscribe at
+  // AppShell mount — registered listeners so the fail-fast proxy passes them.
+  'onExtAccessPairRequested', 'onExtAccessPairResolved', 'onExtAccessConfirmRequested',
+  'onExtAccessConfirmResolved', 'onExtAccessChanged', 'onProjectMembersChanged',
   'onTransportConnectionStateChanged', 'onUiZoomChange', 'onUnreadSummaryChanged', 'onUpdateAvailable',
   'onUpdateDownloadProgress', 'onWhatsAppEvent', 'onWindowFocusChange', 'onWorkspaceThemeChange',
 ])
