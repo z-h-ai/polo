@@ -263,11 +263,15 @@ export function noteTurnBoundary(input: NoteTurnBoundaryInput): NoteTurnBoundary
     return { capture, logEntries };
   }
 
-  // 区间内的工具消息（旧水位之后、边界点之前）→ 一行摘要。
+  // 区间内的工具消息（旧水位之后、边界点之前）→ 一行摘要。P2 审查：被排除
+  // 集里的工具消息（中断轮产物）同样滤出——快照摘要与 messageIds 不得把
+  // 上一中断轮的工具产物再次带走。
+  const excludedSetForTools = new Set(capture.excluded);
   const toolMessages = input.messages.filter(message =>
     message.role === 'tool'
     && message.timestamp > fromPoint.ts
-    && message.timestamp <= input.now,
+    && message.timestamp <= input.now
+    && !excludedSetForTools.has(message.id),
   );
 
   const { userText, assistantText, droppedChars } = buildSnapshotText(included);

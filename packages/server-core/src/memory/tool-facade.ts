@@ -3,12 +3,20 @@
  * createProjectContextToolFacade 的「server-core 拥有判断、shared 只见工厂」
  * 纪律）。
  *
- * remember 分层路由（D11）：模型声明意图、本 facade 做第一道校验（未绑定
- * 项目声明 project → error 不写）、服务端做第二道（空间/项目归属）。share:true
- * 不写记忆（handler 转发 project_context_suggest 流程；转发失败由 handler
- * 以 scope:'project' 私有写入回退）。forget 无匹配也写抑制（服务端语义，
- * 本 facade 只透传计数）。search 只读；故障折 outcome.error（MEM-16 文案在
- * handler），绝不折叠成空结果。
+ * P0-3（review）：remember 结果**严格按输入下标**写——share/校验错误/写失败
+ * 都落回原位，绝不 push/赋值混用错位。
+ *
+ * 分层路由（D11＋裁决②③）：模型声明意图（scope/category 均为声明）、本
+ * facade 做第一道校验（未绑定项目声明 project → error 不写）、服务端做第二
+ * 道。share:true 不写记忆（handler 转发确认流程；转发失败由 handler 以
+ * scope:'project' 私有写入回退）。forget 无匹配也写抑制（服务端语义，本
+ * facade 只透传计数）。search 只读；故障折 outcome.error（MEM-16 文案在
+ * handler），绝不折叠成空结果。类目缺省由 facade 推断（裁决②）。
+ *
+ * 响应形状对齐 admin 契约 r1（POL-430）：listEntries `{total, items[],
+ * nextCursor}`、search `{items[]}`（条目命中带 matchScore；历史命中带
+ * sourceSessionId/body）、forget `{items[{matchedEntryIds}], trashedCount}`、
+ * createEntry 201＝DTO＋searchable/searchableAt。
  *
  * 内部记录 kind 'search_tool'（D13）。
  */
@@ -17,8 +25,15 @@ import type { MemoryAdminClient } from '@polo-ai/shared/admin/memory-admin-clien
 import type { PersonalMemoryChannelFacade, MemoryRememberItem, MemoryRememberOutcome, MemoryRememberItemResult, MemoryForgetOutcome, MemorySearchToolOutcome, MemorySearchToolHit } from '@polo-ai/session-tools-core';
 import type { MemoryLogEntry, MemoryLogSpaceKey } from './internal-log';
 
-/** 用户亲述条目的类目映射（自决备案：about_me→preference、project→background）。 */
-function categoryForScope(item: MemoryRememberItem): 'preference' | 'background' {
+/** 工具可声明的类目（裁决②：remember 项可选 category，缺省 facade 推断）。 */
+const REMEMBER_CATEGORIES: ReadonlySet<string> = new Set(['preference', 'ongoing', 'lesson', 'background']);
+
+/**
+ * 裁决②缺省推断（确定性，单点可切）：about_me→preference（用户亲述的
+ * 偏好/事实进首轮保底段）；project→background（项目层事实）。
+ */
+function inferCategory(item: MemoryRememberItem): 'preference' | 'ongoing' | 'lesson' | 'background' {
+  if (item.category && REMEMBER_CATEGORIES.has(item.category)) return item.category;
   return item.scope === 'project' ? 'background' : 'preference';
 }
 
@@ -35,24 +50,39 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
   const { spaceKey, resolveClient, appendLog } = input;
 
   const remember = async (items: MemoryRememberItem[]): Promise<MemoryRememberOutcome> => {
-    const results: MemoryRememberItemResult[] = [];
+    // P0-3：结果数组预按输入长度占位，全部按下标写——share/校验/失败各归
+    // 其位，绝不错位（回归：[A, B(share)] 曾把 B 静默丢弃）。
+    const results: MemoryRememberItemResult[] = items.map(item => ({
+      text: item.text,
+      outcome: 'error',
+      detail: 'internal: not processed',
+    }));
     const writable: Array<{ item: MemoryRememberItem; index: number }> = [];
     for (let index = 0; index < items.length; index++) {
       const item = items[index]!;
       // share:true 不在本 facade 写（handler 负责转发确认流程与回退）。
       if (item.share === true) {
-        results.push({ text: item.text, outcome: 'shared_proposed' });
+        results[index] = { text: item.text, outcome: 'shared_proposed' };
         continue;
       }
-      // 未绑定项目声明 project：校验错误、不写（服务端还会再校验一次）。
+      // P1-5：scope=project 默认绑定会话项目；会话未绑定项目才报错不写
+      // （服务端还会再校验一次空间/项目归属）。
       if (item.scope === 'project' && !spaceKey.projectId) {
-        results.push({ text: item.text, outcome: 'error', detail: '本会话未绑定项目，scope:"project" 无效；请去掉 scope 或先绑定项目' });
+        results[index] = {
+          text: item.text,
+          outcome: 'error',
+          detail: '本会话未绑定项目，scope:"project" 无效；请去掉 scope 或先绑定项目',
+        };
         continue;
       }
       writable.push({ item, index });
     }
     if (writable.length === 0) {
-      return { ok: true, items: results, sharedCount: results.filter(item => item.outcome === 'shared_proposed').length };
+      return {
+        ok: true,
+        items: results,
+        sharedCount: results.filter(result => result.outcome === 'shared_proposed').length,
+      };
     }
     let client: MemoryAdminClient | null;
     try {
@@ -69,7 +99,7 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
         const created = await client.createEntry(spaceKey.productSpaceId, {
           layer,
           ...(layer === 'project' && spaceKey.projectId ? { projectId: spaceKey.projectId } : {}),
-          category: categoryForScope(item),
+          category: inferCategory(item),
           body: item.text,
           origin: 'user',
         });
@@ -101,12 +131,12 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
       return { ok: false, matchedCount: 0, suppressedWithoutMatch: 0, error: '未登录，个人记忆通道不可用' };
     }
     try {
-      const response = await client.forget(spaceKey.productSpaceId, texts) as { matchedCount?: unknown; suppressedWithoutMatch?: unknown };
-      return {
-        ok: true,
-        matchedCount: typeof response.matchedCount === 'number' ? response.matchedCount : 0,
-        suppressedWithoutMatch: typeof response.suppressedWithoutMatch === 'number' ? response.suppressedWithoutMatch : 0,
-      };
+      // 契约复核修-3：{items[{displayText, suppressionId, releasedNow,
+      // matchedEntryIds}], trashedCount}。
+      const response = await client.forget(spaceKey.productSpaceId, texts);
+      const matchedCount = response.items.reduce((sum, item) => sum + (Array.isArray(item.matchedEntryIds) ? item.matchedEntryIds.length : 0), 0);
+      const suppressedWithoutMatch = response.items.filter(item => !Array.isArray(item.matchedEntryIds) || item.matchedEntryIds.length === 0).length;
+      return { ok: true, matchedCount, suppressedWithoutMatch };
     } catch (error) {
       return { ok: false, matchedCount: 0, suppressedWithoutMatch: 0, error: error instanceof Error ? error.message : String(error) };
     }
@@ -145,53 +175,48 @@ export function createPersonalMemoryChannelFacade(input: PersonalMemoryChannelFa
     };
     try {
       const limit = Math.min(Math.max(args.limit ?? 10, 1), 100);
-      // list:true：无 query 的列表检索（history 走提炼列表，其余走条目列表）。
+      const scope = args.scope ?? 'global';
+      // P1-3 契约：scope=project 必须带 projectId——会话未绑定项目时该层
+      // 没有锚，按校验错误答（不静默降级）。
+      if (scope === 'project' && !(args.projectId ?? spaceKey.projectId)) {
+        return finish('failed', [], '本会话未绑定项目，scope:"project" 无效');
+      }
+      const projectId = args.projectId ?? spaceKey.projectId;
+      // list:true：无 query 的列表检索（走 listEntries；history 列表路由批 3
+      // 交付——当下答暂不可用，绝不折叠成空结果）。
       if (args.list === true && !(args.query && args.query.length > 0)) {
-        if (args.scope === 'history') {
-          const history = await client.listHistory(spaceKey.productSpaceId, {
-            limit,
-            ...(args.sinceDays !== undefined ? { sinceDays: args.sinceDays } : {}),
-            ...(args.projectId !== undefined ? { projectId: args.projectId } : {}),
-          });
-          const hits: MemorySearchToolHit[] = history.digests.map(digest => ({
-            id: digest.id,
-            kind: 'digest',
-            body: digest.content,
-            occurredAt: digest.occurredAt,
-            ...(digest.sourceSessionId !== undefined ? { sourceSessionId: digest.sourceSessionId } : {}),
-            ...(digest.turnId !== undefined ? { turnId: digest.turnId } : {}),
-            ...(digest.sessionTitle !== undefined ? { sessionTitle: digest.sessionTitle } : {}),
-          }));
-          return finish('ok', hits);
+        if (scope === 'history') {
+          return finish('failed', [], '历史记忆列表路由尚未交付（批 3）；可用 query 检索历史');
         }
         const list = await client.listEntries(spaceKey.productSpaceId, {
           status: 'active',
           limit,
-          ...(args.scope === 'project' ? { layer: 'project' as const } : {}),
-          ...(args.projectId !== undefined ? { projectId: args.projectId } : {}),
+          ...(scope === 'project' ? { layer: 'project' as const } : {}),
+          ...(projectId ? { projectId } : {}),
         });
-        const hits: MemorySearchToolHit[] = list.entries.map(entry => ({
+        const hits: MemorySearchToolHit[] = list.items.map(entry => ({
           id: entry.id,
           kind: 'entry',
           category: entry.category,
-          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          ...(entry.title ? { title: entry.title } : {}),
           body: entry.body,
           updatedAt: entry.updatedAt,
         }));
         return finish('ok', hits);
       }
+      // 检索：query 模式（工具）；history 走提炼检索（契约批 2 已交付）。
       const response = await client.searchMemory(spaceKey.productSpaceId, {
         query: args.query ?? '',
-        ...(args.scope !== undefined ? { scope: args.scope } : {}),
-        ...(args.projectId !== undefined ? { projectId: args.projectId } : {}),
+        scope,
+        ...(projectId ? { projectId } : {}),
         ...(args.sinceDays !== undefined ? { sinceDays: args.sinceDays } : {}),
         limit,
       });
-      const hits: MemorySearchToolHit[] = response.hits.map(hit => ({
+      const hits: MemorySearchToolHit[] = response.items.map(hit => ({
         id: hit.id,
         kind: hit.kind,
         ...(hit.category !== undefined ? { category: hit.category } : {}),
-        ...(hit.title !== undefined ? { title: hit.title } : {}),
+        ...(hit.title ? { title: hit.title } : {}),
         body: hit.body,
         ...(hit.updatedAt !== undefined ? { updatedAt: hit.updatedAt } : {}),
         ...(hit.occurredAt !== undefined ? { occurredAt: hit.occurredAt } : {}),

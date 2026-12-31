@@ -80,14 +80,14 @@ describe('成功路径与缓存回写（D8：任何成功响应即回写）', ()
       expect(req.path).toBe(`/api/memory/${SPACE}/capabilities`);
       return {
         status: 200,
-        json: { featureEnabled: true, enabled: true, counts: { entries: 7, ongoing: 2, digests: 5 } },
+        json: { featureEnabled: true, enabled: true, counts: { entries: 7, trashed: 2, history: 5 } },
       };
     });
     const capabilities = await makeClient(transport).getCapabilities(SPACE);
     expect(capabilities).toEqual({
       featureEnabled: true,
       enabled: true,
-      counts: { entries: 7, ongoing: 2, digests: 5 },
+      counts: { entries: 7, trashed: 2, history: 5 },
     });
     expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(true);
     expect(typeof getMemorySpaceSwitch(CACHE_KEY)?.fetchedAt).toBe('number');
@@ -114,11 +114,12 @@ describe('成功路径与缓存回写（D8：任何成功响应即回写）', ()
   it('listEntries 透传查询参数并返回 entries（列表不回写缓存：关闭态读取同样成功）', async () => {
     const transport = stubTransport(req => {
       expect(req.path).toBe(`/api/memory/${SPACE}/entries?category=ongoing&limit=50`);
-      return { status: 200, json: { entries: [{ id: 'e1', body: '在办', status: 'active', revision: 3 }], cursor: 'c2', total: 1 } };
+      return { status: 200, json: { total: 1, items: [{ id: 'e1', body: '在办', status: 'active', revision: 3, updatedAt: '2026-12-31T00:00:00.000Z' }], nextCursor: 'c2' } };
     });
     const list = await makeClient(transport).listEntries(SPACE, { category: 'ongoing', limit: 50 });
-    expect(list.entries.map(e => e.id)).toEqual(['e1']);
-    expect(list.cursor).toBe('c2');
+    expect(list.items.map(e => e.id)).toEqual(['e1']);
+    expect(list.nextCursor).toBe('c2');
+    expect(list.total).toBe(1);
     expect(getMemorySpaceSwitch(CACHE_KEY)).toBeUndefined();
   });
 });
@@ -176,8 +177,11 @@ describe('pm_disabled / pm_feature_disabled（D7/D8）', () => {
     await makeClient(read).getEntry(SPACE, 'e1');
     expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
     // 关闭态允许：删（入回收站）。
-    const trash = stubTransport(() => ({ status: 200, json: {} }));
-    await makeClient(trash).trashEntry(SPACE, 'e1');
+    const trash = stubTransport(req => {
+      expect(req.body).toEqual({ expectedRevision: 1 });
+      return { status: 200, json: {} };
+    });
+    await makeClient(trash).trashEntry(SPACE, 'e1', 1);
     expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(false);
     // 关闭态允许：删历史提炼（移出检索范围）。
     const trashDigest = stubTransport(() => ({ status: 200, json: {} }));
@@ -204,8 +208,38 @@ describe('2xx 畸形体（形状损坏 → pm_unknown；绝不折成空结果或
     expect((error as MemoryApiError).status).toBe(200);
   });
 
-  it('searchMemory 200 键错（results 而非 hits）→ pm_unknown 且缓存不写', async () => {
-    const transport = stubTransport(() => ({ status: 200, json: { results: [] } }));
+  it('P0-4 实响钉：search 200 {items[]}（matchScore/finalScore/ISO 时间）→ 客户端逐字段解析', async () => {
+    const transport = stubTransport(req => {
+      expect(req.path).toBe(`/api/memory/${SPACE}/search`);
+      expect((req.body as Record<string, unknown>).query).toBe('周报');
+      return {
+        status: 200,
+        json: {
+          items: [
+            {
+              id: 'e1', kind: 'entry', layer: 'global', projectId: null, category: 'preference',
+              title: '回复偏好', body: '用户偏好简洁回复', updatedAt: '2026-12-30T00:00:00.000Z',
+              source: 'user', searchable: true, matchScore: 2.0, finalScore: 1.79,
+            },
+            {
+              id: 'd1', kind: 'digest', sourceSessionId: 'sess-9', turnId: 'g3',
+              sessionTitle: '上周的会话', body: '上周讨论了排期', occurredAt: '2026-12-20T00:00:00.000Z',
+              projectId: null, matchScore: 1.5,
+            },
+          ],
+        },
+      };
+    });
+    const response = await makeClient(transport).searchMemory(SPACE, { query: '周报' });
+    expect(response.items).toHaveLength(2);
+    expect(response.items[0]).toMatchObject({ id: 'e1', kind: 'entry', matchScore: 2.0, finalScore: 1.79, searchable: true });
+    expect(response.items[0]!.updatedAt).toBe('2026-12-30T00:00:00.000Z');
+    expect(response.items[1]).toMatchObject({ id: 'd1', kind: 'digest', sourceSessionId: 'sess-9', matchScore: 1.5 });
+    expect(getMemorySpaceSwitch(CACHE_KEY)?.enabled).toBe(true);
+  });
+
+  it('searchMemory 200 键错（hits 而非契约 items）→ pm_unknown 且缓存不写', async () => {
+    const transport = stubTransport(() => ({ status: 200, json: { hits: [] } }));
     const error = await makeClient(transport).searchMemory(SPACE, { query: '周报' }).catch(e => e);
     expect(error).toBeInstanceOf(MemoryApiError);
     expect((error as MemoryApiError).code).toBe('pm_unknown');
@@ -252,7 +286,7 @@ describe('带码失败（§4 错误码）', () => {
     const transport = stubTransport(req => {
       if (req.path === `/api/memory/${SPACE}/entries/batch`) {
         expect((req.body as Record<string, unknown>).sourceKeyPrefix).toBe('S:g5:1');
-        return { status: 200, json: { appliedIds: ['n1'], unchangedIds: ['n2'], searchable: true, searchableAt: 123 } };
+        return { status: 200, json: { created: [{ id: 'n1', sourceKey: 'S:g5:1:0', revision: 1 }], updated: [], unchanged: [{ entryId: 'n2', reason: 'duplicate_text' }], suppressed: [], digest: null, searchable: true, searchableAt: '2026-12-31T00:00:00.000Z' } };
       }
       if (req.path === `/api/memory/${SPACE}/forget`) {
         expect(req.body).toEqual({ items: ['旧地址'] });
@@ -262,8 +296,8 @@ describe('带码失败（§4 错误码）', () => {
     });
     const client = makeClient(transport);
     const batch = await client.batchApplyEntries(SPACE, { items: [], sourceKeyPrefix: 'S:g5:1' });
-    expect(batch.appliedIds).toEqual(['n1']);
-    expect(batch.unchangedIds).toEqual(['n2']);
+    expect(batch.created.map(c => c.id)).toEqual(['n1']);
+    expect(batch.unchanged.map(u => u.entryId)).toEqual(['n2']);
     await client.forget(SPACE, ['旧地址']);
     const error = await client.listHistory(SPACE).catch(e => e);
     expect((error as MemoryApiError).code).toBe('pm_unknown');
@@ -273,24 +307,24 @@ describe('带码失败（§4 错误码）', () => {
 describe('打桩传输请求形状（§4 路由族）', () => {
   it('版本族/恢复族/整理族/trash 的方法与路径', async () => {
     const transport = stubTransport(req => {
-      if (req.path === `/api/memory/${SPACE}/entries/e1/versions`) return { status: 200, json: { versions: [{ version: 1 }] } };
+      if (req.path === `/api/memory/${SPACE}/entries/e1/versions`) return { status: 200, json: { contentVersion: 1, items: [{ version: 1 }] } };
       if (req.path === `/api/memory/${SPACE}/entries/e1/versions/2`) return { status: 200, json: { version: 2 } };
       if (req.path === `/api/memory/${SPACE}/entries/e1/restore-version`) {
-        expect(req.body).toEqual({ version: 2 });
-        return { status: 200, json: { id: 'e1', body: '旧值', status: 'active', revision: 9 } };
+        expect(req.body).toEqual({ version: 2, expectedRevision: 9 });
+        return { status: 200, json: { id: 'e1', body: '旧值', status: 'active', revision: 10, updatedAt: '2026-12-31T00:00:00.000Z' } };
       }
-      if (req.path === `/api/memory/${SPACE}/entries/e1/related`) return { status: 200, json: { related: [{ id: 'r1', body: '相关' }] } };
+      if (req.path === `/api/memory/${SPACE}/entries/e1/related`) return { status: 200, json: { items: [{ id: 'r1', body: '相关', status: 'active', revision: 1, updatedAt: '2026-12-31T00:00:00.000Z' }] } };
       if (req.path === `/api/memory/${SPACE}/organize/apply`) {
         return { status: 200, json: { ok: true } };
       }
-      if (req.path === `/api/memory/${SPACE}/organize/runs`) return { status: 200, json: { runs: [{ id: 'run1', status: 'done' }] } };
+      if (req.path === `/api/memory/${SPACE}/organize/runs`) return { status: 200, json: { items: [{ id: 'run1', status: 'done' }] } };
       if (req.path === `/api/memory/${SPACE}/trash`) return { status: 200, json: { entries: [{ id: 't1', body: '已回收' }] } };
       return { status: 200, json: {} };
     });
     const client = makeClient(transport);
-    expect((await client.listEntryVersions(SPACE, 'e1')).length).toBe(1);
+    expect((await client.listEntryVersions(SPACE, 'e1')).items.length).toBe(1);
     expect(await client.getEntryVersion(SPACE, 'e1', 2)).toEqual({ version: 2 });
-    expect((await client.restoreEntryVersion(SPACE, 'e1', 2)).revision).toBe(9);
+    expect((await client.restoreEntryVersion(SPACE, 'e1', 2, 9)).revision).toBe(10);
     expect((await client.listRelatedEntries(SPACE, 'e1')).map(e => e.id)).toEqual(['r1']);
     await client.applyOrganize(SPACE, { merges: [], archives: [] });
     expect((await client.listOrganizeRuns(SPACE)).map(r => r.id)).toEqual(['run1']);
@@ -305,7 +339,7 @@ describe('打桩传输请求形状（§4 路由族）', () => {
       if (req.path === `/api/memory/${SPACE}/suppressions/s9` && req.method === 'DELETE') {
         return { status: 200, json: {} };
       }
-      return { status: 200, json: { suppressions: [{ id: 's9', matchKind: 'text', fingerprint: 'fp', displayText: '旧号码' }] } };
+      return { status: 200, json: { items: [{ id: 's9', matchKind: 'text', fingerprint: 'fp', displayText: '旧号码', released: false }] } };
     });
     const client = makeClient(transport);
     const history = await client.listHistory(SPACE, { sinceDays: 30, q: '周报' });

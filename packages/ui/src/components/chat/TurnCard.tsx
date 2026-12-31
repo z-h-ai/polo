@@ -43,7 +43,7 @@ import { getDiffStats, getUnifiedDiffStats } from '../code-viewer'
 import { TurnCardActionsMenu } from './TurnCardActionsMenu'
 import { GenUICard } from './GenUICard'
 import { splitGenUiByReply } from './genui-placement'
-import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
+import { DistillSuggestionCard, isDistillCapableActivity, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { MemoryReferencesLine, type MemoryReferenceItem } from './MemoryReferencesLine'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
@@ -3459,7 +3459,7 @@ export const TurnCard = React.memo(function TurnCard({
   // envelopes render nothing rather than a broken checklist.
   const distillSuggestionGroups = useMemo(
     () => sortedActivities
-      .filter(a => a.type === 'tool' && isDistillSuggestToolName(a.toolName) && a.status === 'completed')
+      .filter(a => a.type === 'tool' && a.status === 'completed' && isDistillCapableActivity(a.toolName, a.content))
       .map(a => ({ key: a.id, suggestions: parseDistillSuggestions(a.content) }))
       .filter((group): group is { key: string; suggestions: DistillSuggestion[] } => group.suggestions !== null),
     [sortedActivities]

@@ -248,7 +248,7 @@ export interface InfoEvent {
   // POO-567 review P1-3: 'plan_mode_declined' rides the info event to live
   // sessions; POO-569 B4 adds 'compaction_loop_breaker'.
   statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined' | 'memory_notice'
   level?: 'info' | 'warning' | 'error' | 'success'
   /** POO-481 U7: remaining (non-completed) step count at note time. */
   planRemaining?: number

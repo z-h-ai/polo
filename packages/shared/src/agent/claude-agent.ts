@@ -3873,7 +3873,13 @@ This is a branched conversation. All prior messages in this conversation are par
    * byte-identical (mini model, thinking disabled) for every existing caller
    * (title generation, summaries, queryLlm).
    */
-  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
+  async runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null> {
     if (!this.config.miniModel) {
       throw new Error('ClaudeAgent.runMiniCompletion: config.miniModel is required');
     }
@@ -3911,6 +3917,18 @@ This is a branched conversation. All prior messages in this conversation are par
     };
 
     let result = '';
+    // P1-3（裁决④）：SDK result 事件带用量——尽力回报一次；取不到显式回
+    // null（D13：调用方落 costSource:'unavailable'，禁止字段缺失）。
+    let usageReported = false;
+    const reportUsage = (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null): void => {
+      if (usageReported) return;
+      usageReported = true;
+      try {
+        opts?.onUsage?.(usage);
+      } catch {
+        // 用量回调失败不影响补全结果。
+      }
+    };
     for await (const msg of query({ prompt, options })) {
       if (msg.type === 'assistant') {
         for (const block of msg.message.content) {
@@ -3919,8 +3937,23 @@ This is a branched conversation. All prior messages in this conversation are par
           }
         }
       }
+      const candidate = msg as { type?: string; usage?: unknown; total_cost_usd?: unknown; model?: unknown };
+      if (candidate.type === 'result' && candidate.usage && typeof candidate.usage === 'object') {
+        const usage = candidate.usage as Record<string, unknown>;
+        const numericUsage: Record<string, number> = {};
+        for (const [key, value] of Object.entries(usage)) {
+          if (typeof value === 'number' && Number.isFinite(value)) numericUsage[key] = value;
+        }
+        reportUsage({
+          ...(typeof candidate.model === 'string' ? { model: candidate.model } : {}),
+          usage: numericUsage,
+          cost: typeof candidate.total_cost_usd === 'number' && Number.isFinite(candidate.total_cost_usd) ? candidate.total_cost_usd : null,
+          pricingEstimated: false,
+        });
+      }
     }
 
+    reportUsage(null);
     return result.trim() || null;
   }
 

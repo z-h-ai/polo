@@ -291,6 +291,7 @@ export const UpdatePreferencesSchema = z.object({
   remember: z.array(z.object({
     text: z.string().min(1).describe('The memory to save, as one concise sentence from the user or a conclusion about their work. Max 2000 chars.'),
     scope: z.enum(['about_me', 'project']).optional().describe("Layer: omit or 'about_me' for the user's global memory; 'project' for the bound project's private layer (error if the session has no bound project)."),
+    category: z.enum(['preference', 'ongoing', 'lesson', 'background']).optional().describe("Kind of memory. Omit when unsure - the channel infers it (about_me → preference, project → background)."),
     share: z.boolean().optional().describe('true = do NOT write a memory; propose the text into the project shared facts with the user confirmation checklist (only when the user explicitly asked to share it).'),
   })).max(10).optional().describe('Memories to save through the personal memory channel. Preferred over notes while the memory channel is active.'),
   forget: z.array(z.string().min(1)).max(20).optional().describe('Texts describing memories to forget. Matched entries move to trash and are suppressed; unmatched texts are suppressed from future extraction.'),

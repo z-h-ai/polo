@@ -1957,7 +1957,18 @@ ${formattedMessages}
    * @param prompt - The prompt to send
    * @returns The model's response text, or null if completion fails
    */
-  abstract runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null>;
+  /**
+   * P1-3（裁决④）：可选 onUsage——后端尽力回报单次补全的用量（取不到时
+   * 回 null，绝不算成功计费）；runHeadlessCompletion 借它把花费落到 D13
+   * 内部记录与 batch cost 信封（政策 4 花费落盘）。
+   */
+  abstract runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null>;
 
   /**
    * Execute an LLM query using the agent's auth infrastructure.

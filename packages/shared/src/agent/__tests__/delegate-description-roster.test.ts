@@ -402,7 +402,7 @@ describe('SA-C6-05 缓存键：清单变→键变；不变→同键；未武装�
 // ---------------------------------------------------------------------------
 
 /** POO-614 review R4 金样：改前（无 ::sa- 段）缓存键字面量，逐字节录自基线探针输出。 */
-const BEFORE_CACHE_KEY_LITERAL = 'sa-sample-session::/tmp/sa-ws/sessions/sa-sample-session::rui-0::gui-1::gap-0::goal-0::pctx-0::cntf-0::cntdk-0::cntw-0::pfw-1::fea-0::pa-0::host-0::dlg-1::cfs-0::pmr-0::cat-stat-card,table';
+const BEFORE_CACHE_KEY_LITERAL = 'sa-sample-session::/tmp/sa-ws/sessions/sa-sample-session::rui-0::gui-1::gap-0::goal-0::pctx-0::cntf-0::cntdk-0::cntw-0::pfw-1::fea-0::pa-0::host-0::dlg-1::cfs-0::pmr-0::mem-0::cat-stat-card,table';
 
 describe('POO-614 review R4：现缓存键＝改前键字面量 + ::sa-<签名>', () => {
   it('同字段键恰为金样前缀接 ::sa- 段；模板任何无意识改动（段名/顺序/分隔）都断', () => {
@@ -415,8 +415,8 @@ describe('POO-614 review R4：现缓存键＝改前键字面量 + ::sa-<签名>'
       allowDingtalkConnectorTools: false, allowWecomConnectorTools: false,
       projectFilesWritable: true, allowFileEditAt: false, allowProjectAutomations: false,
       allowHostTools: false, allowDelegate: true, allowChatFileSend: false,
-      allowPlanModeRequest: false,
-        allowMemoryTools: false, renderUiCatalogKey: 'stat-card,table', officialSubAgentsKey: sig,
+      allowPlanModeRequest: false, allowMemoryTools: false,
+      renderUiCatalogKey: 'stat-card,table', officialSubAgentsKey: sig,
     });
     expect(key).toBe(`${BEFORE_CACHE_KEY_LITERAL}::sa-${sig}`);
   });

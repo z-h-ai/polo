@@ -147,10 +147,11 @@ export interface MemoryCapabilities {
   featureEnabled: boolean
   /** 该空间用户开关（服务端权威；无行＝开）。 */
   enabled: boolean
+  /** 契约批 1 形状：counts = {entries, trashed, history}（只增字段）。 */
   counts: {
     entries?: number
-    ongoing?: number
-    digests?: number
+    trashed?: number
+    history?: number
   }
 }
 
@@ -163,35 +164,48 @@ export type MemoryEntryOrigin = 'system' | 'user' | 'migration';
 export type MemoryEntryLayer = 'global' | 'project';
 export type MemoryEntryStatus = 'active' | 'archived' | 'trashed';
 
+/**
+ * admin `toMemoryEntryDto` 实形（POL-430 契约 r1）：DTO 本体**无** searchable
+ * （POST 响应在 DTO 之外另带 searchable/searchableAt）；时间戳 ISO 字符串；
+ * 健康信号叫 `signals`（服务端计算，管理页列出不计 hitCount）。
+ */
 export interface MemoryEntryDto {
   id: string
   layer: MemoryEntryLayer
-  projectId?: string
+  projectId?: string | null
   category: MemoryEntryCategory
   origin: MemoryEntryOrigin
-  title?: string
+  title?: string | null
   body: string
   status: MemoryEntryStatus
   revision: number
-  updatedAt: number
-  createdAt?: number
+  contentVersion?: number
   sourceKind?: 'none' | 'session' | 'user_message' | 'insight' | 'migration'
-  sourceSessionId?: string
+  sourceSessionId?: string | null
+  sourceTurnId?: string | null
+  sourceKey?: string | null
   hitCount?: number
-  lastHitAt?: number
-  /** §4：写入响应即带；false 时界面显示「已保存、待可检索」（MEM-28）。 */
-  searchable?: boolean
-  searchableAt?: number
-  health?: {
+  lastHitAt?: string | null
+  searchableAt?: string
+  createdAt?: string
+  updatedAt: string
+  signals?: {
     neverHit?: boolean
     possiblyStale?: boolean
   }
 }
 
+/** `GET …/entries` 信封：`{total, items[], nextCursor}`（nextCursor null＝末页）。 */
 export interface MemoryEntryListResponse {
-  entries: MemoryEntryDto[]
-  cursor?: string
   total?: number
+  items: MemoryEntryDto[]
+  nextCursor?: string | null
+}
+
+/** `POST …/entries` 201：条目 DTO 之外另带可检索标志（契约批 2 行）。 */
+export interface MemoryEntryCreateResponse extends MemoryEntryDto {
+  searchable?: boolean
+  searchableAt?: string
 }
 
 export interface MemoryHistoryDigestDto {
@@ -213,44 +227,83 @@ export interface MemoryHistoryListResponse {
   total?: number
 }
 
+/**
+ * `POST …/search` 命中项（契约批 2 行，POL-430 P1-5① 命名）：条目命中带
+ * `matchScore`/`finalScore`/`source`/`searchable`；历史命中带
+ * `sourceSessionId`/`body`（非存储列名）。时间为 ISO 字符串。
+ */
 export interface MemorySearchHit {
   id: string
   kind: 'entry' | 'digest'
   category?: MemoryEntryCategory
-  title?: string
+  title?: string | null
   body: string
-  updatedAt?: number
-  occurredAt?: number
+  updatedAt?: string
+  occurredAt?: string
   sourceSessionId?: string
   turnId?: string
   sessionTitle?: string
-  projectId?: string
+  projectId?: string | null
   layer?: MemoryEntryLayer
   source?: MemoryEntryOrigin
   searchable?: boolean
-  score?: number
+  matchScore?: number
+  finalScore?: number
 }
 
+/** `POST …/search` 顶层信封＝`{items[]}`（空结果＝确定性空列表，非故障）。 */
 export interface MemorySearchResponse {
-  hits: MemorySearchHit[]
+  items: MemorySearchHit[]
 }
 
+/** `GET …/suppressions` 条目（含 `released`/`originEntryId`，契约批 2 行）。 */
 export interface MemorySuppressionDto {
   id: string
   matchKind: 'text' | 'exact_fingerprint'
   fingerprint: string
   displayText: string
-  createdAt?: number
-  releasedAt?: number
+  originEntryId?: string | null
+  createdAt?: string
+  releasedAt?: string | null
+  released?: boolean
 }
 
+/** `POST …/entries/batch` 响应信封（契约 §1.1，复核修-3）。 */
 export interface MemoryBatchApplyResponse {
-  appliedIds?: string[]
-  unchangedIds?: string[]
-  /** 提炼内容随同一次提取产出（D3/D5）。 */
-  digestId?: string
+  created: Array<{ id: string; sourceKey?: string; revision?: number }>
+  updated: Array<{ id: string; revision?: number; contentVersion?: number }>
+  unchanged: Array<{ entryId: string; sourceKey?: string; reason?: 'source_key_exists' | 'duplicate_text' }>
+  suppressed: Array<{ entryId?: string; displayText?: string; sourceKey?: string }>
+  digest: { id: string; unchanged?: boolean } | null
   searchable?: boolean
-  searchableAt?: number
+  searchableAt?: string
+}
+
+/** batch 请求的 cost 信封（strict，`costSource` 必填——D13 花费不变量）。 */
+export interface MemoryCostEnvelope {
+  model?: string
+  usage?: Record<string, number>
+  cost?: number | null
+  pricingEstimated?: boolean
+  costSource: 'computed' | 'estimated' | 'unavailable'
+}
+
+/** batch 请求的提炼内容（strict；`occurredAt` 须在 [2000-01-01, now+24h]）。 */
+export interface MemoryDigestInput {
+  sourceKey: string
+  sessionId?: string
+  sessionTitle?: string
+  turnId?: string
+  content: string
+  /** ISO 字符串或纪元毫秒（`z.coerce.date`）。 */
+  occurredAt: string | number
+  projectId?: string
+}
+
+/** `POST …/forget` 响应（复核修-3）：命中条目 id 列表＋回收站计数。 */
+export interface MemoryForgetResponse {
+  items: Array<{ displayText: string; suppressionId: string; releasedNow?: boolean; matchedEntryIds: string[] }>
+  trashedCount: number
 }
 
 export interface MemoryOrganizeRunDto {
@@ -423,8 +476,8 @@ export class MemoryAdminClient {
       enabled,
       counts: {
         entries: typeof counts.entries === 'number' ? counts.entries : undefined,
-        ongoing: typeof counts.ongoing === 'number' ? counts.ongoing : undefined,
-        digests: typeof counts.digests === 'number' ? counts.digests : undefined,
+        trashed: typeof counts.trashed === 'number' ? counts.trashed : undefined,
+        history: typeof counts.history === 'number' ? counts.history : undefined,
       },
     };
   }
@@ -453,9 +506,9 @@ export class MemoryAdminClient {
     return { enabled: applied };
   }
 
-  /** GET …/entries — 管理面列表（游标分页，total＝筛选后总数，带健康信号）。 */
+  /** GET …/entries — 列表 `{total, items[], nextCursor}`（keyset 分页，带 signals）。 */
   async listEntries(productSpaceId: string, params?: MemoryListEntriesParams): Promise<MemoryEntryListResponse> {
-    const record = await this.request<{ body: Record<string, unknown>; entries: MemoryEntryDto[] }>({
+    return await this.request<MemoryEntryListResponse>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries${encodeQuery({
         q: params?.q,
@@ -469,18 +522,17 @@ export class MemoryAdminClient {
       timeoutMs: this.manageTimeout(),
     }, (json, status) => {
       const body = requireObjectBody(json, status);
-      // 列表必须有数组字段：畸形体绝不折叠成空列表。
-      const entries = requireArrayField(body, 'entries', status);
-      return { body, entries: entries as MemoryEntryDto[] };
+      // 列表必须有 items 数组字段：畸形体绝不折叠成空列表。
+      const items = requireArrayField(body, 'items', status);
+      return {
+        items: items as MemoryEntryDto[],
+        total: typeof body.total === 'number' ? body.total : undefined,
+        nextCursor: typeof body.nextCursor === 'string' ? body.nextCursor : null,
+      };
     });
-    return {
-      entries: record.entries,
-      cursor: typeof record.body.cursor === 'string' ? record.body.cursor : undefined,
-      total: typeof record.body.total === 'number' ? record.body.total : undefined,
-    };
   }
 
-  /** POST …/entries — 新建（用户/迁移来源）。超限 422 `pm_body_too_long` 抛错。 */
+  /** POST …/entries — 新建（用户/迁移来源）。201＝DTO＋`searchable/searchableAt`。 */
   async createEntry(productSpaceId: string, input: {
     layer: MemoryEntryLayer
     projectId?: string
@@ -488,7 +540,7 @@ export class MemoryAdminClient {
     title?: string
     body: string
     origin?: 'user' | 'migration'
-  }): Promise<MemoryEntryDto> {
+  }): Promise<MemoryEntryCreateResponse> {
     const created = await this.request<MemoryEntryDto>({
       method: 'POST',
       path: `${this.prefix(productSpaceId)}/entries`,
@@ -525,35 +577,41 @@ export class MemoryAdminClient {
   }
 
   /**
-   * DELETE …/entries/{id} — 入回收站（关闭态允许的动作：读、删）。关闭态同样
-   * 会成功——成功不得把缓存翻成开（缓存绝不覆盖服务端裁决），故不回写缓存。
+   * DELETE …/entries/{id} — 入回收站（关闭态允许的动作：读、删）。契约批 2：
+   * `expectedRevision` 必带（状态迁移无版本行）。成功不得把缓存翻成开
+   * （缓存绝不覆盖服务端裁决），故不回写缓存。
    */
-  async trashEntry(productSpaceId: string, entryId: string): Promise<void> {
+  async trashEntry(productSpaceId: string, entryId: string, expectedRevision: number): Promise<void> {
     await this.request<unknown>({
       method: 'DELETE',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}`,
+      body: { expectedRevision },
     });
   }
 
-  /** POST …/entries/{id}/restore — 从回收站恢复。 */
-  async restoreEntry(productSpaceId: string, entryId: string): Promise<MemoryEntryDto> {
+  /** POST …/entries/{id}/restore — 从回收站恢复（`expectedRevision` 必带）。 */
+  async restoreEntry(productSpaceId: string, entryId: string, expectedRevision: number): Promise<MemoryEntryDto> {
     const restored = await this.request<MemoryEntryDto>({
       method: 'POST',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}/restore`,
+      body: { expectedRevision },
     });
     this.writeSwitchCache(true);
     return restored;
   }
 
-  /** GET …/entries/{id}/versions。 */
-  async listEntryVersions(productSpaceId: string, entryId: string): Promise<Array<Record<string, unknown>>> {
-    return await this.request<Array<Record<string, unknown>>>({
+  /** GET …/entries/{id}/versions — `{contentVersion, items[]}`（新→旧）。 */
+  async listEntryVersions(productSpaceId: string, entryId: string): Promise<{ contentVersion?: number; items: Array<Record<string, unknown>> }> {
+    return await this.request<{ contentVersion?: number; items: Array<Record<string, unknown>> }>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}/versions`,
       timeoutMs: this.manageTimeout(),
     }, (json, status) => {
       const body = requireObjectBody(json, status);
-      return requireArrayField(body, 'versions', status) as Array<Record<string, unknown>>;
+      return {
+        items: requireArrayField(body, 'items', status) as Array<Record<string, unknown>>,
+        contentVersion: typeof body.contentVersion === 'number' ? body.contentVersion : undefined,
+      };
     });
   }
 
@@ -565,27 +623,27 @@ export class MemoryAdminClient {
     });
   }
 
-  /** POST …/entries/{id}/restore-version。 */
-  async restoreEntryVersion(productSpaceId: string, entryId: string, version: number): Promise<MemoryEntryDto> {
+  /** POST …/entries/{id}/restore-version（`version`＋`expectedRevision` 均必带）。 */
+  async restoreEntryVersion(productSpaceId: string, entryId: string, version: number, expectedRevision: number): Promise<MemoryEntryDto> {
     const restored = await this.request<MemoryEntryDto>({
       method: 'POST',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}/restore-version`,
-      body: { version },
+      body: { version, expectedRevision },
     });
     this.writeSwitchCache(true);
     return restored;
   }
 
-  /** GET …/entries/{id}/related — 相关 ≤10。 */
+  /** GET …/entries/{id}/related — `{items[]}` 相关 ≤10（不计 hitCount）。 */
   async listRelatedEntries(productSpaceId: string, entryId: string): Promise<MemoryEntryDto[]> {
-    return await this.request<MemoryEntryDto[]>({
+    return await this.request<{ items: MemoryEntryDto[] }>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/entries/${encodeURIComponent(entryId)}/related`,
       timeoutMs: this.manageTimeout(),
     }, (json, status) => {
       const body = requireObjectBody(json, status);
-      return requireArrayField(body, 'related', status) as MemoryEntryDto[];
-    });
+      return { items: requireArrayField(body, 'items', status) as MemoryEntryDto[] };
+    }).then(body => body.items);
   }
 
   /**
@@ -594,8 +652,9 @@ export class MemoryAdminClient {
    */
   async batchApplyEntries(productSpaceId: string, input: {
     items: Array<Record<string, unknown>>
-    digest?: Record<string, unknown>
+    digest?: MemoryDigestInput
     sourceKeyPrefix: string
+    cost?: MemoryCostEnvelope
   }): Promise<MemoryBatchApplyResponse> {
     const applied = await this.request<MemoryBatchApplyResponse>({
       method: 'POST',
@@ -614,26 +673,42 @@ export class MemoryAdminClient {
    * 代替故障。
    */
   async searchMemory(productSpaceId: string, input: {
-    query: string
+    /** 工具模式：服务端跑同一抽取引擎并计 hitCount。 */
+    query?: string
+    /** 预召回模式：客户端已抽取的关键词（服务端只做字符集校验）。 */
     keywords?: string[]
     layer?: MemoryEntryLayer
-    projectId?: string
-    limit?: number
     scope?: 'global' | 'project' | 'history'
+    projectId?: string
     sinceDays?: number
+    limit?: number
+    /**
+     * P1-2：健康信号只对注入结果计——预召回（keywords 模式）恒传 false。
+     * 契约当前 schema 无此键（strict 会剥/拒）——admin 加键前字段被剥，
+     * 加键后即生效（契约「新字段全可选」；列为待 admin 一行）。
+     */
+    countHits?: boolean
+    /** 本请求软时限（覆盖默认）；预召回用它把 800ms 截止压进传输层。 */
+    timeoutMs?: number
   }): Promise<MemorySearchResponse> {
-    const hits = await this.request<MemorySearchHit[]>({
+    // P1-2：契约 search schema 是 .strict()——countHits/timeoutMs 是客户端侧
+    // 控制位，绝不能进请求体（未知键 → 400）。admin 加 countHits 键后由
+    // 调用方显式携带（本客户端不代发，避免静默改变服务端行为）。
+    const { countHits: _countHits, timeoutMs: _timeoutMs, ...wireBody } = input;
+    void _countHits;
+    const items = await this.request<MemorySearchHit[]>({
       method: 'POST',
       path: `${this.prefix(productSpaceId)}/search`,
-      body: input,
+      body: wireBody,
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     }, (json, status) => {
-      const body = requireObjectBody(json, status);
-      // 检索必须有数组字段：畸形体绝不折叠成空 hits（更不得先写缓存）。
-      return requireArrayField(body, 'hits', status) as MemorySearchHit[];
+      const envelope = requireObjectBody(json, status);
+      // 检索必须有 items 数组字段：畸形体绝不折叠成空列表（更不得先写缓存）。
+      return requireArrayField(envelope, 'items', status) as MemorySearchHit[];
     });
     // 形状有效的成功响应才回写缓存（D8）。
     this.writeSwitchCache(true);
-    return { hits };
+    return { items };
   }
 
   /** GET …/history — 提炼内容检索。 */
@@ -683,16 +758,16 @@ export class MemoryAdminClient {
     return restored;
   }
 
-  /** GET …/suppressions — 抑制清单查询。 */
-  async listSuppressions(productSpaceId: string): Promise<MemorySuppressionDto[]> {
-    return await this.request<MemorySuppressionDto[]>({
+  /** GET …/suppressions — `{items[]}`；`released=false` 列仍生效账本。 */
+  async listSuppressions(productSpaceId: string, released?: boolean): Promise<MemorySuppressionDto[]> {
+    return await this.request<{ items: MemorySuppressionDto[] }>({
       method: 'GET',
-      path: `${this.prefix(productSpaceId)}/suppressions`,
+      path: `${this.prefix(productSpaceId)}/suppressions${released !== undefined ? `?released=${released}` : ''}`,
       timeoutMs: this.manageTimeout(),
     }, (json, status) => {
       const body = requireObjectBody(json, status);
-      return requireArrayField(body, 'suppressions', status) as MemorySuppressionDto[];
-    });
+      return { items: requireArrayField(body, 'items', status) as MemorySuppressionDto[] };
+    }).then(body => body.items);
   }
 
   /** POST …/suppressions — 手工登记抑制。 */
@@ -719,15 +794,13 @@ export class MemoryAdminClient {
     this.writeSwitchCache(true);
   }
 
-  /** POST …/forget — `{items}`；无匹配也写抑制（服务端）。 */
-  async forget(productSpaceId: string, items: string[]): Promise<Record<string, unknown>> {
-    const result = await this.request<Record<string, unknown>>({
+  /** POST …/forget — `{items}`；无匹配也写抑制。响应 `{items[], trashedCount}`。 */
+  async forget(productSpaceId: string, items: string[]): Promise<MemoryForgetResponse> {
+    return await this.request<MemoryForgetResponse>({
       method: 'POST',
       path: `${this.prefix(productSpaceId)}/forget`,
       body: { items },
     });
-    this.writeSwitchCache(true);
-    return result;
   }
 
   /** POST …/organize/apply — 整理应用（来源守卫在服务端）。 */
@@ -745,16 +818,16 @@ export class MemoryAdminClient {
     return applied;
   }
 
-  /** GET …/organize/runs — 整理记录与提醒。 */
+  /** GET …/organize/runs — `{items[]}`（run＋reminders，open 优先）。 */
   async listOrganizeRuns(productSpaceId: string): Promise<MemoryOrganizeRunDto[]> {
-    return await this.request<MemoryOrganizeRunDto[]>({
+    return await this.request<{ items: MemoryOrganizeRunDto[] }>({
       method: 'GET',
       path: `${this.prefix(productSpaceId)}/organize/runs`,
       timeoutMs: this.manageTimeout(),
     }, (json, status) => {
       const body = requireObjectBody(json, status);
-      return requireArrayField(body, 'runs', status) as MemoryOrganizeRunDto[];
-    });
+      return { items: requireArrayField(body, 'items', status) as MemoryOrganizeRunDto[] };
+    }).then(body => body.items);
   }
 
   /** GET …/trash — 回收站。 */

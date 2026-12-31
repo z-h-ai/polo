@@ -29,6 +29,8 @@ import { successResponse, errorResponse } from '../response.ts';
 export interface RememberItemArgs {
   text: string;
   scope?: 'about_me' | 'project';
+  /** 裁决②：可选类目声明（缺省 facade 推断）。 */
+  category?: 'preference' | 'ongoing' | 'lesson' | 'background';
   share?: boolean;
 }
 
@@ -72,6 +74,8 @@ export async function handleUpdatePreferences(
       .map(item => ({
         text: item.text,
         ...(item.scope === 'project' ? { scope: 'project' as const } : {}),
+        // 裁决②：可选类目声明透传（缺省由 facade 推断）。
+        ...(item.category !== undefined ? { category: item.category } : {}),
         ...(item.share === true ? { share: true } : {}),
       }))
     : [];

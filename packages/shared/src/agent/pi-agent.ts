@@ -5732,7 +5732,13 @@ export class PiAgent extends BaseAgent {
    * Run a simple text completion via the subprocess.
    * Sends a mini_completion request and waits for the result.
    */
-  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
+  async runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null> {
     // If subprocess isn't running, spawn it
     await this.ensureSubprocess();
 
@@ -5770,6 +5776,13 @@ export class PiAgent extends BaseAgent {
 
     const text = await Promise.race([resultPromise, timeout]);
     this.debug(`[runMiniCompletion] Result: ${text ? `"${text.slice(0, 200)}"` : 'null'}`);
+    // P1-3（裁决④）：pi 子进程的 mini_completion 通道当前不回传用量——显式
+    // 回 null（D13：调用方落 costSource:'unavailable'，禁止字段缺失）。
+    try {
+      opts?.onUsage?.(null);
+    } catch {
+      // 用量回调失败不影响补全结果。
+    }
     return text;
   }
 

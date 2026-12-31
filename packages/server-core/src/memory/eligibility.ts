@@ -21,8 +21,13 @@ import type { InvocationSource } from '@polo-ai/shared/protocol';
 export interface MemoryEligibilityInput {
   /** 运营开（`adminPersonalMemory`，parsePersonalMemory 输出；未配置即 false）。 */
   operationsEnabled: boolean
-  /** 该空间用户开关开（服务端权威裁决后的布尔；pm_disabled → false）。 */
-  userSwitchEnabled: boolean
+  /**
+   * 该空间用户开关（服务端权威裁决后的布尔；pm_disabled → false）。P2 审查：
+   * 缓存无行＝unknown → **如实传 undefined**（skip 行写 switch:unknown），
+   * `computeMemoryEligibility` 的 `!userSwitchEnabled` 语义不变（undefined
+   * 同样不合格），绝不把未知折写成「关」。
+   */
+  userSwitchEnabled: boolean | undefined
   /** 当前账号 id；未登录为 null/undefined → 不合格（MEM-41：未登录窗口走旧通道）。 */
   accountId: string | null | undefined
   /** 会话绑定的空间。 */

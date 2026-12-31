@@ -50,7 +50,7 @@ interface Fixture {
   settleNext: (hits?: RecallHit[], elapsedMs?: number) => void
 }
 
-const OK_HIT: RecallHit[] = [{ id: 'e1', kind: 'entry', body: '正文', score: 2 }];
+const OK_HIT: RecallHit[] = [{ id: 'e1', kind: 'entry', body: '正文', matchScore: 2 }];
 
 function makeFixture(): Fixture {
   const clock = new FakeClock();
@@ -62,6 +62,7 @@ function makeFixture(): Fixture {
       requests++;
       settle = resolve;
     }),
+    listPreferenceFloor: async () => [],
   }, {
     now: () => clock.now,
     log: entry => logs.push(entry),
@@ -85,7 +86,7 @@ function makeFixture(): Fixture {
 describe('截止与熔断（假时钟）', () => {
   it('800ms 到点即取消：不注入、写 recall_timeout；迟到响应被丢弃', async () => {
     const fixture = makeFixture();
-    const pending = fixture.engine.run(BASE, 800);
+    const pending = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
     // 请求已发出但 800ms 内不结束。
     fixture.clock.advance(800);
     const result = await pending;
@@ -99,7 +100,7 @@ describe('截止与熔断（假时钟）', () => {
   it('连续 3 次超时（5 分钟窗）→ 熔断 10 分钟：期间零请求、写 recall_suspended', async () => {
     const fixture = makeFixture();
     for (let round = 1; round <= 3; round++) {
-      const pending = fixture.engine.run(BASE, 800);
+      const pending = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
       fixture.clock.advance(800);
       const result = await pending;
       expect(result.outcome).toBe('timeout');
@@ -115,7 +116,7 @@ describe('截止与熔断（假时钟）', () => {
 
     // 熔断 10 分钟后恢复。
     fixture.clock.advance(10 * 60 * 1000 + 1);
-    const recovered = fixture.engine.run(BASE, 800);
+    const recovered = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
     fixture.settleNext(undefined, 100);
     const after = await recovered;
     expect(after.outcome).toBe('injected');
@@ -125,16 +126,16 @@ describe('截止与熔断（假时钟）', () => {
   it('成功清零连超计数：两次超时后一次成功，再两次超时不熔断', async () => {
     const fixture = makeFixture();
     for (let round = 0; round < 2; round++) {
-      const pending = fixture.engine.run(BASE, 800);
+      const pending = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
       fixture.clock.advance(800);
       await pending;
     }
-    const recovered = fixture.engine.run(BASE, 800);
+    const recovered = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
     fixture.settleNext(undefined, 100);
     expect((await recovered).outcome).toBe('injected');
     // 成功后又两次超时（总共 2 连超）→ 仍不熔断。
     for (let round = 0; round < 2; round++) {
-      const pending = fixture.engine.run(BASE, 800);
+      const pending = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
       fixture.clock.advance(800);
       const result = await pending;
       expect(result.outcome).toBe('timeout');
@@ -147,7 +148,7 @@ describe('截止与熔断（假时钟）', () => {
     // 20 轮成功，每轮 700ms（p95=700>600）。settleNext 固定推进 200ms——
     // 这里手动控制耗时。
     for (let round = 0; round < 20; round++) {
-      const pending = fixture.engine.run(BASE, 800);
+      const pending = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
       fixture.settleNext(undefined, 700);
       await pending;
     }
@@ -162,12 +163,12 @@ describe('截止与熔断（假时钟）', () => {
 
   it('5 分钟窗口外的超时不成连（首枚老化后计数重置）', async () => {
     const fixture = makeFixture();
-    const pending1 = fixture.engine.run(BASE, 800);
+    const pending1 = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
     fixture.clock.advance(800);
     await pending1;
     // 6 分钟后再超时——首枚已出窗，计数重置后这枚是第 1 枚。
     fixture.clock.advance(6 * 60 * 1000);
-    const pending2 = fixture.engine.run(BASE, 800);
+    const pending2 = fixture.engine.run(BASE, { deadlineOverrideMs: 800 });
     fixture.clock.advance(800);
     await pending2;
     expect(fixture.logs.some(entry => entry.kind === 'recall_suspended')).toBe(false);

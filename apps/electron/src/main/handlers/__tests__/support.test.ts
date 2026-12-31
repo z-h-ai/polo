@@ -10,6 +10,7 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { RPC_CHANNELS } from '../../../shared/types'
 import type { SupportHandlerPorts } from '../support'
+import type { MemoryRecordFeedbackLine } from '@polo-ai/shared/support'
 
 // `../diag-events` and `../logger` read Electron at call time only; the stub
 // keeps the module graph loadable outside Electron.
@@ -210,10 +211,11 @@ describe('supportPreviewReport (OBS-FB-02)', () => {
   })
 
   it('POO-260 U-C4 (D13): includeDiagTail on ships the redacted memory-records row (keywords never travel)', async () => {
-    const entries = [
+    const entries: MemoryRecordFeedbackLine[] = [
       { ts: 1, kind: 'skip', outcome: 'turn_undone', ids: ['S:g1:1'] },
-      { ts: 2, kind: 'extract', outcome: 'ok', ids: ['S:g2:1'], keywords: ['排期', '绝不出本机'], cost: 0.01, usage: { total: 3 } },
-    ] as const
+      // keywords/cost/usage 刻意混进来——附件构建必须剥除（红线测试）。
+      { ts: 2, kind: 'extract', outcome: 'ok', ids: ['S:g2:1'], keywords: ['排期', '绝不出本机'], cost: 0.01, usage: { total: 3 } } as unknown as MemoryRecordFeedbackLine,
+    ]
     const { handler } = await register({ readMemoryRecords: () => entries })
     const preview = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, { includeDiagTail: true })) as any
     const names = preview.draft.attachments.map((attachment: any) => attachment.name)

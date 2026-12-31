@@ -66,6 +66,34 @@ describe('严格解析 parseExtractionOutput', () => {
     expect(parseExtractionOutput('{"items":"no"}', known).items).toHaveLength(0);
   });
 
+  it('parseOk 区分：非法 JSON＝false（退避）；合法空结果＝true（成功无沉淀）', () => {
+    expect(parseExtractionOutput('not json', known).parseOk).toBe(false);
+    expect(parseExtractionOutput('["array"]', known).parseOk).toBe(false);
+    expect(parseExtractionOutput(JSON.stringify({ items: [] }), known)).toMatchObject({ parseOk: true, items: [], rejected: 0 });
+    expect(parseExtractionOutput(JSON.stringify({ items: [], digest: '只有提炼' }), known)).toMatchObject({ parseOk: true, digest: '只有提炼' });
+  });
+
+  it('裁决③：scope 声明进解析；越界 scope 剔除；缺省 global', () => {
+    const raw = JSON.stringify({
+      items: [
+        { category: 'ongoing', body: '项目层在办', scope: 'project' },
+        { category: 'lesson', body: '全局层教训', scope: 'global' },
+        { category: 'background', body: '缺省层' },
+        { category: 'lesson', body: '越界层', scope: 'team' },
+      ],
+      digest: 'd',
+    });
+    const parsed = parseExtractionOutput(raw, known);
+    expect(parsed.rejected).toBe(1);
+    expect(parsed.items.map(item => item.scope ?? 'global')).toEqual(['project', 'global', 'global']);
+  });
+
+  it('batch 契约 title 必带：模型省略 title 时用正文首行兜底', () => {
+    const raw = JSON.stringify({ items: [{ category: 'background', body: '首行即标题\n第二行正文' }] });
+    const parsed = parseExtractionOutput(raw, known);
+    expect(parsed.items[0]!.title).toBe('首行即标题');
+  });
+
   it('超限 title/body/digest 句界截断并标记', () => {
     const body = '第一句。' + '很'.repeat(2100) + '最后一句。';
     const raw = JSON.stringify({
@@ -95,8 +123,8 @@ describe('抑制后过滤（matcher 确定性）', () => {
     expect(isMemorySuppressed('周五站会改周四', suppressions)).toBe(true);
     // 不相关内容不命中。
     expect(isMemorySuppressed('喜欢深色主题', suppressions)).toBe(false);
-    // 短抑制（<4 字符）永不命中。
-    expect(isMemorySuppressed('abc', [{ matchKind: 'text', fingerprint: '', displayText: 'abc' }])).toBe(false);
+    // 契约：匹配器自身不设长度门槛（≥4 由账本创建侧强制）——字面子串命中。
+    expect(isMemorySuppressed('abc', [{ matchKind: 'text', fingerprint: '', displayText: 'abc' }])).toBe(true);
   });
 });
 
@@ -126,7 +154,7 @@ class FakeClock {
 interface DrainFixture {
   clock: FakeClock
   completions: Array<{ prompt: string }>
-  batches: Array<{ sourceKeyPrefix: string; items: Array<Record<string, unknown>>; digest?: Record<string, unknown> }>
+  batches: Array<{ sourceKeyPrefix: string; items: Array<Record<string, unknown>>; digest?: Record<string, unknown>; cost?: Record<string, unknown> }>
   logs: MemoryLogEntry[]
   notices: Array<{ appliedTitles: string[]; unchangedCount: number; digestWritten: boolean }>
   completionText: string
@@ -177,7 +205,7 @@ function makeFixture(input: {
     now: () => clock.now,
     setTimer: (fn, ms) => clock.setTimer(fn, ms),
     clearTimer: handle => clock.clearTimer(handle),
-    getSessionView: () => ({ exists: fixture.sessionExists, messageIds: fixture.anchorIds }),
+    getSessionView: async () => ({ exists: fixture.sessionExists, messageIds: fixture.anchorIds }),
     runCompletion: async request => {
       if (fixture.completionError) throw fixture.completionError;
       fixture.completions.push(request);
@@ -190,7 +218,13 @@ function makeFixture(input: {
       batchApply: async request => {
         if (fixture.batchError) throw fixture.batchError;
         fixture.batches.push(request);
-        return { appliedIds: request.items.map((_, index) => `entry-${index}`), unchangedIds: [] };
+        return {
+          created: request.items.map((_, index) => ({ id: `entry-${index}`, sourceKey: `k${index}`, revision: 1 })),
+          updated: [],
+          unchanged: [],
+          suppressed: [],
+          digest: null,
+        };
       },
     }),
     appendLog: entry => fixture.logs.push(entry),
@@ -296,9 +330,13 @@ describe('排水器（合并 / 退避 / 花费不变量）', () => {
     fixture.extractor.recover();
     await new Promise(resolve => setTimeout(resolve, 0));
     await new Promise(resolve => setTimeout(resolve, 0));
-    // 唯一条目被抑制 → items 空 → 走「无可写」路径：批量不带条目（只 digest）。
+    // 唯一条目被抑制 → items 空 → 合法「无沉淀」路径：不调批量（契约
+    // batch items min(1)）、提炼丢弃、整组置 done、不 notice。
     expect(fixture.logs.some(entry => entry.kind === 'suppressed')).toBe(true);
-    expect(fixture.batches[0]!.items).toHaveLength(0);
+    expect(fixture.batches).toHaveLength(0);
+    expect(readPendingRecords({ dir: fixture.queueDir })).toHaveLength(0);
+    expect(fixture.notices).toHaveLength(0);
+    expect(fixture.logs.some(entry => entry.kind === 'extract' && (entry.outcome === 'digest_only' || entry.outcome === 'no_items'))).toBe(true);
   });
 
   it('unchanged 透传：批量响应 unchangedIds 计入 notice（P-D3-8 客户端侧）', async () => {
@@ -317,13 +355,17 @@ describe('排水器（合并 / 退避 / 花费不变量）', () => {
       now: () => clock.now,
       setTimer: (fn, ms) => clock.setTimer(fn, ms),
       clearTimer: handle => clock.clearTimer(handle),
-      getSessionView: () => ({ exists: true, messageIds: new Set(['a']) }),
+      getSessionView: async () => ({ exists: true, messageIds: new Set(['a']) }),
       runCompletion: async () => ({ text: JSON.stringify({ items: [{ category: 'preference', body: '重复内容' }], digest: 'd' }) }),
       getClient: (): MemoryExtractionClient => ({
         searchCandidates: async () => [],
         listOngoing: async () => [],
         listSuppressions: async () => [],
-        batchApply: async () => ({ appliedIds: [], unchangedIds: ['dup-1'] }),
+        batchApply: async () => ({
+          created: [], updated: [],
+          unchanged: [{ entryId: 'dup-1', reason: 'duplicate_text' }],
+          suppressed: [], digest: null,
+        }),
       }),
       appendLog: entry => logs.push(entry),
       emitNotice: (_sessionId, _titles, unchangedCount) => notices.push({ unchangedCount }),
@@ -335,6 +377,59 @@ describe('排水器（合并 / 退避 / 花费不变量）', () => {
     expect(notices[0]!.unchangedCount).toBe(1);
     expect(readPendingRecords({ dir: queueDir })).toHaveLength(0);
     expect(logs.some(entry => entry.kind === 'extract' && entry.outcome === 'ok')).toBe(true);
+  });
+
+  it('M6 安静（P2）：digest-only（无沉淀条目）成功置 done 且不 emit notice', async () => {
+    const fixture = makeFixture({ records: [{ id: 'S:g1:1' }] });
+    fixture.completionText = JSON.stringify({ items: [], digest: '只有提炼内容' });
+    fixture.extractor.recover();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(readPendingRecords({ dir: fixture.queueDir })).toHaveLength(0);
+    expect(fixture.notices).toHaveLength(0);
+    expect(fixture.logs.some(entry => entry.kind === 'extract' && entry.outcome === 'digest_only')).toBe(true);
+    // digest-only 不调批量（契约 batch items min(1)——digest 专路列待 admin/批 3）。
+    expect(fixture.batches).toHaveLength(0);
+    expect(fixture.completions).toHaveLength(1);
+  });
+
+  it('裁决③：scope=project 无锚条目剔除（extract_item_rejected 记录），全局条目照常', async () => {
+    const fixture = makeFixture({ records: [{ id: 'S:g1:1' }] });
+    fixture.completionText = JSON.stringify({
+      items: [
+        { category: 'ongoing', body: '想写项目层', scope: 'project' },
+        { category: 'background', body: '全局条目', scope: 'global' },
+      ],
+      digest: '提炼',
+    });
+    fixture.extractor.recover();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(fixture.batches[0]!.items).toHaveLength(1);
+    expect(fixture.batches[0]!.items[0]).toMatchObject({ layer: 'global', category: 'background' });
+    expect(fixture.logs.some(entry => entry.kind === 'extract_item_rejected' && entry.outcome === 'scope_project_without_anchor')).toBe(true);
+    expect(fixture.notices).toHaveLength(1);
+  });
+
+  it('batch 请求形状（P0-4）：title 必带、origin system、sourceTurnId、cost.costSource', async () => {
+    const fixture = makeFixture({ records: [{ id: 'S:g1:1' }] });
+    fixture.completionText = JSON.stringify({ items: [{ category: 'preference', body: '沉淀条目' }], digest: '提炼' });
+    fixture.extractor.recover();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const item = fixture.batches[0]!.items[0]!;
+    expect(item).toMatchObject({
+      layer: 'global',
+      category: 'preference',
+      origin: 'system',
+      sourceKind: 'session',
+      sourceSessionId: 'S',
+      sourceTurnId: 'g1',
+    });
+    expect(typeof item.title).toBe('string');
+    expect((item.title as string).length).toBeGreaterThan(0);
+    // cost 信封恒带 costSource（无用量链路 → unavailable）。
+    expect(fixture.batches[0]!.cost).toMatchObject({ costSource: 'unavailable', cost: null });
   });
 
   it('单飞：并发触发共享一次在飞排水，其余排队接续', async () => {

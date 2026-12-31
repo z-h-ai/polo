@@ -68,6 +68,7 @@ interface CompletionCall {
 
 class Harness {
   readonly clock = new FakeClock();
+  readonly sessionId: string;
   readonly messages: BoundaryMessageView[] = [];
   capture: MemoryCaptureState | undefined = undefined;
   round: MemoryRound | null = null;
@@ -80,6 +81,10 @@ class Harness {
   deletedIds = new Set<string>();
   sessionExists = true;
   queueDir = mkdtempSync(join(tmpdir(), 'poo260-boundary-'));
+
+  constructor(sessionId = 'S') {
+    this.sessionId = sessionId;
+  }
 
   private messageIdSeq = 0;
 
@@ -114,7 +119,7 @@ class Harness {
     const seq = nextBoundarySeq(this.lastSeqByGeneration(generation), generation);
     this.lastSeq.set(generation, seq);
     const result = noteTurnBoundary({
-      sessionId: 'S',
+      sessionId: this.sessionId,
       generation,
       seq,
       exit,
@@ -148,8 +153,9 @@ class Harness {
     now: () => this.clock.now,
     setTimer: (fn, ms) => this.clock.setTimer(fn, ms),
     clearTimer: handle => this.clock.clearTimer(handle),
-    getSessionView: () => ({
+    getSessionView: async () => ({
       exists: this.sessionExists,
+      adjudicable: true,
       messageIds: new Set(this.messages.map(message => message.id).filter(id => !this.deletedIds.has(id))),
     }),
     runCompletion: async input => {
@@ -162,7 +168,10 @@ class Harness {
       listSuppressions: async () => [],
       batchApply: async input => {
         this.batchApplies.push({ sourceKeyPrefix: input.sourceKeyPrefix, items: input.items });
-        return { appliedIds: input.items.map((_, index) => `entry-${index}`), unchangedIds: [] };
+        return {
+          created: input.items.map((_, index) => ({ id: `entry-${index}`, revision: 1 })),
+          updated: [], unchanged: [], suppressed: [], digest: null,
+        };
       },
     }),
     appendLog: entry => this.log.push(entry),
@@ -202,6 +211,9 @@ describe('P-D3-1 交接→续跑→完成，答复慢于 15s（假时钟）', ()
     const handoffId = h.noteBoundary(g5, 'handoff:question', 'desktop');
     expect(handoffId).toBe('S:g5:1');
 
+    // P1-4（真断言）：排水前捕获 g5 记录的 messageIds。
+    const g5MessageIds = h.queueRecords().find(candidate => candidate.id === 'S:g5:1')!.messageIds;
+
     // 答复慢于 15s：定时器先到 → g5 记录单独排水。
     await h.drain();
     expect(h.completions).toHaveLength(1);
@@ -212,6 +224,13 @@ describe('P-D3-1 交接→续跑→完成，答复慢于 15s（假时钟）', ()
     h.addAssistant('好的，排期表已更新');
     const resumeId = h.noteBoundary(6, 'complete', 'desktop');
     expect(resumeId).toBe('S:g6:1');
+    // P1-4：g6 记录的 messageIds（排水前捕获）。
+    const g6MessageIds = h.queueRecords().find(candidate => candidate.id === 'S:g6:1')!.messageIds;
+    // P-D3-1 断言本体：两次快照的 messageIds 不相交。
+    expect(g5MessageIds.length).toBeGreaterThan(0);
+    expect(g6MessageIds.length).toBeGreaterThan(0);
+    expect(g5MessageIds.filter(id => g6MessageIds.includes(id))).toHaveLength(0);
+
     await h.drain();
     expect(h.completions).toHaveLength(2);
     expect(h.batchApplies[1]!.sourceKeyPrefix).toBe('S:g6:1');
@@ -259,16 +278,30 @@ describe('P-D3-3 双交接（授权→提问→完成）', () => {
     h.startRound(5, h.addUser('部署这个服务'));
     h.addAssistant('需要仓库凭据');
     expect(h.noteBoundary(5, 'handoff:auth', 'desktop')).toBe('S:g5:1');
+    // P1-4：排水前捕获三条记录的 messageIds。
+    const g5Ids = h.queueRecords().find(candidate => candidate.id === 'S:g5:1')!.messageIds;
     await h.drain();
 
     // 授权续跑：重发末条用户消息（新 id）→ 提问交接。
     h.startRound(6, h.addUser('部署这个服务'));
     h.addAssistant('还要确认域名');
     expect(h.noteBoundary(6, 'handoff:question', 'desktop')).toBe('S:g6:1');
+    const g6Ids = h.queueRecords().find(candidate => candidate.id === 'S:g6:1')!.messageIds;
     // 双时序②：续跑在排水前完成 → g6/g7 合并。
     h.startRound(7, h.addUser('域名用 api.example.com'));
     h.addAssistant('部署完成');
     expect(h.noteBoundary(7, 'complete', 'desktop')).toBe('S:g7:1');
+    const g7Ids = h.queueRecords().find(candidate => candidate.id === 'S:g7:1')!.messageIds;
+    // P-D3-3 断言本体：两两交集为空、并集为全区间（4 条用户＋4 条助手）。
+    const pairSets = [g5Ids, g6Ids, g7Ids];
+    for (const ids of pairSets) expect(ids.length).toBeGreaterThan(0);
+    for (let i = 0; i < pairSets.length; i++) {
+      for (let j = i + 1; j < pairSets.length; j++) {
+        expect(pairSets[i]!.filter(id => pairSets[j]!.includes(id))).toHaveLength(0);
+      }
+    }
+    const union = new Set([...g5Ids, ...g6Ids, ...g7Ids]);
+    expect(union.size).toBe(6); // 3 轮 × 2 条可计入（1 用户＋1 助手）
     await h.drain();
 
     const captureIds = h.log.filter(entry => entry.kind === 'capture' && entry.outcome === 'ok').map(entry => entry.ids![0]);
@@ -403,7 +436,7 @@ describe('P-D3-8 重发同内容（服务端 unchanged 透传）', () => {
       now: () => h.clock.now,
       setTimer: (fn, ms) => h.clock.setTimer(fn, ms),
       clearTimer: handle => h.clock.clearTimer(handle),
-      getSessionView: () => ({ exists: true, messageIds: new Set(h.messages.map(message => message.id)) }),
+      getSessionView: async () => ({ exists: true, adjudicable: true, messageIds: new Set(h.messages.map(message => message.id)) }),
       runCompletion: async input => {
         h.completions.push(input);
         return { text: h.completionText };
@@ -414,7 +447,11 @@ describe('P-D3-8 重发同内容（服务端 unchanged 透传）', () => {
         listSuppressions: async () => [],
         batchApply: async input => {
           h.batchApplies.push({ sourceKeyPrefix: input.sourceKeyPrefix, items: input.items });
-          return { appliedIds: [], unchangedIds: input.items.map((_, index) => `dup-${index}`) };
+          return {
+            created: [], updated: [],
+            unchanged: input.items.map((_, index) => ({ entryId: `dup-${index}`, reason: 'duplicate_text' as const })),
+            suppressed: [], digest: null,
+          };
         },
       }),
       appendLog: entry => h.log.push(entry),
@@ -466,18 +503,20 @@ describe('P-D3-9 挂起范围超长', () => {
 
 // ── P-D3-10 ──────────────────────────────────────────────────────────────
 
-describe('P-D3-10 id 唯一性（性质）', () => {
-  it('任意边界序列生成的记录 id 两两不同', () => {
+describe('P-D3-10 id 唯一性（性质，真生成对比）', () => {
+  it('任意边界序列生成的记录 id 两两不同（数组收集 vs Set 去重真对比；跨会话同代同序）', () => {
     const exits: MemoryTurnExit[] = ['complete', 'handoff:auth', 'handoff:question', 'handoff:plan_timeout'];
     const sources: InvocationSource[] = ['desktop', 'messaging', 'internal'];
-    const ids = new Set<string>();
+    const allIds: string[] = [];
     let seed = 42;
     const rand = (n: number): number => {
       seed = (seed * 1103515245 + 12345) % 2147483648;
       return seed % n;
     };
     for (let trial = 0; trial < 40; trial++) {
-      const h = new Harness();
+      // P1-4：跨试次换 sessionId——否则 id 前缀相同必然相撞（真对比要求
+      // 生成空间真实多样）。
+      const h = new Harness(`T${trial}`);
       const generations = 1 + rand(4);
       for (let g = 1; g <= generations; g++) {
         h.startRound(g, h.addUser(`问题${trial}-${g}`));
@@ -487,19 +526,40 @@ describe('P-D3-10 id 唯一性（性质）', () => {
         const source = sources[rand(sources.length)]!;
         const eligible = computeMemoryEligibility({ ...ELIGIBLE, activeTurnSource: source });
         const id = h.noteBoundary(g, exit, source, eligible, eligible ? undefined : `source:${source}`);
-        if (id) ids.add(id);
+        if (id) allIds.push(id);
         // 同代第二边界（交接后硬停竞态 → seq=2）。
         if (rand(3) === 0) {
           const id2 = h.noteBoundary(g, 'interrupted', source);
-          void id2;
+          if (id2) allIds.push(id2);
         }
       }
     }
-    // 两两不同：Set 去重后数量＝全部采集 id 数量。
-    const allCaptureIds = ids;
-    expect(allCaptureIds.size).toBe(ids.size);
-    // 非空且含 seq=2 形态。
-    expect(allCaptureIds.size).toBeGreaterThan(0);
+    // P1-4（真对比）：数组收集的全部 id 与其去重集长度必须相等——
+    // 任意一次碰撞都使 Set 更小、断言变红。
+    expect(allIds.length).toBeGreaterThan(0);
+    expect(new Set(allIds).size).toBe(allIds.length);
+  });
+
+  it('跨会话同代同序：id 由 sessionId 前缀区分，永不相撞', () => {
+    const h1 = new Harness();
+    const h2 = new Harness();
+    h1.startRound(5, h1.addUser('会话一'));
+    h1.addAssistant('一答');
+    h2.startRound(5, h2.addUser('会话二'));
+    h2.addAssistant('二答');
+    const hA = new Harness('SA');
+    const hB = new Harness('SB');
+    hA.startRound(5, hA.addUser('会话甲'));
+    hA.addAssistant('甲答');
+    hB.startRound(5, hB.addUser('会话乙'));
+    hB.addAssistant('乙答');
+    const idA = hA.noteBoundary(5, 'complete', 'desktop');
+    const idB = hB.noteBoundary(5, 'complete', 'desktop');
+    expect(idA).toBe('SA:g5:1');
+    expect(idB).toBe('SB:g5:1');
+    expect(idA).not.toBe(idB);
+    void h1;
+    void h2;
   });
 });
 

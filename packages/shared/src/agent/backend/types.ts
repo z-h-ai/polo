@@ -679,7 +679,14 @@ export interface AgentBackend {
    * with a real thinking level (POO-516 修复轮 P1-4 — the front desk's
    * escalated judge tier); without them the legacy mini shape applies.
    */
-  runMiniCompletion(prompt: string, opts?: { thinkingLevel?: string }): Promise<string | null>;
+  /** P1-3（裁决④）：可选 onUsage——后端尽力回报单次补全用量（取不到回 null）。 */
+  runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: string
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null>;
 
   /**
    * Clean up resources (MCP connections, watchers, etc.)

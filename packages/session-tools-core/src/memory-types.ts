@@ -16,6 +16,8 @@ export interface MemoryRememberItem {
   text: string
   /** 声明层级：缺省 about_me→全局层；project→项目层（须绑定项目）。 */
   scope?: 'about_me' | 'project'
+  /** 裁决②：可选类目声明；缺省由 facade 推断（about_me→preference、project→background）。 */
+  category?: 'preference' | 'ongoing' | 'lesson' | 'background'
   /**
    * true＝不写个人记忆，转发项目事实源的确认流程（用户勾选确认后才写）。
    * 无项目工具资格时回退项目层私有写入并在结果中说明。
@@ -52,8 +54,9 @@ export interface MemorySearchToolHit {
   category?: string
   title?: string
   body: string
-  updatedAt?: number
-  occurredAt?: number
+  /** admin 契约：时间为 ISO 字符串。 */
+  updatedAt?: string
+  occurredAt?: string
   sourceSessionId?: string
   turnId?: string
   sessionTitle?: string

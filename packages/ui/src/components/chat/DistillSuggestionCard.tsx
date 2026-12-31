@@ -516,3 +516,19 @@ export function parseDistillSuggestions(content: string | undefined): DistillSug
 export function isDistillSuggestToolName(name: string | undefined): boolean {
   return name === 'project_context_suggest' || name === 'mcp__session__project_context_suggest'
 }
+
+/**
+ * POO-260 U-C6 review P0-6: the share:true 转发 rides update_user_preferences —
+ * its result carries the SAME PC_DISTILL_SUGGESTIONS_V1 envelope (prefixed by
+ * the remember summary, which the parser tolerates). The确认卡片 must be
+ * REACHABLE from that call too: this predicate opens the distill-group
+ * rendering to it (the confirm action is data-driven — onDistillConfirm takes
+ * only the entries — so no other wiring changes).
+ */
+export function isDistillCapableActivity(toolName: string | undefined, content: string | undefined): boolean {
+  if (isDistillSuggestToolName(toolName)) return true
+  if (toolName === 'update_user_preferences' || toolName === 'mcp__session__update_user_preferences') {
+    return typeof content === 'string' && content.includes('"marker"') && content.includes('PC_DISTILL_SUGGESTIONS_V1')
+  }
+  return false
+}
