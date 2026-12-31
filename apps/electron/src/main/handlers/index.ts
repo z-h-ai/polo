@@ -23,6 +23,10 @@ import { registerFrontDeskHandlers } from './front-desk'
 import { registerGenUiHandlers } from './genui'
 import { registerLocalAppHandlers } from './local-apps'
 import { registerSupportGuiHandlers } from './support'
+// POO-672 (C5): the connector lifecycle capability executors register into
+// the C1 capability registry from HERE — deps is this function's own deps
+// (patch 09: no second deps source).
+import { registerMainCapabilityExecutors } from '../external-access'
 
 // POO-516 V2: re-export for the registration coverage tests — importing the
 // module directly from the tests hangs bun's module graph in the
@@ -58,4 +62,6 @@ export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): vo
 export function registerAllRpcHandlers(server: RpcServer, deps: HandlerDeps, serverCtx?: ServerHandlerContext): void {
   registerCoreRpcHandlers(server, deps, serverCtx)
   registerGuiRpcHandlers(server, deps)
+  // POO-672 (C5): connector lifecycle capability executors (idempotent).
+  registerMainCapabilityExecutors(server, deps)
 }
