@@ -94,7 +94,17 @@ fi
 # 本次目录照常保留：汇总行的「日志=<路径>」承诺必须真实存在。缓存桶目录（指纹
 # 形状名）不匹配本模板，不受影响。
 if [ "$CACHE_ENABLED" -eq 0 ]; then
-  find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'poo494-lanes.*' -type d -mtime +0 \
+  # POO-634：扫描根必须先解析成物理路径。mktemp 落盘跟随符号链接（/tmp→/private/tmp
+  # 下照常落盘），而 BSD find 对符号链接根不遍历——2026-12-30 wow2 实证：以 /tmp 为根
+  # `-maxdepth 1` 只回根自身、不下降到子项（加了 -name 过滤后输出为空），`pwd -P`
+  # 后同名目录可见，红门禁窗口的 poo494-lanes 泄漏桶因此永不清扫。mktemp 与 find
+  # 两侧必须统一到同一物理路径；cd 失败回退原值（清扫本来就有 `|| true` 容错，
+  # 回退不比现状更差）。
+  TMP_SCAN="${TMPDIR:-/tmp}"
+  if [ -L "$TMP_SCAN" ]; then
+    TMP_SCAN="$(cd "$TMP_SCAN" 2>/dev/null && pwd -P)" || TMP_SCAN="${TMPDIR:-/tmp}"
+  fi
+  find "$TMP_SCAN" -maxdepth 1 -name 'poo494-lanes.*' -type d -mtime +0 \
     -exec rm -rf {} + 2>/dev/null || true
 fi
 
