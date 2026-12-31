@@ -150,6 +150,18 @@ export type OutboundMessageRecorder = (
   text?: string,
 ) => void
 
+/**
+ * POO-664 U2: the error-presentation seam. When present and it resolves
+ * `true`, the error/typed_error event was presented by the host (按原因的
+ * 人话) and the renderer only resets its run state; `false`/absent → the
+ * legacy `❌ ${原文}` send runs byte-identical (renderer.test.ts:517 pin).
+ */
+export type ErrorPresenter = (
+  event: SessionEvent,
+  binding: ChannelBinding,
+  adapter: PlatformAdapter,
+) => Promise<boolean>
+
 export class Renderer {
   /** Per-binding render state. Keyed by binding.id */
   private states = new Map<string, RenderState>()
@@ -157,6 +169,7 @@ export class Renderer {
   private readonly recordPlanMessage: PlanMessageRecorder | undefined
   private readonly recordPermissionMessage: PermissionMessageRecorder | undefined
   private readonly recordOutbound: OutboundMessageRecorder | undefined
+  private readonly errorPresenter: ErrorPresenter | undefined
 
   /** POO-514 V7: the 来源行 resolver ({项目名} › {会话标题}); null = none. */
   private readonly sourceLine:
@@ -169,12 +182,14 @@ export class Renderer {
     recordPermissionMessage?: PermissionMessageRecorder
     recordOutbound?: OutboundMessageRecorder
     sourceLine?: (binding: ChannelBinding) => Promise<{ text: string; linkUrl?: string } | null>
+    errorPresenter?: ErrorPresenter
   }) {
     this.planTokens = deps?.planTokens
     this.recordPlanMessage = deps?.recordPlanMessage
     this.recordPermissionMessage = deps?.recordPermissionMessage
     this.recordOutbound = deps?.recordOutbound
     this.sourceLine = deps?.sourceLine
+    this.errorPresenter = deps?.errorPresenter
   }
 
   private getState(bindingId: string): RenderState {
@@ -218,6 +233,22 @@ export class Renderer {
       return
     }
     if (event.type === 'error' || event.type === 'typed_error') {
+      // POO-664 U2: the host presenter (managed platforms only) answers
+      // first — true = the failure was presented in plain language, the
+      // renderer only resets its run state. false / absent / a presenter
+      // failure → the legacy `❌ ${原文}` path, byte-identical.
+      if (this.errorPresenter) {
+        let handled = false
+        try {
+          handled = await this.errorPresenter(event, binding, adapter)
+        } catch {
+          handled = false
+        }
+        if (handled) {
+          this.resetRun(this.getState(binding.id))
+          return
+        }
+      }
       await this.handleError(event, binding, adapter, this.getState(binding.id))
       return
     }

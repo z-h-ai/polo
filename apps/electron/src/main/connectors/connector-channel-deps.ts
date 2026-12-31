@@ -308,9 +308,14 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
         }
         // 修复轮（P1-1）: the landing rides the mapped decision — the gateway
         // keeps the reply-delivery binding (and releases a stale pin, ROUTE-14).
+        // POO-664 r2: `dispatched` passes through AS-IS (absent stays absent —
+        // the gateway reads the absent shape as an old front desk); `replySent`
+        // is true ONLY when a reply text actually went out on the platform.
         return {
           kind: 'replied',
           ...(decision.landedSessionId !== undefined ? { landedSessionId: decision.landedSessionId } : {}),
+          ...(decision.dispatched !== undefined ? { dispatched: decision.dispatched } : {}),
+          ...(decision.reply ? { replySent: true } : {}),
         }
       }
       if (decision.kind === 'passthrough') return { kind: 'passthrough' }

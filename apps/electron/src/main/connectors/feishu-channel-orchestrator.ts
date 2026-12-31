@@ -53,6 +53,8 @@ import { existsSync } from 'node:fs'
 import { CONNECTOR_PACKAGES, type ConnectionInstance, type ConnectorId } from '@polo-ai/shared/connectors'
 import { readConnectorInstances, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { FEATURE_FLAGS } from '@polo-ai/shared/feature-flags'
+import { i18n } from '@polo-ai/shared/i18n'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
@@ -73,6 +75,7 @@ import {
 import { disposeLarkCliHome, ensureLarkCliHome, type LarkCliHomePlan } from './lark-cli-home'
 import { instanceCliEnv } from './feishu-driver'
 import type { FeishuConnectorDriver, FeishuConnectOutcome } from './feishu-driver'
+import { createFeishuReactionFeedback } from './feishu-reactions'
 
 const FEISHU_WELCOME = (() => {
   const pkg = CONNECTOR_PACKAGES.find(candidate => candidate.id === 'feishu')
@@ -161,6 +164,12 @@ const RESTORE_READINESS_WAIT_MS = 30_000
 /** The restore watch's poll cadence. */
 const RESTORE_WATCH_POLL_MS = 250
 
+/**
+ * POO-664 U5 (FEED-08): the recovery notice's per-instance cooldown — 多次
+ * 抖动 10 分钟内只发一句，不逐条轰炸.
+ */
+const RECOVERY_NOTICE_COOLDOWN_MS = 10 * 60 * 1000
+
 export class FeishuChannelOrchestrator {
   private config: FeishuChannelOrchestratorConfig | null = null
   private readonly channels = new Map<string, LiveChannel>()
@@ -177,6 +186,11 @@ export class FeishuChannelOrchestrator {
    * guard (`channels.get(key) !== channel`) no-ops; only the restarted
    * channel's own watch may bounce again. */
   private readonly bounceInFlight = new Map<string, Promise<void>>()
+  /** POO-664 U5: in-process observation of "this instance went transient" —
+   * the reconnecting→ready recovery trigger (never survives a restart). */
+  private readonly reconnectingSince = new Map<string, number>()
+  /** POO-664 U5 (FEED-08): the last recovery-notice send per instance key. */
+  private readonly recoveryNoticeAt = new Map<string, number>()
 
   /** POO-513 U6 交接: workspaceId → the space whose card owns the channel. */
   readonly workspaceScopeMap = new Map<string, FeishuChannelScope>()
@@ -454,6 +468,17 @@ export class FeishuChannelOrchestrator {
     // from a channel already torn down must be a no-op).
     if (this.channels.get(key) !== channel) return
     this.channels.delete(key)
+    // POO-664 U5 (FEED-06): the bounce IS a transient interruption — the row
+    // must stop pretending online while the chain respawns. The NEW channel's
+    // first 'ready' (markReady) walks the same recovery path (一次说明、冷却
+    // 共用).
+    try {
+      this.writeChannelState(channel.scope, 'reconnecting')
+    } catch {
+      // A store hiccup must not abort the bounce.
+    }
+    writeDiagEvent({ event: 'connector_channel_reconnecting', connector: 'feishu', reason: 'bus_bounce' })
+    this.reconnectingSince.set(key, Date.now())
     channel.reconnectWatch.stop()
     channel.health.stop()
     config.logger?.warn('feishu bus websocket reconnected; bouncing the consumer chain', {
@@ -1079,6 +1104,12 @@ export class FeishuChannelOrchestrator {
       // ships its linkUrl (the renderer gates the markdown form on it; a
       // link-less adapter would silently drop the V9 deep link forever).
       outboundLinks: true,
+      // POO-664 U3: the processing-feedback surface (Typing 表情 on the
+      // user's message, CrossMark on failure). Lazy ctx — the channel's own
+      // ctx with ensureEnv (a rebuilt temp entry never dangles mid-flight).
+      processingFeedback: createFeishuReactionFeedback(() => channelCtx, {
+        logger: { warn: (message, meta) => config.logger?.warn(message, meta) },
+      }),
       logger: config.logger as never,
     })
     // POO-578 真机缺口①: the bus reconnect watch rides every channel — a
@@ -1149,6 +1180,14 @@ export class FeishuChannelOrchestrator {
    * 'permanent' → the channel is torn down but the ROW STAYS (the next boot
    * restore retries with a fresh entry); 'transient' keeps the consumer's
    * own restart-with-backoff contract (no orchestrator action here).
+   *
+   * POO-664 U5: the SAME wiring point also arms the state seam
+   * (`onState` — 'unavailable' during transient-exit backoff, 'ready' from
+   * the consumer's once-per-process markReady). Wiring rides the SAME gate
+   * as the exits (adoptChannel's manageExits / the restore watch's
+   * readiness hand-off) — an unconditional wire would stamp 'reconnecting'
+   * during the boot restore and could fire a spurious recovery notice
+   * (the isolated :481 'starting' pin).
    */
   private wireConsumerExitHandler(channel: LiveChannel): void {
     ;(channel.consumer as unknown as { opts: { onExit?: (kind: ConsumerExitKind) => void } }).opts.onExit =
@@ -1161,6 +1200,95 @@ export class FeishuChannelOrchestrator {
           void this.handlePermanentExit(channel).catch(() => {})
         }
       }
+    ;(channel.consumer as unknown as { opts: { onState?: (state: 'ready' | 'unavailable') => void } }).opts.onState =
+      (state) => {
+        try {
+          this.handleChannelState(channel, state)
+        } catch {
+          // The honesty row write must never break the consumer loop.
+        }
+      }
+  }
+
+  /**
+   * POO-664 U5 — the honest channel state (断线不装在线):
+   *   'unavailable' (transient exit → backoff window) → row 'reconnecting' +
+   *   diag; 'ready' → row 'ready', and when THIS process observed the
+   *   interruption, one recovery notice (10-minute cooldown, FEED-08).
+   */
+  private handleChannelState(channel: LiveChannel, state: 'ready' | 'unavailable'): void {
+    const key = instKey(channel.scope)
+    if (state === 'unavailable') {
+      try {
+        this.writeChannelState(channel.scope, 'reconnecting')
+      } catch {
+        // A store hiccup must not break the consumer loop.
+      }
+      writeDiagEvent({ event: 'connector_channel_reconnecting', connector: 'feishu', reason: 'consumer_transient_exit' })
+      this.reconnectingSince.set(key, Date.now())
+      return
+    }
+    // 'ready' — the row is back.
+    try {
+      this.writeChannelState(channel.scope, 'ready')
+    } catch {
+      // Same store tolerance.
+    }
+    const since = this.reconnectingSince.get(key)
+    if (since === undefined) return
+    this.reconnectingSince.delete(key)
+    // 仅对本进程内观察到的 reconnecting → ready 触发（上面的 since check）。
+    void this.deliverRecoveryNotice(channel, Math.max(0, Date.now() - since))
+  }
+
+  /**
+   * POO-664 U5 (FEED-07/08): ONE plain-language recovery notice after the
+   * channel came back — 10-minute cooldown per instance (multiple flaps in
+   * the window send a single line), operator-switch off sends nothing. The
+   * recipient is the row's primary owner id.
+   */
+  private async deliverRecoveryNotice(channel: LiveChannel, outageMs: number): Promise<void> {
+    const config = this.config
+    const key = instKey(channel.scope)
+    let noticeSent = false
+    const last = this.recoveryNoticeAt.get(key)
+    const cooledDown = last === undefined || Date.now() - last >= RECOVERY_NOTICE_COOLDOWN_MS
+    if (cooledDown && config && FEATURE_FLAGS.chatFeedback) {
+      let ownerId: string | undefined
+      try {
+        ownerId = readConnectorInstances(channel.scope.accountId, channel.scope.productSpaceId)
+          .find(row => row.connectorId === 'feishu')?.owner?.ids[0]
+      } catch {
+        ownerId = undefined
+      }
+      if (ownerId) {
+        try {
+          await sendBotText(channel.ctx, ownerId, i18n.t('messaging.feedback.recovered'))
+          noticeSent = true
+          this.recoveryNoticeAt.set(key, Date.now())
+          config.logger?.info('feishu channel recovery notice delivered', {
+            event: 'feishu_channel_recovery_notice',
+            workspaceId: channel.workspaceId,
+          })
+        } catch (err) {
+          config.logger?.warn('feishu channel recovery notice failed (non-fatal)', {
+            event: 'feishu_channel_recovery_notice_failed',
+            workspaceId: channel.workspaceId,
+            error: err,
+          })
+        }
+      }
+    }
+    try {
+      writeDiagEvent({
+        event: 'connector_channel_recovered',
+        connector: 'feishu',
+        durationMs: outageMs,
+        noticeSent,
+      })
+    } catch {
+      // Diagnostics are best-effort.
+    }
   }
 
   /**
@@ -1207,8 +1335,9 @@ export class FeishuChannelOrchestrator {
     }
   }
 
-  /** messaging.state merge-write + push (hook path). */
-  private writeChannelState(scope: FeishuChannelScope, state: 'ready' | 'starting' | 'unavailable'): void {
+  /** messaging.state merge-write + push (hook path). POO-664: 'reconnecting'
+   *  joins for the transient-interruption window. */
+  private writeChannelState(scope: FeishuChannelScope, state: 'ready' | 'starting' | 'unavailable' | 'reconnecting'): void {
     const existing = readConnectorInstances(scope.accountId, scope.productSpaceId)
       .find(row => row.connectorId === 'feishu')
     if (!existing) return

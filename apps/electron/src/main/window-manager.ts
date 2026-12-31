@@ -22,6 +22,9 @@ import { isSwitchInProgress, isRuntimeOfflineReadOnly, isRuntimeProductSpaceRest
 // the window can never be pointed anywhere else.
 import { isAllowedFeishuAuthUrl } from './connectors/feishu-driver'
 import { isAllowedDingtalkAuthUrl } from './connectors/dingtalk-driver'
+// POO-663 U6 (FCONN-05): the create page's prefilled bot name («<user>的飞书
+// CLI») gets a silent suffix rewrite after the page loads.
+import { applyFeishuBotNameDefault } from './connectors/feishu-bot-name'
 
 /**
  * POO-486: connector help/guide pages ride the same Polo-owned window. The
@@ -154,6 +157,19 @@ export class WindowManager {
    * deliberate show (focus / re-open) and by every teardown.
    */
   private connectorAuthGuardHidden = new Set<string>()
+  /**
+   * POO-663 U4 (FCONN-08): connectors whose auth window is being SWAPPED by
+   * the connect flow itself (the create→login auto-chain). A close delivered
+   * while this flag is set is OURS (the swap's teardown), never the user's —
+   * the close handler's first line passes through WITHOUT consulting the
+   * close guard, so a system step can never be judged a cancel. `destroy()`
+   * fires no `close` event in Electron (only `closed`), so this is defense in
+   * depth in production; its real job is pinning "our close is not a cancel"
+   * in tests (and any Electron variant that does deliver close on destroy).
+   * Cleared by the next open (both branches), the settle close, and the quit
+   * close-all — the set can never outlive the swap.
+   */
+  private connectorAuthSwapping = new Set<string>()
   private windows: Map<number, ManagedWindow> = new Map()  // webContents.id → ManagedWindow
   private focusedModeWindows: Set<number> = new Set()  // webContents.id of windows in focused mode
   private pendingCloseTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Fallback timeouts for window close
@@ -384,12 +400,16 @@ export class WindowManager {
    * POO-486 — the connector authorization page opens in a dedicated,
    * Polo-owned compact window (the Today pattern): never the user's browser,
    * closed BY Polo when the connect session settles. One window per
-   * connector: the Feishu create→authorize auto-chain navigates the SAME
-   * window (page 2 replaces page 1), exactly like Today's single auth
-   * surface. The persistent `connector-auth` partition keeps the provider
-   * login state across connects (system-browser-like), while staying fully
-   * separate from both the user's browser profile and Polo's webview
-   * partitions.
+   * connector. POO-663 U4: the Feishu create→authorize auto-chain no longer
+   * navigates the SAME window — the flow first SWAPS it
+   * (`swapConnectorAuthWindow`: destroy the stale create page, guard kept),
+   * and the login page's URL lands here fresh (map empty → a NEW window,
+   * default bounds, fronted on its first ready-to-show). A same-window
+   * `loadURL` remains for re-issued pages of a LIVE stage (the driver's
+   * automatic re-issue after a lapsed page). The persistent
+   * `connector-auth` partition keeps the provider login state across
+   * connects (system-browser-like), while staying fully separate from both
+   * the user's browser profile and Polo's webview partitions.
    */
   openConnectorAuthWindow(url: string, connectorId: 'feishu' | 'dingtalk' | 'wecom' | 'guide'): void {
     const allowed =
@@ -406,6 +426,9 @@ export class WindowManager {
       windowLog.warn(`[connector-auth] Refused non-official ${connectorId} auth URL`, describeUrlForLog(url))
       return
     }
+    // POO-663 U4: the URL was admitted — the swap is over for this connector
+    // (both branches clear; a refused URL leaves the flag for the real one).
+    this.connectorAuthSwapping.delete(connectorId)
     const existing = this.connectorAuthWindows.get(connectorId)
     if (existing && !existing.isDestroyed()) {
       void existing.loadURL(url)
@@ -457,11 +480,30 @@ export class WindowManager {
     win.on('closed', () => {
       if (this.connectorAuthWindows.get(connectorId) === win) this.connectorAuthWindows.delete(connectorId)
     })
+    // POO-663 U6 (FCONN-05): the Feishu create page prefills the bot's name
+    // from a template that reads「<用户名>的飞书 CLI」— rewrite the suffix to
+    // Polo's own branding after the page loads. ONLY the feishu window, and
+    // BOTH main-frame load signals (dom-ready fires first for a fast改名,
+    // did-finish-load re-runs it idempotently for a late-filled input;
+    // did-fail-load is deliberately NOT used — a subframe abort fires it and
+    // its URL gate is the real protection). The gate + swallow make a Feishu
+    // page redesign a silent no-op: the bot keeps Feishu's default name and
+    // the connect proceeds (R1).
+    if (connectorId === 'feishu') {
+      const applyBotName = (): void => {
+        void applyFeishuBotNameDefault(win.webContents)
+      }
+      win.webContents.on('dom-ready', applyBotName)
+      win.webContents.on('did-finish-load', applyBotName)
+    }
     // POO-577 U4: a close REQUEST may be taken over by the connect flow's
     // guard (close-guard verdict: hide now, decide within the flow's own
     // window). destroy() bypasses this handler by design — the settle and
     // quit paths always win.
     win.on('close', (event) => {
+      // POO-663 U4 (FCONN-08): the flow's OWN swap teardown is never a user
+      // close — no guard consultation, no verdict, the close proceeds.
+      if (this.connectorAuthSwapping.has(connectorId)) return
       const registration = this.connectorAuthCloseGuards.get(connectorId)
       if (!registration) return
       let verdict: boolean | 'blocked' = false
@@ -577,6 +619,23 @@ export class WindowManager {
   }
 
   /**
+   * POO-663 U4 (FCONN-01): the connect flow's own window swap (the Feishu
+   * create stage settled — the stale create page has nothing left to show;
+   * the login page's URL re-opens a FRESH window through
+   * `openConnectorAuthWindow`). Conservative teardown (派发方定案): the
+   * guard registration SURVIVES (`destroyConnectorAuthWindow`, not
+   * `closeConnectorAuthWindow`) so the NEW window's user close is still
+   * judged by the SAME session's guard — a manual close after the swap must
+   * still cancel (FCONN-08 后半). The swap flag is set FIRST (before any
+   * teardown) so even a close delivered during the destroy can never be
+   * judged a cancel; it is cleared by the next open/close/close-all.
+   */
+  swapConnectorAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom'): void {
+    this.connectorAuthSwapping.add(connectorId)
+    this.destroyConnectorAuthWindow(connectorId)
+  }
+
+  /**
    * Close the connector's auth window — called when the connect session
    * settles (connected / cancelled / failed). No-op when nothing is open.
    * Clears the guard registration too (the settle-path semantics); the
@@ -587,6 +646,8 @@ export class WindowManager {
     this.connectorAuthWindows.delete(connectorId)
     this.connectorAuthCloseGuards.delete(connectorId)
     this.connectorAuthGuardHidden.delete(connectorId)
+    // POO-663 U4: the settle close ends any pending swap state too.
+    this.connectorAuthSwapping.delete(connectorId)
     if (win && !win.isDestroyed()) win.destroy()
   }
 
@@ -602,6 +663,8 @@ export class WindowManager {
       this.connectorAuthGuardHidden.delete(connectorId)
       if (!win.isDestroyed()) win.destroy()
     }
+    // POO-663 U4: the quit path clears every pending swap state at once.
+    this.connectorAuthSwapping.clear()
   }
 
   private setupWebviewSecurity(): void {

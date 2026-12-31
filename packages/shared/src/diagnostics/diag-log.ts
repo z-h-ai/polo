@@ -115,6 +115,28 @@ const EVENT_FIELDS = {
   // chain (consumer + daemon) was respawned after a silent post-reconnect
   // delivery death. Counts only (`reason` is a fixed machine code).
   connector_channel_bounce: ['connector', 'ok', 'reason'],
+  // POO-664: chat feedback + channel honesty. Counts, codes and durations
+  // ONLY — never message text, never message/channel ids.
+  // `chat_feedback_*` = the gateway processing-feedback coordinator's
+  // lifecycle (`outcome` = succeeded|replied|cancelled|failed; `category`
+  // = timeout|network|permission|quota|generic; `nudge` = the 1-based
+  // 还在办 counter). `chat_reaction_failed` op = create|delete|list,
+  // errorCode = spawn_error|nonzero_exit|timeout|parse.
+  chat_feedback_started: ['platform', 'batchSize'],
+  chat_feedback_settled: ['platform', 'outcome', 'category', 'batchSize', 'durationMs'],
+  chat_feedback_nudge: ['platform', 'nudge', 'durationMs'],
+  chat_feedback_retry_offered: ['platform', 'category'],
+  chat_feedback_retry_accepted: ['platform', 'category'],
+  chat_reaction_failed: ['platform', 'op', 'errorCode'],
+  // `connector_channel_reconnecting`/`connector_channel_recovered` = the
+  // feishu channel's honest transient-interruption row state (`reason` =
+  // consumer_transient_exit|bus_bounce|worker_crash; `noticeSent` = whether
+  // the one-shot recovery notice went out; cooldown dedupes, never spams).
+  connector_channel_reconnecting: ['connector', 'reason'],
+  connector_channel_recovered: ['connector', 'durationMs', 'noticeSent'],
+  // `connector_worker_respawn` = the wechat worker auto-respawn ladder
+  // (`attempt` = 1-based; ok:false + reason:'crash_loop' = ladder exhausted).
+  connector_worker_respawn: ['connector', 'ok', 'attempt', 'reason'],
   config_recovered: ['source', 'reason'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.

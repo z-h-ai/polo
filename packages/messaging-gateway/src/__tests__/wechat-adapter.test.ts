@@ -322,4 +322,114 @@ describe('WeChatAdapter × worker (fake gateway)', () => {
     expect(adapter.editMessage('c', 'm', 'x')).rejects.toThrow(/edit not supported/i)
     expect(adapter.sendFile('c', Buffer.from('x'), 'f.txt')).rejects.toThrow(/file send not supported/i)
   })
+
+  // ---------------------------------------------------------------------------
+  // POO-664 U4/U6
+  // ---------------------------------------------------------------------------
+
+  it('POO-664 U6: a SIGKILLed worker fires worker_exited (BEFORE the error event)', async () => {
+    const adapter = new WeChatAdapter()
+    gateway.statusScript.push({
+      status: 'confirmed',
+      bot_token: 'bot-token-kill',
+      ilink_bot_id: 'polo@im.bot',
+      ilink_user_id: 'me@im.wechat',
+      baseurl: gateway.url,
+    })
+    await adapter.initialize({
+      workerEntry: WORKER_ENTRY,
+      nodeBin: process.execPath,
+      baseUrl: gateway.url,
+      authStateDir: authDir,
+      sendTimeoutMs: 3_000,
+    })
+    await waitForEvent(adapter, 'connected')
+
+    const events: WeChatEvent[] = []
+    adapter.onEvent((ev) => { events.push(ev) })
+    // Kill the worker the way a crash would.
+    const proc = (adapter as unknown as { proc: { kill(sig: string): void } | null }).proc
+    expect(proc).not.toBeNull()
+    proc!.kill('SIGKILL')
+    const exited = await waitForEvent(adapter, 'worker_exited')
+    expect(exited).toMatchObject({ type: 'worker_exited' })
+    // The exit sequence: worker_exited first, then the follow-up error.
+    const kinds = events.map(e => e.type)
+    expect(kinds.indexOf('worker_exited')).toBeGreaterThanOrEqual(0)
+    if (kinds.includes('error')) {
+      expect(kinds.indexOf('worker_exited')).toBeLessThan(kinds.indexOf('error'))
+    }
+    expect(adapter.isConnected()).toBe(false)
+    // Cleanup: the proc is already null — destroy is a no-op.
+    await adapter.destroy()
+  }, 20_000)
+
+  it('POO-664 U6: an orderly destroy() never fires worker_exited (易错 ⑤)', async () => {
+    const adapter = new WeChatAdapter()
+    gateway.statusScript.push({
+      status: 'confirmed',
+      bot_token: 'bot-token-destroy',
+      ilink_bot_id: 'polo@im.bot',
+      ilink_user_id: 'me@im.wechat',
+      baseurl: gateway.url,
+    })
+    await adapter.initialize({
+      workerEntry: WORKER_ENTRY,
+      nodeBin: process.execPath,
+      baseUrl: gateway.url,
+      authStateDir: authDir,
+      sendTimeoutMs: 3_000,
+    })
+    await waitForEvent(adapter, 'connected')
+    const events: WeChatEvent[] = []
+    adapter.onEvent((ev) => { events.push(ev) })
+    await adapter.destroy()
+    await Bun.sleep(120)
+    expect(events.some(e => e.type === 'worker_exited')).toBe(false)
+  }, 20_000)
+
+  it('POO-664 U4: start typing loops immediately + refresh; finish clears; worker errors stop the loops', async () => {
+    const adapter = new WeChatAdapter()
+    gateway.statusScript.push({
+      status: 'confirmed',
+      bot_token: 'bot-token-typing',
+      ilink_bot_id: 'polo@im.bot',
+      ilink_user_id: 'me@im.wechat',
+      baseurl: gateway.url,
+    })
+    await adapter.initialize({
+      workerEntry: WORKER_ENTRY,
+      nodeBin: process.execPath,
+      baseUrl: gateway.url,
+      authStateDir: authDir,
+      sendTimeoutMs: 3_000,
+      typingIntervalMs: 120,
+    })
+    await waitForEvent(adapter, 'connected')
+
+    const typingCount = (): number =>
+      gateway.requests.filter(r => r.url.endsWith('/ilink/bot/sendtyping')).length
+    // The worker needs a reply CONTEXT before sendtyping does anything —
+    // feed one inbound message and let the long-poll pick it up.
+    gateway.updatesQueue.push([
+      {
+        message_id: 'in-typing',
+        from_user_id: 'user-1@im.wechat',
+        context_token: 'ctx-typing',
+        create_time: 1_700_000_000,
+        item_list: [{ type: 1, text_item: { text: '开始吧' } }],
+      },
+    ])
+    await Bun.sleep(150)
+    await adapter.processingFeedback.start([{ channelId: 'user-1@im.wechat', messageId: 'om-1' }])
+    // The immediate send, plus at least one refresh inside the shrunken cadence.
+    await Bun.sleep(320)
+    expect(typingCount()).toBeGreaterThanOrEqual(2)
+    // finish clears the loop — the count stabilizes.
+    await adapter.processingFeedback.finish([{ channelId: 'user-1@im.wechat', messageId: 'om-1' }], { kind: 'succeeded' })
+    const settled = typingCount()
+    await Bun.sleep(300)
+    expect(typingCount()).toBe(settled)
+    await adapter.destroy()
+  }, 20_000)
 })

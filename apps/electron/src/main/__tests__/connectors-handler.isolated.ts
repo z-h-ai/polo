@@ -172,6 +172,8 @@ interface AuthWindowDouble {
     focusConnectorAuthWindow: (connectorId: string) => boolean
     closeConnectorAuthWindow: (connectorId: string) => void
     destroyConnectorAuthWindow: (connectorId: string) => void
+    /** POO-663 U4: the flow's own swap (destroy keeping the guard). */
+    swapConnectorAuthWindow: (connectorId: string) => void
     setConnectorAuthCloseGuard: (connectorId: string, guard: () => boolean | 'blocked') => object
     removeConnectorAuthCloseGuard: (connectorId: string, token: object) => boolean
     hasConnectorAuthCloseGuard: (connectorId: string, token: object) => boolean
@@ -186,6 +188,10 @@ interface AuthWindowDouble {
     closes: string[]
     /** Verdict-path teardowns (destroy keeping the guard). */
     destroys: string[]
+    /** POO-663 U5: the flow-driven swap calls, in order. */
+    swaps: string[]
+    /** POO-663 U5: open/swap interleavings (acceptance 10's ordering). */
+    timeline: Array<{ kind: 'open' | 'swap'; connectorId: string; url?: string }>
     /** Windows currently "open" per connector (set by open, cleared by close). */
     openConnectors: Set<string>
     /** Open but off-screen (the guard's hide, or anything hiding it). */
@@ -203,13 +209,21 @@ function makeAuthWindowDouble(): AuthWindowDouble {
     focusCalls: [] as string[],
     closes: [] as string[],
     destroys: [] as string[],
+    swaps: [] as string[],
+    timeline: [] as Array<{ kind: 'open' | 'swap'; connectorId: string; url?: string }>,
     openConnectors: new Set<string>(),
     hiddenConnectors: new Set<string>(),
   }
   const guards = new Map<string, GuardRegistrationDouble>()
+  // POO-663 U4: mirrors WindowManager.connectorAuthSwapping — a close while
+  // the flag is set is the flow's OWN teardown, never a user close.
+  const swapping = new Set<string>()
   const windowManager = {
     openConnectorAuthWindow: (url: string, connectorId: string) => {
+      // The real WindowManager clears the swap flag once the URL is admitted.
+      swapping.delete(connectorId)
       state.opened.push({ url, connectorId })
+      state.timeline.push({ kind: 'open', connectorId, url })
       state.openConnectors.add(connectorId)
       state.hiddenConnectors.delete(connectorId)
     },
@@ -222,6 +236,7 @@ function makeAuthWindowDouble(): AuthWindowDouble {
     },
     closeConnectorAuthWindow: (connectorId: string) => {
       guards.delete(connectorId)
+      swapping.delete(connectorId)
       const wasOpen = state.openConnectors.delete(connectorId)
       state.hiddenConnectors.delete(connectorId)
       // 复审 11: only a REAL teardown is recorded.
@@ -229,6 +244,16 @@ function makeAuthWindowDouble(): AuthWindowDouble {
     },
     destroyConnectorAuthWindow: (connectorId: string) => {
       // Verdict teardown: the window goes down, the guard registration stays.
+      const wasOpen = state.openConnectors.delete(connectorId)
+      state.hiddenConnectors.delete(connectorId)
+      if (wasOpen) state.destroys.push(connectorId)
+    },
+    swapConnectorAuthWindow: (connectorId: string) => {
+      // The real swap marks FIRST, then destroys WITH the guard (the new
+      // window's user close must still be judged — FCONN-08 后半).
+      swapping.add(connectorId)
+      state.swaps.push(connectorId)
+      state.timeline.push({ kind: 'swap', connectorId })
       const wasOpen = state.openConnectors.delete(connectorId)
       state.hiddenConnectors.delete(connectorId)
       if (wasOpen) state.destroys.push(connectorId)
@@ -257,12 +282,20 @@ function makeAuthWindowDouble(): AuthWindowDouble {
         state.hiddenConnectors.delete(connectorId)
         state.closes.push(connectorId)
       }
+      swapping.clear()
     },
   }
   return {
     windowManager,
     state,
     simulateUserClose: (connectorId) => {
+      // POO-663 U4: a close delivered while the flow is swapping is OURS —
+      // it passes through without consulting the guard (the real close
+      // handler's first line).
+      if (swapping.has(connectorId)) {
+        state.openConnectors.delete(connectorId)
+        return 'closed'
+      }
       const registration = guards.get(connectorId)
       if (!registration) return 'closed'
       let verdict: boolean | 'blocked' = false
@@ -986,7 +1019,7 @@ if [ "$1 $2 $3" = "auth status --json" ]; then
   elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
     echo '{"identities":{"bot":{"status":"missing"},"user":{"status":"missing","available":false}}}'
   else
-    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_u7","user_id":"uid_u7"}},"identity":"user"}'
+    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"openId":"ou_u7","userId":"uid_u7","userName":"Polo 主人"}},"identity":"user"}'
   fi
   exit 0
 fi
@@ -2479,10 +2512,241 @@ describe('POO-635 card B (评审修订 2/3 + 防御): reload / 过期摘除 / ba
         expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_FIELD_INVALID')
       }
       expect(probed).toBe(false)
-      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha')).toBe(false)
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'feishu')).toBe(false)
       expect(await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))).toBeNull()
     } finally {
       setToolConnectorProbesForTests(null)
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-663 U5 — the host wiring: startFeishuSession's onCreateStageDone drives
+// the window swap. The timeline pins the ORDER (open url1 → swap → open
+// url2), the swap's close-silence (no cancel), and the post-swap cancel
+// semantics (a manual close on the NEW window still cancels).
+// ---------------------------------------------------------------------------
+
+/** The swap-workhorse CLI: init settles CLEAN, the login page opens, auth status stays not-ready until a marker. */
+const SWAP_TIMELINE_CLI = `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=swap-create"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=swap-login"}'
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}}}'
+    else
+      echo '{"identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}}}'
+    fi
+    ;;
+esac
+`
+
+describe('POO-663 U5 (handlers): 换窗接线与取消语义', () => {
+  const diagRecords3: Array<Record<string, unknown>> = []
+  onDiagEvent((record) => diagRecords3.push(record as Record<string, unknown>))
+  enableDiagLog({ filePath: join(TEMP_CONFIG_DIR, 'logs', 'diag-u663.log') })
+
+  // The identity flow only — earlier describes may have left the orchestrator
+  // configured with enableMessaging.
+  beforeEach(() => {
+    resetFeishuChannelOrchestratorForTests()
+  })
+
+  function authWindowsOf(h: Record<string, unknown>): AuthWindowDouble {
+    return h.authWindows as AuthWindowDouble
+  }
+
+  test('验收10：timeline 为 open(url1) → swap → open(url2)；换窗期间无取消、行保持 connecting、closes 为空', async () => {
+    writeFakeCli('lark-cli', SWAP_TIMELINE_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'swap10-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'swap10-login')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      // The create page opens, the init child settles, the swap fires, and
+      // the login page opens — all within a few ticks.
+      let swapped = false
+      for (let i = 0; i < 100 && !swapped; i++) {
+        swapped = authWindows.state.swaps.includes('feishu')
+          && authWindows.state.timeline.filter(t => t.connectorId === 'feishu').length >= 2
+        if (!swapped) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(swapped).toBe(true)
+      expect(authWindows.state.timeline.filter(t => t.connectorId === 'feishu')).toEqual([
+        { kind: 'open', connectorId: 'feishu', url: 'https://open.feishu.cn/verify?code=swap-create' },
+        { kind: 'swap', connectorId: 'feishu' },
+        { kind: 'open', connectorId: 'feishu', url: 'https://open.feishu.cn/verify?code=swap-login' },
+      ])
+      // The swap gap is SILENT to the verdict machinery: no cancel, the row
+      // stays connecting, the settle-close has not run.
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+      expect(rows.find(r => r.connectorId === 'feishu')?.status).toBe('connecting')
+      expect(authWindows.state.closes).toEqual([])
+      expect(h.failurePushes()).toHaveLength(0)
+    } finally {
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 30_000)
+
+  test('验收11：换窗后手动关新窗仍判取消（hidden → 预算到期 → 行回「+」+ user_cancelled 诊断）', async () => {
+    writeFakeCli('lark-cli', SWAP_TIMELINE_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'swap11-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'swap11-login')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    const diagBefore = diagRecords3.length
+    setConnectCloseVerdictForTests(500, 50)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let swapped = false
+      for (let i = 0; i < 100 && !swapped; i++) {
+        swapped = authWindows.state.swaps.includes('feishu')
+          && authWindows.state.timeline.filter(t => t.connectorId === 'feishu').length >= 2
+        if (!swapped) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(swapped).toBe(true)
+      // The user closes the NEW window: the guard SURVIVED the conservative
+      // swap (destroyConnectorAuthWindow semantics), so the close is
+      // intercepted (hidden), never a pass-through.
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      // The verdict budget lapses without an authorization signal → USER
+      // cancel: the row goes back to「+」, the diag records user_cancelled.
+      let rowGone = false
+      for (let i = 0; i < 100 && !rowGone; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        rowGone = !rows.some(r => r.connectorId === 'feishu')
+        if (!rowGone) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(rowGone).toBe(true)
+      expect(h.failurePushes().filter(p => (p.payload.lastConnectFailure as { connectorId: string }).connectorId === 'feishu')).toHaveLength(0)
+      const cancelDiag = diagRecords3.slice(diagBefore).find(r =>
+        r.event === 'connector_connect_finished' && r.connector === 'feishu' && r.ok === true && r.reason === 'user_cancelled')
+      expect(cancelDiag).toBeDefined()
+      // The swap's teardown rode the DESTROY record (guard kept), never the
+      // settle close.
+      expect(authWindows.state.destroys.includes('feishu')).toBe(true)
+      expect(authWindows.state.closes.includes('feishu')).toBe(false)
+    } finally {
+      setConnectCloseVerdictForTests(null)
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 30_000)
+
+  test('验收12：连接成功结算后 closes 恰一次（换窗的销毁不算 close）', async () => {
+    writeFakeCli('lark-cli', SWAP_TIMELINE_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'swap12-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'swap12-login')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let swapped = false
+      for (let i = 0; i < 100 && !swapped; i++) {
+        swapped = authWindows.state.swaps.includes('feishu')
+          && authWindows.state.timeline.filter(t => t.connectorId === 'feishu').length >= 2
+        if (!swapped) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(swapped).toBe(true)
+      // The grant lands — the flow settles connected, and the wire's finally
+      // closes the (current) auth window EXACTLY once.
+      writeFileSync(process.env.FAKE_LOGIN_FILE!, '1')
+      let connected = false
+      for (let i = 0; i < 200 && !connected; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        connected = rows.some(r => r.connectorId === 'feishu' && r.status === 'connected')
+        if (!connected) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(connected).toBe(true)
+      expect(authWindows.state.closes).toEqual(['feishu'])
+    } finally {
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 30_000)
+})
+
+// ---------------------------------------------------------------------------
+// POO-663 U7 — startup auto-claim (FCONN-07): the EXISTING
+// backfillConnectorOwners chain simply works once the parser reads the real
+// camelCase envelope — no new production code. Pinned here: the camelCase
+// real shape lands the owner (+push), and an identity-less shape leaves the
+// row untouched (the pairing fallback stays visible).
+// ---------------------------------------------------------------------------
+
+describe('POO-663 U7 (handlers): 老用户启动自动认主', () => {
+  test('验收17·驼峰真实形状：connected 无 owner 行 → owner 落库 + push（openId 单字段也够）', async () => {
+    writeFakeCli('lark-cli', `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo '{"ok":true,"appId":"cli_real","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"openId":"ou_backfill_camel","userName":"Polo 主人"}},"identity":"user"}'
+  exit 0
+fi
+exit 1
+`)
+    const h = makeFakeServer()
+    registerConnectorHandlers(h.server as never, { messagingRegistry: makeMessagingRegistry() as never })
+    // Deterministic start: exactly ONE ownerless connected feishu row.
+    try { removeConnectorInstance(ACCOUNT, SPACE, 'feishu') } catch { /* no row */ }
+    upsertConnectorInstance(ACCOUNT, SPACE, {
+      connectorId: 'feishu',
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+    })
+    await backfillConnectorOwners(ACCOUNT, h.server as never)
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
+    expect(row?.owner?.ids).toEqual(['ou_backfill_camel'])
+    expect(row?.owner?.source).toBe('connect_identity')
+    expect(row?.owner?.claimedAt).toBeTypeOf('string')
+    expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED).length).toBeGreaterThanOrEqual(1)
+    // Idempotent: the claimed row is never rewritten.
+    h.pushes.length = 0
+    await backfillConnectorOwners(ACCOUNT, h.server as never)
+    expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED)).toHaveLength(0)
+  })
+
+  test('验收17·无身份变体：解析不出 → 行不动（无 owner）、无 push（琥珀按钮配对路保持）', async () => {
+    writeFakeCli('lark-cli', `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo '{"ok":true,"appId":"cli_real","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"userName":"Polo 主人"}},"identity":"user"}'
+  exit 0
+fi
+exit 1
+`)
+    const h = makeFakeServer()
+    registerConnectorHandlers(h.server as never, { messagingRegistry: makeMessagingRegistry() as never })
+    try { removeConnectorInstance(ACCOUNT, SPACE, 'feishu') } catch { /* no row */ }
+    upsertConnectorInstance(ACCOUNT, SPACE, {
+      connectorId: 'feishu',
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+    })
+    await backfillConnectorOwners(ACCOUNT, h.server as never)
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
+    // The row survives UNTOUCHED: no owner write, the card keeps the amber
+    // pairing entry (FCONN-07 后半).
+    expect(row?.status).toBe('connected')
+    expect(row?.owner).toBeUndefined()
+    expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED)).toHaveLength(0)
   })
 })

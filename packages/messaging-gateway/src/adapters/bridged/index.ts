@@ -29,6 +29,7 @@ import type {
   SendOptions,
   SentMessage,
 } from '../../types'
+import type { ProcessingFeedbackChannel } from '../../processing-feedback'
 
 const NOOP_LOGGER: MessagingLogger = {
   info: () => {},
@@ -55,6 +56,13 @@ export interface BridgedAdapterOptions {
    * existing hosts keep their old capability surface.
    */
   outboundLinks?: boolean
+  /**
+   * POO-664 U3: the OPTIONAL processing-feedback surface (飞书表情 today).
+   * The gateway's coordinator reads it off the adapter; a host that doesn't
+   * supply one leaves the field undefined — the coordinator then treats the
+   * platform as 无表现 (企微 today's 空实现位).
+   */
+  processingFeedback?: ProcessingFeedbackChannel
   /** Optional logger. */
   logger?: MessagingLogger
 }
@@ -62,6 +70,8 @@ export interface BridgedAdapterOptions {
 export class BridgedAdapter implements PlatformAdapter {
   readonly platform: PlatformType
   readonly capabilities: AdapterCapabilities
+  /** POO-664 U3: the optional processing-feedback surface (undefined = none). */
+  readonly processingFeedback: ProcessingFeedbackChannel | undefined
 
   private readonly deliver: (channelId: string, text: string) => Promise<{ messageId: string }>
   private readonly log: MessagingLogger
@@ -90,6 +100,7 @@ export class BridgedAdapter implements PlatformAdapter {
       ...(options.outboundLinks === true ? { outboundLinks: true } : {}),
     }
     this.deliver = options.sendText
+    this.processingFeedback = options.processingFeedback
     this.log = (options.logger ?? NOOP_LOGGER).child({
       component: 'bridged-adapter',
       platform: options.platform,

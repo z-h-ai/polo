@@ -497,6 +497,15 @@ type WechatEventLike =
   | { type: 'disconnected'; retriable: boolean; reason?: string }
   | { type: 'unavailable'; reason: string; message: string }
   | { type: 'error'; message: string }
+  /**
+   * POO-664 U6: the worker died (registry respawn in flight). The row must
+   * say 'reconnecting' honestly while the ladder fights to bring the worker
+   * back. `respawnExhausted` (the registry's synthetic marker) means the
+   * ladder gave up — the row's messaging goes 'unavailable' (the card must
+   * not say 正在重连 forever). NEVER broadcast to the UI (filtered in the
+   * registry before WECHAT_UI_EVENT).
+   */
+  | { type: 'worker_exited'; code: number | null; signal: string | null; respawnExhausted?: boolean }
 
 /**
  * P1-6: the ONE writer of WeChat card rows from gateway runtime events —
@@ -520,6 +529,30 @@ function reconcileWechatInstanceFromEvent(
   productSpaceId: string,
   event: WechatEventLike,
 ): void {
+  if (event.type === 'worker_exited') {
+    // POO-664 U6: the respawn ladder is running (or just gave up) — the row
+    // stays and its messaging flips honestly: 'reconnecting' while the
+    // ladder fights, 'unavailable' on exhaustion. Merge-write (firstInboundAt
+    // preserved), pushed WITHOUT lastConnectFailure (no failure toast — this
+    // is an in-place state flip, not a disconnect).
+    try {
+      const existing = readConnectorInstances(accountId, productSpaceId)
+        .find(row => row.connectorId === 'wechat')
+      if (!existing) return
+      const instances = upsertConnectorInstance(accountId, productSpaceId, {
+        ...existing,
+        messaging: {
+          state: event.respawnExhausted ? 'unavailable' : 'reconnecting',
+          ...(existing.messaging?.firstInboundAt ? { firstInboundAt: existing.messaging.firstInboundAt } : {}),
+        },
+      })
+      pushInstancesChanged(server, accountId, productSpaceId, instances)
+    } catch {
+      // Same store-vanished tolerance as the connected branch.
+    }
+    return
+  }
+
   if (event.type === 'connected') {
     try {
       // POO-513 U6 (易错清单: 微信 connected 读旧行合并): this event fires on
@@ -528,16 +561,25 @@ function reconcileWechatInstanceFromEvent(
       // 保留). Merge instead: keep whatever the row already knows, and seed
       // the owner from the pairing grant's user id when the row has none
       // (the scanning user IS the master for a fresh pairing).
+      // POO-664 U6 (易错 ④): a row that said 'reconnecting' during the
+      // respawn window flips back to 'ready' HERE — any other pre-existing
+      // messaging state is carried as-is (the old behavior).
       const existing = readConnectorInstances(accountId, productSpaceId)
         .find(row => row.connectorId === 'wechat')
       const grantOwnerId = event.credentials?.ilinkUserId
+      const messaging = existing?.messaging?.state === 'reconnecting'
+        ? {
+            state: 'ready' as const,
+            ...(existing.messaging.firstInboundAt ? { firstInboundAt: existing.messaging.firstInboundAt } : {}),
+          }
+        : existing?.messaging
       const next: ConnectionInstance = {
         connectorId: 'wechat',
         status: 'connected',
         connectedAt: existing?.connectedAt ?? new Date().toISOString(),
         ...(existing?.error ? { error: existing.error } : {}),
         ...(existing?.owner ? { owner: existing.owner } : {}),
-        ...(existing?.messaging ? { messaging: existing.messaging } : {}),
+        ...(messaging ? { messaging } : {}),
         ...(!existing?.owner && grantOwnerId
           ? { owner: { ids: [grantOwnerId], source: 'connect_identity', claimedAt: new Date().toISOString() } }
           : {}),
@@ -1466,6 +1508,17 @@ function startFeishuSession(
       const wm = deps.windowManager
       if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'feishu')
       else wm?.openExternalUrl(url, 'connector-feishu')
+    },
+    // POO-663 U5 (FCONN-01): the create stage settled — tear the stale
+    // create-page window down NOW (the login page's URL re-opens a fresh one
+    // through onVerificationUrl above). The conservative swap
+    // (`swapConnectorAuthWindow`) keeps the close-guard registration, so the
+    // NEW window's manual close still cancels (FCONN-08). Doubles without
+    // the method (e2e harness stubs, older test doubles) skip the swap —
+    // byte-identical to the pre-663 behavior.
+    onCreateStageDone: () => {
+      const wm = deps.windowManager
+      if (typeof wm?.swapConnectorAuthWindow === 'function') wm.swapConnectorAuthWindow('feishu')
     },
     ...(extraHooks as Record<string, never>),
   })

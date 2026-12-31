@@ -131,6 +131,7 @@ export class WecomChannelOrchestrator {
     onInbound?: (message: WecomInboundMessage) => void
     onAck?: (message: WecomInboundMessage) => void
     onDisconnected?: (reason: string) => void
+    onReconnecting?: () => void
   } {
     if (!this.wantsMessagingStage()) return {}
     this.registerWorkspaceScope(workspaceId, scope)
@@ -140,6 +141,19 @@ export class WecomChannelOrchestrator {
           this.writeChannelState(scope, 'ready')
         } catch {
           // A store hiccup must not fail the connect flow.
+        }
+      },
+      // POO-664 U5b (FEED-06): the bounded reconnect window (3×5s) flips the
+      // row to 'reconnecting' — the row must not pretend online while the
+      // session fights to come back. A success re-fires onAuthenticated
+      // (→ 'ready'); exhaustion walks the existing row-removal path.
+      // NO recovery notice — wecom replies ride the user-message callback's
+      // response frame, the platform cannot be spoken to first.
+      onReconnecting: () => {
+        try {
+          this.writeChannelState(scope, 'reconnecting')
+        } catch {
+          // A store hiccup must not fail the reconnect window.
         }
       },
       onInbound: (message) => {
@@ -381,8 +395,9 @@ export class WecomChannelOrchestrator {
     }
   }
 
-  /** messaging.state merge-write + push (hook path). */
-  private writeChannelState(scope: WecomChannelScope, state: 'ready' | 'starting' | 'unavailable'): void {
+  /** messaging.state merge-write + push (hook path). POO-664 U5b: 'reconnecting'
+   *  joins for the bounded reconnect window. */
+  private writeChannelState(scope: WecomChannelScope, state: 'ready' | 'starting' | 'unavailable' | 'reconnecting'): void {
     const existing = readConnectorInstances(scope.accountId, scope.productSpaceId)
       .find(row => row.connectorId === 'wecom')
     if (!existing) return

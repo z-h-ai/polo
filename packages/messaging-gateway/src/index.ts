@@ -39,6 +39,23 @@ export {
   OUTBOUND_LOG_MAX_PER_PLATFORM,
   type OutboundLogEntry,
 } from './outbound-log'
+// POO-664 U2: the chat processing-feedback surface. 665's merge layer
+// consumes `isChatRetryText` (exclude a bare retry word from merging) and
+// `begin(adapter, targets[])` (one token per batch).
+export {
+  ProcessingFeedbackCoordinator,
+  classifyFailure,
+  isChatRetryText,
+  type FailureCategory,
+  type FeedbackBinding,
+  type FeedbackOutcome,
+  type FeedbackTarget,
+  type FeedbackToken,
+  type FrontDeskSettleInput,
+  type ProcessingFeedbackChannel,
+  type ProcessingFeedbackOptions,
+  type RetryRecord,
+} from './processing-feedback'
 
 export type {
   PlatformType,
