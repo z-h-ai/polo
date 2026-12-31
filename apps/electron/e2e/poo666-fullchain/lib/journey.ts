@@ -90,6 +90,7 @@ import {
 } from './feishu-web-recipes.ts'
 import {
   appendChecks,
+  ensureEvidenceDirs,
   evidencePaths,
   initialState,
   nextStep,
@@ -195,7 +196,10 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     let fixtureAppId: string | null = null
     if (existsSync(fixtureConnectors)) {
       try {
-        cpSync(fixtureConnectors, join(paths.fixtureBackupDir, 'config-connectors'), { recursive: true })
+        // 幂等备份：先删旧备份树再拷（夹具树 0700，往已存在的旧备份上覆盖拷会 EACCES）。
+        const backupDest = join(paths.fixtureBackupDir, 'config-connectors')
+        rmSync(backupDest, { recursive: true, force: true })
+        cpSync(fixtureConnectors, backupDest, { recursive: true })
         const scopeRoot = join(fixtureConnectors, 'feishu-home')
         if (existsSync(scopeRoot)) {
           const first = readdirSync(scopeRoot, { withFileTypes: true }).find((e) => e.isDirectory())
@@ -997,6 +1001,7 @@ export async function runNext(opts: JourneyOptions): Promise<{ exitCode: number;
 /** 初始化一次 run（preflight 子命令建 state 与 runId/标记）。 */
 export function initRun(opts: JourneyOptions): JourneyState {
   const paths = evidencePaths(opts.evidenceDir)
+  ensureEvidenceDirs(paths)
   const marker = fullMarker()
   const state = initialState({
     runId: `${marker}-${process.pid}`,
