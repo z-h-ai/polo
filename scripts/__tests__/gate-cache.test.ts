@@ -614,7 +614,9 @@ describe('POO-494 门禁分层与结果复用', () => {
     chmodSync(join(sandbox.root, '.git'), 0o000)
     let tmpDir = ''
     try {
-      const stale = join(tmpdir(), `poo494-lanes.stale-${process.pid}-${Date.now()}`)
+      // 夹具根与 run-test-lanes.sh 清扫扫描根同一口径（${TMPDIR:-/tmp}）；
+      // tmpdir() 在 TMPDIR 未设时回落值与 bash 回落值可能不同（2026-12-30 POO-634 wow2 根因）。
+      const stale = join(process.env.TMPDIR || '/tmp', `poo494-lanes.stale-${process.pid}-${Date.now()}`)
       mkdirSync(stale, { recursive: true })
       const old = new Date(Date.now() - 25 * 60 * 60 * 1000)
       utimesSync(stale, old, old)

@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -46,6 +47,16 @@ describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
     // boundary), so the wow2 gate recipe must keep the native TMPDIR, and
     // POO-535 itself goes latent-red on machines whose TMPDIR is already
     // canonical — cross-machine candidate card.
+    //
+    // POO-634 根因更新（2026-12-30，wow2 一手探针实证）：上面「哪代 colima 哪种
+    // 形态能挂」的真根因＝colima VM 只挂 /private/* 与 ~，而 macOS 侧 tmpdir()
+    // 可能给出符号/非规范路径形态（/tmp、/var/folders），该形态在 VM 内无视图，
+    // 容器内挂载点落空 → 夹具挂载为空目录 → 满窗 404。colima 挂载代际已两次翻转
+    // （/var 通 ↔ /private 通），任何单一静态形态都跨代际不稳，故上面「REVERTED
+    // 归还原值」再进一步：起容器前先跑双形态挂载 canary——tmpdir() 原值挂 /p/a、
+    // realpath 物理形态挂 /p/b，release-contract.json 在哪侧可见就选哪侧作真
+    // 运行的挂载源；两侧都不可见（none）或 docker 报错一律显式红，不 fail-open。
+    // Docker Desktop 两形态都通 → canary 恒选 a（原值），本机行为零变化。
     const root = await mkdtemp(join(tmpdir(), 'polo-updates-caddy-'))
     const latest = join(root, 'electron', 'latest')
     const incoming = join(root, 'electron', '.incoming', '1.0.0')
@@ -95,9 +106,36 @@ describe.skipIf(!dockerAvailable)('updates-static Caddy cache contract', () => {
         writeFile(join(root, 'electron', '.confirmed-1.0.0.json'), 'private confirmation'),
         writeFile(join(releaseJob, 'state.json'), 'private job state'),
       ])
+      // POO-634 双形态挂载 canary（复用 docker() helper）：tmpdir() 原值与 realpath
+      // 物理形态各挂一签，探测夹具真实文件 electron/latest/release-contract.json
+      // 在容器内哪侧可见。canary 的 docker 调用报错（镜像缺失/daemon 故障/挂载规格
+      // 被拒）与 none 同路径处理——显式红，绝不 fail-open 拿空挂载去满窗 404。
+      const rootPhys = realpathSync(root)
+      let mountSource = ''
+      try {
+        const side = await docker([
+          'run', '--rm', '--entrypoint', '/bin/sh',
+          '-v', `${root}:/p/a:ro`, '-v', `${rootPhys}:/p/b:ro`,
+          'caddy:2.10-alpine', '-c',
+          '[ -f /p/a/electron/latest/release-contract.json ] && printf a || { [ -f /p/b/electron/latest/release-contract.json ] && printf b || printf none; }',
+        ])
+        if (side === 'a') mountSource = root
+        else if (side === 'b') mountSource = rootPhys
+      } catch {
+        // docker 报错 → mountSource 保持空串，走下方与 none 相同的显式红路径
+      }
+      if (!mountSource) {
+        throw new Error(
+          `[MOUNT-FORM] 挂载形态 canary 两侧都不通（none）：tmpdir() 原值 ${root} 与 realpath 物理形态 ${rootPhys} ` +
+          '在容器内都看不到 electron/latest/release-contract.json（判据＝caddy:2.10-alpine 探针 [ -f ... ]）。' +
+          '请检查 Docker 挂载配置：colima 需共享 /private/var/folders 与 /private/tmp（colima.yaml 可核），' +
+          'Docker Desktop 需 File Sharing 覆盖上述路径。',
+        )
+      }
+      console.log(`[MOUNT-FORM] ${mountSource === root ? 'tmpdir() 原值' : 'realpath 物理形态'} → ${mountSource}`)
       containerId = await docker([
         'run', '-d', '--rm', '-p', '127.0.0.1::8080',
-        '-v', `${root}:/data/releases:ro`,
+        '-v', `${mountSource}:/data/releases:ro`,
         '-v', `${caddyfile}:/etc/caddy/Caddyfile:ro`,
         'caddy:2.10-alpine',
       ])
