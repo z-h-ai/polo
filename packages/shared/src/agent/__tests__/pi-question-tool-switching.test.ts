@@ -10,7 +10,8 @@
  * 2. Subprocess (ProxyToolRegistry): session-scope registration REPLACES the
  *    session tool set (a tool omitted after a desktop registration is
  *    actually removed — the old merge-by-name semantics kept it visible),
- *    while pool-scope (MCP/API source) tools are merged and preserved.
+ *    and pool-scope (MCP/API source) tools REPLACE their scope too
+ *    (POO-639 D1: omission is removal, an empty pool set clears it).
  */
 
 import { describe, expect, it } from 'bun:test'
@@ -97,19 +98,59 @@ describe('request_user_input Pi capability switching (desktop → messaging → 
     expect(registry.has(poolTool.name)).toBe(true)
   })
 
-  it('pool-scope registration keeps merge semantics (no removal of other pool tools)', () => {
+  it('pool-scope registration REPLACES the set: omission is removal, empty set clears (POO-639 D1)', () => {
     const registry = new ProxyToolRegistry()
     const poolA: ProxyToolDef = { name: 'mcp__linear__list_issues', description: 'a', inputSchema: {} }
     const poolB: ProxyToolDef = { name: 'mcp__gmail__search', description: 'b', inputSchema: {} }
 
-    registry.register('pool', [poolA])
-    registry.register('pool', [poolB])
+    registry.register('pool', [poolA, poolB])
     expect(registry.has(poolA.name)).toBe(true)
     expect(registry.has(poolB.name)).toBe(true)
+    registry.markConsumed()
 
-    // Re-registering poolA updates it in place without dropping poolB
-    registry.register('pool', [{ ...poolA, description: 'a2' }])
+    // [A,B] → [B]: A must be REMOVED (the old merge-by-name semantics kept
+    // it — the POO-639 ghost), B survives, and the shrink flags toolsChanged
+    // so the next turn's recreated Pi session sees the smaller set.
+    registry.register('pool', [poolB])
+    expect(registry.has(poolA.name)).toBe(false)
     expect(registry.has(poolB.name)).toBe(true)
+    expect(registry.toolsChanged).toBe(true)
+    registry.markConsumed()
+
+    // [] → the pool scope clears entirely (empty set = all sources gone).
+    registry.register('pool', [])
+    expect(registry.has(poolA.name)).toBe(false)
+    expect(registry.has(poolB.name)).toBe(false)
+    expect(registry.tools).toHaveLength(0)
+    expect(registry.toolsChanged).toBe(true)
+    registry.markConsumed()
+
+    // Session-scope replacement is unaffected by pool shrinkage: swapping the
+    // session set only swaps the session domain.
+    registry.register('session', defs(true))
+    expect(registry.has(RUI)).toBe(true)
+    expect(registry.has(OTHER_TOOL)).toBe(true)
+    expect(registry.tools).toHaveLength(2)
+    registry.markConsumed()
+    registry.register('session', defs(false))
+    expect(registry.has(RUI)).toBe(false)
+    expect(registry.has(OTHER_TOOL)).toBe(true)
+    expect(registry.toolsChanged).toBe(true)
+    registry.markConsumed()
+
+    // Re-sending the identical set is a no-op: toolsChanged must NOT turn red.
+    registry.register('session', defs(false))
+    expect(registry.toolsChanged).toBe(false)
+    registry.register('pool', [])
+    expect(registry.toolsChanged).toBe(false)
+    registry.register('pool', [poolA])
+    expect(registry.toolsChanged).toBe(true)
+    registry.markConsumed()
+    registry.register('pool', [poolA])
+    expect(registry.toolsChanged).toBe(false)
+    // A description/schema UPDATE on the same name still counts as a change.
+    registry.register('pool', [{ ...poolA, description: 'a2' }])
+    expect(registry.toolsChanged).toBe(true)
     const updated = registry.tools.find(t => t.name === poolA.name)
     expect(updated?.description).toBe('a2')
   })

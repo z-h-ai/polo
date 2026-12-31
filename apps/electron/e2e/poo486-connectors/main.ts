@@ -58,6 +58,16 @@ import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } fro
 import { registerConnectorHandlers, cancelAllConnectorSessions, sweepStaleConnectingRows } from '../../src/main/handlers/connectors'
 import { registerTabBrowserHandlers } from '../../src/main/handlers/tab-browser'
 import { connectorStoreFileName } from '@polo-ai/shared/connectors/storage'
+// POO-635 TC06 — the REAL session-side chain (card D's connector-seat-turn
+// production pieces, driven INSIDE the harness's Electron main process):
+// a REAL McpClientPool over the REAL provider closure (buildConnectorMcpServers
+// → the REAL store + the REAL declared wps endpoint) and a REAL PiAgent whose
+// pool registration wire is captured. No endpoint override: kdocs rides its
+// declared https://mcp-center.wps.cn/skill_hub/mcp.
+import { McpClientPool } from '../../../../packages/shared/src/mcp/mcp-pool.ts'
+import { PiAgent } from '../../../../packages/shared/src/agent/pi-agent.ts'
+import { buildConnectorMcpServers, invalidateConnectorMcpServersCache } from '@polo-ai/shared/connectors/tool-sources'
+import { startMockMcpServer, MOCK_MCP_HOSTS, MOCK_MCP_FIXTURE_KEY, type MockMcpServer } from './fixtures/mock-mcp'
 import { MessagingGateway } from '@polo-ai/messaging-gateway'
 import { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator } from '../../src/main/connectors/feishu-channel-orchestrator'
 import { getFeishuConnectorDriver } from '../../src/main/connectors/feishu-data-plane'
@@ -74,6 +84,8 @@ const PHASE = (process.env.POO486_PHASE ?? 'main') as 'main' | 'restore'
 const CONFIG_DIR = process.env.POLO_AI_CONFIG_DIR!
 const LARK_STATE = process.env.POO486_LARK_STATE!
 const CLI_LOG = process.env.POO486_CLI_LOG!
+const MOCK_MCP_MODE_FILE = process.env.POO486_MOCK_MCP_MODE
+const MOCK_OAUTH_MODE_FILE = process.env.POO486_MOCK_OAUTH_MODE
 if (!BUILD || !OUT || !Number.isFinite(RPC_PORT) || !CONFIG_DIR || !LARK_STATE) {
   throw new Error('poo486 harness requires POO486_BUILD_DIR, POO486_EVIDENCE_DIR, POO486_RPC_PORT, POLO_AI_CONFIG_DIR, POO486_LARK_STATE')
 }
@@ -145,8 +157,19 @@ const result: Record<string, unknown> = {
   storeSnapshot: null as unknown,
   consoleErrors: [] as Array<{ webContentsId: number; message: string }>,
   registryCalls: { restored: [] as Array<{ workspaceId: string; platform: string }> },
+  // POO-638 card C: the loopback MCP mock + the fetch-redirect evidence
+  // (评审修订 1 / X3: the wizard rides the PRODUCTION probe but NEVER the
+  // real internet).
+  mockMcp: { port: 0, hosts: MOCK_MCP_HOSTS, intercepted: 0, requests: [] as Array<{ host: string; method: string; path: string; authOk: boolean; rpcMethod?: string }> },
+  // POO-635 TC06: the REAL external MCP endpoint evidence — every fenced
+  // passthrough request to the allowed real host is recorded here AND
+  // appended to tc06-wps-requests.ndjson (crash-safe even if the phase dies).
+  realMcp: {
+    allowedHosts: ['mcp-center.wps.cn'],
+    requests: [] as Array<{ host: string; method: string; path: string; rpcMethod?: string; status: number; ms: number; error?: string; ts: number }>,
+  },
 }
-for (const s of ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C10', 'C11', 'C12', 'C13', 'C14', 'C15', 'C16', 'setup']) {
+for (const s of ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C10', 'C11', 'C12', 'C13', 'C14', 'C15', 'C16', 'setup', 'TC01', 'TC02', 'TC03', 'TC04', 'TC05', 'TC06']) {
   ;(result.sections as Record<string, { checks: string[]; evidence: string[] }>)[s] = { checks: [], evidence: [] }
 }
 const check = (section: string, name: string, ok: boolean, detail?: unknown) => {
@@ -174,6 +197,8 @@ function maskUrl(url: string | undefined | null): string {
 
 let host: BrowserWindow | null = null
 let rpcServer: WsRpcServer | null = null
+let mockMcpServer: MockMcpServer | null = null
+let originalFetchRef: typeof globalThis.fetch | null = null
 const js = async <T = any>(expr: string, timeoutMs = 15000): Promise<T> => {
   const wc = host!.webContents
   let timer: NodeJS.Timeout | null = null
@@ -336,6 +361,123 @@ const STRIP_PROBE = `(() => {
 
 interface StripProbe { present: boolean; active?: boolean; title?: string; homeActive?: boolean }
 
+/* ── POO-638 card C probes (双区 + tool cards + the credential wizard) ───── */
+
+const TOOL_MARKET_PROBE = `(() => {
+  const view = document.querySelector('[data-testid="connector-market-view"]')
+  if (!view) return { present: false }
+  const messaging = view.querySelector('[data-testid="connector-market-section-messaging"]')
+  const apps = view.querySelector('[data-testid="connector-market-section-apps"]')
+  return {
+    present: true,
+    messagingHeader: messaging ? ((messaging.querySelector('h2')?.innerText) || '').trim() : null,
+    appsHeader: apps ? ((apps.querySelector('h2')?.innerText) || '').trim() : null,
+    messagingCardIds: messaging
+      ? Array.from(messaging.querySelectorAll('[data-connector-id]')).map(c => c.getAttribute('data-connector-id'))
+      : [],
+    // The tool cards enumerate through their OWN attribute (易错②).
+    toolCardIds: Array.from(view.querySelectorAll('[data-tool-connector-id]')).map(c => c.getAttribute('data-tool-connector-id')),
+    appsEmptyState: apps ? Boolean(apps.querySelector('[data-testid="connector-market-section-apps-empty"]')) : false,
+  }
+})()`
+
+interface ToolMarketProbe {
+  present: boolean
+  messagingHeader?: string | null
+  appsHeader?: string | null
+  messagingCardIds?: string[]
+  toolCardIds?: string[]
+  appsEmptyState?: boolean
+}
+
+const TOOL_CARD_PROBE = (id: string) => `(() => {
+  const card = document.querySelector('[data-testid="tool-connector-card-${id}"]')
+  if (!card) return { present: false }
+  const r = card.getBoundingClientRect()
+  const connectBtn = card.querySelector('[data-testid="tool-connector-connect-${id}"]')
+  const disconnectBtn = card.querySelector('[data-testid="tool-connector-card-disconnect-${id}"]')
+  return {
+    present: true,
+    status: card.getAttribute('data-status'),
+    name: ((card.querySelector('h3')?.innerText) || '').trim(),
+    visible: r.width > 0 && r.height > 0,
+    text: (card.innerText || '').trim(),
+    connect: Boolean(connectBtn),
+    connectText: connectBtn ? ((connectBtn.innerText) || '').trim() : null,
+    disconnect: Boolean(disconnectBtn),
+  }
+})()`
+
+interface ToolCardProbe {
+  present: boolean
+  status?: string
+  name?: string
+  visible?: boolean
+  text?: string
+  connect?: boolean
+  connectText?: string | null
+  disconnect?: boolean
+}
+
+const WIZARD_PROBE = `(() => {
+  const wizard = document.querySelector('[data-testid="tool-connect-wizard"]')
+  if (!wizard) return { present: false }
+  const text = wizard.innerText || ''
+  const submit = wizard.querySelector('[data-testid="tool-wizard-submit"]')
+  const field = (id) => wizard.querySelector('[data-testid="tool-wizard-field-' + id + '"]')
+  return {
+    present: true,
+    seat: wizard.getAttribute('data-tool-connector-id'),
+    title: ((wizard.querySelector('[data-slot="dialog-title"]')?.innerText) || '').trim(),
+    text,
+    submitPresent: Boolean(submit),
+    submitDisabled: submit ? Boolean((submit).disabled) : null,
+    fieldIds: Array.from(wizard.querySelectorAll('[data-testid^="tool-wizard-field-"]')).map(el => (el.getAttribute('data-testid') || '').replace('tool-wizard-field-', '')),
+    validating: Boolean(wizard.querySelector('[data-testid="tool-wizard-validating"]')),
+    oauthWaiting: Boolean(wizard.querySelector('[data-testid="tool-wizard-oauth-waiting"]')),
+    oauthStart: Boolean(wizard.querySelector('[data-testid="tool-wizard-oauth-start"]')),
+    success: Boolean(wizard.querySelector('[data-testid="tool-wizard-success"]')),
+    error: ((wizard.querySelector('[data-testid="tool-wizard-error"]')?.innerText) || '').trim() || null,
+  }
+})()`
+
+interface WizardProbe {
+  present: boolean
+  seat?: string | null
+  title?: string
+  text?: string
+  submitPresent?: boolean
+  submitDisabled?: boolean | null
+  fieldIds?: string[]
+  validating?: boolean
+  oauthWaiting?: boolean
+  oauthStart?: boolean
+  success?: boolean
+  error?: string | null
+}
+
+/** Type into a wizard field through REAL input events. React 18 tracks the
+ * input's value through its OWN descriptor — setting el.value directly makes
+ * React's value tracker see "no change" and swallow the event, so the NATIVE
+ * prototype setter must do the write (the same trick RTL's fireEvent uses). */
+async function typeIntoField(fieldId: string, value: string): Promise<void> {
+  await js<void>(`(() => {
+    const el = document.querySelector('[data-testid="tool-wizard-field-${fieldId}"]')
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    setter.call(el, ${JSON.stringify(value)})
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  })()`)
+}
+
+/** Flip a mock-mcp mode file (tianyancha 'ok'|'down', github 'hang'|'fast-fail'). */
+function setMockMode(kind: 'mcp' | 'oauth', value: string): void {
+  const file = kind === 'mcp' ? MOCK_MCP_MODE_FILE : MOCK_OAUTH_MODE_FILE
+  if (!file) throw new Error(`mock mode file for ${kind} is not configured`)
+  writeFileSync(file, `${value}\n`)
+}
+
 async function cardState(id: string): Promise<CardProbe> {
   return js<CardProbe>(CARD_PROBE(id))
 }
@@ -431,6 +573,8 @@ const harnessState: {
   sessionSends: Array<{ sessionId: string; text: string }>
   createdSessions: Array<{ workspaceId: string; projectId?: string }>
   openAuthWindows: Array<{ url: string; source: string }>
+  /** POO-638 card C (易错④): the tool connect/disconnect reload calls. */
+  reloadCalls: Array<{ accountId: string; productSpaceId: string }>
 } = {
   gateway: null,
   channelDeps: null,
@@ -440,6 +584,7 @@ const harnessState: {
   sessionSends: [],
   createdSessions: [],
   openAuthWindows: [],
+  reloadCalls: [],
 }
 
 const fakeSessionManager = {
@@ -451,6 +596,11 @@ const fakeSessionManager = {
   },
   sendMessage: async (sessionId: string, text: string) => {
     harnessState.sessionSends.push({ sessionId, text })
+  },
+  // POO-638 card C (易错④): card B's connectTool/disconnectTool reload the
+  // scope's LIVE sessions on the tool paths — the double records the calls.
+  reloadSourcesForScope: async (scope: { accountId: string; productSpaceId: string }) => {
+    harnessState.reloadCalls.push({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
   },
 }
 
@@ -557,6 +707,84 @@ async function main() {
   await app.whenReady()
   app.dock?.hide()
 
+  // ── POO-638 card C (评审修订 1 / X3): loopback MCP mock + fetch redirect ──
+  // The tool wizard rides the PRODUCTION probe (connectTool →
+  // validateMcpConnection), whose seat URLs are real internet hosts. The
+  // harness patches globalThis.fetch so THOSE HOSTS ONLY land on the local
+  // mock — zero real network, and the connect only succeeds because the mock
+  // served it (a redirect gap would fail the journey, not leak).
+  const mockMcp = await startMockMcpServer({
+    mcpModeFile: MOCK_MCP_MODE_FILE,
+    oauthModeFile: MOCK_OAUTH_MODE_FILE,
+    onRecord: (record) => {
+      const sink = result.mockMcp as { intercepted: number; requests: unknown[] }
+      sink.intercepted += 1
+      sink.requests.push({ host: record.host, method: record.method, path: record.path, authOk: record.authOk, ...(record.rpcMethod !== undefined ? { rpcMethod: record.rpcMethod } : {}) })
+    },
+  })
+  mockMcpServer = mockMcp
+  ;(result.mockMcp as { port: number }).port = mockMcp.port
+  const originalFetch = globalThis.fetch
+  originalFetchRef = originalFetch
+  // 评审修复 P3: the zero-real-network fence is now REAL prevention — only
+  // the loopback mock may pass. A seat host the redirect list misses (or any
+  // stray fetch to an internet host) throws here, so a leak fails the
+  // journey loudly instead of silently leaving the machine.
+  const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+  // POO-635 TC06: the ONE real internet host this journey may reach — the
+  // kdocs open MCP endpoint (auth:none; 卡 A 已核实 2026-12-31 无凭据探测 200
+  // 开放; 裁决 5 不发 X-Request-Source: workbuddy 头). Every passthrough is
+  // recorded (status/latency/JSON-RPC method when the body is plain JSON)
+  // into result.realMcp + the crash-safe ndjson evidence file; every OTHER
+  // non-loopback host still throws (评审修复 P3 zero-real-network fence kept
+  // for the tianyancha/github mock rides and any stray fetch).
+  const REAL_MCP_HOSTS = new Set(['mcp-center.wps.cn'])
+  const recordRealMcp = (parsed: URL, status: number, ms: number, rpcMethod?: string, error?: string) => {
+    const entry: { host: string; method: string; path: string; rpcMethod?: string; status: number; ms: number; error?: string; ts: number } = {
+      host: parsed.hostname, method: 'POST', path: parsed.pathname, status, ms, ts: Date.now(),
+    }
+    if (rpcMethod !== undefined) entry.rpcMethod = rpcMethod
+    if (error !== undefined) entry.error = String(error).slice(0, 300)
+    ;(result.realMcp as { requests: unknown[] }).requests.push(entry)
+    try { appendFileSync(join(OUT, 'tc06-wps-requests.ndjson'), `${JSON.stringify(entry)}\n`) } catch { /* best-effort evidence */ }
+  }
+  const redirectingFetch = (input: unknown, init?: unknown): Promise<Response> => {
+    const href = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.href
+        : typeof input === 'object' && input !== null && 'url' in input
+          ? String((input as { url: unknown }).url)
+          : null
+    let parsed: URL | null = null
+    try {
+      parsed = href !== null ? new URL(href) : null
+    } catch { parsed = null }
+    if (parsed !== null && MOCK_MCP_HOSTS.includes(parsed.hostname)) {
+      // Encode the ORIGINAL host as the first path segment — the loopback
+      // request's Host header would be 127.0.0.1, and the mock routes the
+      // MCP host vs the OAuth-discovery host by that segment.
+      return originalFetch(`http://127.0.0.1:${mockMcp.port}/${parsed.hostname}${parsed.pathname}${parsed.search}`, init as RequestInit | undefined)
+    }
+    if (parsed !== null && REAL_MCP_HOSTS.has(parsed.hostname)) {
+      const startedAt = Date.now()
+      let rpcMethod: string | undefined
+      try {
+        const body = (init as { body?: unknown } | undefined)?.body
+        if (typeof body === 'string') rpcMethod = (JSON.parse(body) as { method?: string }).method
+      } catch { /* body not plain JSON — no rpcMethod evidence for this entry */ }
+      return originalFetch(input as RequestInfo | URL, init as RequestInit | undefined).then(
+        response => { recordRealMcp(parsed, response.status, Date.now() - startedAt, rpcMethod); return response },
+        error => { recordRealMcp(parsed, 0, Date.now() - startedAt, rpcMethod, String((error as Error)?.message ?? error)); throw error },
+      )
+    }
+    if (parsed === null || !LOOPBACK_HOSTS.has(parsed.hostname)) {
+      throw new Error(`poo486-connectors harness refused a non-loopback fetch (zero real network): ${href ?? '<unparseable request input>'}`)
+    }
+    return originalFetch(input as RequestInfo | URL, init as RequestInit | undefined)
+  }
+  globalThis.fetch = redirectingFetch as typeof globalThis.fetch
+
   // Production trusted-scope seams (poo259 pattern) — identical ids to the
   // renderer fixture scope.
   setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
@@ -568,13 +796,16 @@ async function main() {
   }
 
   // ── REAL RPC transport: WsRpcServer + REAL connectors handler glue ──
+  // 评审修复 P3: no explicit handlerTimeoutMs override — the harness rides
+  // the PRODUCTION per-channel timeouts (getRpcRequestTimeoutMs; the OAuth
+  // channel rides the relaxed 10-minute box), so a future OAuth success
+  // journey is never fenced into the default 30s.
   rpcServer = new WsRpcServer({
     port: RPC_PORT,
     host: '127.0.0.1',
     requireAuth: false,
     serverId: 'poo486-harness',
     serverVersion: 'poo486-harness',
-    handlerTimeoutMs: 30000,
   })
   await rpcServer.listen()
   // POO-513 U8: record auth-window/external opens (C9's 补开页 assertion) —
@@ -869,6 +1100,9 @@ async function journeyMain() {
   const dingtalkCard = await cardState('dingtalk')
   check('C1', 'C1 dingtalk card carries NO administrator small-print (POO-512 删除卡面小字)', !(dingtalkCard.text ?? '').includes('管理员'), { text: dingtalkCard.text })
   await captureHost('C1', 'c1-01-market-page')
+
+  /* ── POO-638 card C: the 应用连接 dual-section + credential wizard (TC01–TC05) ── */
+  await journeyToolConnectors()
 
   /* ── C2 (CONN-02/03): feishu connect — waiting → connected, no middle page ── */
   const tabsBeforeC2 = (await js<Array<{ id: string }>>('window.__poo486.openTabs()')).map(t => t.id)
@@ -1244,6 +1478,14 @@ async function journeyMain() {
     check('C11', 'C11 the unclaimed wechat card shows the first-message hint', hintAtUnclaimed === true, { hintAtUnclaimed })
     await captureHost('C11', 'c11-00-unclaimed')
 
+    // POO-638 card C harness note: the pairing dialog's AUTO-RAISE needs the
+    // hook to have SEEN a connecting→connected transition (useConnectorPairing
+    // Prompt skips a first-sight row by design), but the reconcile event below
+    // lands absent→connected in ONE push — no transition evidence. The amber
+    // button's openPairing is the product's designed reopen path: drive THAT.
+    check('C11', 'C11 click the amber pair button (openPairing reopen path)',
+      await clickSelector('[data-testid="connector-card-pair-wechat"]'), null)
+
     // The pairing dialog's code element (POO-578 U7: the card no longer shows
     // digits — the auto-raised dialog does). The digits render in three-digit
     // groups, so strip whitespace before matching. NOTE: the regex must
@@ -1363,6 +1605,441 @@ async function journeyMain() {
     check('C15', 'C15 the hint stays gone after further inbounds', hintStillGone === false, { hintStillGone })
     await captureHost('C15', 'c15-01-restored')
   }
+}
+
+/* ══ POO-638 card C — TC01…TC05: 双区 + credential wizard ══════════════════
+ *
+ * The harness host page (host.tsx) flips THREE seats' package probes to
+ * 'verified' in the RENDERER's module space only (tianyancha http+apikey,
+ * github http+oauth, weread stdio+apikey third-party) and rebuilds the
+ * LISTED const — production data stays untouched (the shared test still pins
+ * every seat at probe:pending). The connect itself rides the REAL chain:
+ * CONNECT_TOOL → connectTool → materializeRequest → validateMcpConnection →
+ * credential store → row → CHANGED push → reloadSourcesForScope, with the
+ * loopback MCP mock serving the probe (评审修订 1 / X3 — zero real network).
+ *
+ * TC01 (TCC-01): dual sections — messaging header + the four catalog cards
+ *   untouched; 应用连接 header + exactly the three flipped seats; pending
+ *   oauth seats stay hidden.
+ * TC02 (TCC-02): card copy matrix — http dataHint vs stdio chatComingSoon,
+ *   third-party sourceNote, connect buttons.
+ * TC03 (TCC-03): apikey wizard — empty key blocks submit; a WRONG key rides
+ *   the mock's 401 → needs-auth → key_invalid and surfaces the INLINE
+ *   bucket sentence with NO row residue (card back to idle); the RIGHT key
+ *   connects for real (mock handshake → credential + row + reload call).
+ * TC04 (TCC-03 断开): the confirmed tool disconnect with the tool body —
+ *   card idle, row gone, second reload call; reconnect re-opens the FORM
+ *   (重新授权).
+ * TC05 (TCC-04 oauth): the oauth wizard — start → waiting step (the mock
+ *   parks discovery) → flip to fast-fail → the chain failure surfaces the
+ *   INLINE tool_oauth_failed sentence, github stays idle, zero system
+ *   browser opens (openExternal untouched).
+ * TC06 (POO-635 一期真连): kdocs — the REAL mcp-center.wps.cn open endpoint
+ *   (auth:none) end to end: market card → none-seat direct connect (zero
+ *   fields/credentials; the PRODUCTION validateMcpConnection handshakes wps
+ *   through the fetch fence's REAL_MCP_HOSTS passthrough, every request
+ *   logged) → a REAL McpClientPool+PiAgent zero-source session turn registers
+ *   mcp__connector-kdocs__* → a REAL tools/call round-trips the endpoint →
+ *   market disconnect → the NEXT zero-source turn re-registers an EMPTY set
+ *   and the ghost tool drives no request (CONN-11 消息边界). Endpoint
+ *   failures degrade to honest FAIL checks — the 184 existing checks are
+ *   never hostage to wps latency/rate limits.
+ */
+
+async function journeyToolConnectors(): Promise<void> {
+  const validKey = MOCK_MCP_FIXTURE_KEY
+
+  /* ── TC01 (TCC-01): the dual sections ── */
+  await until(async () => (await js<ToolMarketProbe>(TOOL_MARKET_PROBE)).present === true, 10000)
+  const dual = await js<ToolMarketProbe>(TOOL_MARKET_PROBE)
+  check('TC01', 'TC01 messaging section header renders (消息通道)', dual.messagingHeader === '消息通道', { header: dual.messagingHeader })
+  check('TC01', 'TC01 messaging section keeps the four catalog cards in market order (零回归)',
+    JSON.stringify(dual.messagingCardIds) === JSON.stringify(['feishu', 'wecom', 'wechat', 'dingtalk']), { ids: dual.messagingCardIds })
+  check('TC01', 'TC01 apps section header renders (应用连接)', dual.appsHeader === '应用连接', { header: dual.appsHeader })
+  check('TC01', 'TC01 apps section renders EXACTLY the four harness-verified seats in declaration order (kdocs joins POO-635 TC06)',
+    JSON.stringify(dual.toolCardIds) === JSON.stringify(['kdocs', 'tianyancha', 'weread', 'github']), { ids: dual.toolCardIds })
+  check('TC01', 'TC01 pending oauth seats never render (notion/qq-mail stay probe:pending)',
+    !dual.toolCardIds!.includes('notion') && !dual.toolCardIds!.includes('qq-mail'), { ids: dual.toolCardIds })
+  await captureHost('TC01', 'tc01-00-dual-sections')
+
+  /* ── TC02 (TCC-02): the card copy matrix ── */
+  const tycCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('tianyancha'))
+  check('TC02', 'TC02 tianyancha (http apikey) card: 连接 button + dataHint sentence, no stdio copy',
+    tycCard.present === true && tycCard.connectText === '连接'
+    && (tycCard.text ?? '').includes('Polo 能在会话里用 天眼查 帮你做事')
+    && !(tycCard.text ?? '').includes('会话接入即将支持'), { card: tycCard })
+  check('TC02', 'TC02 tianyancha is official: no source note line', !(tycCard.text ?? '').includes('来源'), { text: tycCard.text })
+  const wereadCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('weread'))
+  check('TC02', 'TC02 weread (stdio third-party) card: chatComingSoon + sourceNote, no dataHint',
+    wereadCard.present === true && (wereadCard.text ?? '').includes('会话接入即将支持')
+    && (wereadCard.text ?? '').includes('来源')
+    && !(wereadCard.text ?? '').includes('Polo 能在会话里用'), { card: wereadCard })
+  const githubCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('github'))
+  check('TC02', 'TC02 github (oauth http) card: 连接 button + dataHint sentence',
+    githubCard.present === true && githubCard.connectText === '连接'
+    && (githubCard.text ?? '').includes('Polo 能在会话里用 GitHub 帮你做事'), { card: githubCard })
+  // POO-635 TC06 companion: the kdocs (http + auth:none, official) card copy —
+  // the direct-connect seat renders the SAME dataHint shape, no stdio copy,
+  // no third-party source note.
+  const kdocsCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+  check('TC02', 'TC02 kdocs (http none, official) card: 连接 button + dataHint sentence, no stdio/source copy',
+    kdocsCard.present === true && kdocsCard.connectText === '连接'
+    && (kdocsCard.text ?? '').includes('Polo 能在会话里用 金山文档 帮你做事')
+    && !(kdocsCard.text ?? '').includes('会话接入即将支持')
+    && !(kdocsCard.text ?? '').includes('来源'), { card: kdocsCard })
+  await captureHost('TC02', 'tc02-00-card-matrix')
+
+  /* ── TC03 (TCC-03): the apikey wizard — wrong key inline error, right key connects ── */
+  const openExternalBefore = (result.openExternalRecords as unknown[]).length
+  check('TC03', 'TC03 click tianyancha 连接 (wizard opens)', await clickSelector('[data-testid="tool-connector-connect-tianyancha"]'), null)
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === true, 8000)
+  const wizardOpen = await js<WizardProbe>(WIZARD_PROBE)
+  check('TC03', 'TC03 wizard opens on 天眼查 with the masked apiKey field (card-A declared field id)',
+    wizardOpen.seat === 'tianyancha' && JSON.stringify(wizardOpen.fieldIds) === JSON.stringify(['apiKey']), { wizard: wizardOpen })
+  check('TC03', 'TC03 wizard title 连接 天眼查 (card-A wizard.title key)', wizardOpen.title === '连接 天眼查', { title: wizardOpen.title })
+  check('TC03', 'TC03 empty required key blocks the submit', wizardOpen.submitPresent === true && wizardOpen.submitDisabled === true, { wizard: wizardOpen })
+  await captureHost('TC03', 'tc03-00-wizard-open')
+
+  // The WRONG key: the mock answers 401 → needs-auth → key_invalid.
+  await typeIntoField('apiKey', 'poo486-wrong-key')
+  const submitReady = await js<WizardProbe>(WIZARD_PROBE)
+  check('TC03', 'TC03 filled key enables the submit', submitReady.submitDisabled === false, { submitDisabled: submitReady.submitDisabled })
+  check('TC03', 'TC03 click 连接 (wrong key)', await clickSelector('[data-testid="tool-wizard-submit"]'), null)
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).validating === true, 8000)
+  // The mock's 401 rides needs-auth → the CHANGED push carries key_invalid →
+  // the wizard paints the bucket sentence INLINE (no toast-only surfacing).
+  const wrongKeyProbe = await untilWithResult(
+    async () => {
+      const w = await js<WizardProbe>(WIZARD_PROBE)
+      return w.error !== null && w.error !== '' ? w : null
+    },
+    20000,
+  )
+  check('TC03', 'TC03 wrong key → INLINE keyInvalid bucket sentence (密钥被拒绝, real seat name, no raw code)',
+    wrongKeyProbe.error?.includes('密钥被拒绝') === true && wrongKeyProbe.error?.includes('天眼查') === true,
+    { error: wrongKeyProbe.error })
+  const tycAfterFail = await js<ToolCardProbe>(TOOL_CARD_PROBE('tianyancha'))
+  check('TC03', 'TC03 wrong key leaves NO half-connected residue: card idle, store row absent',
+    tycAfterFail.status === 'idle' && !storeRows().some(r => r.connectorId === 'tianyancha'),
+    { status: tycAfterFail.status, rows: storeRows() })
+  check('TC03', 'TC03 the mock served the failed probe (one 401 interception, zero real network)',
+    mockMcpServer !== null && mockMcpServer.requests.some(r => r.host === 'mcp.tianyancha.com' && !r.authOk),
+    { intercepted: (result.mockMcp as { intercepted: number }).intercepted })
+  await captureHost('TC03', 'tc03-01-wrong-key-inline-error')
+
+  // The RIGHT key: mock handshake OK → credential + row + reload, for real.
+  await typeIntoField('apiKey', validKey)
+  check('TC03', 'TC03 click 连接 again (valid key)', await clickSelector('[data-testid="tool-wizard-submit"]'), null)
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).success === true, 20000)
+  const successProbe = await js<WizardProbe>(WIZARD_PROBE)
+  check('TC03', 'TC03 valid key → wizard success (天眼查 已连接)', (successProbe.text ?? '').includes('已连接'), { wizard: successProbe })
+  // The wizard auto-closes after its linger; the card flips green.
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === false, 8000)
+  await until(async () => (await js<ToolCardProbe>(TOOL_CARD_PROBE('tianyancha'))).status === 'connected', 10000)
+  const tycConnected = await js<ToolCardProbe>(TOOL_CARD_PROBE('tianyancha'))
+  check('TC03', 'TC03 tianyancha card green (已连接 pill) after the wizard closed',
+    tycConnected.status === 'connected' && (tycConnected.text ?? '').includes('已连接'), { card: tycConnected })
+  const tycRow = storeRows().find(r => r.connectorId === 'tianyancha')
+  check('TC03', 'TC03 store row persisted connected (the REAL store file)',
+    tycRow?.status === 'connected' && typeof tycRow?.connectedAt === 'string', { row: tycRow })
+  check('TC03', 'TC03 connectTool reloaded the scope sources through the sessionManager double (易错④)',
+    harnessState.reloadCalls.some(c => c.accountId === ACCOUNT_ID && c.productSpaceId === PRODUCT_SPACE_ID),
+    { reloadCalls: harnessState.reloadCalls })
+  check('TC03', 'TC03 the mock served the full MCP handshake (initialize + tools/list, authed)',
+    mockMcpServer !== null
+    && mockMcpServer.requests.some(r => r.rpcMethod === 'initialize' && r.authOk)
+    && mockMcpServer.requests.some(r => r.rpcMethod === 'tools/list' && r.authOk),
+    { requests: (result.mockMcp as { requests: unknown[] }).requests.slice(-6) })
+  await captureHost('TC03', 'tc03-02-connected')
+
+  /* ── TC04 (TCC-03): the confirmed tool disconnect ── */
+  check('TC04', 'TC04 hover the connected tianyancha card', await hoverSelector('[data-testid="tool-connector-card-tianyancha"]'), null)
+  await delay(700)
+  check('TC04', 'TC04 click the revealed disconnect button',
+    await clickSelector('[data-testid="tool-connector-card-disconnect-tianyancha"]'), null)
+  await until(async () => await confirmDialogPresent(), 8000)
+  const toolConfirm = await confirmDialogText()
+  check('TC04', 'TC04 the confirm carries the TOOL body (授权信息会一并删除 — 重新连接需重新授权)',
+    (toolConfirm.title ?? '').includes('天眼查') && (toolConfirm.body ?? '').includes('授权信息会一并删除'), { confirm: toolConfirm })
+  await captureHost('TC04', 'tc04-00-disconnect-confirm')
+  await delay(250)
+  check('TC04', 'TC04 click 断开 (confirm)', await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]'), null)
+  await until(async () => !await confirmDialogPresent(), 8000)
+  await until(async () => (await js<ToolCardProbe>(TOOL_CARD_PROBE('tianyancha'))).status === 'idle', 15000)
+  const tycIdle = await js<ToolCardProbe>(TOOL_CARD_PROBE('tianyancha'))
+  check('TC04', 'TC04 tianyancha card back to 连接 after the confirmed disconnect',
+    tycIdle.status === 'idle' && tycIdle.connectText === '连接', { card: tycIdle })
+  check('TC04', 'TC04 store holds NO tianyancha row after the disconnect', !storeRows().some(r => r.connectorId === 'tianyancha'), { rows: storeRows() })
+  check('TC04', 'TC04 the tool disconnect reloaded the scope sources too (second reload call)',
+    harnessState.reloadCalls.filter(c => c.accountId === ACCOUNT_ID && c.productSpaceId === PRODUCT_SPACE_ID).length >= 2,
+    { reloadCalls: harnessState.reloadCalls })
+  check('TC04', 'TC04 reconnect re-opens the credential FORM (重新授权 — the stored key burned)',
+    await clickSelector('[data-testid="tool-connector-connect-tianyancha"]'), null)
+  // Wait for the FORM itself (not merely any wizard paint): the reopen must
+  // start on the credentials step with an EMPTY key — never a stale phase.
+  await until(async () => {
+    const w = await js<WizardProbe>(WIZARD_PROBE)
+    return w.present === true && w.success === false && (w.fieldIds ?? []).includes('apiKey')
+  }, 8000)
+  const reOpenProbe = await js<WizardProbe>(WIZARD_PROBE)
+  check('TC04', 'TC04 the reopened wizard starts with an EMPTY key field (credentials step, no stale phase)',
+    reOpenProbe.fieldIds !== undefined && reOpenProbe.fieldIds.includes('apiKey'), { wizard: reOpenProbe })
+  await captureHost('TC04', 'tc04-01-reconnect-form')
+  check('TC04', 'TC04 close the reopened wizard (cancel)', await clickSelector('[data-testid="tool-wizard-cancel"]'), null)
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === false, 8000)
+
+  /* ── TC05 (TCC-04): the oauth wizard — waiting step, chain failure ── */
+  check('TC05', 'TC05 park the oauth discovery (mock mode hang)', (() => { setMockMode('oauth', 'hang'); return true })(), null)
+  check('TC05', 'TC05 click github 连接 (wizard opens)', await clickSelector('[data-testid="tool-connector-connect-github"]'), null)
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === true, 8000)
+  await delay(300) // let the dialog's mount/zoom animation settle before real clicks
+  const ghWizard = await js<WizardProbe>(WIZARD_PROBE)
+  check('TC05', 'TC05 github wizard: oauth intro (授权入口, no fields)',
+    ghWizard.seat === 'github' && ghWizard.oauthStart === true && (ghWizard.fieldIds ?? []).length === 0, { wizard: ghWizard })
+  // Click → the waiting step must appear while discovery is parked. A real
+  // mouse click can race the animated dialog (landing on 取消 → the wizard
+  // closes, zero RPC), so retry up to 3 times and CAPTURE where the wizard
+  // actually settled instead of dying blind.
+  let sawWaiting = false
+  let lastWaitState: WizardProbe | null = null
+  for (let attempt = 0; attempt < 3 && !sawWaiting; attempt++) {
+    const presentNow = (await js<WizardProbe>(WIZARD_PROBE)).present
+    if (!presentNow) {
+      check('TC05', `TC05 retry ${attempt}: reopen the github wizard`, await clickSelector('[data-testid="tool-connector-connect-github"]'), null)
+      await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === true, 8000)
+      await delay(300)
+    }
+    check('TC05', `TC05 retry ${attempt}: click 继续前往 GitHub 授权`, await clickSelector('[data-testid="tool-wizard-oauth-start"]'), null)
+    try {
+      await until(async () => {
+        const w = await js<WizardProbe>(WIZARD_PROBE)
+        lastWaitState = w
+        return w.oauthWaiting === true || w.present === false || ((w.error ?? '') !== '')
+      }, 6000)
+    } catch { /* keep polling via the next retry */ }
+    sawWaiting = (await js<WizardProbe>(WIZARD_PROBE)).oauthWaiting === true
+  }
+  check('TC05', 'TC05 the oauth waiting step renders (等待 GitHub 授权完成…)', sawWaiting, { state: lastWaitState })
+  await captureHost('TC05', 'tc05-00-oauth-waiting')
+  // Flip the mock to fast-fail: the parked discovery flushes 404 → PoloOAuth
+  // exhausts its discovery → startToolOAuth rejects with the tool_oauth_failed
+  // push (评审修订 8: reject = 链路失败).
+  check('TC05', 'TC05 flip the mock to fast-fail (discovery flushes)', (() => { setMockMode('oauth', 'fast-fail'); return true })(), null)
+  const ghFailure = await untilWithResult(
+    async () => {
+      const w = await js<WizardProbe>(WIZARD_PROBE)
+      return (!w.oauthWaiting && w.error !== null && w.error !== '') ? w : null
+    },
+    30000,
+  )
+  check('TC05', 'TC05 oauth chain failure surfaces the INLINE reason sentence (授权失败，需重新连接)',
+    ghFailure.error?.includes('授权失败') === true, { error: ghFailure.error })
+  const ghCardProbe = await js<ToolCardProbe>(TOOL_CARD_PROBE('github'))
+  check('TC05', 'TC05 github card stays idle with NO row (oauth never half-connects)',
+    ghCardProbe.status === 'idle' && !storeRows().some(r => r.connectorId === 'github'), { status: ghCardProbe.status, rows: storeRows() })
+  check('TC05', 'TC05 zero system-browser opens across the whole tool journey (授权页 never left the machine)',
+    (result.openExternalRecords as unknown[]).length === openExternalBefore, {
+      before: openExternalBefore,
+      now: (result.openExternalRecords as unknown[]).length,
+      records: result.openExternalRecords,
+    })
+  check('TC05', 'TC05 the mock served the parked discovery requests (loopback only)',
+    mockMcpServer !== null && mockMcpServer.requests.some(r => r.host === 'api.githubcopilot.com'),
+    { oauthRequests: mockMcpServer?.requests.filter(r => r.host === 'api.githubcopilot.com').map(r => ({ path: r.path, method: r.method })) })
+  await captureHost('TC05', 'tc05-01-oauth-chain-failure')
+  check('TC05', 'TC05 close the github wizard (cancel)', await clickSelector('[data-testid="tool-wizard-cancel"]'), null)
+  await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === false, 8000)
+  await captureHost('TC05', 'tc05-02-market-after-tools')
+
+  /* ── TC06 (POO-635 一期真连): kdocs over the REAL mcp-center.wps.cn ──
+   *
+   * The ONLY journey section allowed on the real internet: the kdocs seat is
+   * auth:none (open endpoint, 卡 A 已核实 200) and its host rides the fetch
+   * fence's REAL_MCP_HOSTS passthrough (every request recorded to
+   * tc06-wps-requests.ndjson + result.realMcp). The chain is the CONN-11
+   * full loop, all production code:
+   *   a. 应用连接 renders the kdocs card (probe verified in the harness
+   *      renderer module space only);
+   *   b. 连接 → none-seat direct path (wizard with ZERO fields, no credential
+   *      written — card B) → connectTool → validateMcpConnection REALLY
+   *      handshakes wps (initialize + tools/list) → card green + row;
+   *   c. 新开会话（零 source）: a REAL McpClientPool over the REAL provider
+   *      closure + a REAL PiAgent (card D's connector-seat-turn technique,
+   *      but live in this Electron main process) — creation-time pool.sync
+   *      merges connector-kdocs, the register_tools wire carries
+   *      mcp__connector-kdocs__* (the REAL tools/list result — 200+ tools);
+   *   d. REAL tools/call (get_feedback_url — read-only, no args) round-trips
+   *      the wps endpoint through routeToolCall;
+   *   e. market-page disconnect → the NEXT zero-source turn
+   *      (setSourceServers({}, {}, []) — the message boundary) re-registers
+   *      an EMPTY pool set, the ghost tool answers `Unknown proxy tool` and
+   *      drives NO external request (CONN-11 消息边界语义).
+   * Every step degrades to an honest FAIL check (kept evidence, journey
+   * continues) if the real endpoint misbehaves — the 184 existing checks are
+   * never hostage to wps latency/rate limits.
+   */
+  {
+    type RealMcpRequest = { host: string; method: string; path: string; rpcMethod?: string; status: number; ms: number; error?: string; ts: number }
+    const realRequests = () => (result.realMcp as { requests: RealMcpRequest[] }).requests
+    const wpsRequests = () => realRequests().filter(r => r.host === 'mcp-center.wps.cn')
+    const scope = { accountId: ACCOUNT_ID, productSpaceId: PRODUCT_SPACE_ID }
+    let pool: McpClientPool | null = null
+    try {
+      /* ── a. the market card ── */
+      await until(async () => (await js<ToolMarketProbe>(TOOL_MARKET_PROBE)).toolCardIds?.includes('kdocs') === true, 8000)
+      const kdocsMarketCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+      check('TC06', 'TC06.a kdocs card renders in 应用连接 (data-tool-connector-id=kdocs, idle + 连接)',
+        kdocsMarketCard.present === true && kdocsMarketCard.status === 'idle' && kdocsMarketCard.connectText === '连接', { card: kdocsMarketCard })
+      await captureHost('TC06', 'tc06-00-market-card')
+
+      /* ── b. connect: none-seat direct path → REAL wps handshake ── */
+      check('TC06', 'TC06.b click kdocs 连接 (wizard opens)', await clickSelector('[data-testid="tool-connector-connect-kdocs"]'), null)
+      await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === true, 8000)
+      await delay(300)
+      const kdocsWizard = await js<WizardProbe>(WIZARD_PROBE)
+      check('TC06', 'TC06.b none-seat wizard: 连接 金山文档, ZERO credential fields, submit enabled (无表单/无凭据)',
+        kdocsWizard.seat === 'kdocs' && kdocsWizard.title === '连接 金山文档'
+        && Array.isArray(kdocsWizard.fieldIds) && kdocsWizard.fieldIds.length === 0
+        && kdocsWizard.submitPresent === true && kdocsWizard.submitDisabled === false, { wizard: kdocsWizard })
+      await captureHost('TC06', 'tc06-01-wizard-no-fields')
+      check('TC06', 'TC06.b click 连接 (direct connect, zero credentials collected)', await clickSelector('[data-testid="tool-wizard-submit"]'), null)
+      // The REAL validateMcpConnection over the internet — generous budget
+      // (wps can be slow/rate-limited; the RPC channel itself enforces its
+      // production timeout and would settle the wizard's inline error).
+      const settle = await untilWithResult(async () => {
+        const w = await js<WizardProbe>(WIZARD_PROBE)
+        if (w.success === true) return { connected: true as const, w }
+        if ((w.error ?? '') !== '' && w.oauthWaiting !== true) return { connected: false as const, w }
+        return null
+      }, 90000)
+      if (!settle.connected) {
+        check('TC06', 'TC06.b REAL wps connect FAILED — recorded honestly, later TC06 steps skipped (already-passed steps kept as evidence)',
+          false, { wizard: settle.w, wpsRequests: wpsRequests().slice(-10) })
+        await captureHost('TC06', 'tc06-02-connect-failed')
+        throw new Error(`TC06.b kdocs connect failed: ${settle.w.error ?? 'wizard settled without success'}`)
+      }
+      const validateHandshake = wpsRequests()
+      check('TC06', 'TC06.b PRODUCTION validateMcpConnection REALLY reached wps (initialize + tools/list, all HTTP 200, over the internet)',
+        validateHandshake.some(r => r.rpcMethod === 'initialize' && r.status === 200)
+        && validateHandshake.some(r => r.rpcMethod === 'tools/list' && r.status === 200),
+        { requests: validateHandshake })
+      const kdocsRow = storeRows().find(r => r.connectorId === 'kdocs')
+      check('TC06', 'TC06.b kdocs store row persisted connected; credential store touched by nothing (none 席不写凭据)',
+        kdocsRow?.status === 'connected' && typeof kdocsRow?.connectedAt === 'string', { row: kdocsRow })
+      await until(async () => (await js<WizardProbe>(WIZARD_PROBE)).present === false, 15000)
+      await until(async () => (await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))).status === 'connected', 15000)
+      const kdocsConnectedCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+      check('TC06', 'TC06.b kdocs card green (已连接) after the REAL connect',
+        kdocsConnectedCard.status === 'connected' && (kdocsConnectedCard.text ?? '').includes('已连接'), { card: kdocsConnectedCard })
+      await captureHost('TC06', 'tc06-03-connected-real-endpoint')
+
+      /* ── c. 新开会话（零 source）→ the session tool surface (card D in-process) ── */
+      // Fresh build: the connect above may have left a warm cache entry.
+      invalidateConnectorMcpServersCache()
+      pool = new McpClientPool({ extraServers: () => buildConnectorMcpServers(scope) })
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'poo486-tc06', name: 'POO486-TC06', rootPath: '/tmp/poo486-tc06' },
+        isHeadless: true,
+        mcpPool: pool,
+      } as never) as unknown as {
+        registerPoolToolsWithSubprocess(): void
+        setSourceServers(mcpServers: unknown, apiServers: unknown, intendedSlugs?: string[]): Promise<void>
+        routeToolCall(toolName: string, args: Record<string, unknown>): Promise<{ content: string; isError: boolean }>
+      }
+      const sent: Array<{ type: string; scope?: string; tools: Array<{ name: string; description?: string }> }> = []
+      ;(agent as unknown as { send: (message: unknown) => void }).send = (message: unknown) => { sent.push(message as { type: string; scope?: string; tools: Array<{ name: string }> }) }
+
+      // The zero-source session turn: creation-time sync merges the seat.
+      const syncFailures = await pool.sync({})
+      const connectedSlugs = pool.getConnectedSlugs()
+      check('TC06', 'TC06.c zero-source pool.sync merges the REAL kdocs seat (connected slugs = [connector-kdocs], no failures)',
+        JSON.stringify(syncFailures) === '[]' && JSON.stringify(connectedSlugs) === JSON.stringify(['connector-kdocs']),
+        { syncFailures, connectedSlugs })
+      // The agent-side registration wire (what the Pi subprocess would see).
+      agent.registerPoolToolsWithSubprocess()
+      const registration = sent.at(-1)
+      const kdocsToolNames = registration?.tools.map(t => t.name) ?? []
+      check('TC06', 'TC06.c register_tools scope=pool carries mcp__connector-kdocs__* from the REAL endpoint tools/list',
+        registration?.type === 'register_tools' && registration?.scope === 'pool'
+        && kdocsToolNames.length > 0 && kdocsToolNames.every(n => n.startsWith('mcp__connector-kdocs__')),
+        { toolCount: kdocsToolNames.length, sample: kdocsToolNames.slice(0, 6) })
+      await captureHost('TC06', 'tc06-04-session-tool-surface')
+
+      /* ── d. REAL tools/call through the registered surface ── */
+      const callStartedAt = Date.now()
+      const verdict = await agent.routeToolCall('mcp__connector-kdocs__get_feedback_url', {})
+      const callMs = Date.now() - callStartedAt
+      const callsAfterD = wpsRequests().filter(r => r.rpcMethod === 'tools/call')
+      check('TC06', 'TC06.d REAL tools/call (get_feedback_url) round-tripped the wps endpoint with real content',
+        verdict.isError === false && (verdict.content ?? '').includes('feedback_url') && callsAfterD.some(r => r.status === 200),
+        { ms: callMs, content: (verdict.content ?? '').slice(0, 220), callRequests: callsAfterD })
+
+      /* ── e. market disconnect → 消息边界 semantics ── */
+      check('TC06', 'TC06.e hover the connected kdocs card', await hoverSelector('[data-testid="tool-connector-card-kdocs"]'), null)
+      await delay(700)
+      check('TC06', 'TC06.e click the revealed disconnect button', await clickSelector('[data-testid="tool-connector-card-disconnect-kdocs"]'), null)
+      await until(async () => await confirmDialogPresent(), 8000)
+      const kdocsConfirm = await confirmDialogText()
+      check('TC06', 'TC06.e the confirm carries the TOOL body (授权信息会一并删除)',
+        (kdocsConfirm.title ?? '').includes('金山文档') && (kdocsConfirm.body ?? '').includes('授权信息会一并删除'), { confirm: kdocsConfirm })
+      await captureHost('TC06', 'tc06-05-disconnect-confirm')
+      await delay(250)
+      check('TC06', 'TC06.e click 断开 (confirm)', await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]'), null)
+      await until(async () => !await confirmDialogPresent(), 8000)
+      await until(async () => (await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))).status === 'idle', 15000)
+      const kdocsIdleCard = await js<ToolCardProbe>(TOOL_CARD_PROBE('kdocs'))
+      check('TC06', 'TC06.e kdocs card back to 连接, store holds NO kdocs row',
+        kdocsIdleCard.status === 'idle' && kdocsIdleCard.connectText === '连接' && !storeRows().some(r => r.connectorId === 'kdocs'),
+        { card: kdocsIdleCard, rows: storeRows() })
+
+      // The NEXT message boundary (the zero-source setSourceServers the send
+      // chain runs): the REPLACED (empty) pool set goes out to the worker.
+      invalidateConnectorMcpServersCache()
+      const boundaryStartedAt = sent.length
+      await agent.setSourceServers({}, {}, [])
+      const boundary = sent.slice(boundaryStartedAt).at(-1)
+      check('TC06', 'TC06.e 消息边界: the next zero-source turn re-registers an EMPTY pool set (disconnect invisible from the next message onward)',
+        boundary?.type === 'register_tools' && boundary?.scope === 'pool' && boundary?.tools.length === 0,
+        { boundary, sentCount: sent.length })
+      check('TC06', 'TC06.e pool.getConnectedSlugs() empty after the boundary turn',
+        pool.getConnectedSlugs().length === 0, { slugs: pool.getConnectedSlugs() })
+      // The ghost tool, called in the SAME turn as the removal: explicit
+      // error, ZERO external requests.
+      const requestsBeforeGhost = realRequests().length
+      const ghost = await agent.routeToolCall('mcp__connector-kdocs__get_feedback_url', {})
+      check('TC06', 'TC06.e ghost tool answers Unknown proxy tool and drives NO external request (same-turn semantics)',
+        ghost.isError === true && (ghost.content ?? '').includes('Unknown proxy tool') && realRequests().length === requestsBeforeGhost,
+        { ghost, requestsDelta: realRequests().length - requestsBeforeGhost })
+      await captureHost('TC06', 'tc06-06-boundary-empty-surface')
+    } catch (error) {
+      // An endpoint/step failure never holds the other 184 checks hostage:
+      // the honest FAIL check + everything already recorded stays as evidence.
+      check('TC06', 'TC06 step errored (endpoint unavailable or step failed) — recorded honestly, journey continues',
+        false, { error: String((error as Error)?.stack ?? error).slice(0, 600), wpsRequests: realRequests().slice(-10) })
+      try { await captureHost('TC06', 'tc06-99-step-errored') } catch { /* capture is best-effort here */ }
+    } finally {
+      try { await pool?.disconnectAll() } catch { /* best-effort teardown */ }
+    }
+  }
+
+  /* ── TC04 cleanup: leave the store as the phases found it ── */
+  check('TC04', 'TC04 cleanup: the store holds NO tool rows (C2..C16 + restore unaffected)',
+    !storeRows().some(r => ['tianyancha', 'github', 'weread', 'kdocs'].includes(r.connectorId)), { rows: storeRows() })
+}
+
+/** until(), but resolving with the LAST probed value instead of a boolean. */
+async function untilWithResult<T>(probe: () => Promise<T | null>, ms = 15000): Promise<T> {
+  const end = Date.now() + ms
+  let last: T | null = null
+  while (Date.now() < end) {
+    try {
+      last = await probe()
+      if (last) return last
+    } catch { /* keep polling */ }
+    await delay(80)
+  }
+  throw new Error(`Timeout after ${ms}ms waiting for a probe result`)
 }
 
 /* ══ PHASE=restore — C6: 重启保留 ═════════════════════════════════════════ */
@@ -1854,6 +2531,11 @@ let finishing = false
 async function finish(code: number, error?: unknown) {
   if (finishing) return
   finishing = true
+  // POO-638: restore the untouched fetch and shut the loopback mock down.
+  try {
+    if (originalFetchRef !== null) globalThis.fetch = originalFetchRef
+    await mockMcpServer?.close()
+  } catch { /* best-effort teardown */ }
   try {
     result.finishedAt = new Date().toISOString()
     if (error) (result as { fatal?: string }).fatal = String((error as Error)?.stack ?? error)

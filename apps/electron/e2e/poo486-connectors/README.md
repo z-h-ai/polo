@@ -74,24 +74,65 @@ bun apps/electron/e2e/poo486-connectors/run.mjs
 | C16 | 消费者撤销退出 | 消费者 revoked 信封退出 → 飞书卡回 + 、行清除（编排器 onExit 已接线 handleRevoked；再失败即真回归） |
 | C6 | 第二次 Electron 启动（同 profile/config）+ main 末尾种子（飞书重连保持绿） | 连接器页签恢复到页签条（inactive、标题渲染期本地化）；存储仍读 feishu connected；boot sweep 未碰 connected 行；激活页签后市场渲染 4 卡、飞书卡绿、钉钉/微信/企微 idle；页签条无重复；零 openUrl/openExternal |
 
+### POO-638 卡 C — 双区与应用连接向导（TC01–TC05）
+
+harness host 页（`pages/host.tsx`）在**渲染进程模块空间内**把三个席位翻
+probe verified 并重建 LISTED（生产数据不动，shared 一致性测试仍钉全部
+pending）：天眼查（http+apikey，官方）、GitHub（http+oauth，官方）、微信
+读书（stdio+apikey，第三方）。连接走**生产链路**
+CONNECT_TOOL → connectTool → materializeRequest → validateMcpConnection →
+凭据 → 行 → CHANGED push → reloadSourcesForScope——探测落在
+`fixtures/mock-mcp.ts` 的**回环 MCP mock**（评审修订 1 / X3）：
+
+- main.ts 层 patch `globalThis.fetch`：**仅** mcp.tianyancha.com 与
+  api.githubcopilot.com 两个 host 改写为 `http://127.0.0.1:<mockPort>`，
+  其余请求原样透传；mock 只听 127.0.0.1（listen(0) 现取端口）。重定向缺位
+  不会漏网——探测会失败而不是真连（evidence 记录每次拦截）。
+- MCP 握手面：`initialize`/`tools/list` 按头鉴权（Authorization ===
+  `poo486-valid-key`），错钥/无钥 → HTTP 401 → 生产启发式 needs-auth →
+  key_invalid 桶；GET → 405。
+- OAuth 发现面（github host）：`hang` 模式把请求停住（向导等待步可稳定
+  断言），翻成 `fast-fail` 后停住的请求 flush 404 → PoloOAuth 发现穷尽 →
+  tool_oauth_failed 推送 → 向导内联 reason 句。mode 文件由 run.mjs 预置
+  （`POO486_MOCK_MCP_MODE` / `POO486_MOCK_OAUTH_MODE`），TC05 中途翻转。
+- 全程零真实网络、零真实系统浏览器（openExternal 补丁照旧记录断言）。
+
+| # | 驱动 | 断言 |
+|---|---|---|
+| TC01 | TCC-01 双区渲染 | 消息通道区标题 + 四卡页序零回归（`data-connector-id` 仍是恰 4 个）；应用连接区标题 + 恰 3 个 harness-verified 席（声明序 tianyancha/weread/github）；pending oauth 席不渲染 |
+| TC02 | TCC-02 卡片文案矩阵 | http 席 dataHint 句、stdio 席 chatComingSoon 句、第三方席 sourceNote、连接按钮；工具卡用独立 `data-tool-connector-id` |
+| TC03 | TCC-03 密钥向导 | 空钥禁提交；错钥 → mock 401 → 内联 keyInvalid 桶句（带席位名、无裸码），卡片回 idle、存储无行（无半连残留）；正钥 → 真握手成功 → 行落库 + reloadSourcesForScope 调用证据（易错④） |
+| TC04 | TCC-03 断开 | 悬停浮现断开 → 确认框带工具专属正文（授权信息会一并删除）→ 卡回 + 、行消失、第二次 reload 调用；重连重新打开空表单（重新授权）；收尾零工具行 |
+| TC05 | TCC-04 oauth 向导 | intro 授权入口 → hang 模式下等待步稳定可见 → 翻 fast-fail → 内联 tool_oauth_failed reason 句；github 卡 idle 无行；全程零 openExternal |
+
+oauth 等待步的用户取消（cancelToolOAuth → 'OAuth flow cancelled' → 静默回
+表单）在组件级 isolated 测试中确定性覆盖
+（`ToolConnect.market.interaction.isolated.tsx`）——真机 cancel 依赖
+PoloOAuth 发现挂起语义，e2e 不再重复。
+
 ## 文件
 
 - `run.mjs` — 构建 + 现取端口 + 隔离 config + 两 phase spawn + results 合并；
-  假 CLI 注入环境变量全部在这里设置。
+  假 CLI 注入环境变量全部在这里设置（POO-638 起含两个 mock mode 文件）。
 - `build.mjs` — vite 宿主页（生产 renderer 栈，poo259 配方）+ esbuild
   preload（生产 transport client；'ws' stub）+ esbuild main（真实 handlers +
   WsRpcServer）+ 假 CLI 拷贝到 `resources/bin/<platformKey>/`（带执行位）。
 - `main.ts` — orchestrator：受信 scope seams、真实 WsRpcServer +
-  `registerConnectorHandlers`（微信网关 double 注入）、`shell.openExternal`
-  记录补丁、C1–C6 驱动与证据。
+  `registerConnectorHandlers`（微信网关 double 注入 + POO-638 的
+  reloadSourcesForScope double）、`shell.openExternal` 记录补丁、回环 MCP
+  mock + fetch 重定向（评审修订 1 / X3）、C1–C16 + TC01–TC05 驱动与证据。
 - `preload.ts` — 生产 `WsRpcClient` + `buildClientApi` + `CHANNEL_MAP`
-  （connectors*、onWechatEvent、openUrl、tabBrowser 走生产 RPC），其余
-  electronAPI 面走显式 fixture 表。
+  （connectors*（含 connectTool/startToolOAuth/cancelToolOAuth）、
+  onWechatEvent、openUrl、tabBrowser 走生产 RPC），其余 electronAPI 面走
+  显式 fixture 表。
 - `pages/host.html` / `pages/host.tsx` — 生产 TabShell 挂载 + AppShell 装配
-  （poo259 同构）+ `window.__poo486` 桥（生产 openApp 入口、页签读取）。
+  （poo259 同构）+ `window.__poo486` 桥（生产 openApp 入口、页签读取）+
+  POO-638 的席位 probe 测试缝（仅 harness 渲染进程，生产数据不动）。
 - `fixtures/lark-cli` / `fixtures/dws` — 假 CLI（POSIX sh，固定信封输出；
   每次调用向 `POO486_CLI_LOG` 追加一行作证据；`config init` 在隔离 HOME 里
   留实例隔离标记）。
+- `fixtures/mock-mcp.ts` — POO-638 回环 MCP mock（握手/鉴权/OAuth 发现
+  双模式），main.ts 直接 bundling。
 
 ## 红线与边界
 

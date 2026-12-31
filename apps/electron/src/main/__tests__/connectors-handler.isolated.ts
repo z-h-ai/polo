@@ -1917,3 +1917,572 @@ exit 1
     }
   }, 30_000)
 })
+
+// ---------------------------------------------------------------------------
+// POO-635 card B — the 应用连接 (tool connector) RPC family (TCB-01..05).
+//
+// 红线 unchanged: the REAL network NEVER runs here — the "real connect"
+// probe and the PoloOAuth chain are scripted doubles pinned through the
+// flow module's test seams (setToolConnectorProbesForTests /
+// setToolConnectorOAuthFactoryForTests), the same discipline as the fake
+// CLIs above.
+// ---------------------------------------------------------------------------
+
+const { connectTool, setToolConnectorProbesForTests, setToolConnectorOAuthFactoryForTests } = await import('../connectors/tool-connector-flow')
+const { notifyToolConnectorExpired } = await import('../handlers/connectors')
+const { getSetupEntry } = await import('@polo-ai/shared/config')
+
+/** A scripted PoloOAuth double: records its construction, lets the test
+ * script the authenticate/cancel behavior per case. */
+interface FakeOAuthDouble {
+  config: { mcpUrl: string; clientName?: string }
+  authOptions: Array<{ clientId?: string } | undefined>
+  resolveWith?: { tokens: { accessToken: string; refreshToken?: string; expiresAt?: number; tokenType: string }; clientId: string }
+  rejectWith?: Error
+  cancelCalls: number
+}
+
+function makeFakeOAuthFactory(record: FakeOAuthDouble[], script: Partial<FakeOAuthDouble> = {}) {
+  return (config: { mcpUrl: string; clientName?: string }) => {
+    const double: FakeOAuthDouble = {
+      config,
+      authOptions: [],
+      resolveWith: undefined,
+      rejectWith: undefined,
+      cancelCalls: 0,
+      ...script,
+    }
+    record.push(double)
+    let rejectPending: ((error: Error) => void) | null = null
+    return {
+      authenticate: async (options?: { clientId?: string }) => {
+        double.authOptions.push(options)
+        if (double.rejectWith) throw double.rejectWith
+        if (double.resolveWith) return double.resolveWith
+        // Neither scripted → park until cancel() rejects (the user-cancel
+        // lane mirrors the REAL class's cancel contract: reject, never hang).
+        // POO-637 评审修复 P1-1: the REAL PoloOAuth swallows the no-handler
+        // window (codePromise.catch) — the double mirrors it, so a cancel
+        // landing before the awaiting chain attached (DISCONNECT mid-START)
+        // cannot trip the unhandledRejection lane.
+        const parked = new Promise<never>((_resolve, reject) => {
+          rejectPending = reject
+        })
+        parked.catch(() => {})
+        return await parked
+      },
+      cancel: () => {
+        double.cancelCalls += 1
+        rejectPending?.(new Error('OAuth flow cancelled'))
+        rejectPending = null
+      },
+    }
+  }
+}
+
+const TOOL_CREDENTIAL = (connectorId: string) => ({
+  type: 'connector' as const,
+  accountId: ACCOUNT,
+  spaceId: SPACE,
+  connectorId,
+})
+
+describe('POO-635 card B (TCB-01): 三新通道落地', () => {
+  test('HANDLED_CHANNELS 恰 +3，三通道 handler 已注册且 LOCAL_ONLY', async () => {
+    const { HANDLED_CHANNELS } = await import('../handlers/connectors')
+    expect(HANDLED_CHANNELS.some(ch => String(ch) === 'connectors:connectTool')).toBe(true)
+    expect(HANDLED_CHANNELS.some(ch => String(ch) === 'connectors:startToolOAuth')).toBe(true)
+    expect(HANDLED_CHANNELS.some(ch => String(ch) === 'connectors:cancelToolOAuth')).toBe(true)
+    const { isLocalOnly } = await import('@polo-ai/shared/protocol')
+    expect(isLocalOnly(RPC_CHANNELS.connectors.CONNECT_TOOL)).toBe(true)
+    expect(isLocalOnly(RPC_CHANNELS.connectors.START_TOOL_OAUTH)).toBe(true)
+    expect(isLocalOnly(RPC_CHANNELS.connectors.CANCEL_TOOL_OAUTH)).toBe(true)
+    const h = await freshHarness()
+    expect(h.handlers.has(RPC_CHANNELS.connectors.CONNECT_TOOL)).toBe(true)
+    expect(h.handlers.has(RPC_CHANNELS.connectors.START_TOOL_OAUTH)).toBe(true)
+    expect(h.handlers.has(RPC_CHANNELS.connectors.CANCEL_TOOL_OAUTH)).toBe(true)
+  })
+
+  test('易错①: 工具 id 进 CONNECT/CLAIM_CODE 仍抛 CONNECTORS_ID_INVALID（不放宽）', async () => {
+    const h = await freshHarness()
+    for (const channel of [RPC_CHANNELS.connectors.CONNECT, RPC_CHANNELS.connectors.CLAIM_CODE]) {
+      let thrown: unknown = null
+      try {
+        await h.call(channel, 'github')
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_ID_INVALID')
+    }
+    // 反向: 消息 id / 垃圾 id 进 CONNECT_TOOL 同样拒绝。
+    for (const badId of ['wechat', 'feishu', 'not-a-seat']) {
+      let thrown: unknown = null
+      try {
+        await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: badId })
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_ID_INVALID')
+    }
+    expect(h.failurePushes()).toHaveLength(0)
+  })
+})
+
+describe('POO-635 card B (TCB-04): connectTool 全链', () => {
+  test('天眼查密钥错误 → detail=key_invalid，store 无行无键（无半连残留）', async () => {
+    setToolConnectorProbesForTests({
+      probeHttp: async () => ({ ok: false, errorType: 'needs-auth', error: '401 unauthorized' }),
+    })
+    const h = await freshHarness()
+    let thrown: unknown = null
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'bad-key' } })
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_CONNECT_FAILED')
+    const failures = h.failurePushes()
+    expect(failures).toHaveLength(1)
+    const failure = failures[0]!.payload.lastConnectFailure as { connectorId: string; reason: string; detail?: string }
+    expect(failure.connectorId).toBe('tianyancha')
+    expect(failure.reason).toBe('auth_failed')
+    expect(failure.detail).toBe('key_invalid')
+    const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string }>
+    expect(rows.some(row => row.connectorId === 'tianyancha')).toBe(false)
+    expect(await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))).toBeNull()
+    // 必填字段缺失: probe 之前就拒绝（不真连）。
+    let probed = false
+    setToolConnectorProbesForTests({
+      probeHttp: async () => {
+        probed = true
+        return { ok: true }
+      },
+    })
+    let missingThrown: unknown = null
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: {} })
+    } catch (error) {
+      missingThrown = error
+    }
+    expect(missingThrown instanceof Error && missingThrown.message.startsWith('CONNECTORS_TOOL_FIELDS_MISSING')).toBe(true)
+    expect(probed).toBe(false)
+    setToolConnectorProbesForTests(null)
+  })
+
+  test('天眼查正确密钥 → 行 connected，头为裸 Authorization，凭据 value=裸值', async () => {
+    const captured: Array<{ url: string; headers: Record<string, string> }> = []
+    setToolConnectorProbesForTests({
+      probeHttp: async (input) => {
+        captured.push(input)
+        return { ok: true }
+      },
+    })
+    const h = await freshHarness()
+    const row = await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, {
+      connectorId: 'tianyancha',
+      fields: { apiKey: 'tyc-key-123' },
+    }) as { status: string } | null
+    expect(row?.status).toBe('connected')
+    // 裸 Authorization（模板默认 {{value}}，无 Bearer 前缀）。
+    expect(captured).toHaveLength(1)
+    expect(captured[0]!.url).toBe('https://mcp.tianyancha.com/v1')
+    expect(captured[0]!.headers.Authorization).toBe('tyc-key-123')
+    // 单字段凭据 value=值（非 JSON 串）。
+    const stored = await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))
+    expect(stored?.value).toBe('tyc-key-123')
+    // connected 行的 CHANGED push 落了。
+    expect(h.pushes.some(p =>
+      p.channel === RPC_CHANNELS.connectors.CHANGED
+      && (p.payload.instances as Array<{ connectorId: string; status: string }>)?.some(i => i.connectorId === 'tianyancha' && i.status === 'connected'),
+    )).toBe(true)
+    setToolConnectorProbesForTests(null)
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+  })
+
+  test('mysql 多字段 stdio → env 注入齐全，凭据为 JSON 串；failed 桶 → network', async () => {
+    const capturedEnv: Array<Record<string, string>> = []
+    setToolConnectorProbesForTests({
+      probeStdio: async (input) => {
+        capturedEnv.push(input.env)
+        return { ok: true }
+      },
+    })
+    const h = await freshHarness()
+    const fields = { host: 'db.example.com', port: '3306', user: 'root', password: 'pw', database: 'shop' }
+    const row = await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'mysql', fields }) as { status: string } | null
+    expect(row?.status).toBe('connected')
+    expect(capturedEnv[0]?.MYSQL_HOST).toBe('db.example.com')
+    expect(capturedEnv[0]?.MYSQL_PASS).toBe('pw')
+    // 多字段凭据 = JSON 串。
+    const stored = await getCredentialManager().get(TOOL_CREDENTIAL('mysql'))
+    expect(JSON.parse(stored!.value)).toEqual(fields)
+    // failed 桶 → reason network_error + detail network。
+    setToolConnectorProbesForTests({
+      probeStdio: async () => ({ ok: false, errorType: 'failed', error: 'spawn gone' }),
+    })
+    removeConnectorInstance(ACCOUNT, SPACE, 'mysql')
+    await getCredentialManager().delete(TOOL_CREDENTIAL('mysql')).catch(() => {})
+    let thrown: unknown = null
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'mysql', fields })
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_CONNECT_FAILED')
+    const failure = h.failurePushes()[0]!.payload.lastConnectFailure as { reason: string; detail?: string }
+    expect(failure.reason).toBe('network_error')
+    expect(failure.detail).toBe('network')
+    expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'mysql')).toBe(false)
+    setToolConnectorProbesForTests(null)
+  })
+})
+
+describe('POO-635 card B (TCB-02): DISCONNECT 放宽 + 统一删凭据', () => {
+  test('工具席断开 → 凭据 null、行消失、跨空间同名席不受影响', async () => {
+    const captured: Array<{ url: string; headers: Record<string, string> }> = []
+    setToolConnectorProbesForTests({
+      probeHttp: async (input) => {
+        captured.push(input)
+        return { ok: true }
+      },
+    })
+    const h = await freshHarness()
+    await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'key-space-a' } })
+    // 跨空间同名席（直接走 flow 入口，scope 显式）。
+    await connectTool({
+      server: h.server as never,
+      accountId: ACCOUNT,
+      productSpaceId: `${SPACE}-other`,
+      connectorId: 'tianyancha',
+      fields: { apiKey: 'key-space-b' },
+    })
+    expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha')).toBe(true)
+    expect(readConnectorInstances(ACCOUNT, `${SPACE}-other`).some(row => row.connectorId === 'tianyancha')).toBe(true)
+
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+    expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha')).toBe(false)
+    expect(await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))).toBeNull()
+    // 跨空间隔离: 另一空间的行与凭据原样。
+    expect(readConnectorInstances(ACCOUNT, `${SPACE}-other`).some(row => row.connectorId === 'tianyancha')).toBe(true)
+    const otherStored = await getCredentialManager().get({
+      type: 'connector' as const,
+      accountId: ACCOUNT,
+      spaceId: `${SPACE}-other`,
+      connectorId: 'tianyancha',
+    })
+    expect(otherStored?.value).toBe('key-space-b')
+    // 清理另一空间的测试残留（不留痕迹给后续用例）。
+    setToolConnectorProbesForTests(null)
+    removeConnectorInstance(ACCOUNT, `${SPACE}-other`, 'tianyancha')
+    await getCredentialManager().delete({
+      type: 'connector' as const,
+      accountId: ACCOUNT,
+      spaceId: `${SPACE}-other`,
+      connectorId: 'tianyancha',
+    }).catch(() => {})
+  })
+
+  test('统一删凭据: wecom 的 connector 键照删；wechat 的 connector 键保留（易错②）', async () => {
+    const h = await freshHarness()
+    await getCredentialManager().set(TOOL_CREDENTIAL('wecom'), { value: 'legacy-wecom' })
+    await getCredentialManager().set(TOOL_CREDENTIAL('wechat'), { value: 'legacy-wechat-slot' })
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'wecom')
+    expect(await getCredentialManager().get(TOOL_CREDENTIAL('wecom'))).toBeNull()
+    // wechat 例外: 断开保留凭据（pairing grant 重新连接免扫码）。
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'wechat')
+    const wechatStored = await getCredentialManager().get(TOOL_CREDENTIAL('wechat'))
+    expect(wechatStored?.value).toBe('legacy-wechat-slot')
+    await getCredentialManager().delete(TOOL_CREDENTIAL('wechat')).catch(() => {})
+  })
+})
+
+describe('POO-635 card B (TCB-03): connectedOnceAt 只数 messaging 行', () => {
+  test('仅连应用连接 → 标记保持 undefined；连任一消息通道后写入', async () => {
+    // Fresh marker: earlier tests in this file observed connected MESSAGING
+    // rows through GET and already wrote connectedOnceAt — wipe the
+    // preferences store so this case judges from scratch.
+    rmSync(join(TEMP_CONFIG_DIR, 'preferences.json'), { force: true })
+    setToolConnectorProbesForTests({ probeHttp: async () => ({ ok: true }) })
+    const h = await freshHarness()
+    await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'k' } })
+    expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha' && row.status === 'connected')).toBe(true)
+    await h.call(RPC_CHANNELS.connectors.GET)
+    const contextKey = createProductSpaceContextKey(ACCOUNT as never, SPACE as never)
+    expect(getSetupEntry(contextKey).connectedOnceAt).toBeUndefined()
+
+    // 连任一消息通道（wechat 行 connected）→ 下一次 GET 写入标记。
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    await h.call(RPC_CHANNELS.connectors.GET)
+    expect(getSetupEntry(contextKey).connectedOnceAt).toBeTypeOf('number')
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'wechat')
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+    setToolConnectorProbesForTests(null)
+  })
+})
+
+describe('POO-635 card B (TCB-05): OAuth 子流程', () => {
+  test('授权全链：clientName Polo AI → 授权 resolve → 连接 Bearer 头 + 全套凭据', async () => {
+    const records: FakeOAuthDouble[] = []
+    setToolConnectorOAuthFactoryForTests(makeFakeOAuthFactory(records, {
+      resolveWith: {
+        tokens: {
+          accessToken: 'gh-access-token',
+          refreshToken: 'gh-refresh-token',
+          expiresAt: Date.now() + 3_600_000,
+          tokenType: 'Bearer',
+        },
+        clientId: 'dyn-gh-client',
+      },
+    }) as never)
+    const captured: Array<{ url: string; headers: Record<string, string> }> = []
+    setToolConnectorProbesForTests({
+      probeHttp: async (input) => {
+        captured.push(input)
+        return { ok: true }
+      },
+    })
+    const h = await freshHarness()
+    try {
+      await h.call(RPC_CHANNELS.connectors.START_TOOL_OAUTH, 'github')
+      // 评审修订 8: resolve = 授权完成进入校验步（无 reject 即到达）。
+      expect(records).toHaveLength(1)
+      // 评审修订 9: 显式 clientName 'Polo AI'。
+      expect(records[0]!.config.clientName).toBe('Polo AI')
+      expect(records[0]!.config.mcpUrl).toBe('https://api.githubcopilot.com/mcp/')
+      expect(records[0]!.authOptions[0]).toBeUndefined()
+
+      // 校验步：connectTool 消费 handoff → Bearer 头 + 全套凭据落 connector 槽。
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'github' }) as { status: string } | null
+      expect(row?.status).toBe('connected')
+      expect(captured[0]!.headers.Authorization).toBe('Bearer gh-access-token')
+      const stored = await getCredentialManager().get(TOOL_CREDENTIAL('github'))
+      expect(stored?.value).toBe('gh-access-token')
+      expect(stored?.refreshToken).toBe('gh-refresh-token')
+      expect(stored?.clientId).toBe('dyn-gh-client')
+      expect(stored?.tokenType).toBe('Bearer')
+      // handoff 一次性消费：直接再连时 handoff 已清（走存储凭据或重跑授权）。
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'github')
+      expect(await getCredentialManager().get(TOOL_CREDENTIAL('github'))).toBeNull()
+    } finally {
+      setToolConnectorOAuthFactoryForTests(null)
+      setToolConnectorProbesForTests(null)
+    }
+  })
+
+  test('用户取消：CANCEL reject 挂起的 START（不悬挂），无失败推送（易错④）', async () => {
+    const records: FakeOAuthDouble[] = []
+    setToolConnectorOAuthFactoryForTests(makeFakeOAuthFactory(records) as never)
+    const h = await freshHarness()
+    try {
+      const pending = h.call(RPC_CHANNELS.connectors.START_TOOL_OAUTH, 'github') as Promise<unknown>
+      // 让 authenticate 的 parked promise 先挂上。
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await h.call(RPC_CHANNELS.connectors.CANCEL_TOOL_OAUTH, 'github')
+      let rejected: unknown = null
+      try {
+        await pending
+      } catch (error) {
+        rejected = error
+      }
+      expect(rejected instanceof Error && rejected.message).toBe('OAuth flow cancelled')
+      expect(records[0]!.cancelCalls).toBe(1)
+      // 用户取消不是失败：无失败推送、无行、无键。
+      expect(h.failurePushes()).toHaveLength(0)
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'github')).toBe(false)
+    } finally {
+      setToolConnectorOAuthFactoryForTests(null)
+    }
+  })
+
+  test('链路失败：START reject + 失败推送 reason=tool_oauth_failed', async () => {
+    setToolConnectorOAuthFactoryForTests(() => ({
+      authenticate: async () => {
+        throw new Error('registration exploded')
+      },
+      cancel: () => {},
+    }) as never)
+    const h = await freshHarness()
+    try {
+      let rejected: unknown = null
+      try {
+        await h.call(RPC_CHANNELS.connectors.START_TOOL_OAUTH, 'github')
+      } catch (error) {
+        rejected = error
+      }
+      expect(rejected instanceof Error && rejected.message).toBe('registration exploded')
+      const failure = h.failurePushes()[0]?.payload.lastConnectFailure as { reason: string } | undefined
+      expect(failure?.reason).toBe('tool_oauth_failed')
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'github')).toBe(false)
+    } finally {
+      setToolConnectorOAuthFactoryForTests(null)
+    }
+  })
+})
+
+describe('POO-635 card B (评审修订 2/3 + 防御): reload / 过期摘除 / backfill 防御', () => {
+  test('notifyToolConnectorExpired: 行与键同去，推送 reason=auth_expired；无行也不抛', async () => {
+    const h = await freshHarness()
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'tianyancha', status: 'connected', connectedAt: new Date().toISOString() })
+    await getCredentialManager().set(TOOL_CREDENTIAL('tianyancha'), { value: 'stale-token' })
+    notifyToolConnectorExpired(h.server as never, ACCOUNT, SPACE, 'tianyancha')
+    expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha')).toBe(false)
+    // The credential burn is fire-and-forget (the hook MUST stay sync for the
+    // extraServers closure) — let the delete promise settle before judging.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))).toBeNull()
+    const failure = h.failurePushes()[0]?.payload.lastConnectFailure as { connectorId: string; reason: string } | undefined
+    expect(failure?.connectorId).toBe('tianyancha')
+    expect(failure?.reason).toBe('auth_expired')
+    // 无行 / 键不存在：静默 no-op，绝不抛（extraServers 链永不因它断）。
+    expect(() => notifyToolConnectorExpired(h.server as never, ACCOUNT, SPACE, 'notion')).not.toThrow()
+  })
+
+  test('启动回填防御: 工具席 connected 行不进身份回填（无 owner 写入、无 push）', async () => {
+    const h = makeFakeServer()
+    registerConnectorHandlers(h.server as never, { messagingRegistry: makeMessagingRegistry() as never })
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'tianyancha', status: 'connected' })
+    await backfillConnectorOwners(ACCOUNT, h.server as never)
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'tianyancha')
+    expect(row?.owner).toBeUndefined()
+    expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED)).toHaveLength(0)
+  })
+
+  test('DISCONNECT 工具席调用 reloadSourcesForScope（fake 记录调用时的行状态；评审修复 P2-3 顺序断言）', async () => {
+    setToolConnectorProbesForTests({ probeHttp: async () => ({ ok: true }) })
+    const reloadCalls: Array<{ accountId: string; productSpaceId: string; rowPresent: boolean }> = []
+    // The DISCONNECT leg is made SLOW (200ms) to prove the RPC does NOT wait
+    // for it (评审修复 P2-3: fire-and-forget after the row/push).
+    let slowNextReload = false
+    const sessionManager = {
+      reloadSourcesForScope: async (scope: { accountId: string; productSpaceId: string }) => {
+        const slow = slowNextReload
+        slowNextReload = false
+        if (slow) await new Promise((resolve) => setTimeout(resolve, 200))
+        reloadCalls.push({
+          ...scope,
+          rowPresent: readConnectorInstances(scope.accountId, scope.productSpaceId)
+            .some(row => row.connectorId === 'tianyancha'),
+        })
+      },
+    }
+    const h = await freshHarness({ sessionManager })
+    await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'k' } })
+    // 评审修订 2 + 评审修复 P2-3: BOTH legs reload the scope — connectTool
+    // after the row lands (row PRESENT at reload time)…
+    expect(reloadCalls).toEqual([
+      { accountId: ACCOUNT, productSpaceId: SPACE, rowPresent: true },
+    ])
+    // …DISCONNECT after the row/credential go (row GONE at reload time).
+    slowNextReload = true
+    const startedAt = Date.now()
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+    // The RPC returned WITHOUT waiting on the slow reload.
+    expect(Date.now() - startedAt).toBeLessThan(200)
+    // Fire-and-forget still landed — wait it out, then judge the order.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(reloadCalls).toEqual([
+      { accountId: ACCOUNT, productSpaceId: SPACE, rowPresent: true },
+      { accountId: ACCOUNT, productSpaceId: SPACE, rowPresent: false },
+    ])
+    setToolConnectorProbesForTests(null)
+  })
+
+  // -- POO-637 评审修复（review round additions） ---------------------------
+
+  test('P1-2: 已连接席重连失败 → 行仍在、凭据仍在，失败推送仍解释本次（instances 带着活行）', async () => {
+    setToolConnectorProbesForTests({ probeHttp: async () => ({ ok: true }) })
+    const h = await freshHarness()
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'good-key' } })
+      // Reconnect with the WRONG key → the probe rejects (needs-auth bucket).
+      setToolConnectorProbesForTests({
+        probeHttp: async () => ({ ok: false, errorType: 'needs-auth', error: '401 unauthorized' }),
+      })
+      let thrown: unknown = null
+      try {
+        await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: { apiKey: 'wrong-key' } })
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_CONNECT_FAILED')
+      // The GOOD row + the OLD credential both survive the failed reconnect.
+      const rows = readConnectorInstances(ACCOUNT, SPACE).filter(r => r.connectorId === 'tianyancha')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]!.status).toBe('connected')
+      const stored = await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))
+      expect(stored?.value).toBe('good-key')
+      // The failure push still explains THIS attempt — and its instances
+      // payload carries the SURVIVING connected row (not a wiped list).
+      const failures = h.failurePushes()
+      expect(failures).toHaveLength(1)
+      expect((failures[0]!.payload.lastConnectFailure as { connectorId: string; reason: string }).reason).toBe('auth_failed')
+      expect((failures[0]!.payload.instances as Array<{ connectorId: string; status: string }>)
+        .some(i => i.connectorId === 'tianyancha' && i.status === 'connected')).toBe(true)
+    } finally {
+      setToolConnectorProbesForTests(null)
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'tianyancha')
+    }
+  })
+
+  test('P3-2: DISCONNECT 工具席取消在途 START_TOOL_OAUTH（pending reject，无失败推送）', async () => {
+    const records: FakeOAuthDouble[] = []
+    setToolConnectorOAuthFactoryForTests(makeFakeOAuthFactory(records) as never)
+    const h = await freshHarness()
+    try {
+      const pending = h.call(RPC_CHANNELS.connectors.START_TOOL_OAUTH, 'github') as Promise<unknown>
+      // The WS transport attaches its rejection handler the moment the RPC is
+      // in flight; the direct h.call mirror does the same, otherwise the
+      // reject would sit unhandled for the turns DISCONNECT awaits.
+      pending.catch(() => {})
+      // 让 authenticate 的 parked promise 先挂上。
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'github')
+      let rejected: unknown = null
+      try {
+        await pending
+      } catch (error) {
+        rejected = error
+      }
+      expect(rejected instanceof Error && rejected.message).toBe('OAuth flow cancelled')
+      expect(records[0]!.cancelCalls).toBe(1)
+      // 用户取消不是失败：无失败推送、无行。
+      expect(h.failurePushes()).toHaveLength(0)
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'github')).toBe(false)
+    } finally {
+      setToolConnectorOAuthFactoryForTests(null)
+    }
+  })
+
+  test('P3-3: fields 非 string 值 → CONNECTORS_TOOL_FIELD_INVALID（probe 前拒绝，无行无键）', async () => {
+    let probed = false
+    setToolConnectorProbesForTests({
+      probeHttp: async () => {
+        probed = true
+        return { ok: true }
+      },
+    })
+    const h = await freshHarness()
+    try {
+      const badPayloads: Array<unknown> = [
+        { apiKey: 123 },
+        { apiKey: null },
+        'nope',
+        ['x'],
+      ]
+      for (const badFields of badPayloads) {
+        let thrown: unknown = null
+        try {
+          await h.call(RPC_CHANNELS.connectors.CONNECT_TOOL, { connectorId: 'tianyancha', fields: badFields })
+        } catch (error) {
+          thrown = error
+        }
+        expect(thrown instanceof Error && thrown.message).toBe('CONNECTORS_TOOL_FIELD_INVALID')
+      }
+      expect(probed).toBe(false)
+      expect(readConnectorInstances(ACCOUNT, SPACE).some(row => row.connectorId === 'tianyancha')).toBe(false)
+      expect(await getCredentialManager().get(TOOL_CREDENTIAL('tianyancha'))).toBeNull()
+    } finally {
+      setToolConnectorProbesForTests(null)
+    }
+  })
+})

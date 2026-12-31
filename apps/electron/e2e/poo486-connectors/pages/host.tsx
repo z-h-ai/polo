@@ -21,6 +21,12 @@ import { Toaster } from 'sonner'
 import { TooltipProvider } from '@polo-ai/ui'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import { initReactI18next } from 'react-i18next'
+import {
+  getToolConnectorPackage,
+  LISTED_TOOL_CONNECTOR_PACKAGES,
+  TOOL_CONNECTOR_PACKAGES,
+  type ToolConnectorPackage,
+} from '@polo-ai/shared/connectors'
 import '@/index.css'
 import { ThemeProvider, useTheme } from '@/context/ThemeContext'
 import { ActionRegistryProvider } from '@/actions/registry'
@@ -53,6 +59,32 @@ const noopAsync = async () => {}
 const noopAsyncTrue = async () => true
 
 const harnessStore = createStore()
+
+/* ── POO-638 card C — harness-only listing seed (评审修订 1 / X3 配套) ──
+ * Every tool seat ships probe:pending, so the 应用连接 section starts EMPTY
+ * and the TC scenarios would have nothing to drive. Here — in the HARNESS
+ * renderer module space only — FOUR seats flip to probe 'verified' and the
+ * LISTED const (frozen empty at module init) is rebuilt, mirroring card A's
+ * filter over the now-flipped declarations:
+ *   tianyancha  http + apikey, official   → the wizard success/failure path
+ *   github      http + oauth,  official   → the oauth waiting/chain-failure path
+ *   weread      stdio + apikey, third-party → the chatComingSoon + sourceNote card
+ *   kdocs       http + none,   official   → POO-635 TC06: the REAL mcp-center.wps.cn
+ *                                          open endpoint (auth:none 直连, no wizard
+ *                                          fields — the harness flips the probe ONLY;
+ *                                          the connect itself rides the production
+ *                                          validateMcpConnection against the REAL host).
+ * NEVER done in production: the shared consistency test still pins every
+ * seat at probe:pending, and card E's acceptance flow owns the real flips. */
+const POO486_VERIFIED_SEATS = ['tianyancha', 'github', 'weread', 'kdocs'] as const
+for (const seatId of POO486_VERIFIED_SEATS) {
+  const seat = getToolConnectorPackage(seatId)
+  if (seat) (seat.probe as { status: string }).status = 'verified'
+}
+{
+  const listed = LISTED_TOOL_CONNECTOR_PACKAGES as unknown as ToolConnectorPackage[]
+  listed.splice(0, listed.length, ...TOOL_CONNECTOR_PACKAGES.filter(pkg => pkg.probe.status === 'verified'))
+}
 
 /** The committed space fixture: PERSONAL (the market is scope-gated to a
  * committed space through ProductSpaceContext, journey discipline = poo259). */

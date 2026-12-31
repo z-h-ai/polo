@@ -321,6 +321,9 @@ test('completed wake-up clears its marker even if the next generation has alread
     // POO-417: the send path applies the POO-365 turn-source binding before
     // the rest of the turn — a stub without it dies with TypeError.
     setCurrentTurnInvocationSource() {},
+    // POO-639 D1: a zero-source send now clears the agent's source set via
+    // setSourceServers({}, {}, []) — a stub without it dies with TypeError.
+    async setSourceServers() {},
     getSessionId() { return undefined },
     async *chat() { yield { type: 'complete' } },
   })
