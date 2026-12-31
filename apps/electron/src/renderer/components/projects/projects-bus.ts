@@ -176,10 +176,21 @@ function notifyActiveProjectListeners(): void {
 export type ProjectDirectoryEvent =
   | { type: 'updated'; project: LightweightProjectInput }
   | { type: 'removed'; projectId: string }
+  | { type: 'directory_changed'; reason: ProjectDirectoryChangeReason; projectIds: readonly string[] }
+
+/**
+ * POO-670 C3 (patch 32/34): why the directory changed — the server's
+ * `projectMembers:changed` push reason verbatim. Carried so consumers can
+ * keep their existing behavior per reason (e.g. an `archive` still rides the
+ * active-list re-read + the mount-time tab reconciliation).
+ */
+export type ProjectDirectoryChangeReason =
+  | 'create' | 'update' | 'archive' | 'restore'
+  | 'member_add' | 'member_update_role' | 'member_remove'
 
 const projectDirectoryListeners = new Set<(event: ProjectDirectoryEvent) => void>()
 
-/** Subscribe to project directory events (updated / removed). */
+/** Subscribe to project directory events (updated / removed / directory_changed). */
 export function subscribeProjectDirectory(listener: (event: ProjectDirectoryEvent) => void): () => void {
   projectDirectoryListeners.add(listener)
   return () => { projectDirectoryListeners.delete(listener) }
@@ -219,6 +230,20 @@ export function publishProjectRemoved(projectId: string): void {
     notifyActiveProjectListeners()
   }
   const event: ProjectDirectoryEvent = { type: 'removed', projectId }
+  for (const listener of projectDirectoryListeners) listener(event)
+}
+
+/** POO-670 C3 (patch 34): the directory itself went stale server-side — a
+ * `projectMembers:changed` push landed (CLI-direct or chat mutation) and the
+ * bridge (project-members-changed-bridge.tsx) fans it out here. Carries NO
+ * fresh snapshot (unlike `updated`): each holder re-reads what it owns —
+ * the home grid re-reads both lists, the tab-sync bridge re-reads the named
+ * project rows, the TopBar bell drops its per-space directory cache. */
+export function publishProjectDirectoryChanged(
+  reason: ProjectDirectoryChangeReason,
+  projectIds: readonly string[],
+): void {
+  const event: ProjectDirectoryEvent = { type: 'directory_changed', reason, projectIds }
   for (const listener of projectDirectoryListeners) listener(event)
 }
 

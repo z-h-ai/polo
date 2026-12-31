@@ -394,6 +394,8 @@ const SETTINGS_ICONS: Record<SettingsSubpage, string> = {
   // in the same nine-row navigator). The assistant-scope permissions page
   // keeps ShieldCheck — the two scopes never render side by side.
   'permission-grants': 'LockKeyhole',
+  // POO-670 C3: the globe reads as「外部访问」(paired CLIs reaching this device).
+  'external-access': 'Globe',
   appearance: 'Palette',
   input: 'Keyboard',
   tools: 'Wrench',
