@@ -250,6 +250,13 @@ import {
   resolveSessionListDragEnd,
 } from "./session-list-layout"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
+// POO-670 C3: the two global external-access confirmation overlays (pairing
+// + high-risk), push-fed in every window; mounted once beside the messaging
+// host so they survive context-menu / dropdown close.
+import { ExternalAccessOverlays } from "@/components/external-access/ExternalAccessOverlays"
+// POO-670 C3 (patch 34): the ONE seam between the server's projectMembers:changed
+// push and the existing projects-bus holders (home grid / tab titles / bell).
+import { ProjectMembersChangedBridge } from "@/components/projects/project-members-changed-bridge"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
 import SettingsNavigator from "@/pages/settings/SettingsNavigator"
 import {
@@ -6374,6 +6381,15 @@ function AppShellContent({
       {/* Messaging dialogs (pairing-code + WA connect) — driven by messagingDialogAtom.
           Mounted here so they survive context-menu / dropdown close. */}
       <MessagingDialogHost />
+
+      {/* POO-670 C3: the two global external-access overlays (pairing request +
+          high-risk confirmation) — push-fed in every window, self-closing on the
+          resolved pushes (AC-C3-5/10). Mounted once at the shell level. */}
+      <ExternalAccessOverlays />
+
+      {/* POO-670 C3 (patch 34): projectMembers:changed → projects-bus
+          directory_changed fan-out; scope-gated per window. Mounted once. */}
+      <ProjectMembersChangedBridge />
 
       {/* Journey #7: shared confirm host for creator-skill force delete. */}
       {deleteConfirmElement}

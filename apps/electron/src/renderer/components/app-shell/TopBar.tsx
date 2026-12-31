@@ -30,7 +30,7 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
  * the new scope's own tabs hydrate (Review R33 fail-closed boundary).
  */
 
-import { useInsertionEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useInsertionEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, Plug, RefreshCw, Settings, X } from "lucide-react"
@@ -49,7 +49,7 @@ import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenter
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
 import { i18n } from "@polo-ai/shared/i18n"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { publishProjectUpdated } from "@/components/projects/projects-bus"
+import { publishProjectUpdated, subscribeProjectDirectory } from "@/components/projects/projects-bus"
 import { projectArchiveRoleCanManage, requestProjectUnarchive, unarchiveFailureCopy } from "@/lib/project-archive"
 import { reconcileOpenProjectTabs } from "@/components/projects/reconcile"
 import { ChevronRight } from "lucide-react"
@@ -444,6 +444,22 @@ export function TopBar() {
     ensureBellProjectDirectory()
     return null
   }
+
+  // POO-670 C3 (patch 34 + r2.1): a server-side directory mutation must also
+  // reach the bell's lazily-fetched per-space directory — drop the spaceKey
+  // cache and refetch. This is a NEW bus subscription for the bar (it only
+  // imported publishProjectUpdated before); ensureBellProjectDirectory is
+  // rebuilt every render, so the effect reads it through a ref (the
+  // subscription itself stays stable for the bar's lifetime).
+  const ensureBellProjectDirectoryRef = useRef(ensureBellProjectDirectory)
+  useInsertionEffect(() => {
+    ensureBellProjectDirectoryRef.current = ensureBellProjectDirectory
+  })
+  useEffect(() => subscribeProjectDirectory((event) => {
+    if (event.type !== "directory_changed") return
+    bellDirectorySpaceRef.current = null
+    ensureBellProjectDirectoryRef.current()
+  }), [])
 
   // POO-467: the bell row click — same project-tab focus contract as the old
   // notification list (POO-205 C4 R4/F), plus the event deep link: a fresh
