@@ -287,6 +287,10 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
     const result = await invokeCapability({
       id: args.capabilityId,
       args: args.args ?? {},
+      // 审查 P3-1：--workspace 声明随行（host-consumed）——总闸与执行 scope
+      // 的工作区比对，不一致即 EXT_ACCESS_WORKSPACE_REQUIRED；缺省不带 =
+      // 落在 scope 工作区（现状）。不进执行器 args。
+      workspaceId: args.workspaceId,
       caller: { kind: 'cli', pairId: callerPairId, clientId: ctx.clientId },
       confirm: { kind: 'app-level', signal: ctx.signal, callerClientId: ctx.clientId },
     })

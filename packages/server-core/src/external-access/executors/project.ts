@@ -407,9 +407,12 @@ export function buildProjectCapabilityExecutors(
     const scope = scopeOrFailure(execCtx)
     if (!scope.ok) return { result: scopeFailureOf(scope) }
     const roster = await pmListOrganizationColleagues(scope.scope as PmListOrganizationColleaguesInput)
-    // 本地匹配：displayName 包含（null 显示名不命中 q），随后按游标切片。
-    const matched = parsed.args.q !== undefined
-      ? roster.colleagues.filter(candidate => (candidate.displayName ?? '').includes(parsed.args.q as string))
+    // 本地匹配：displayName 包含（两侧 toLocaleLowerCase 不分大小写，对齐
+    // 渲染侧 useProjectColleagues 的过滤口径——补丁 31 四修 2；null 显示名
+    // 不命中 q），随后按游标切片。
+    const needle = parsed.args.q !== undefined ? parsed.args.q.toLocaleLowerCase() : null
+    const matched = needle !== null
+      ? roster.colleagues.filter(candidate => (candidate.displayName ?? '').toLocaleLowerCase().includes(needle))
       : roster.colleagues
     let offset = 0
     if (parsed.args.cursor !== undefined) {

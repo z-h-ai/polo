@@ -311,6 +311,37 @@ describe('invokeCapability 总闸', () => {
     expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_SCOPE_REQUIRED' })
   })
 
+  it('审查 P3-1：workspaceId 声明与执行 scope 一致 → 放行（host-consumed，不混入执行器 args）', async () => {
+    let seenArgs: unknown
+    registerCapabilityExecutor('project.list', async args => {
+      seenArgs = args
+      return { ok: true, data: null, message: 'ok' }
+    })
+    seedApprovedPair()
+    const result = await invoke({ caller: cliCaller(), confirm: appConfirm(), workspaceId: 'ws-1' })
+    expect(result.ok).toBe(true)
+    // 入参原样透传：workspaceId 是 host 消费的对账字段，不进能力入参。
+    expect(seenArgs).toEqual({})
+  })
+
+  it('审查 P3-1：workspaceId 声明与执行 scope 不一致 → WORKSPACE_REQUIRED（denied 审计，执行器零调用）', async () => {
+    let executorCalls = 0
+    registerCapabilityExecutor('project.list', async () => {
+      executorCalls += 1
+      return { ok: true, data: null, message: 'ok' }
+    })
+    seedApprovedPair()
+    const result = await invoke({ caller: cliCaller(), confirm: appConfirm(), workspaceId: 'ws-other' })
+    expect(result).toMatchObject({ ok: false, error: 'EXT_ACCESS_WORKSPACE_REQUIRED' })
+    expect(executorCalls).toBe(0)
+    expect(auditLines.at(-1)).toMatchObject({
+      outcome: 'denied',
+      errorCode: 'EXT_ACCESS_WORKSPACE_REQUIRED',
+      source: 'cli-direct',
+      pairId: 'pair-1',
+    })
+  })
+
   it('执行器拿到可信 scope 与会话项目绑定；抛错兜成 ok:false（failed 审计）', async () => {
     registerCapabilityExecutor('project.list', async (_args, execCtx) => {
       expect(execCtx.scope).toEqual({ accountId: 'acc-1', productSpaceId: 'space-1', workspaceId: 'ws-1' })
