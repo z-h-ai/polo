@@ -53,6 +53,13 @@ export type CapabilityCaller =
       sessionId: string
       turnSource: import('@polo-ai/shared/protocol').InvocationSource
       pairedCaller: boolean
+      /**
+       * 二轮审查 P1-2：配对回合的配对身份（activeTurnPairId 经 facade 透传）
+       * ——总闸据此对 chat && pairedCaller 走与 cli 直调同款的在途复核
+       * （状态 + 总开关），审计行随之落 pairId。仅在 pairedCaller=true 时
+       * 非空；缺失（盖章缺口）时总闸按 PAIR_REQUIRED fail closed。
+       */
+      pairId?: string
       planMode: boolean
     }
   | { kind: 'cli'; pairId: string; clientId: string }
@@ -64,6 +71,10 @@ export type CapabilityCaller =
  * - app-level：CLI 直调 / 配对 headless 回合——confirmation.ts 按 requestId
  *   新建 HostActionConfirmationGate；signal 是回合中止信号（headless 回合 =
  *   browserFastAbortController，CLI 直调 = 请求 ctx.signal + 断连）。
+ *   callerClientId 只许 CLI 直调传（polo invoke 挂着连接等裁决，断连即
+ *   unavailable，AC-C1-19）；配对回合必须省略——polo send 拿到 accepted
+ *   即断连，绑了会被 cancelConfirmsForClient 立刻误判 unavailable（二轮
+ *   审查 P1-2d），总闸对 chat caller 亦强制不绑。
  */
 export type CapabilityConfirmContext =
   | {
@@ -81,10 +92,11 @@ export interface CapabilityExecutorContext {
   /**
    * 调用方来源（补丁 32 推送载荷的 `source`，POO-671 C4 交活带出的字段；
    * 本文件与 C4 分支的同名文件换基时按此形状会合）：由 invokeCapability
-   * 从 CapabilityCaller 推导——chat + 桌面回合确认 → 'chat'；chat +
-   * app-level（配对 headless 回合）→ 'cli-turn'；cli → 'cli-direct'。
-   * 可选以兼容既有构造点（{scope, projectId, signal}）：总闸接线该字段
-   * 前，执行器按 'cli-direct' 兜底。
+   * 从 CapabilityCaller 推导——cli → 'cli-direct'；chat + headless 配对
+   * 回合 → 'cli-turn'（二轮审查 P1-2：按 turnSource 推导，确认上下文不再
+   * 是来源事实）；其余 chat → 'chat'。可选以兼容既有构造点
+   * （{scope, projectId, signal}）：总闸接线该字段前，执行器按
+   * 'cli-direct' 兜底。
    */
   source?: import('@polo-ai/shared/protocol').CapabilitySource
 }

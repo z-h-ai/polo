@@ -1623,6 +1623,16 @@ interface ManagedSession {
    */
    activeTurnPairedCaller?: boolean
   /**
+   * POO-668 C1 (二轮审查 P1-2): the CURRENT turn's pairing IDENTITY —
+   * SendMessageOptions.pairedPairId (host-stamped from ctx.caller.pairId
+   * by the sessions:sendMessage handler) bound to the SAME processing
+   * generation as activeTurnSource/activeTurnPairedCaller and cleaned with
+   * them. Only meaningful when activeTurnPairedCaller is true: the
+   * capability facade hands it to the gate so every call re-verifies the
+   * pair (status + master switch). Never read from a stale generation.
+   */
+   activeTurnPairId?: string
+  /**
    * Question-lifecycle TOMBSTONE. Set AFTER a
    * durable stop/archive clear of the pending question; cleared when a NEW
    * turn starts (generation bump). A late onQuestionRequested callback from
@@ -11700,11 +11710,13 @@ export class SessionManager implements ISessionManager {
                 }),
               }),
             // POO-668 C1: the capability tools facade — same wiring style,
-            // same per-call re-derivation. The facade reads the two
-            // activeTurn values (source + pairedCaller) and the plan-mode
+            // same per-call re-derivation. The facade reads the activeTurn
+            // values (source + pairedCaller + pairId) and the plan-mode
             // overlay at TOOL-CALL TIME (patch 13: no session-level pairing
             // state), then hands off to the invokeCapability choke point.
-            // High-risk confirms ride the per-session publish gate.
+            // High-risk confirms ride the per-session publish gate for
+            // desktop turns and the app-level card for paired headless turns
+            // (二轮审查 P1-2 / AC-C1-18).
             getCapabilityTools: (): import('@polo-ai/session-tools-core').CapabilityToolsFacade | null =>
               createCapabilityToolsFacade({
                 sessionId: managed.id,
@@ -11715,8 +11727,10 @@ export class SessionManager implements ISessionManager {
                   sessionProductSpaceId: managed.productSpaceId,
                   activeProductSpaceId: getRuntimeActiveProductSpace(),
                   pairedCaller: managed.activeTurnPairedCaller === true,
+                  pairId: managed.activeTurnPairId,
                   planMode: getPlanMode(managed.id),
                 }),
+                resolveTurnAbortSignal: () => managed.browserFastAbortController?.signal,
                 presentConfirm: request => this.presentCapabilityConfirmOnDesktopTurn(managed, request),
               }),
           }
@@ -19866,7 +19880,7 @@ export class SessionManager implements ISessionManager {
   private applyTurnInvocationSource(
     managed: ManagedSession,
     invocationSource: InvocationSource,
-    turnOptions?: { planReviewCapable?: boolean; pairedCaller?: boolean },
+    turnOptions?: { planReviewCapable?: boolean; pairedCaller?: boolean; pairedPairId?: string },
   ): void {
     managed.invocationSource = invocationSource
     managed.activeTurnSource = invocationSource
@@ -19878,6 +19892,11 @@ export class SessionManager implements ISessionManager {
     // true only for a PAIRED CLI send (host-stamped), cleared otherwise, so
     // a later desktop turn can never inherit it.
     managed.activeTurnPairedCaller = invocationSource === 'headless' && turnOptions?.pairedCaller === true
+    // 二轮审查 P1-2: the pairing IDENTITY rides the SAME generation and is
+    // only bound when the pairing fact is true — a desktop/legacy turn can
+    // never inherit a pair id, and a queued message keeps its own for its
+    // own future turn.
+    managed.activeTurnPairId = managed.activeTurnPairedCaller ? (turnOptions?.pairedPairId ?? undefined) : undefined
     // POO-667/C1: the 13 capability tools ride the per-turn eligibility
     // matrix (desktop main-session turns bound to the current space, or
     // PAIRED headless turns — VISIBILITY only; the facade re-judges every
@@ -19992,6 +20011,8 @@ export class SessionManager implements ISessionManager {
     // generation as activeTurnSource — a reserved turn that never started
     // must not leave it behind (fail closed for the next turn).
     managed.activeTurnPairedCaller = undefined
+    // 二轮审查 P1-2: the pairing IDENTITY shares that lifecycle.
+    managed.activeTurnPairId = undefined
     if (hadFollowers) {
       sessionLog.warn(`Turn start failed for session ${sessionId} with ${managed.messageQueue.length} queued follower(s) — draining`)
       setImmediate(() => {

@@ -123,14 +123,19 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
   const startedAt = Date.now()
 
   // 调用方来源单源推导（补丁 32 推送载荷与审计行共用；POO-671 C4 契约）：
-  // cli 直调 → 'cli-direct'；chat + app-level（配对 headless 回合）→
-  // 'cli-turn'；chat + 桌面回合确认 → 'chat'。
+  // cli 直调 → 'cli-direct'；chat + headless 配对回合 → 'cli-turn'；其余
+  // chat → 'chat'。二轮审查 P1-2：按回合事实（turnSource）推导而非确认
+  // 上下文——审计行与推送 source 随回合本身正确，确认形态不再双写事实。
   const executorSource: import('@polo-ai/shared/protocol').CapabilitySource =
     input.caller.kind === 'cli'
       ? 'cli-direct'
-      : input.confirm.kind === 'app-level'
+      : input.caller.turnSource === 'headless' && input.caller.pairedCaller
         ? 'cli-turn'
         : 'chat'
+
+  // 配对回合的审计行带 pairId/pairName（chat 出口原本只有 sessionId）。
+  const callerPairName = (pairId: string): string | undefined =>
+    gateDeps.pairStore?.findPair(pairId)?.name
 
   const auditRow = (
     outcome: AuditAppendInput['outcome'],
@@ -141,9 +146,13 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
       capability: input.id,
       args: input.args,
       outcome,
-      ...(input.caller.kind === 'chat'
-        ? { sessionId: input.caller.sessionId }
-        : { pairId: input.caller.pairId, ...(gateDeps.pairStore?.findPair(input.caller.pairId)?.name ? { pairName: gateDeps.pairStore!.findPair(input.caller.pairId)!.name } : {}) }),
+      ...(input.caller.kind === 'chat' ? { sessionId: input.caller.sessionId } : {}),
+      ...(input.caller.pairId
+        ? {
+            pairId: input.caller.pairId,
+            ...(callerPairName(input.caller.pairId) ? { pairName: callerPairName(input.caller.pairId)! } : {}),
+          }
+        : {}),
       ...(extra?.errorCode ? { errorCode: extra.errorCode } : {}),
       durationMs: Date.now() - startedAt,
     })
@@ -169,28 +178,45 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
   }
 
   // ---- 2. 调用方校验（配对在途复核）-----------------------------------------
+  // cli 直调与 chat 配对回合（headless，二轮审查 P1-2）走同一套在途复核：
+  // 总开关 + 配对状态。回合启动时放行过一次，这里执行前再复核——总开关
+  // 关闭/撤销后，在途回合的后续能力调用一律被拒（补丁 30「关=暂停全部配
+  // 对」对配对回合同样成立）。
   let pairId: string | null = null
-  if (input.caller.kind === 'cli') {
-    pairId = input.caller.pairId
-    const pair = gateDeps.pairStore?.findPair(pairId)
-    // 在途调用执行前复核（放行前由 authorizeRequest/handler 复核过一次）。
+  const verifyActivePair = (checkedPairId: string): CapabilityFailure | null => {
+    const pair = gateDeps.pairStore?.findPair(checkedPairId)
     if (!gateDeps.pairStore || !gateDeps.pairStore.isEnabled()) {
-      const refusal = failResult('EXT_ACCESS_DISABLED', '外部访问总开关已关闭，配对调用暂停')
-      auditRow('denied', { errorCode: refusal.error })
-      return refusal
+      return failResult('EXT_ACCESS_DISABLED', '外部访问总开关已关闭，配对调用暂停')
     }
     if (!pair || pair.status === 'pending') {
-      const refusal = failResult('EXT_ACCESS_PAIR_REQUIRED', '配对不存在或仍在待确认（先运行 polo pair）')
-      auditRow('denied', { errorCode: refusal.error })
-      return refusal
+      return failResult('EXT_ACCESS_PAIR_REQUIRED', '配对不存在或仍在待确认（先运行 polo pair）')
     }
     if (pair.status === 'revoked') {
-      const refusal = failResult('EXT_ACCESS_PAIR_REVOKED', '该配对已被撤销（在 Polo 设置 › 外部访问 可查看）')
+      return failResult('EXT_ACCESS_PAIR_REVOKED', '该配对已被撤销（在 Polo 设置 › 外部访问 可查看）')
+    }
+    if (pair.status === 'expired' || pair.status === 'denied') {
+      return failResult('EXT_ACCESS_PAIR_EXPIRED', '该配对已过期或被拒，请重新 polo pair')
+    }
+    return null
+  }
+  if (input.caller.kind === 'cli') {
+    pairId = input.caller.pairId
+    const refusal = verifyActivePair(pairId)
+    if (refusal) {
       auditRow('denied', { errorCode: refusal.error })
       return refusal
     }
-    if (pair.status === 'expired' || pair.status === 'denied') {
-      const refusal = failResult('EXT_ACCESS_PAIR_EXPIRED', '该配对已过期或被拒，请重新 polo pair')
+  } else if (input.caller.pairedCaller) {
+    // chat 配对回合：配对身份由盖章链携带（SendMessageOptions.pairedPairId
+    // → activeTurnPairId → facade）；缺失即盖章缺口，fail closed。
+    if (!input.caller.pairId) {
+      const refusal = failResult('EXT_ACCESS_PAIR_REQUIRED', '配对回合的配对身份缺失，能力调用被拒绝')
+      auditRow('denied', { errorCode: refusal.error })
+      return refusal
+    }
+    pairId = input.caller.pairId
+    const refusal = verifyActivePair(pairId)
+    if (refusal) {
       auditRow('denied', { errorCode: refusal.error })
       return refusal
     }
@@ -265,7 +291,11 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
           pairName: pairRow.name,
           sessionId: input.caller.kind === 'chat' ? input.caller.sessionId : undefined,
           workspaceId,
-          callerClientId: input.confirm.callerClientId,
+          // P1-2d：callerClientId 只许 CLI 直调绑定（polo invoke 挂着连接
+          // 等裁决，断连即 unavailable，AC-C1-19）。配对回合（chat 出口）
+          // 不绑——polo send 拿到 accepted 即断连，绑了会被
+          // cancelConfirmsForClient 立刻误判 unavailable。
+          callerClientId: input.caller.kind === 'cli' ? input.confirm.callerClientId : undefined,
           signal: input.confirm.signal,
           // assertCurrent：配对活跃 + scope 与请求时一致（批准时复核）。
           assertCurrent: () => {

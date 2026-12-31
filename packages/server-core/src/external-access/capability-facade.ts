@@ -10,7 +10,9 @@
  *
  * 高危确认：桌面回合复用既有每会话 gate（SessionManager 注入
  * presentConfirm 闭包——permission_request 管线 capability_confirm 分支，
- * 拒 alwaysAllow/remember/persistent，补丁 18 第一行）。
+ * 拒 alwaysAllow/remember/persistent，补丁 18 第一行）；配对 headless
+ * 回合走应用级卡（二轮审查 P1-2 / AC-C1-18——确认服务按 requestId 新建
+ * gate，中止信号取回合的 browserFastAbortController，不绑 callerClientId）。
  */
 
 import type { CapabilityToolsFacade, CapabilityInvokeResult } from '@polo-ai/session-tools-core'
@@ -26,6 +28,8 @@ export interface CapabilityTurnFacts {
   sessionProductSpaceId: string | null | undefined
   activeProductSpaceId: string | null | undefined
   pairedCaller: boolean
+  /** 二轮审查 P1-2：当前代际的配对身份（activeTurnPairId；仅配对回合非空）。 */
+  pairId: string | undefined
   planMode: boolean
 }
 
@@ -35,6 +39,8 @@ export interface CapabilityFacadeInput {
   resolveTurnFacts: () => CapabilityTurnFacts
   /** 桌面回合高危确认（SessionManager 注入：每会话 gate + capability_confirm）。 */
   presentConfirm: (req: CapabilityConfirmRequestCore) => Promise<boolean>
+  /** 回合中止信号（headless 回合 = browserFastAbortController；app-level 确认的停止路径）。 */
+  resolveTurnAbortSignal: () => AbortSignal | undefined
 }
 
 export function createCapabilityToolsFacade(input: CapabilityFacadeInput): CapabilityToolsFacade {
@@ -58,6 +64,14 @@ export function createCapabilityToolsFacade(input: CapabilityFacadeInput): Capab
           message: '本回合没有能力工具授权（仅绑定当前空间的桌面主会话回合，或配对后的 headless 回合可用）。',
         }
       }
+      // 二轮审查 P1-2（AC-C1-18）：配对 headless 回合的高危确认走应用级卡
+      // （polo send 无桌面回合可复用，桌面呈现守卫恒抛 confirm_unavailable
+      // ——补丁 18 表里「配对 headless 回合 → app-level」的另一半落地）。
+      // 中止信号取该回合的 browserFastAbortController；app-level 确认不绑
+      // callerClientId（polo send 拿到 accepted 即断连，绑了会被
+      // cancelConfirmsForClient 立刻误判 unavailable）。桌面回合维持既有
+      // 每会话 gate（AC-L1-6/7 不变）。
+      const pairedTurn = facts.invocationSource === 'headless' && facts.pairedCaller
       return invokeCapability({
         id: capabilityId,
         args,
@@ -67,8 +81,11 @@ export function createCapabilityToolsFacade(input: CapabilityFacadeInput): Capab
           turnSource: facts.invocationSource ?? 'internal',
           pairedCaller: facts.pairedCaller,
           planMode: facts.planMode,
+          ...(pairedTurn && facts.pairId ? { pairId: facts.pairId } : {}),
         },
-        confirm: { kind: 'desktop-turn', sessionId: input.sessionId, request: input.presentConfirm },
+        confirm: pairedTurn
+          ? { kind: 'app-level', signal: input.resolveTurnAbortSignal?.() }
+          : { kind: 'desktop-turn', sessionId: input.sessionId, request: input.presentConfirm },
       })
     },
   }

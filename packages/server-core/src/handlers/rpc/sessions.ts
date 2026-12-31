@@ -627,13 +627,14 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     // patch 02(a) widened the r1 desktop-clamp to any reported value), and
     // pairedCaller distinguishes the two. renderer/browser/remote/missing
     // callers are not stamped (今日行为不钳制; WebUI forms unaffected —
-    // AC-C1-7).
-    const { projectAssetRefs: _clientProjectAssetRefs, projectModelContext: _clientProjectModelContext, pairedCaller: _clientPairedCaller, ...trustedOptions } = options ?? {}
-    const callerKind = ctx.caller?.kind
-    const callerStamp: Pick<SendMessageOptions, 'invocationSource' | 'pairedCaller'> | {} =
-      callerKind === 'paired'
-        ? { invocationSource: 'headless' as const, pairedCaller: true }
-        : callerKind === 'legacy-cli'
+    // AC-C1-7). 二轮审查 P1-2：配对身份 pairedPairId 同一纪律——线上自带
+    // 的一律剥离，`paired` 调用方由服务端从 ctx.caller.pairId 盖章（总闸
+    // 逐次复核配对状态与总开关的事实来源）。
+    const { projectAssetRefs: _clientProjectAssetRefs, projectModelContext: _clientProjectModelContext, pairedCaller: _clientPairedCaller, pairedPairId: _clientPairedPairId, ...trustedOptions } = options ?? {}
+    const callerStamp: Pick<SendMessageOptions, 'invocationSource' | 'pairedCaller' | 'pairedPairId'> | {} =
+      ctx.caller?.kind === 'paired'
+        ? { invocationSource: 'headless' as const, pairedCaller: true, pairedPairId: ctx.caller.pairId }
+        : ctx.caller?.kind === 'legacy-cli'
           ? { invocationSource: 'headless' as const, pairedCaller: false }
           : {}
     const sendOptions: SendMessageOptions = {

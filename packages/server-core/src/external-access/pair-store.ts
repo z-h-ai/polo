@@ -226,9 +226,12 @@ export class PairStore {
     return this.load().pairs.find(p => p.pairId === pairId) ?? null
   }
 
-  /** resolveTokenIdentity 对表：活跃（approved、未撤销未过期）哈希命中。 */
+  /** resolveTokenIdentity 对表：活跃（approved、未撤销未过期）哈希命中。
+   *  总开关关闭时不判配对身份（补丁 30「关=暂停全部配对」的二轮收口
+   *  P1-2e）：连接回落非配对类，配对通道与配对回合整体不可用。 */
   findActiveBySecretHash(secretHash: string, now?: Date): StoredPairRecord | null {
     const file = this.load()
+    if (!file.enabled) return null
     const pair = file.pairs.find(p => p.secretHash === secretHash && p.status === 'approved')
     if (!pair) return null
     this.touchLastSeen(pair.pairId, now)

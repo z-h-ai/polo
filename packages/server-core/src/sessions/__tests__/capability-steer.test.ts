@@ -46,7 +46,7 @@ interface SteerStubAgent {
 
 interface Captured {
   redirects: string[]
-  claims: Array<{ activeTurnSource: unknown; activeTurnPairedCaller: unknown; hidden: unknown; isMini: unknown }>
+  claims: Array<{ activeTurnSource: unknown; activeTurnPairedCaller: unknown; activeTurnPairId: unknown; hidden: unknown; isMini: unknown }>
 }
 
 describe('steer 规则与队列回灌（POO-668 C1）', () => {
@@ -147,7 +147,7 @@ describe('steer 规则与队列回灌（POO-668 C1）', () => {
     ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)
     // getOrCreateAgent 在 claim（applyTurnInvocationSource）之后跑——在这里
     // 捕获 claim 时刻的三值再抛错（回合不继续，断言点确定）。
-    ;(sm as unknown as { getOrCreateAgent: unknown }).getOrCreateAgent = async (managedArg: { activeTurnSource?: unknown; activeTurnPairedCaller?: unknown; hidden?: unknown; systemPromptPreset?: unknown; productSpaceId?: unknown }) => {
+    ;(sm as unknown as { getOrCreateAgent: unknown }).getOrCreateAgent = async (managedArg: { activeTurnSource?: unknown; activeTurnPairedCaller?: unknown; activeTurnPairId?: unknown; hidden?: unknown; systemPromptPreset?: unknown; productSpaceId?: unknown }) => {
       // getOrCreateAgent 在 claim（applyTurnInvocationSource）之后、新 agent
       // 位点之前跑——此处捕获的 activeTurn 两值正是新 agent 位点与 facade
       // 逐次复核共用的输入；agent.allowPoloCapabilities 由同一表达式在
@@ -155,6 +155,7 @@ describe('steer 规则与队列回灌（POO-668 C1）', () => {
       captured.claims.push({
         activeTurnSource: managedArg.activeTurnSource,
         activeTurnPairedCaller: managedArg.activeTurnPairedCaller,
+        activeTurnPairId: managedArg.activeTurnPairId,
         hidden: managedArg.hidden,
         isMini: managedArg.systemPromptPreset === 'mini',
       })
@@ -186,16 +187,19 @@ describe('steer 规则与队列回灌（POO-668 C1）', () => {
     expect(managed.messageQueue).toHaveLength(0)
   })
 
-  it('AC-C1-16：配对 CLI 消息回合中入队 → 出队重放的回合仍 headless+配对（工具不消失）', async () => {
+  it('AC-C1-16：配对 CLI 消息回合中入队 → 出队重放的回合仍 headless+配对（工具不消失）；配对身份同代际绑定（二轮 P1-2a）', async () => {
     seedIdleSession('replay-paired', null)
     // 先排一条队（roundabout：用一个在途回合的 seed 太重——直接借
     // steerOrQueueMidStreamSend 的入队路径：processing 会话 + redirect=false
     // 的 stub；这里用独立受控做法——把 options 断言在 claim 捕获上，分两步）。
     // 第一步：直接发起（空闲会话）——claim 捕获 activeTurn 三值。
-    await sm.sendMessage('replay-paired', 'paired turn', undefined, undefined, { invocationSource: 'headless', pairedCaller: true }).catch(() => {})
+    await sm.sendMessage('replay-paired', 'paired turn', undefined, undefined, { invocationSource: 'headless', pairedCaller: true, pairedPairId: 'pair-1' }).catch(() => {})
     expect(captured.claims[0]).toMatchObject({
       activeTurnSource: 'headless',
       activeTurnPairedCaller: true,
+      // 二轮 P1-2a：配对身份与 pairing fact 同代际绑定——facade 逐次复核
+      // （总开关/撤销）的事实来源。
+      activeTurnPairId: 'pair-1',
     })
     // 空间绑定 + 捕获的两值 → 真值表给出 true（新 agent 位点即落 true）。
     expect(computeCapabilityToolsEligibility({
@@ -208,12 +212,15 @@ describe('steer 规则与队列回灌（POO-668 C1）', () => {
     })).toBe(true)
   })
 
-  it('AC-C1-16：未配对出队 headless 无工具（pairedCaller false → allowPoloCapabilities false）', async () => {
+  it('AC-C1-16：未配对出队 headless 无工具（pairedCaller false → allowPoloCapabilities false）；配对身份不残留', async () => {
     seedIdleSession('replay-unpaired', null)
-    await sm.sendMessage('replay-unpaired', 'legacy turn', undefined, undefined, { invocationSource: 'headless', pairedCaller: false }).catch(() => {})
+    await sm.sendMessage('replay-unpaired', 'legacy turn', undefined, undefined, { invocationSource: 'headless', pairedCaller: false, pairedPairId: 'pair-1' as string | undefined }).catch(() => {})
     expect(captured.claims[0]).toMatchObject({
       activeTurnSource: 'headless',
       activeTurnPairedCaller: false,
+      // 非 pairedCaller 回合不绑配对身份（同代际清理——desktop/legacy 回合
+      // 永不继承 pair id）。
+      activeTurnPairId: undefined,
     })
     expect(computeCapabilityToolsEligibility({
       invocationSource: captured.claims[0]!.activeTurnSource as 'headless',

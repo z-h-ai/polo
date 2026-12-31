@@ -169,13 +169,14 @@ function capabilityListEntries(): CapabilityListEntry[] {
   }))
 }
 
-/** pair 事件审计行（信息行；capability 槽位放 pair.<action> 伪 id）。 */
-function auditPairEvent(auditLog: AuditLog, action: 'requested' | 'approved' | 'denied' | 'revoked', pair: { pairId: string; name?: string }, extra?: { outcome?: 'allowed' | 'denied'; errorCode?: string }): void {
+/** pair 事件审计行（信息行；capability 槽位放 pair.<action> 伪 id）。
+ *  disabled 为全局动作，pairId/pairName 缺省。 */
+function auditPairEvent(auditLog: AuditLog, action: 'requested' | 'approved' | 'denied' | 'revoked' | 'disabled', pair: { pairId?: string; name?: string }, extra?: { outcome?: 'allowed' | 'denied'; errorCode?: string }): void {
   auditLog.append({
     source: 'cli-direct',
     capability: `pair.${action}`,
-    outcome: extra?.outcome ?? (action === 'revoked' || action === 'denied' ? 'denied' : 'allowed'),
-    pairId: pair.pairId,
+    outcome: extra?.outcome ?? (action === 'revoked' || action === 'denied' || action === 'disabled' ? 'denied' : 'allowed'),
+    ...(pair.pairId ? { pairId: pair.pairId } : {}),
     ...(pair.name ? { pairName: pair.name } : {}),
     ...(extra?.errorCode ? { errorCode: extra.errorCode } : {}),
     durationMs: 0,
@@ -360,6 +361,10 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
       throw coded('EXT_ACCESS_PAIR_EXPIRED', '该配对不存在或已是撤销状态')
     }
     // 撤销三连：拒挂起确认 → 关在线连接 → 审计 + 推送（补丁 17）。
+    // P2-1：配对方自撤时连接关闭让路给响应——terminate 若抢在响应写出
+    // 之前执行，polo unpair 按「Connection lost」分支误报 serverRevoked:
+    // false（与 AC-C2-12 的 --json 口径相反）。自撤分支把关闭推迟到响应
+    // 写出之后的宏任务；撤他人（渲染方）仍即时关。
     deps.confirmations.cancelConfirmsForPair(pairId)
     deps.closePairConnections(pairId)
     auditPairEvent(deps.auditLog, 'revoked', { pairId, name: pair?.name })
@@ -378,7 +383,19 @@ export function registerExtAccessHandlers(server: RpcServer, deps: ExtAccessHand
     if (typeof enabled !== 'boolean') {
       throw coded('validation_error', 'setEnabled 需要 (enabled: boolean)')
     }
+    const wasEnabled = deps.pairStore.isEnabled()
     deps.pairStore.setEnabled(enabled)
+    if (wasEnabled && !enabled) {
+      // 二轮审查 P1-2e（补丁 30「关=暂停全部配对」收口）：关总开关 →
+      // 断开全部在线配对连接 + 拒全部挂起确认 + 审计。握手对表同时查
+      // enabled（pair-store），重连回落非配对类；在途回合的后续能力调用
+      // 由总闸的配对复核拦截（capability-registry 第 2 步）。
+      for (const pair of deps.pairStore.listPairs()) {
+        if (pair.status === 'approved') deps.closePairConnections(pair.pairId)
+      }
+      deps.confirmations.cancelAll()
+      auditPairEvent(deps.auditLog, 'disabled', {})
+    }
     pushChanged()
     return { ok: true as const, enabled }
   })
