@@ -260,7 +260,7 @@ export interface MemoryExtractorHost {
     usage?: Record<string, number>
     model?: string
   }>
-  getClient(spaceKey: MemoryLogSpaceKey): MemoryExtractionClient
+  getClient(spaceKey: MemoryLogSpaceKey): MemoryExtractionClient | Promise<MemoryExtractionClient>
   appendLog(entry: MemoryLogEntry): void
   /**
    * memory_notice info 行（「已记住：…」）。M6 安静（P2）：仅在沉淀条数 ≥1
@@ -454,7 +454,9 @@ export class MemoryExtractor {
     if (survivors.length === 0) return;
     const group = survivors;
     const spaceKey = group[0].spaceKey;
-    const client = this.host.getClient(spaceKey);
+    // U-C10：host 可返回 Promise——装配处在建提取客户端前先跑旧偏好迁移
+    // （先迁移后提取，D10 时机；同步返回的既有 host 不受影响）。
+    const client = await this.host.getClient(spaceKey);
 
     // ── 预取候选/ongoing/抑制清单 ───────────────────────────────────────
     const mergedText = mergedSnapshotText(group);

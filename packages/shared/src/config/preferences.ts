@@ -1,6 +1,6 @@
 import { existsSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { ensureConfigDir } from './storage.ts';
+import { ensureConfigDir, getAdminPersonalMemory } from './storage.ts';
 import { CONFIG_DIR } from './paths.ts';
 import { readJsonFileSync } from '../utils/files.ts';
 import { i18n } from '../i18n/index.ts';
@@ -885,8 +885,29 @@ function buildSpaceNotesSection(entries: UserNoteEntry[]): string | null {
  * name the account does not have. POO-516 V15: `notesScopeKey` selects the
  * CURRENT space's 了解 entries for injection; when absent (or no entries)
  * the output is byte-identical to the pre-POO-516 shape (测试钉死字节对比).
+ *
+ * POO-260 U-C10（D10）：`legacyNotesFrozen`＝已登录且运营开（与迁移是否完成、
+ * 每空间开关是否开都无关）——两个 Notes 常驻段停止输出（唯一主人改为个人
+ * 记忆；旧会话因提示词会话内钉死会带旧段直到新开会话，既有行为不改）。
+ * 未登录窗口保持 false → 旧通道原样（MEM-41）。设备级 prefs.notes 字段本体
+ * 不动（本机保留冻结不清空——卡 :112 细分）；notesByContext 由迁移清空。
  */
-export function formatPreferencesForPrompt(options?: { identityName?: string | null; notesScopeKey?: string }): string {
+/**
+ * POO-260 U-C10：旧 Notes 常驻段的冻结判定（单一来源）——已登录（会话带
+ * accountId）且运营开。与迁移是否完成、每空间开关是否开都无关（卡 ：112）；
+ * 未登录窗口保持 false（MEM-41）。调用方把结果作为
+ * `legacyNotesFrozen` 传进 formatPreferencesForPrompt。
+ */
+export function resolveLegacyNotesFrozen(session?: { accountId?: string | null } | null): boolean {
+  if (!session?.accountId) return false;
+  return getAdminPersonalMemory();
+}
+
+export function formatPreferencesForPrompt(options?: {
+  identityName?: string | null
+  notesScopeKey?: string
+  legacyNotesFrozen?: boolean
+}): string {
   const prefs = loadPreferences();
 
   // Derive language from the app's i18n setting (Appearance > Language).
@@ -896,17 +917,18 @@ export function formatPreferencesForPrompt(options?: { identityName?: string | n
   const langName = langEntry?.nativeName ?? 'English';
 
   const identityName = (options?.identityName ?? '').trim();
+  const legacyNotesFrozen = options?.legacyNotesFrozen === true;
 
   // POO-391: "follow system" is the timezone default, so even users who
   // never touched the profile page must get the computer's system timezone
   // in the prompt for relative times ("tomorrow", "next Monday") to resolve.
   // An explicit timezone always wins; otherwise the system timezone is used;
   // only when there is neither is there any reason to emit the block at all.
-  const spaceNotesSection = options?.notesScopeKey
+  const spaceNotesSection = options?.notesScopeKey && !legacyNotesFrozen
     ? buildSpaceNotesSection((prefs.notesByContext?.[options.notesScopeKey] ?? []) as UserNoteEntry[])
     : null;
   const hasExplicitPreferences = Boolean(
-    identityName || prefs.timezone || prefs.location || prefs.notes || spaceNotesSection,
+    identityName || prefs.timezone || prefs.location || (prefs.notes && !legacyNotesFrozen) || spaceNotesSection,
   );
   const systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (!hasExplicitPreferences && !systemTimezone) {
@@ -937,7 +959,7 @@ export function formatPreferencesForPrompt(options?: { identityName?: string | n
   // Derived from the Appearance language setting, not the old prefs.language field.
   lines.push(`- Preferred language: ${langName}`);
 
-  if (prefs.notes) {
+  if (prefs.notes && !legacyNotesFrozen) {
     lines.push('', '### Notes about this user', prefs.notes);
   }
 

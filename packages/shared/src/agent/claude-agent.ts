@@ -31,7 +31,7 @@ import {
   startInvocationCredentialProxy,
   type InvocationCredentialProxy,
 } from '../credentials/index.ts';
-import { loadPreferences, formatPreferencesForPrompt, resolveNotesScopeKey, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
+import { loadPreferences, formatPreferencesForPrompt, resolveLegacyNotesFrozen, resolveNotesScopeKey, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
 import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import type { LLMQueryRequest, LLMQueryOptions, LLMQueryResult } from './llm-tool.ts';
@@ -1610,6 +1610,9 @@ export class ClaudeAgent extends BaseAgent {
         // POO-516 V15: the CURRENT space's 了解 entries ride the pinned
         // prompt (拿不到 space → undefined → byte-identical output).
         notesScopeKey: resolveNotesScopeKey(this.config.session),
+        // POO-260 U-C10：已登录且运营开 → 旧 Notes 常驻段冻结（未登录窗口
+        // false → 旧段保留，MEM-41）。
+        legacyNotesFrozen: resolveLegacyNotesFrozen(this.config.session),
       });
       const currentCoAuthorPref = getCoAuthorPreference();
 

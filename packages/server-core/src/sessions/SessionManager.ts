@@ -22,6 +22,8 @@ import { computeMemoryEligibility, memoryEligibilityReason, type MemoryEligibili
 import { appendMemoryLog, readMemoryLogForFeedback, type MemoryLogEntry } from '../memory/internal-log'
 import { appendPendingRecord, type MemoryTurnExit } from '../memory/pending-queue'
 import { MemoryExtractor, type MemoryExtractionClient, type MemoryExtractorHost } from '../memory/extractor'
+import { MemoryOrganizer, type MemoryOrganizerHost } from '../memory/organizer'
+import { runMigrationIfNeeded, buildMemoryMigrationSources, type MemoryMigrationHost } from '../memory/migration'
 import { PreRecallEngine, type PreRecallResult } from '../memory/recall'
 import type { MemoryCaptureState, MemoryRound, NoteTurnBoundaryInput } from '../memory/turn-boundary'
 import { noteTurnBoundary, nextBoundarySeq, excludeInterruptionProducts } from '../memory/turn-boundary'
@@ -23695,6 +23697,9 @@ export class SessionManager implements ISessionManager {
       if (result.record) {
         if (appendPendingRecord(result.record)) {
           this.ensureMemoryExtractor().noteBoundaryRecorded(managed.id)
+          // U-C8：合格边界顺带触发自动整理（fire-and-forget；节流/两闸/未登录
+          // 判定都在 organizer 内，静默失败不反噬回合收尾）。
+          this.ensureMemoryOrganizer().noteTurn(spaceKey)
         } else {
           appendMemoryLog({
             v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
@@ -23744,32 +23749,9 @@ export class SessionManager implements ISessionManager {
           return manager.memorySessionDiskView(sessionId)
         },
         runCompletion: async input => {
-          const workspaceRootPath = manager.runtimeWorkspace?.rootPath ?? ''
-          // P1-3（裁决④）：onUsage 必须接线——runHeadlessCompletion 透传到
-          // 后端 runMiniCompletion；取不到用量时 extractor 侧仍按 D13 兜底
-          // （cost:null/costSource:'unavailable'）。
-          let captured: { model?: string; usage?: Record<string, number>; cost?: number; pricingEstimated?: boolean } = {}
-          const text = await manager.runHeadlessCompletion({
-            workspaceRootPath,
-            prompt: input.prompt,
-            mini: true,
-            purpose: 'memory-extract',
-            ...(input.billingScope ? { billingScope: input.billingScope } : {}),
-            onUsage: usage => {
-              if (usage && usage.cost !== null && Number.isFinite(usage.cost)) {
-                captured = {
-                  ...(usage.model ? { model: usage.model } : {}),
-                  ...(usage.usage ? { usage: usage.usage } : {}),
-                  cost: usage.cost,
-                  // 顺带⑦：按后端回报落（claude 实价 → false）。
-                  ...(usage.pricingEstimated !== undefined ? { pricingEstimated: usage.pricingEstimated } : {}),
-                }
-              }
-            },
-          })
-          return { text, ...captured }
+          return await manager.runMemoryMiniCompletion(input.prompt, input.billingScope, 'memory-extract')
         },
-        getClient: spaceKey => manager.buildMemoryExtractionClient(spaceKey),
+        getClient: spaceKey => manager.runMemoryMigrationThenExtractClient(spaceKey),
         appendLog: entry => appendMemoryLog(entry),
         emitNotice: (sessionId, appliedTitles, unchangedCount, digestWritten) => {
           manager.emitMemoryNoticeLine(sessionId, appliedTitles, unchangedCount, digestWritten)
@@ -23779,6 +23761,114 @@ export class SessionManager implements ISessionManager {
       this.memoryExtractorOnce = new MemoryExtractor(host)
     }
     return this.memoryExtractorOnce
+  }
+
+  /**
+   * U-C10（D10 时机）：升级后该账号在本设备「首次记事流程」的起始步——
+   * 先跑旧偏好迁移三步（幂等；已完成的步骤由状态文件跳过），再建提取客户
+   * 端。迁移失败不阻塞提取（记 skip 日志，内容照常沉淀；迁移等下一触发）。
+   */
+  private async runMemoryMigrationThenExtractClient(spaceKey: { accountId: string; productSpaceId: string; projectId?: string }): Promise<MemoryExtractionClient> {
+    try {
+      const contextKey = createProductSpaceContextKey(spaceKey.accountId as never, spaceKey.productSpaceId as never)
+      await runMigrationIfNeeded({
+        host: this.ensureMemoryMigrationHost(),
+        sources: buildMemoryMigrationSources(contextKey),
+        spaceKey,
+      })
+    } catch (error) {
+      sessionLog.warn(`[memory] migration before extract failed for session space ${spaceKey.productSpaceId}:`, error)
+      appendMemoryLog({
+        v: 1, ts: Date.now(), kind: 'migration',
+        spaceKey, outcome: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    return this.buildMemoryExtractionClient(spaceKey)
+  }
+
+  private memoryMigrationHostOnce: MemoryMigrationHost | null = null
+
+  /** 懒建迁移 host（U-C10；未登录由 resolveClient 返回 null → 整体等待）。 */
+  private ensureMemoryMigrationHost(): MemoryMigrationHost {
+    if (!this.memoryMigrationHostOnce) {
+      const manager = this
+      const host: MemoryMigrationHost = {
+        now: () => Date.now(),
+        resolveClient: async scope => {
+          const factory = getMemoryAdminSessionFactory()
+          if (!factory) return null
+          return await factory({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
+        },
+        resolvePersonalSpaceId: accountId => {
+          try {
+            // verified 快照是 Main 侧受信离线快照（product-space RPC 同源）。
+            return getProductSpaceContextStorage(accountId)?.verifiedContext?.list.personalProductSpaceId ?? null
+          } catch {
+            return null
+          }
+        },
+        appendLog: entry => appendMemoryLog(entry),
+      }
+      this.memoryMigrationHostOnce = host
+    }
+    return this.memoryMigrationHostOnce
+  }
+
+  /**
+   * 单次 mini 补全（提取/整理共用；U-C8 抽出共用体）。P1-3（裁决④）：
+   * onUsage 必须接线——runHeadlessCompletion 透传到后端 runMiniCompletion；
+   * 取不到用量时调用方仍按 D13 兜底（cost:null/costSource:'unavailable'）。
+   */
+  private async runMemoryMiniCompletion(
+    prompt: string,
+    billingScope: { accountId: string; productSpaceId: string } | undefined,
+    purpose: 'memory-extract' | 'memory-organize',
+  ): Promise<{ text: string; cost?: number; usage?: Record<string, number>; model?: string; pricingEstimated?: boolean }> {
+    const workspaceRootPath = this.runtimeWorkspace?.rootPath ?? ''
+    let captured: { model?: string; usage?: Record<string, number>; cost?: number; pricingEstimated?: boolean } = {}
+    const text = await this.runHeadlessCompletion({
+      workspaceRootPath,
+      prompt,
+      mini: true,
+      purpose,
+      ...(billingScope ? { billingScope } : {}),
+      onUsage: usage => {
+        if (usage && usage.cost !== null && Number.isFinite(usage.cost)) {
+          captured = {
+            ...(usage.model ? { model: usage.model } : {}),
+            ...(usage.usage ? { usage: usage.usage } : {}),
+            cost: usage.cost,
+            // 顺带⑦：按后端回报落（claude 实价 → false）。
+            ...(usage.pricingEstimated !== undefined ? { pricingEstimated: usage.pricingEstimated } : {}),
+          }
+        }
+      },
+    })
+    return { text, ...captured }
+  }
+
+  private memoryOrganizerOnce: MemoryOrganizer | null = null
+
+  /** 懒建自动整理器（D4 客户端例程；U-C8）。 */
+  private ensureMemoryOrganizer(): MemoryOrganizer {
+    if (!this.memoryOrganizerOnce) {
+      const manager = this
+      const host: MemoryOrganizerHost = {
+        now: () => Date.now(),
+        resolveClient: async spaceKey => {
+          const factory = getMemoryAdminSessionFactory()
+          if (!factory) return null
+          return await factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+        },
+        runCompletion: async input => {
+          return await manager.runMemoryMiniCompletion(input.prompt, input.billingScope, 'memory-organize')
+        },
+        appendLog: entry => appendMemoryLog(entry),
+      }
+      this.memoryOrganizerOnce = new MemoryOrganizer(host)
+    }
+    return this.memoryOrganizerOnce
   }
 
   /**

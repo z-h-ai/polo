@@ -805,11 +805,13 @@ export class MemoryAdminClient {
     });
   }
 
-  /** POST …/organize/apply — 整理应用（来源守卫在服务端）。 */
+  /** POST …/organize/apply — 整理应用（来源守卫在服务端；cost 信封 costSource 必填）。 */
   async applyOrganize(productSpaceId: string, input: {
     merges: Array<{ keepId: string; mergeIds: string[]; mergedTitle?: string; mergedBody?: string }>
     archives: Array<{ id: string; reason?: string }>
     reminders?: Array<{ entryIds: string[]; kind: 'possible_duplicate' | 'possibly_stale'; note?: string }>
+    /** D13 花费信封（复核收-3：调用方恒带 costSource）。 */
+    cost?: MemoryCostEnvelope
   }): Promise<Record<string, unknown>> {
     const applied = await this.request<Record<string, unknown>>({
       method: 'POST',

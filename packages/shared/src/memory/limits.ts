@@ -68,6 +68,11 @@ export const MEMORY_DIGEST_MAX_CHARS = 1000;
 /** forget 单条长度上限（契约 §2 MEMORY_FORGET_ITEM_MAX_CHARS；批 3 顺带 A3 收进单一来源）。 */
 export const MEMORY_FORGET_ITEM_MAX_CHARS = 500;
 
+// ── 批量应用（契约 §2；迁移分块用）──────────────────────────────────────
+
+/** 批量应用单批条目上限（迁移三步的超限段按此分块，幂等键不受分块影响）。 */
+export const MEMORY_BATCH_MAX_ITEMS = 50;
+
 // ── 沉淀漏斗与排水（D3 r2 机制 2/4/6）────────────────────────────────────
 
 /** 单次采集快照字符上限（超限保尾部、丢头部，写 snapshot_truncated）。 */
@@ -93,3 +98,18 @@ export const MEMORY_EXTRACT_BACKOFF_STEPS_MS: readonly number[] = [
 ];
 /** 失败次数上限（含首次；≥5 次 → failed）。 */
 export const MEMORY_EXTRACT_MAX_ATTEMPTS = 5;
+
+// ── 自动整理（D4，批 3 U-C8）────────────────────────────────────────────
+
+/** 自动整理下限：活动 system 条目 <30 条不跑。 */
+export const MEMORY_ORGANIZE_MIN_SYSTEM_ENTRIES = 30;
+/** 自动整理触发臂：距上次成功整理 ≥20 条 system 新增。 */
+export const MEMORY_ORGANIZE_NEW_ENTRIES_TRIGGER = 20;
+/** 自动整理节流：每用户×空间 24h 内最多 1 次（也是 24h 触发臂）。 */
+export const MEMORY_ORGANIZE_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** 整理样本上限：system 条目 ≤150（标题＋正文前 300 字）。 */
+export const MEMORY_ORGANIZE_SAMPLE_SYSTEM_MAX = 150;
+/** 整理样本上限：user 条目 ≤100（仅标题——亲口让记的只提醒不擅改）。 */
+export const MEMORY_ORGANIZE_SAMPLE_USER_MAX = 100;
+/** system 样本正文预览长度。 */
+export const MEMORY_ORGANIZE_BODY_PREVIEW_CHARS = 300;

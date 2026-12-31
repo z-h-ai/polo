@@ -26,9 +26,40 @@ import type { HandlerDeps } from './handler-deps'
 import { deriveTrustedScopeTriple, type TrustedScopeTriple } from './tab-browser'
 import { startFirstInsightRun, type FirstInsightRunHandle } from '../connectors/first-insight-engine'
 import { listVisibleProjectsForScope } from '@polo-ai/server-core/project-members/project-context-resolver'
+import { applyInsightEntriesToMemory } from '@polo-ai/server-core/memory/insight-reroute'
+import { getMemoryAdminSessionFactory } from '@polo-ai/server-core/memory/session-funnel'
+import { getAdminPersonalMemory, getMemorySpaceSwitch } from '@polo-ai/shared/config'
 import { createFeishuConnectorDataPlane } from '../connectors/feishu-data-plane'
 import { createDingtalkConnectorDataPlane } from '../connectors/dingtalk-data-plane'
 import { createWecomConnectorDataPlane } from '../connectors/wecom-data-plane'
+
+/**
+ * POO-260 U-C9 装配判定：记忆通道对该空间是否接通（与 SessionManager 的
+ * memoryChannelScopeFor 同源语义——trusted scope 权威、运营开、用户开关缓存
+ * 非关）。缓存无行＝未知：按「未接通」保守处理（省调用且不伪造开）。
+ */
+function memoryChannelActiveFor(contextKey: string, productSpaceId: string): boolean {
+  if (!productSpaceId) return false
+  if (!getAdminPersonalMemory()) return false
+  return getMemorySpaceSwitch(contextKey)?.enabled === true
+}
+
+/** 每次自取新鉴权客户端（工厂每调用重解析令牌；null＝未装配/未登录）。 */
+async function resolveMemoryAdminClient(accountId: string, productSpaceId: string) {
+  const factory = getMemoryAdminSessionFactory()
+  if (!factory) return null
+  return await factory({ accountId, productSpaceId })
+}
+
+/**
+ * POO-260 U-C10（D9 备注处置）：已登录且运营开 → 备注通道冻结（唯一主人
+ * 改为记忆管理面）。GET 返回空清单；写类拒绝（ coded error）。与迁移是否
+ * 完成、每空间开关是否开都无关；未登录（key null）旧行为原样（MEM-41）。
+ */
+function legacyNotesFrozen(contextKey: string | null): boolean {
+  if (!contextKey) return false
+  return getAdminPersonalMemory()
+}
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.preferences.SHOULD_SHOW_SETUP,
@@ -97,6 +128,8 @@ export function registerFirstRunHandlers(server: RpcServer, deps: FirstRunHandle
   server.handle(RPC_CHANNELS.preferences.GET_USER_NOTE_ENTRIES, async (ctx) => {
     const key = await contextKey(ctx.webContentsId)
     if (!key) return []
+    // POO-260 U-C10：已登录且运营开 → 备注冻结，管理面为唯一查看处（空清单）。
+    if (legacyNotesFrozen(key)) return []
     return getUserNoteEntries(key)
   })
 
@@ -118,6 +151,8 @@ export function registerFirstRunHandlers(server: RpcServer, deps: FirstRunHandle
       || typeof entry.updatedAt !== 'number' || !Number.isFinite(entry.updatedAt)) {
       throw new Error('FIRST_RUN_NOTE_INVALID')
     }
+    // POO-260 U-C10：已登录且运营开 → 备注写通道冻结（管理面取代手写入口）。
+    if (legacyNotesFrozen(key)) throw new Error('MEMORY_CHANNEL_OWNS_NOTES')
     return upsertUserNoteEntry(key, {
       id: entry.id,
       text: entry.text,
@@ -133,6 +168,8 @@ export function registerFirstRunHandlers(server: RpcServer, deps: FirstRunHandle
     if (typeof rawId !== 'string' || rawId.length === 0) {
       throw new Error('FIRST_RUN_NOTE_INVALID')
     }
+    // POO-260 U-C10：已登录且运营开 → 备注删通道冻结（删除走记忆管理面回收站）。
+    if (legacyNotesFrozen(key)) throw new Error('MEMORY_CHANNEL_OWNS_NOTES')
     return deleteUserNoteEntry(key, rawId)
   })
 
@@ -309,6 +346,22 @@ export function maybeStartFirstInsightRun(input: {
       billingScope: scopeArg,
     }),
     getDismissedIds: () => getDismissedInsightIds(key),
+    // POO-260 U-C9：记忆通道接通（已登录＋运营开＋该空间开关缓存为开）→
+    // 产出改道记忆沉淀链路（批量应用、sourceKind='insight'、指纹抑制命中
+    // 不入库）。开关缓存未知/为关 → 不提供接缝，走原 notesByContext 路径
+    // （缓存未知是瞬态——开关刷新挂在 SYNC_CONNECTIONS/提交空间/前台，下
+    // 次运行按事实走；旧数据由迁移并入云端，不丢）。
+    writeToMemory: memoryChannelActiveFor(key, triple.productSpaceId)
+      ? async insightEntries => {
+        const client = await resolveMemoryAdminClient(triple.accountId, triple.productSpaceId)
+        if (!client) throw new Error('memory admin client unavailable')
+        return await applyInsightEntriesToMemory({
+          client,
+          spaceKey: { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
+          entries: insightEntries.map(entry => ({ id: entry.id, text: entry.text })),
+        })
+      }
+      : undefined,
     getRunCount: () => getSetupEntry(key).insightRunCount ?? 0,
     reserveRun: () => {
       updateSetupEntry(key, { insightRunCount: (getSetupEntry(key).insightRunCount ?? 0) + 1 })
