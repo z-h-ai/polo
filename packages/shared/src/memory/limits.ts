@@ -62,3 +62,29 @@ export const MEMORY_ENTRY_TITLE_MAX_CHARS = 200;
 export const MEMORY_ENTRY_BODY_MAX_CHARS = 2000;
 /** 历史会话提炼上限（超限按句界截断并标记）。 */
 export const MEMORY_DIGEST_MAX_CHARS = 1000;
+
+// ── 沉淀漏斗与排水（D3 r2 机制 2/4/6）────────────────────────────────────
+
+/** 单次采集快照字符上限（超限保尾部、丢头部，写 snapshot_truncated）。 */
+export const MEMORY_SNAPSHOT_MAX_CHARS = 12000;
+/** 排除集上限（先入先出）。 */
+export const MEMORY_EXCLUDED_CAP = 500;
+/** 待提炼记录过期时限（7 天）。 */
+export const MEMORY_PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** 边界后排水延迟（每来一个边界重置）。 */
+export const MEMORY_DRAIN_DELAY_MS = 15 * 1000;
+/** 提取候选预取上限（关键词检索命中）。 */
+export const MEMORY_EXTRACT_CANDIDATE_LIMIT = 20;
+/** 提取时当前项目 ongoing 清单上限。 */
+export const MEMORY_EXTRACT_ONGOING_LIMIT = 30;
+/** 提取时抑制清单上限。 */
+export const MEMORY_EXTRACT_SUPPRESSION_LIMIT = 200;
+/** 失败退避步长（1m/5m/15m/30m；第 5 次失败落 failed）。 */
+export const MEMORY_EXTRACT_BACKOFF_STEPS_MS: readonly number[] = [
+  60 * 1000,
+  5 * 60 * 1000,
+  15 * 60 * 1000,
+  30 * 60 * 1000,
+];
+/** 失败次数上限（含首次；≥5 次 → failed）。 */
+export const MEMORY_EXTRACT_MAX_ATTEMPTS = 5;
