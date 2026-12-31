@@ -239,6 +239,18 @@ export async function invokeCapability(input: CapabilityInvokeInput): Promise<Ca
     auditRow('denied', { errorCode: refusal.error })
     return refusal
   }
+  // 工作区声明复核（审查 P3-1）：CLI 入参 --workspace 与执行 scope 的工作区
+  // 不一致即拒——EXT_ACCESS_WORKSPACE_REQUIRED 由此落地（此前全仓无生产点，
+  // 该字段只校验不使用）。缺省不带 = 用 scope 工作区（facade 出口不带，
+  // 零影响）；不进执行器 args，执行器恒落 scope 工作区。
+  if (input.workspaceId !== undefined && input.workspaceId !== scope.workspaceId) {
+    const refusal = failResult(
+      'EXT_ACCESS_WORKSPACE_REQUIRED',
+      `请求的工作区与当前活动工作区不一致（请求 ${input.workspaceId}，活动 ${scope.workspaceId}），能力调用被拒绝（先切换到目标工作区，或去掉 --workspace）`,
+    )
+    auditRow('denied', { errorCode: refusal.error })
+    return refusal
+  }
   const projectId = input.caller.kind === 'chat'
     ? (gateDeps.resolveChatProjectId?.(input.caller.sessionId) ?? null)
     : null

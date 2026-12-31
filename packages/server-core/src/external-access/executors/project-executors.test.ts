@@ -657,6 +657,27 @@ describe('project executors — fileEditPolicy 与入参校验（AC-C4-11/12）'
     expect(data2.colleagues.map(colleague => colleague.accountId)).toEqual(['user-2'])
     expect(data2.nextCursor).toBeNull()
   })
+
+  it('审查 P3-2：colleague_search 不分大小写（大写查询命中小写/混合大小写名，对齐渲染侧 useProjectColleagues）', async () => {
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listOrganizationColleagues: async () => ({
+        contractVersion: PROJECT_CONTRACT_VERSION,
+        organizationEnterpriseId: ORG_ID,
+        colleagues: [
+          { accountId: 'user-10', displayName: 'alex chen', organizationRole: 'member', avatarUrl: null },
+          { accountId: 'user-11', displayName: 'Alex Chen', organizationRole: 'member', avatarUrl: null },
+          { accountId: 'user-12', displayName: null, organizationRole: 'member', avatarUrl: null },
+        ],
+      }),
+    })
+    const result = await call('project.colleagueSearch', { projectId: PROJECT_ID, q: 'ALEX', limit: 10 }, execCtx())
+    expect(result.ok).toBe(true)
+    const data = result.data as { colleagues: Array<{ accountId: string }>; total: number }
+    // 大写 q 同时命中小写与混合大小写 displayName；null 显示名仍不命中。
+    expect(data.total).toBe(2)
+    expect(data.colleagues.map(colleague => colleague.accountId)).toEqual(['user-10', 'user-11'])
+  })
 })
 
 describe('project executors — 变更推送恰一次（AC-C4-8/14）', () => {

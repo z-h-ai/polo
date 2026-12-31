@@ -117,4 +117,12 @@ export interface CapabilityInvokeInput {
   args: unknown
   caller: CapabilityCaller
   confirm: CapabilityConfirmContext
+  /**
+   * 工作区声明（审查 P3-1 落地）：extAccess:invoke 把入参
+   * `--workspace`（补丁 25 取值顺序 --workspace → pair 文件）原样带来，
+   * host 消费——与执行 scope 的 workspaceId 不一致即拒
+   * EXT_ACCESS_WORKSPACE_REQUIRED（首个生产点）；缺省不带 = 落在
+   * scope 工作区（facade 出口不带，零影响）。不进执行器 args。
+   */
+  workspaceId?: string
 }
