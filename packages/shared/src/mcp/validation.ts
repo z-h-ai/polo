@@ -125,8 +125,17 @@ export interface McpValidationConfig {
  * P2-2: the stdio catch now runs the SAME pattern over the error text + the
  * stderr tail, so a stdio server answering "unauthorized" on stderr lands in
  * the needs-auth bucket instead of the network bucket).
+ *
+ * POO-637 卡C e2e 缺口: SDK 1.25.x with no authProvider turns a 401 into
+ * `Streamable HTTP error: Error POSTing to endpoint: <response body>` — the
+ * status code never appears in the message, so the credential words must be
+ * caught from the body text that rides inline after the colon (the same
+ * applies to the GET-to-endpoint shape). Hence the extended invalid
+ * key/token family below; the `\b401\b` numeric match is kept for bodies
+ * that do echo the code.
  */
-const NEEDS_AUTH_ERROR_PATTERN = /\b401\b|\b403\b|unauthorized|forbidden|authentication/i;
+const NEEDS_AUTH_ERROR_PATTERN =
+  /\b401\b|\b403\b|unauthorized|forbidden|authentication|invalid[ _-]?(api[ _-]?)?key|invalid[ _-]?(access[ _-]?)?token/i;
 
 /**
  * POO-637 评审修复 P2-4: the query string of an MCP URL can carry the seat
@@ -145,6 +154,12 @@ function stripUrlForDebug(urlString: string): string {
 /**
  * Map a low-level connection error to a user-actionable result.
  * Heuristic — keep simple, the underlying message is preserved as the source of truth.
+ *
+ * The SDK folds the HTTP response body into the error message after the colon
+ * (`Error POSTing to endpoint: <body>`, GET shape alike), so running
+ * NEEDS_AUTH_ERROR_PATTERN over the full message already covers the body text —
+ * no shape-specific extraction, and the bucket priority / return shape below is
+ * unchanged.
  */
 function classifyConnectionError(err: unknown): McpValidationResult {
   const message = err instanceof Error ? err.message : String(err);

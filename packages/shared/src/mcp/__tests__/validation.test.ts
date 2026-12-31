@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import { validateStdioMcpConnection } from '../validation.ts'
+import { validateMcpConnection, validateStdioMcpConnection } from '../validation.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FIXTURE = (name: string) => join(HERE, 'fixtures', name)
@@ -146,6 +146,75 @@ describe('validateStdioMcpConnection', () => {
       })
       expect(result.success).toBe(false)
       expect(result.errorType).toBe('failed')
+    },
+    15000,
+  )
+})
+
+// ============================================================
+// HTTP error classification (POO-637 卡C e2e 缺口)
+//
+// MCP SDK 1.25.x with no authProvider throws
+//   `Streamable HTTP error: Error POSTing to endpoint: <response body>`
+// on a 401 — the status code never appears in the message, so the
+// credential words live only in the body text. The classifier must read
+// them there, exactly like the stdio catch reads the stderr tail.
+// ============================================================
+describe('validateMcpConnection HTTP error classification', () => {
+  /** Stub that answers every request (initialize POST etc.) with `status` + `body`. */
+  const serve = (status: number, body: string) =>
+    Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => new Response(body, { status, headers: { 'content-type': 'application/json' } }),
+    })
+
+  it(
+    'classifies a 401 whose SDK message only names the credential in the body as needs-auth',
+    async () => {
+      const server = serve(401, '{"message":"invalid api key"}')
+      try {
+        const result = await validateMcpConnection({ mcpUrl: server.url.href })
+        expect(result.success).toBe(false)
+        // Proves we exercised the real SDK path: message carries the endpoint-POST
+        // shape with the body inline and NO status code.
+        expect(result.error).toContain('Error POSTing to endpoint')
+        expect(result.error).toContain('invalid api key')
+        expect(result.error).not.toContain('401')
+        expect(result.errorType).toBe('needs-auth')
+      } finally {
+        await server.stop(true)
+      }
+    },
+    15000,
+  )
+
+  it(
+    'keeps a classic "401 Unauthorized" body in needs-auth (原有路径不回归)',
+    async () => {
+      const server = serve(401, '401 Unauthorized')
+      try {
+        const result = await validateMcpConnection({ mcpUrl: server.url.href })
+        expect(result.success).toBe(false)
+        expect(result.errorType).toBe('needs-auth')
+      } finally {
+        await server.stop(true)
+      }
+    },
+    15000,
+  )
+
+  it(
+    'keeps non-credential bodies (upstream timeout) out of needs-auth (不误归)',
+    async () => {
+      const server = serve(401, '{"message":"upstream timeout"}')
+      try {
+        const result = await validateMcpConnection({ mcpUrl: server.url.href })
+        expect(result.success).toBe(false)
+        expect(result.errorType).toBe('failed')
+      } finally {
+        await server.stop(true)
+      }
     },
     15000,
   )
