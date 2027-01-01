@@ -73,28 +73,45 @@ export async function applyInsightEntriesToMemory(input: {
     }));
   const kept = input.entries.filter(entry => !isMemorySuppressed(entry.text, suppressions, entry.id));
   const suppressed = input.entries.length - kept.length;
+  // 批 3 终轮 P2-i：抑制面在批量前如实记（suppressed）；'ok' 只在批量成功后
+  // 记（此前批量前就记 ok，写入失败时日志仍 ok——失真）。
   appendLog?.({
     v: 1,
     ts: Date.now(),
     kind: 'insight',
     spaceKey,
-    outcome: suppressed > 0 ? 'suppressed' : 'ok',
+    outcome: suppressed > 0 ? 'suppressed' : 'pending',
     ids: input.entries.map(entry => entry.id),
   });
   if (kept.length === 0) return { applied: 0, suppressed };
-  const applied = await client.batchApplyEntries(spaceKey.productSpaceId, {
-    items: kept.map(entry => ({
-      layer: 'global',
-      category: 'background',
-      title: insightEntryTitle(entry.text),
-      body: entry.text,
-      origin: 'system',
-      sourceKind: 'insight',
-      sourceKey: insightEntrySourceKey(spaceKey.productSpaceId, entry.id),
-    })),
-    sourceKeyPrefix: 'insight',
-    cost: { cost: null, costSource: 'unavailable' },
-  });
+  let applied: Awaited<ReturnType<MemoryAdminClient['batchApplyEntries']>>;
+  try {
+    applied = await client.batchApplyEntries(spaceKey.productSpaceId, {
+      items: kept.map(entry => ({
+        layer: 'global',
+        category: 'background',
+        title: insightEntryTitle(entry.text),
+        body: entry.text,
+        origin: 'system',
+        sourceKind: 'insight',
+        sourceKey: insightEntrySourceKey(spaceKey.productSpaceId, entry.id),
+      })),
+      sourceKeyPrefix: 'insight',
+      cost: { cost: null, costSource: 'unavailable' },
+    });
+  } catch (error) {
+    // 批 3 终轮 P2-i：失败如实记 error（绝不留 ok）再抛——引擎侧按失败语义处理。
+    appendLog?.({
+      v: 1,
+      ts: Date.now(),
+      kind: 'insight',
+      spaceKey,
+      outcome: 'error',
+      ids: kept.map(entry => entry.id),
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
   // unchanged（sourceKey 重放/归一化重复）视作已入库（幂等命中，不重复计数）。
   const appliedCount = applied.created.length + applied.updated.length + applied.unchanged.length;
   appendLog?.(withMemoryLogCost({

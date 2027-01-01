@@ -211,6 +211,17 @@ export async function runMigrationIfNeeded(input: {
   const accountId = spaceKey.accountId;
   const state = readMigrationState(host.stateDir);
   const record = state[sources.contextKey] ?? { contextNotesDone: false, deviceNotesDone: false, dismissedDone: false };
+  // 批 3 终轮 P2-j：本地扫描前置——步 1 无事（notes 空）且步 2/3 已 done 时，
+  // 不 resolveClient（每排水轮省一次登录态解析）、不动 preferences.json
+  // （此前每次都调 clearContextNotes 写盘一次）。
+  const localNotes = sources.listContextNotes().filter(note => note.text.trim().length > 0);
+  const allDoneAndNothingToScan = record.contextNotesDone
+    && record.deviceNotesDone
+    && record.dismissedDone
+    && localNotes.length === 0;
+  if (allDoneAndNothingToScan) {
+    return { ran: false, completed: true };
+  }
   const client = await host.resolveClient({ accountId, productSpaceId: spaceKey.productSpaceId });
   if (!client) {
     return { ran: false };
@@ -224,7 +235,7 @@ export async function runMigrationIfNeeded(input: {
   // 下次触发照样收走；幂等键 migration:note:<id> 保证重放不重复。
   {
     try {
-      const notes = sources.listContextNotes().filter(note => note.text.trim().length > 0);
+      const notes = localNotes;
       if (notes.length > 0) {
         const items = notes.map(note => ({
           layer: 'global',
@@ -244,7 +255,11 @@ export async function runMigrationIfNeeded(input: {
         });
       }
       // 写入成功（含空清单）→ 清空本 context（MEM-38）；其他账号 context 原样。
-      sources.clearContextNotes();
+      // 终轮 P2-j：本地无备注且已完成过 → 不再写 preferences.json（每排水轮
+      // 空写一次盘已省）。
+      if (notes.length > 0 || !record.contextNotesDone) {
+        sources.clearContextNotes();
+      }
       record.contextNotesDone = true;
     } catch (error) {
       host.appendLog({

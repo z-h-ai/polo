@@ -14,13 +14,9 @@ export type MemoryManageVisibility = boolean | undefined
 
 export const memoryManageVisibilityAtom = atom<MemoryManageVisibility>(undefined)
 
-const refreshCounterAtom = atom(0)
-
-/** 请求一次可见性刷新（SYNC_CONNECTIONS/登录态变化等场景重取）。 */
-export const refreshMemoryManageVisibilityAtom = atom(null, (get, set) => {
-  set(refreshCounterAtom, get(refreshCounterAtom) + 1)
-})
-
+// 批 3 终轮 P2-h：refreshCounterAtom＋refreshMemoryManageVisibilityAtom 删除
+// ——零调用方（重取面由 hook 内的 LLM_Connection:changed 订阅＋accountId
+// effect deps 承载，本文件 P2-l 已闭环）。
 let refreshSeq = 0
 
 /**
@@ -32,7 +28,6 @@ let refreshSeq = 0
  */
 export function useMemoryManageVisibility(accountId?: string | null): MemoryManageVisibility {
   const visibility = useAtomValue(memoryManageVisibilityAtom)
-  const refreshCounter = useAtomValue(refreshCounterAtom)
   const setVisibility = useSetAtom(memoryManageVisibilityAtom)
   useEffect(() => {
     let cancelled = false
@@ -58,6 +53,6 @@ export function useMemoryManageVisibility(accountId?: string | null): MemoryMana
       cancelled = true
       unsubscribe?.()
     }
-  }, [refreshCounter, accountId, setVisibility])
+  }, [accountId, setVisibility])
   return visibility
 }

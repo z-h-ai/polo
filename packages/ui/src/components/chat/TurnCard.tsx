@@ -447,8 +447,9 @@ export interface TurnCardProps {
   onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
   /** POO-260 U-C12: open ONE history digest's source session (the host
    * navigates + top-aligns the user message, 原则 22). Returning false (or
-   * absent) → the row shows the notOnDevice hint instead. */
-  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean
+   * absent) → the row shows the notOnDevice hint instead. May be async
+   * （批 3 终轮 P1：host 先内存后存储两级解析）. */
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean | Promise<boolean>
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */

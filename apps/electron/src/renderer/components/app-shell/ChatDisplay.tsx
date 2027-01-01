@@ -3215,10 +3215,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         // adapted onto the loose chip callback shape.
                         onOpenProjectAsset={handleOpenProjectAssetForTurn}
                         onOpenProjectEntry={handleOpenProjectEntryForTurn}
-                        // POO-260 U-C6/U-C12 先位: the memory reference row
-                        // （注入 ∪ 工具命中；批 3 接数据链与点击回链）。
+                        // POO-260 U-C12: the memory reference row（注入 ∪
+                        // 工具命中）。批 3 终轮 P1：回链 handler 补挂——此前
+                        // 只挂 onOpenMemoryEntry，历史提炼项点击时 handler
+                        // undefined、恒走 notOnDevice（P1-4/P1-5 生产不可达）。
                         memoryReferences={turn.response?.messageId ? stampedMemoryReferencesByMessageId[turn.response.messageId] : undefined}
                         onOpenMemoryEntry={onOpenMemoryEntry}
+                        onOpenHistorySession={onOpenHistorySession}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.
                         chatTransferProgressByToolUseId={chatTransferProgressByToolUseId}

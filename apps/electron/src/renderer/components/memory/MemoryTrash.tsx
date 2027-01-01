@@ -17,6 +17,7 @@ export function MemoryTrash({ onChanged, onBack }: {
   const { t } = useTranslation()
   const [items, setItems] = React.useState<MemoryEntryDto[] | null>(null)
   const [error, setError] = React.useState<{ code: string; message: string } | null>(null)
+  const [total, setTotal] = React.useState<number | undefined>(undefined)
   const [loading, setLoading] = React.useState(false)
   const [restoringId, setRestoringId] = React.useState<string | null>(null)
 
@@ -30,6 +31,8 @@ export function MemoryTrash({ onChanged, onBack }: {
         return
       }
       setItems(outcome.data.items)
+      // 批 3 终轮 P2-k：回收站截断提示（P2-e 唯一例外补齐）。
+      setTotal(outcome.data.total)
     } finally {
       setLoading(false)
     }
@@ -88,7 +91,13 @@ export function MemoryTrash({ onChanged, onBack }: {
           {t('memory.manage.trash.empty')}
         </p>
       ) : (
-        <ul className="m-0 min-h-0 list-none space-y-[8px] overflow-y-auto p-0">
+        <>
+          {total !== undefined && total > items!.length && (
+            <p className="m-0 text-[12px] text-muted-foreground" data-testid="memory-trash-truncated">
+              {t('memory.manage.truncated', { shown: items!.length, total })}
+            </p>
+          )}
+          <ul className="m-0 min-h-0 list-none space-y-[8px] overflow-y-auto p-0">
           {items!.map(entry => (
             <li key={entry.id} className="rounded-2xl border border-border bg-surface px-[16px] py-[12px]">
               <div className="flex items-start justify-between gap-[12px]">
@@ -111,7 +120,8 @@ export function MemoryTrash({ onChanged, onBack }: {
               </div>
             </li>
           ))}
-        </ul>
+          </ul>
+        </>
       )}
     </section>
   )

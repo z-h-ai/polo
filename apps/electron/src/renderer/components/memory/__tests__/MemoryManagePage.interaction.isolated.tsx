@@ -293,35 +293,49 @@ describe('U-C11 页头开关（服务端为准）与说明文案', () => {
     expect(text).toContain('关闭开关不清数据')
   })
 
-  it('已归档视图可达＋恢复（批 3 复查 P2-i）', async () => {
+  it('已归档视图可达；恢复标注「暂不可恢复」（批 3 复查 P2-i＋终轮 P2-c：admin restore 只收 trashed）', async () => {
     script.capabilities = { featureEnabled: true, enabled: true, counts: { entries: 1, trashed: 0, history: 0 } }
     script.entries = [baseEntry({ id: 'a-1', status: 'archived', title: '被归档的条目' })]
     render(tree())
     fireEvent.click(await waitFor(() => screen.getByTestId('memory-manage-status-archived')))
-    fireEvent.click(await waitFor(() => screen.getByTestId('memory-archived-restore-a-1')))
-    await waitFor(() => expect(calls.restored).toEqual(['a-1']))
+    // 归档卡如实标注（无必 404 的按钮）；不发起恢复调用。
+    await waitFor(() => expect(screen.getByTestId('memory-archived-restore-unavailable-a-1')).toBeTruthy())
+    expect(calls.restored).toEqual([])
   })
 
   it('整理记录/抑制清单故障面带重试按钮（批 3 复查 P2-f）', async () => {
-    script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
-    script.entries = []
-    // 让工具层取数失败：suppressions/runs 走失败脚本。
-    script.runs = undefined
-    window.electronAPI.memoryListOrganizeRuns = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
-    window.electronAPI.memoryListSuppressions = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
-    render(tree())
-    fireEvent.click(await waitFor(() => screen.getByTestId('memory-manage-tools-toggle')))
-    await waitFor(() => expect(screen.getByTestId('memory-organize-retry')).toBeTruthy())
-    expect(screen.getByTestId('memory-suppressions-retry')).toBeTruthy()
+    // 终轮 P2-f：覆盖 electronAPI 前存原件、finally 还原——后续用例不依赖
+    // 执行顺序。
+    const originalRuns = window.electronAPI.memoryListOrganizeRuns
+    const originalSuppressions = window.electronAPI.memoryListSuppressions
+    try {
+      script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
+      script.entries = []
+      script.runs = undefined
+      window.electronAPI.memoryListOrganizeRuns = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
+      window.electronAPI.memoryListSuppressions = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
+      render(tree())
+      fireEvent.click(await waitFor(() => screen.getByTestId('memory-manage-tools-toggle')))
+      await waitFor(() => expect(screen.getByTestId('memory-organize-retry')).toBeTruthy())
+      expect(screen.getByTestId('memory-suppressions-retry')).toBeTruthy()
+    } finally {
+      window.electronAPI.memoryListOrganizeRuns = originalRuns
+      window.electronAPI.memoryListSuppressions = originalSuppressions
+    }
   })
 
   it('settings 取数失败 → 显式错误面（批 3 复查 P2-h）', async () => {
-    script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
-    script.entries = []
-    window.electronAPI.memoryGetSettings = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
-    render(tree())
-    await waitFor(() => expect(screen.getByTestId('memory-manage-settings-error')).toBeTruthy())
-    expect(screen.getByTestId('memory-manage-settings-error').textContent).toContain('重试')
+    const originalSettings = window.electronAPI.memoryGetSettings
+    try {
+      script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
+      script.entries = []
+      window.electronAPI.memoryGetSettings = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
+      render(tree())
+      await waitFor(() => expect(screen.getByTestId('memory-manage-settings-error')).toBeTruthy())
+      expect(screen.getByTestId('memory-manage-settings-error').textContent).toContain('重试')
+    } finally {
+      window.electronAPI.memoryGetSettings = originalSettings
+    }
   })
 
   it('列表故障 → 显式错误面＋重试（绝不折叠成空列表）', async () => {

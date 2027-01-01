@@ -84,14 +84,25 @@ function makeSources(state: FakeSourcesState, contextKey: string): MemoryMigrati
   };
 }
 
-function makeHost(client: MemoryAdminClient, stateDir: string, personalSpaceId: string | null = PERSONAL_SPACE_ID): MemoryMigrationHost {
-  return {
-    now: () => Date.now(),
-    resolveClient: async () => client,
-    resolvePersonalSpaceId: () => personalSpaceId,
-    appendLog: () => {},
-    stateDir,
-  };
+function makeHost(client: MemoryAdminClient, stateDir: string, personalSpaceId: string | null = PERSONAL_SPACE_ID): MemoryMigrationHost & { logs: MemoryMigrationLogSpy[] } {
+  // 批 3 终轮 P2-e：appendLog 落数组供断言（id@ts 原时间戳钉）。
+  const logs: MemoryMigrationLogSpy[] = [];
+  return Object.assign<MemoryMigrationHost, { logs: MemoryMigrationLogSpy[] }>(
+    {
+      now: () => Date.now(),
+      resolveClient: async () => client,
+      resolvePersonalSpaceId: () => personalSpaceId,
+      appendLog: entry => logs.push({ kind: entry.kind, outcome: entry.outcome as string, ids: (entry.ids ?? []) as string[] }),
+      stateDir,
+    },
+    { logs },
+  );
+}
+
+interface MemoryMigrationLogSpy {
+  kind: string
+  outcome: string
+  ids: string[]
 }
 
 function contextKeyOf(account: string, space: string): string {
@@ -118,6 +129,10 @@ describe('U-C10 迁移三步幂等', () => {
     const first = await runMigrationIfNeeded({ host, sources, spaceKey: SPACE });
     expect(first.ran).toBe(true);
     expect(first.migratedNotes).toBe(2);
+    // 终轮 P2-e：原 updatedAt 入内部记录（id@ts；fake 源没有 updatedAt → @0）。
+    const okLog = host.logs.find(log => log.kind === 'migration' && log.outcome === 'ok' && log.ids.some(id => id.startsWith('migration-log-') || id.includes('@')));
+    expect(okLog).toBeDefined();
+    expect(okLog!.ids.some(id => id === 'note-1@0')).toBe(true);
     expect(first.migratedDeviceNoteSegments).toBe(2);
     expect(first.migratedSuppressions).toBe(2);
     expect(first.completed).toBe(true);
@@ -130,13 +145,13 @@ describe('U-C10 迁移三步幂等', () => {
     // 步 3 exact_fingerprint 抑制。
     expect(suppressionCalls.map(call => call.fingerprint)).toEqual(['fp-insight-1', 'fp-insight-2']);
 
-    // 第二轮（批 3 复查 P1-9：步 1 每次重扫本地 notesByContext——空才跳过；
-    // 步 2/3 仍被各自 done 门挡住）→ ran:true 但零写入（条数不变）。
+    // 第二轮（批 3 终轮 P2-j：本地扫描前置——notes 空＋三步全 done → 不
+    // resolveClient、零写入、零盘写）。孤儿重扫语义仍在：notes 非空即重迁。
     const sourcesAfterClear: FakeSourcesState = { ...sourcesState, contextNotes: [], clearedContexts: [] };
     const second = await runMigrationIfNeeded({ host, sources: makeSources(sourcesAfterClear, contextKeyOf('acc', 'space-1')), spaceKey: SPACE });
-    expect(second.ran).toBe(true);
+    expect(second.ran).toBe(false);
     expect(second.completed).toBe(true);
-    expect(batchCalls.length).toBe(2); // 只有第一轮的两步批量（重扫为空零写入）
+    expect(batchCalls.length).toBe(2); // 只有第一轮的两步批量
     expect(suppressionCalls.length).toBe(2);
   });
 
@@ -319,11 +334,12 @@ const client = {
     return { created: input.items.map((item, i) => ({ id: 'e' + i })), updated: [], unchanged: [], suppressed: [], digest: null };
   },
 };
+const logs = [];
 const host = {
   now: () => Date.now(),
   resolveClient: async () => client,
   resolvePersonalSpaceId: () => null,
-  appendLog: () => {},
+  appendLog: entry => logs.push({ kind: entry.kind, ids: entry.ids ?? [] }),
 };
 const outcome = await runMigrationIfNeeded({
   host,
@@ -332,7 +348,7 @@ const outcome = await runMigrationIfNeeded({
 });
 const { readFileSync } = await import('node:fs');
 const prefs = JSON.parse(readFileSync(process.env.POLO_AI_CONFIG_DIR + '/preferences.json', 'utf8'));
-console.log(JSON.stringify({ outcome, batchCalls, afterA: (prefs.notesByContext[ctxA] ?? []).length, afterB: (prefs.notesByContext[${JSON.stringify(ctxB)}] ?? []).length }));
+console.log(JSON.stringify({ outcome, batchCalls, logs, afterA: (prefs.notesByContext[ctxA] ?? []).length, afterB: (prefs.notesByContext[${JSON.stringify(ctxB)}] ?? []).length }));
 `],
       {
         env: { ...process.env, POLO_AI_CONFIG_DIR: dir },
@@ -346,6 +362,7 @@ console.log(JSON.stringify({ outcome, batchCalls, afterA: (prefs.notesByContext[
     const result = JSON.parse(run.stdout.toString().trim()) as {
       outcome: { ran: boolean; migratedNotes?: number; completed?: boolean }
       batchCalls: Array<{ spaceId: string; items: Array<{ sourceKey?: string; body: string }> }>
+      logs: Array<{ kind: string; ids: string[] }>
       afterA: number
       afterB: number
     };
@@ -358,7 +375,11 @@ console.log(JSON.stringify({ outcome, batchCalls, afterA: (prefs.notesByContext[
     // 清空只发生在当前 context；另一 context 原样不动。
     expect(result.afterA).toBe(0);
     expect(result.afterB).toBe(1);
-    // 原 updatedAt 入内部记录（批 3 复查 P1-9：ids 形如 id@ts）——真实面验证。
+    // 终轮 P2-e：原 updatedAt 透传进内部记录——ids 形如 id@ts（迁移 ok 行）。
+    const migrationOk = result.logs.filter(log => log.kind === 'migration' && log.ids.some(id => id.includes('@')));
+    expect(migrationOk.length).toBeGreaterThan(0);
+    expect(migrationOk[0]!.ids).toContain('real-1@111');
+    expect(migrationOk[0]!.ids).toContain('real-2@222');
   });
 
   it('生产源适配器绑定真实 preferences 存储（contextKey 维度；清空写入走真实 updatePreferences）', () => {

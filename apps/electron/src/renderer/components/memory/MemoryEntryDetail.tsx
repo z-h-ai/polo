@@ -17,6 +17,7 @@ const KIND_KEYS: Record<string, string> = {
   create: 'memory.manage.detail.kind.create',
   edit: 'memory.manage.detail.kind.edit',
   restore: 'memory.manage.detail.kind.restore',
+  archive: 'memory.manage.detail.kind.archive',
   organize_merge: 'memory.manage.detail.kind.organize_merge',
   organize_archive: 'memory.manage.detail.kind.organize_archive',
 }
@@ -47,15 +48,18 @@ export function MemoryEntryDetail({ detail, localeTag, onChanged, onClose }: {
   const [titleDraft, setTitleDraft] = React.useState(entry.title ?? '')
   const [bodyDraft, setBodyDraft] = React.useState(entry.body)
   const [saving, setSaving] = React.useState(false)
-  const [conflict, setConflict] = React.useState(false)
   // 批 3 复查 P1-6：detail 被页面重取（fresh revision）后同步草稿与冲突态——
   // 否则保存后抽屉仍显旧正文、409 后没有可重试的现值。
+  // 批 3 终轮 P2-d：冲突横幅在挂时**不覆盖草稿**（用户的编辑不因重取丢失，
+  // 横幅保留）；应用服务端现值必须显式（「采用当前内容」按钮）。
   React.useEffect(() => {
+    if (conflict) return
     setTitleDraft(entry.title ?? '')
     setBodyDraft(entry.body)
-    setConflict(false)
   }, [entry.id, entry.revision, entry.title, entry.body])
 
+  // 终轮 P2-d：冲突态（横幅保留＋草稿不覆盖＋显式采用现值）。
+  const [conflict, setConflict] = React.useState(false)
   const currentRevision = entry.revision
   const fail = (code: string, message: string): void => {
     if (code === 'pm_revision_conflict') {
@@ -154,9 +158,22 @@ export function MemoryEntryDetail({ detail, localeTag, onChanged, onClose }: {
       {editing ? (
         <div className="space-y-[8px]">
           {conflict && (
-            <p className="m-0 rounded-lg bg-warning-10 px-[10px] py-[8px] text-[12px] text-foreground-70" data-testid="memory-entry-detail-conflict">
-              {t('memory.manage.detail.conflict')}
-            </p>
+            <div className="space-y-[6px] rounded-lg bg-warning-10 px-[10px] py-[8px]" data-testid="memory-entry-detail-conflict">
+              <p className="m-0 text-[12px] text-foreground-70">{t('memory.manage.detail.conflict')}</p>
+              {/* 终轮 P2-d：显式采用服务端现值（草稿不因重取被悄悄覆盖）。 */}
+              <button
+                type="button"
+                onClick={() => {
+                  setConflict(false)
+                  setTitleDraft(entry.title ?? '')
+                  setBodyDraft(entry.body)
+                }}
+                className="rounded-md border border-border bg-surface px-[8px] py-[3px] text-[12px] text-accent hover:bg-foreground-5"
+                data-testid="memory-entry-detail-conflict-adopt"
+              >
+                {t('memory.manage.detail.conflictAdopt')}
+              </button>
+            </div>
           )}
           <input
             value={titleDraft}

@@ -111,6 +111,19 @@ export function MemoryManagePage() {
     if (!outcome.ok) return null
     return outcome.data
   }, [])
+  // 批 3 终轮 P2-a：详情取数失败不再静默（无抽屉无错误无重试）——错误面
+  // ＋重试（重试＝再点一次条目或点重试按钮）。
+  const [detailError, setDetailError] = React.useState<{ entryId: string; message: string } | null>(null)
+
+  const openDetail = async (entry: MemoryEntryDto): Promise<void> => {
+    setDetailError(null)
+    const loaded = await loadDetail(entry.id)
+    if (loaded) {
+      setDetail(loaded)
+      return
+    }
+    setDetailError({ entryId: entry.id, message: t('memory.manage.unavailable') })
+  }
 
   const loadEntries = React.useCallback(async (): Promise<void> => {
     // P2-g：竞态守卫序号在 try 外声明（finally 里也要读）。
@@ -148,18 +161,6 @@ export function MemoryManagePage() {
     const timer = setTimeout(() => { void loadEntries() }, 300)
     return () => clearTimeout(timer)
   }, [loadEntries, section, showTrash])
-
-  // P2-i：已归档条目恢复（expectedRevision 乐观锁；回列表）。
-  const restoreArchived = async (entry: MemoryEntryDto): Promise<void> => {
-    const outcome = await window.electronAPI.memoryRestoreEntry({ entryId: entry.id, expectedRevision: entry.revision })
-    if (!outcome.ok) {
-      toast.error(t('memory.manage.unavailable'), { description: outcome.message })
-      return
-    }
-    toast.success(t('memory.manage.trash.restoreDone'))
-    void loadHeader()
-    void loadEntries()
-  }
 
   // ── 历史会话检索（只读；删除＝移出检索范围）────────────────────────────
   const [history, setHistory] = React.useState<MemoryHistoryDigestDto[] | null>(null)
@@ -204,11 +205,6 @@ export function MemoryManagePage() {
     }
     toast.success(t('memory.manage.history.trash'))
     void loadHistory()
-  }
-
-  const openDetail = async (entry: MemoryEntryDto): Promise<void> => {
-    const loaded = await loadDetail(entry.id)
-    if (loaded) setDetail(loaded)
   }
 
   const refreshAll = React.useCallback((): void => {
@@ -479,14 +475,13 @@ export function MemoryManagePage() {
                         </p>
                       </button>
                       {statusFilter === 'archived' && (
-                        <button
-                          type="button"
-                          onClick={() => { void restoreArchived(entry) }}
-                          className="mt-[6px] rounded-lg border border-border px-[10px] py-[4px] text-[12px] text-accent hover:bg-foreground-5"
-                          data-testid={`memory-archived-restore-${entry.id}`}
-                        >
-                          {t('memory.manage.trash.restore')}
-                        </button>
+                        // 批 3 终轮 P2-c：admin restore 只收 status==='trashed'
+        // （restore-version 又要求 active）——归档条目当下无可恢复端点，
+        // 如实标注「暂不可恢复」，不挂必 404 的按钮；「取消归档」语义已
+        // 记入 admin 待办随下批。
+                        <span className="mt-[6px] inline-block rounded-lg bg-foreground-5 px-[10px] py-[4px] text-[12px] text-muted-foreground" data-testid={`memory-archived-restore-unavailable-${entry.id}`}>
+                          {t('memory.manage.archivedRestoreUnavailable')}
+                        </span>
                       )}
                     </li>
                   ))}
@@ -494,6 +489,22 @@ export function MemoryManagePage() {
                 </>
               )}
             </div>
+            {detailError && !detail && (
+              <div className="rounded-2xl border border-dashed border-border px-[20px] py-[24px] text-center" data-testid="memory-detail-error">
+                <p className="m-0 text-[13px] text-muted-foreground">{t('memory.manage.error')}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = entries?.find(entry => entry.id === detailError.entryId)
+                    if (target) void openDetail(target)
+                  }}
+                  className="mt-[8px] rounded-lg border border-border px-[12px] py-[6px] text-[13px] text-accent hover:bg-foreground-5"
+                  data-testid="memory-detail-error-retry"
+                >
+                  {t('memory.manage.retry')}
+                </button>
+              </div>
+            )}
             {detail && (
               <MemoryEntryDetail
                 detail={detail}

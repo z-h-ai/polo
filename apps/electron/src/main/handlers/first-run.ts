@@ -328,7 +328,19 @@ export function maybeStartFirstInsightRun(input: {
   // 批 3 复查 P1-9：冻结事实（legacyNotesFrozen＝已登录＋运营开，与
   // resolveLegacyNotesFrozen 同一裁决）与「冻结且通道未接通」组合。
   const frozen = legacyNotesFrozen(triple.accountId)
-  const frozenAndInactive = frozen && !memoryChannelActiveFor(key, triple.productSpaceId)
+  // 批 3 终轮 P2-b：冻结且通道未接通 → 不启动引擎（额度留给通道接通后）——
+  // 此前照常搜连接器＋调 mini＋reserveRun、写入却 no-op，两个自动触发源每
+  // 次重试直到 2 次额度耗尽，该空间首识永远不会再经记忆链路入库。
+  if (frozen && !memoryChannelActiveFor(key, triple.productSpaceId)) {
+    appendMemoryLog({
+      v: 1,
+      ts: Date.now(),
+      kind: 'skip',
+      spaceKey: { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
+      outcome: 'frozen_channel_inactive',
+    })
+    return false
+  }
 
   const handle: FirstInsightRunHandle = startFirstInsightRun({
     contextKey: key,
@@ -363,10 +375,8 @@ export function maybeStartFirstInsightRun(input: {
     // 引擎写回的条目本机不可见、永不上云＝迁移后孤儿。通道未接通（开关缓存
     // 未知/为关）→ 不写也不 markInsightDone（本轮产出不落任何存储，如实）。
     // 未冻结（未登录/运营未配）→ 原 notesByContext 路径逐字保留（MEM-41）。
-    writeToMemory: frozenAndInactive
-      ? undefined
-      : memoryChannelActiveFor(key, triple.productSpaceId)
-        ? async insightEntries => {
+    writeToMemory: memoryChannelActiveFor(key, triple.productSpaceId)
+      ? async insightEntries => {
           const client = await resolveMemoryAdminClient(triple.accountId, triple.productSpaceId)
           if (!client) throw new Error('memory admin client unavailable')
           return await applyInsightEntriesToMemory({
@@ -382,17 +392,14 @@ export function maybeStartFirstInsightRun(input: {
     reserveRun: () => {
       updateSetupEntry(key, { insightRunCount: (getSetupEntry(key).insightRunCount ?? 0) + 1 })
     },
-    // 批 3 复查 P1-9：冻结且通道未接通 → 不 markInsightDone（本轮产出未落
-    // 任何存储；insightDoneAt 的卡片语义在该态本就隐藏，不虚报完成）。
-    markInsightDone: frozenAndInactive
-      ? () => {}
-      : () => {
-        updateSetupEntry(key, { insightDoneAt: Date.now() })
-      },
+    markInsightDone: () => {
+      updateSetupEntry(key, { insightDoneAt: Date.now() })
+    },
     readNotes: () => getUserNoteEntries(key),
-    // 批 3 复查 P1-9：冻结态（已登录＋运营开）禁止写 notesByContext——
-    // no-op（引擎产出不落本机冻结存储）。
-    writeInsightNotes: frozenAndInactive || frozen
+    // 批 3 复查 P1-9：冻结态禁止写 notesByContext——到这里必然通道已接通
+    // （frozenAndInactive 已在装配口 return false），writeInsightNotes 仅作
+    // 改道失败的安全兜底面，照旧 no-op 防孤儿。
+    writeInsightNotes: frozen
       ? () => {}
       : (insightEntries) => {
       // 修复轮（P2 replace 语义 + R2 repro c）: REPLACE the insight-sourced
