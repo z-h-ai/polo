@@ -133,8 +133,21 @@ export async function ensureConnectorPageVisible(main: CdpSession, timeoutMs = 3
   })()`).catch(() => false)
   if (visible) return
   await evaluate(main, 'location.reload()').catch(() => {})
-  await waitFor(main, '主页 home-app-hub（reload 后）', 30_000,
-    `Boolean(document.querySelector('[data-testid="home-app-hub"]'))`, 500)
+  // reload 后恢复的标签可能就是连接器页（窗口恢复含标签集）——等卡片可见或主页
+  // 出现，二者任一即继续；卡片可见时无需再走连接器行。
+  await waitFor(main, 'reload 后主页或连接器卡可见', 40_000,
+    `(() => {
+      const card = document.querySelector('[data-testid="connector-card-feishu"]');
+      if (card) { const r = card.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return true; }
+      return Boolean(document.querySelector('[data-testid="home-app-hub"]'));
+    })()`, 500)
+  const visibleAfter = await evaluate(main, `(() => {
+    const card = document.querySelector('[data-testid="connector-card-feishu"]');
+    if (!card) return false;
+    const r = card.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  })()`).catch(() => false)
+  if (visibleAfter) return
   await openConnectorsPage(main, timeoutMs)
 }
 
