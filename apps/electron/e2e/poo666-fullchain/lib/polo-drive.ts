@@ -162,10 +162,16 @@ async function clickUncovered(main: CdpSession, selector: string, timeoutMs: num
  * 等卡片回 idle。（新建路起步烧播种身份、收尾烧测试机器人身份，都走这条真实用户路径。）
  */
 export async function disconnectInProduct(main: CdpSession, timeoutMs = 30_000): Promise<DisconnectOutcome> {
-  // U8 校准（run1b 实证）：实例重启后 UI 落在主页，连接器页未挂载（卡片元素不在
-  // DOM）——hover 前先确认卡片在页，缺页则走主页连接器行重新进入。
-  const before = await readCardStatus(main).catch(() => null)
-  if (!before || before.status === 'missing') {
+  // U8 校准（run1b 实证两轮）：实例重启后连接器页元素留在 DOM 但**不可见**
+  //（rect 0×0，活动标签不在连接器页）——hover 前先确认卡片**可见**，不可见则
+  // 走主页连接器行重新进入（行元素本身可见）。
+  const cardVisible = await evaluate(main, `(() => {
+    const card = document.querySelector('[data-testid="connector-card-feishu"]');
+    if (!card) return false;
+    const r = card.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  })()`).catch(() => false)
+  if (!cardVisible) {
     await openConnectorsPage(main)
   }
   await hoverCardToRevealDisconnect(main, timeoutMs)
