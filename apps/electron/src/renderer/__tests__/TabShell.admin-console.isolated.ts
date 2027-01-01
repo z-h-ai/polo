@@ -58,6 +58,7 @@ mock.module('@/components/tab-browser/GenUiCanvasBridge', () => ({
 }))
 mock.module('@/components/projects/projects-bus', () => ({
   activeProjectRefOf: () => null,
+  publishProjectUpdated: () => {},
   clearActiveProjectIfStale: () => {},
   getActiveProjectRaw: () => null,
   setActiveProject: () => {},
