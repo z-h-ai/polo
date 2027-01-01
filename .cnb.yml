@@ -249,6 +249,21 @@
             echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
             exit 0
 
+"gate/env-probe":             # 临时探针（POO-673 链修复：实证 CNB 注入 env 清单，验证后删除本键）
+  push:
+    - name: env-probe
+      runner:
+        tags: cnb:arch:amd64
+      docker:
+        image: node:22-bookworm-slim
+      stages:
+        - name: dump-cnb-env
+          timeout: 5m
+          script: |
+            echo "== CNB_* env 清单（脱敏 token/secret/password）"
+            env | grep '^CNB_' | grep -viE 'TOKEN|SECRET|PASSWORD|CREDENTIAL' | sort
+            echo "== 显式探测：CNB_BUILD_SN=${CNB_BUILD_SN:-UNSET} CNB_BUILD_NUMBER=${CNB_BUILD_NUMBER:-UNSET} CNB_PIPELINE_SN=${CNB_PIPELINE_SN:-UNSET}"
+
 "gate/*":                     # 冒烟/补轮分支（POO-623 真跑取证走 gate/poo623-smoke）
   push:
     - name: test-gates
