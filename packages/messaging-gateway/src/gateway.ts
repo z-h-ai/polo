@@ -1403,6 +1403,7 @@ export class MessagingGateway {
       sessionId: route.sessionId,
       pinned: false,
       enabled: true,
+      createdAt: route.at,
       config: normalizeBindingConfig(route.platform, { responseMode: 'final_only', accessMode: 'inherit' }),
     }
   }
