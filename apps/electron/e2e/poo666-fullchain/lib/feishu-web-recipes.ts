@@ -455,11 +455,16 @@ export interface RecordingFrame {
 /** collectRecording 原始回值的归一校验（坏形状返回 null）。 */
 export function parseRecording(raw: unknown): RecordingFrame[] | null {
   if (!raw || typeof raw !== 'object') return null
-  const r = raw as Record<string, unknown>
-  if (r.ok !== true || !Array.isArray(r.recording)) return null
+  // U8 校准（run1b H02 实证）：执行方可写裸数组（不带 ok 包装）——两种形状都收。
+  const recordingRaw = Array.isArray(raw)
+    ? (raw as unknown[])
+    : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).recording)
+      ? ((raw as Record<string, unknown>).recording as unknown[])
+      : null
+  if (recordingRaw === null) return null
   const frames: RecordingFrame[] = []
   let syntheticT = 0
-  for (const f of r.recording) {
+  for (const f of recordingRaw) {
     if (!f || typeof f !== 'object') return null
     const ff = f as Record<string, unknown>
     // U8 校准（run1b H02 实证）：执行方归一后帧可省 t（帧序即时间序）——按帧序

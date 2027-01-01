@@ -578,7 +578,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     // T1（ACC-01/05）
     const t1 = verifyRound(T1_NEEDLE, 'chat_t1', '09-H02-chat-text')
     const t1Extracted = extractedOf('09', 'H02-chat-text')
-    const t1Snap = parseChatSnapshot(t1Extracted.chatSnapshot)
+    const t1Snap = parseChatSnapshot(t1Extracted.chatSnapshot ?? t1Extracted)
     if (t1Snap && t1.replyText) {
       const judged = botReplyAfter(t1Snap, T1_NEEDLE, '20')
       checks.push(makeCheck('12', 'chat_t1_feishu_reply', judged.found,
@@ -604,7 +604,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
 
     // T2（ACC-03）：先图后字一次办成。
     const t2 = verifyRound(T2_NEEDLE, 'chat_t2', '10-H03-chat-image-text')
-    const t2Snap = parseChatSnapshot(extractedOf('10', 'H03-chat-image-text').chatSnapshot)
+    const t2Snap = parseChatSnapshot(extractedOf('10', 'H03-chat-image-text').chatSnapshot ?? extractedOf('10', 'H03-chat-image-text'))
     if (t2Snap) {
       const meMsg = t2Snap.messages.find((m) => m.sender === 'me' && m.text.includes(T2_NEEDLE))
       const hasImageMsg = t2Snap.messages.some((m) => m.sender === 'me' && m.hasImage)
@@ -642,7 +642,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
         quoteRec ? 'user 记录以「引用了：」起头且带被引用上下文' : 'user 记录不是引用形态'))
       checks.push(makeCheck('12', 'chat_t3_same_session', t1.sessionId === t3.sessionId,
         `T3 会话=${t3.sessionId}；T1 回复会话=${t1.sessionId}（引用应续被引用会话）`))
-      const t3Snap = parseChatSnapshot(extractedOf('11', 'H04-chat-quote').chatSnapshot)
+      const t3Snap = parseChatSnapshot(extractedOf('11', 'H04-chat-quote').chatSnapshot ?? extractedOf('11', 'H04-chat-quote'))
       const expectedOk = t3Snap ? t3Snap.messages.some((m) => m.sender === 'bot' && m.text.includes(T3_EXPECTED_CONTAINS)) : false
       checks.push(makeCheck('12', 'chat_t3_expected_value', expectedOk, expectedOk ? '飞书侧回复含 20' : '飞书侧回复未见 20（快照缺则红）', ['agent/11-H04-chat-quote.json']))
     } else {
