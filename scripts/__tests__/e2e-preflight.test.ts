@@ -28,6 +28,7 @@ import {
   inspectOpenExternalGuard,
   inspectWorkerLink,
   isWow2Self,
+  probeWow2Host,
   PRODUCTION_SHAPE_CMD_ENV,
   resolveConnectorIdentitiesDir,
   runPreflight,
@@ -37,10 +38,14 @@ import {
   WOW2_STUB_ACK_ENV,
   WOW2_STUB_ENV,
   WOW2_FORCE_HOST_ENV,
+  WOW2_MAX_LOAD_ENV,
+  WOW2_MAX_CONCURRENT_ENV,
   type AcceptanceBrowserProbe,
   type CliRunner,
   type SyncRunner,
   type Wow2HostVerdict,
+  type Wow2ProbeRun,
+  type Wow2SshRunner,
 } from '../e2e-preflight.ts'
 
 const roots: string[] = []
@@ -460,12 +465,12 @@ describe('POO-494 e2e-preflight', () => {
     // y4：stub 生效必须显性化且措辞如实——横幅写明只有第 8 项是假的；汇总行 [STUB:第8项]。
     expect(stdoutRaw).toContain('[STUB]')
     expect(stdoutRaw).toContain('仅第 8 项（acceptance-browser）的结果来自内置假探测')
-    // POO-680：第 1 项旋钮同样显性化——横幅点名 wow2-host，汇总行带对应标记段。
-    expect(stdoutRaw).toContain('已覆盖第 1 项（wow2-host）探测')
-    expect(stdoutRaw).toContain('仅第 1 项的结果来自内置假探测')
+    // POO-680：首项旋钮同样显性化——横幅点名 wow2-host，汇总行带对应标记段。
+    expect(stdoutRaw).toContain('已覆盖首项（wow2-host）探测')
+    expect(stdoutRaw).toContain('仅首项的结果来自内置假探测')
     const lines = stdoutRaw.trim().split('\n')
     const summaryLine = lines[lines.length - 1]
-    expect(summaryLine).toMatch(/^\[STUB:第1项wow2-host\] \[STUB:第8项\] 总结论=green \| 检查=9\/9 通过 \| blocked=无 \| 日志=/)
+    expect(summaryLine).toMatch(/^\[STUB:首项wow2-host\] \[STUB:第8项\] 总结论=green \| 检查=9\/9 通过 \| blocked=无 \| 日志=/)
     // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
     const items = lines
       .slice(0, -1)
@@ -1061,6 +1066,39 @@ describe('POO-494 e2e-preflight', () => {
       }
     }
 
+    /**
+     * 真探针分支钉测（评审 P1-1）的假 ssh 跑器：按远端命令特征分流，缺省四条全过，
+     * 用例按段覆写退出码/输出。绝不 ssh 真 wow2。
+     */
+    function wow2ProbeFakeRunner(
+      overrides: Partial<Record<'reachable' | 'uptime' | 'heavy' | 'counter', Partial<Wow2ProbeRun>>> = {},
+    ): { run: Wow2SshRunner; calls: Array<{ host: string; remote: string }> } {
+      const calls: Array<{ host: string; remote: string }> = []
+      const run: Wow2SshRunner = (cmd) => {
+        const host = cmd[cmd.length - 2] ?? ''
+        const remote = cmd[cmd.length - 1] ?? ''
+        calls.push({ host, remote })
+        const key: 'reachable' | 'uptime' | 'heavy' | 'counter' =
+          remote === 'true'
+            ? 'reachable'
+            : remote === 'uptime'
+              ? 'uptime'
+              : remote.includes('grep -E')
+                ? 'heavy'
+                : 'counter'
+        const base: Wow2ProbeRun =
+          key === 'reachable'
+            ? { exitCode: 0, stdout: '', stderrTail: '' }
+            : key === 'uptime'
+              ? { exitCode: 0, stdout: ' 14:32:01 up 3 days, 12:44, 2 users, load averages: 0.52 0.48 0.40', stderrTail: '' }
+              : key === 'heavy'
+                ? { exitCode: 1, stdout: '', stderrTail: '' }
+                : { exitCode: 0, stdout: '1\n', stderrTail: '' }
+        return { ...base, ...(overrides[key] ?? {}) }
+      }
+      return { run, calls }
+    }
+
     it('W-01 四条探针全过 → pass，detail 含 host=wow2 load=<load1> instances=<n>，本项排第一', async () => {
       const root = tempRoot('w01')
       const { report, item } = await runWithWow2({
@@ -1075,38 +1113,30 @@ describe('POO-494 e2e-preflight', () => {
       expect(report.summaryLine).toContain('检查=9/9 通过')
     })
 
-    it('W-02 ssh 失败 → 仍 pass，detail=host=local fallback=<原因>（兜底不影响退出码）', async () => {
-      const root = tempRoot('w02')
-      const { report, item } = await runWithWow2({
-        root,
-        verdict: { host: 'local', detail: 'host=local fallback=wow2 不可达（ssh exit 255）' },
-      })
-      expect(item?.status).toBe('pass')
-      expect(item?.detail).toContain('host=local fallback=')
-      expect(item?.detail).toContain('wow2 不可达')
-      expect(report.exitCode).toBe(0)
+    it('W-02 探针①不可达（假 runner exit 255）→ fallback=wow2 不可达，首个不过即停不再发后续探针', async () => {
+      const { run, calls } = wow2ProbeFakeRunner({ reachable: { exitCode: 255, stderrTail: 'Connection refused' } })
+      const verdict = await probeWow2Host(run)
+      expect(verdict.host).toBe('local')
+      expect(verdict.detail).toBe('host=local fallback=wow2 不可达（ssh exit 255）')
+      expect(verdict.blocked).toBeUndefined()
+      expect(calls.map((call) => call.remote)).toEqual(['true'])
     })
 
-    it('W-03 超载 → 仍 pass，fallback 原因带负载数值', async () => {
-      const root = tempRoot('w03')
-      const { report, item } = await runWithWow2({
-        root,
-        verdict: { host: 'local', detail: 'host=local fallback=wow2 负载超上限 load1=5.10 > 4' },
-      })
-      expect(item?.status).toBe('pass')
-      expect(item?.detail).toContain('负载超上限 load1=5.10 > 4')
-      expect(report.exitCode).toBe(0)
+    it('W-03 探针②超载（uptime 正常但 load1 超缺省 4.0）→ fallback 原因带负载数值', async () => {
+      const { run, calls } = wow2ProbeFakeRunner({ uptime: { stdout: ' 14:32:01 up 3 days, 2 users, load averages: 5.10 4.80 3.90' } })
+      const verdict = await probeWow2Host(run)
+      expect(verdict.host).toBe('local')
+      expect(verdict.detail).toBe('host=local fallback=wow2 负载超上限 load1=5.10 > 4')
+      expect(calls.map((call) => call.remote)).toEqual(['true', 'uptime'])
     })
 
-    it('W-04 并发实例达上限 → 仍 pass，fallback 原因带当前计数', async () => {
-      const root = tempRoot('w04')
-      const { report, item } = await runWithWow2({
-        root,
-        verdict: { host: 'local', detail: 'host=local fallback=wow2 并发实例已达上限（当前 3，上限 3）' },
-      })
-      expect(item?.status).toBe('pass')
-      expect(item?.detail).toContain('当前 3，上限 3')
-      expect(report.exitCode).toBe(0)
+    it('W-04 探针④并发满（计数 3 ≥ 缺省上限 3）→ fallback 原因带当前计数与上限', async () => {
+      const { run, calls } = wow2ProbeFakeRunner({ counter: { stdout: '3\n' } })
+      const verdict = await probeWow2Host(run)
+      expect(verdict.host).toBe('local')
+      expect(verdict.detail).toBe('host=local fallback=wow2 并发实例已达上限（当前 3，上限 3）')
+      expect(calls).toHaveLength(4)
+      expect(calls.every((call) => call.host === 'wow2')).toBe(true)
     })
 
     it('W-05 探针抛异常 → local 且快速返回不挂死，异常原文不透传', async () => {
@@ -1214,6 +1244,8 @@ describe('POO-494 e2e-preflight', () => {
       expect(source).toContain('export const WOW2_SSH_TIMEOUT_MS = 12_000')
       expect(source).toContain('timeout: WOW2_SSH_TIMEOUT_MS')
       expect(source).toContain("killSignal: 'SIGKILL'")
+      // ssh 参数加固（评审 P2-3）：RequestTTY=no 显式禁远端 TTY 分配。
+      expect(source).toContain("'RequestTTY=no',")
     })
 
     it('W-11 wow2 旋钮被设但缺 ACK → fail-closed blocked 并提前收口（只剩本项、绝不跑真探针）', async () => {
@@ -1235,7 +1267,7 @@ describe('POO-494 e2e-preflight', () => {
       }
     })
 
-    it('W-12 子进程 env stub 路径：旋钮生效 → 第 1 项固定绿，横幅与汇总行显性化 [STUB:第1项wow2-host]', () => {
+    it('W-12 子进程 env stub 路径：旋钮生效 → 首项固定绿，横幅与汇总行显性化 [STUB:首项wow2-host]', () => {
       const root = tempRoot('w12')
       const worktree = makeGreenWorktree(root)
       mkdirSync(join(root, 'x'), { recursive: true })
@@ -1261,7 +1293,7 @@ describe('POO-494 e2e-preflight', () => {
       )
       expect(proc.status).toBe(0)
       const stdout = proc.stdout ?? ''
-      expect(stdout).toContain('已覆盖第 1 项（wow2-host）探测')
+      expect(stdout).toContain('已覆盖首项（wow2-host）探测')
       const jsonLines = stdout.trim().split('\n').filter((line) => line.startsWith('{'))
       const items = jsonLines.map((line) => JSON.parse(line) as { id: string; detail: string; status: string })
       expect(items).toHaveLength(9)
@@ -1271,7 +1303,104 @@ describe('POO-494 e2e-preflight', () => {
       expect(wow2Item?.detail).toContain('host=wow2(stub) probe skipped')
       const summaryLine = stdout.trim().split('\n').filter((line) => !line.startsWith('{')).pop() ?? ''
       // 本用例同时密闭了第 8 项旋钮：汇总行两个 [STUB] 标记段都在。
-      expect(summaryLine).toMatch(/^\[STUB:第1项wow2-host\] \[STUB:第8项\] 总结论=green \| 检查=9\/9 通过 \| blocked=无 \| 日志=/)
+      expect(summaryLine).toMatch(/^\[STUB:首项wow2-host\] \[STUB:第8项\] 总结论=green \| 检查=9\/9 通过 \| blocked=无 \| 日志=/)
+    })
+
+    // ── 真探针分支钉测（评审 P1-1/P1-2/P2-3）：probeWow2Host ＋ 假 runner 逐分支一条
+    //    用例，绝不 ssh 真 wow2。W-02/03/04 已改为走真探针；这里补齐其余分支与边界。 ──
+    describe('真探针 probeWow2Host 分支钉测（假 runner 注入）', () => {
+      it('W-13 四条全过 → host=wow2，detail 含 load 与 instances，四条命令全部发往 wow2', async () => {
+        const { run, calls } = wow2ProbeFakeRunner()
+        const verdict = await probeWow2Host(run)
+        expect(verdict).toEqual({ host: 'wow2', detail: 'host=wow2 load=0.52 instances=1' })
+        expect(calls).toHaveLength(4)
+        expect(calls.every((call) => call.host === 'wow2')).toBe(true)
+        expect(calls[0]?.remote).toBe('true')
+        expect(calls[1]?.remote).toBe('uptime')
+        expect(calls[2]?.remote).toContain('grep -E')
+        expect(calls[3]?.remote).toContain('wc -l')
+      })
+
+      it('W-14 探针③重活命中（exit 0 带进程行）→ fallback 原因带进程行（截前 3 行）', async () => {
+        const { run } = wow2ProbeFakeRunner({
+          heavy: { exitCode: 0, stdout: 'bash /x/release-gate.sh\n  /bin/zsh /y/vite build --mode prod\nnoise\nfourth\n' },
+        })
+        const verdict = await probeWow2Host(run)
+        expect(verdict.host).toBe('local')
+        expect(verdict.detail).toBe(
+          'host=local fallback=wow2 有重活进程：bash /x/release-gate.sh；/bin/zsh /y/vite build --mode prod；noise',
+        )
+        expect(verdict.detail).not.toContain('fourth')
+      })
+
+      it('W-15 重活探测段单独失败（其余成功）→ 兜底「重活探测失败」，绝不把探不动当无重活放行（评审 P1-2）', async () => {
+        // ssh 失败 255：不是 exit 0/1 的管道语义，必须兜底、不许放行。
+        const failed = wow2ProbeFakeRunner({
+          heavy: { exitCode: 255, stderrTail: 'ssh: connect to host wow2 port 22: Operation timed out' },
+        })
+        const verdictFailed = await probeWow2Host(failed.run)
+        expect(verdictFailed.host).toBe('local')
+        expect(verdictFailed.detail).toBe('host=local fallback=重活探测失败（ssh exit 255）')
+        // 超时拿不到退出码（null）：同样兜底，stderrTail 带得动错误线索就带上（P2-3）。
+        const timedOut = wow2ProbeFakeRunner({ heavy: { exitCode: null, stderrTail: 'ssh 超时（12s，ETIMEDOUT）' } })
+        const verdictTimeout = await probeWow2Host(timedOut.run)
+        expect(verdictTimeout.detail).toBe('host=local fallback=重活探测失败（ssh exit unknown），ssh 超时（12s，ETIMEDOUT）')
+        // 对照：exit 1 且 stdout 为空 = grep 无命中的干净语义 → 照常放行。
+        const clean = wow2ProbeFakeRunner()
+        expect((await probeWow2Host(clean.run)).host).toBe('wow2')
+      })
+
+      it('W-16 探针超时（exitCode=null）→ fallback；stderrTail 有错误线索时附带，没有时保持现样（评审 P2-3）', async () => {
+        const withDetail = wow2ProbeFakeRunner({ reachable: { exitCode: null, stderrTail: 'ssh 超时（12s，ETIMEDOUT）' } })
+        expect((await probeWow2Host(withDetail.run)).detail).toBe(
+          'host=local fallback=wow2 不可达（ssh exit unknown），ssh 超时（12s，ETIMEDOUT）',
+        )
+        const bare = wow2ProbeFakeRunner({ reachable: { exitCode: null, stderrTail: '' } })
+        expect((await probeWow2Host(bare.run)).detail).toBe('host=local fallback=wow2 不可达（ssh exit unknown）')
+      })
+
+      it('W-17 uptime 输出读不出 load1（exit 0 但无负载段）→ fallback，后续探针不再发', async () => {
+        const { run, calls } = wow2ProbeFakeRunner({ uptime: { stdout: ' 14:32:01 up 3 days, 2 users\n' } })
+        const verdict = await probeWow2Host(run)
+        expect(verdict.detail).toBe('host=local fallback=uptime 读不出 load1（ssh exit 0）')
+        expect(calls.map((call) => call.remote)).toEqual(['true', 'uptime'])
+      })
+
+      it('W-18 env 阈值非法 → 回落缺省并照常判定（MAX_LOAD=abc 用缺省 4.0；MAX_CONCURRENT 负数用缺省 3；0 是合法非负值按上限 0 判定）', async () => {
+        const restoreLoad = withEnv(WOW2_MAX_LOAD_ENV, 'abc')
+        try {
+          const over = wow2ProbeFakeRunner({ uptime: { stdout: 'load averages: 4.50 4.20 3.90' } })
+          expect((await probeWow2Host(over.run)).detail).toBe('host=local fallback=wow2 负载超上限 load1=4.50 > 4')
+          const spare = wow2ProbeFakeRunner({ uptime: { stdout: 'load averages: 3.90 3.80 3.70' } })
+          expect((await probeWow2Host(spare.run)).host).toBe('wow2')
+        } finally {
+          restoreLoad()
+        }
+        const restoreConc = withEnv(WOW2_MAX_CONCURRENT_ENV, '-2')
+        try {
+          const full = wow2ProbeFakeRunner({ counter: { stdout: '3\n' } })
+          expect((await probeWow2Host(full.run)).detail).toBe('host=local fallback=wow2 并发实例已达上限（当前 3，上限 3）')
+          const spare = wow2ProbeFakeRunner({ counter: { stdout: '2\n' } })
+          expect((await probeWow2Host(spare.run)).host).toBe('wow2')
+        } finally {
+          restoreConc()
+        }
+        // parseWow2Threshold 只对负数/非法回落缺省；0 是合法非负值 → 上限 0＝不允许并发实例（钉语义防漂移）。
+        const zero = withEnv(WOW2_MAX_CONCURRENT_ENV, '0')
+        try {
+          const verdict = await probeWow2Host(wow2ProbeFakeRunner().run)
+          expect(verdict.detail).toBe('host=local fallback=wow2 并发实例已达上限（当前 1，上限 0）')
+        } finally {
+          zero()
+        }
+      })
+
+      it('W-19 load1 正则双形态兼容：macOS load averages: 与 Linux load average: 都解析', async () => {
+        const mac = wow2ProbeFakeRunner({ uptime: { stdout: '14:32 up 3 days, 1 user, load averages: 1.23 2.34 3.45' } })
+        expect((await probeWow2Host(mac.run)).detail).toBe('host=wow2 load=1.23 instances=1')
+        const linux = wow2ProbeFakeRunner({ uptime: { stdout: ' 14:32:01 up 3 days,  1 user, load average: 0.10, 0.20, 0.30' } })
+        expect((await probeWow2Host(linux.run)).detail).toBe('host=wow2 load=0.10 instances=1')
+      })
     })
   })
 

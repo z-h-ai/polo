@@ -205,8 +205,8 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       ports: [],
       requireModels: [],
       // POO-680 U1：执行位（wow2-host）由起跑位预检裁决；旅程侧注入良性 stub——
-      // 不重复 ssh 探测、永不因本项 blocked；但按自识别口径如实记录执行位
-      // （在 wow2 上跑旅程记录 wow2(self)，preflight.json 不出现失实的 local）。
+      // 注入探针自身不产生 blocked（FORCE/旋钮口径仍按整体判定）；但按自识别口径
+      // 如实记录执行位（在 wow2 上跑旅程记录 wow2(self)，preflight.json 不出现失实的 local）。
       wow2Host: async () =>
         isWow2Self()
           ? {
