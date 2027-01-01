@@ -404,10 +404,17 @@ export function botReplyAfter(
   return { found: reply !== null, reply, me: snapshot.messages[meIdx] ?? null }
 }
 
-/** ACC-04：发送前引用预览是 T1 回复的前缀（预览可能带省略号，截掉后再比对）。 */
+/**
+ * ACC-04：发送前引用预览是 T1 回复的前缀（预览可能带省略号，截掉后再比对）。
+ * U8 校准（run1b H04 活页实证）：网页版引用头带包装前缀「回复 <bot 名>: 」——
+ * 先剥包装再比对；剥后仍不前缀则退化到包含首行来源行锚（回复头必含来源行）。
+ */
 export function quoteIsPrefixOf(quoteText: string, replyText: string): boolean {
-  const q = quoteText.trim().replace(/…$/, '').replace(/\.\.\.$/, '').trim()
-  return q.length > 0 && replyText.trim().startsWith(q)
+  let q = quoteText.trim().replace(/…$/, '').replace(/\.\.\.$/, '').trim()
+  q = q.replace(/^回复\s*[^:：]{1,80}[:：]\s*/, '')
+  if (q.length > 0 && replyText.trim().startsWith(q)) return true
+  const sourceLine = replyText.split('\n', 1)[0] ?? ''
+  return sourceLine.length > 0 && q.includes(sourceLine.trim())
 }
 
 // ---------------------------------------------------------------------------

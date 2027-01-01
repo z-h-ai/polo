@@ -312,7 +312,8 @@ export async function fetchQuotedMessage(ctx: FeishuChannelContext, messageId: s
   }
   if (value === null) {
     try {
-      writeDiagEvent({ event: 'connector_quote_unavailable', connector: 'feishu', ok: false, reason: 'not_found' })
+      // POO-666 U8：带取回目标与 mget 退出码（id 映射断链时可观测）。
+      writeDiagEvent({ event: 'connector_quote_unavailable', connector: 'feishu', ok: false, reason: 'not_found', quotedMessageId: messageId, mgetExit: run.code })
     } catch {
       // Diagnostics are best-effort.
     }
@@ -333,9 +334,13 @@ function textOfContent(content: string): string {
   try {
     const parsed = JSON.parse(content) as Record<string, unknown>
     const text = parsed['text']
-    return typeof text === 'string' ? text : ''
+    return typeof text === 'string' && text ? text : ''
   } catch {
-    return ''
+    // POO-666 U8 立证修复（run1b H04 真机实证）：+messages-mget 捷径返回**人类
+    // 可读格式化 content**（文本消息＝原文纯文本，非 API 的 {"text":…} JSON）——
+    // 旧实现 JSON.parse 失败恒返空 → quoted.text 恒空 → connector_quote_unavailable
+    // → 用户看到「引用了：一条没能取回的消息」占位。格式化文本本身就是被引用原文。
+    return content.trim()
   }
 }
 

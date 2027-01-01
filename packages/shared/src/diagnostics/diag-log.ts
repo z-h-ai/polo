@@ -147,7 +147,7 @@ const EVENT_FIELDS = {
   // POO-666 U8: cliDetail（CLI stderr/stdout 尾部＋完整参数）随失败事件留痕——
   // 两次真机 download_failed 无法归因时，判别信息只能靠失败路径自带。
   connector_inbound_media_failed: ['connector', 'ok', 'reason', 'cliDetail'],
-  connector_quote_unavailable: ['connector', 'ok', 'reason'],
+  connector_quote_unavailable: ['connector', 'ok', 'reason', 'quotedMessageId', 'mgetExit'],
   connector_chat_file_send: ['connector', 'ok', 'reason'],
   config_recovered: ['source', 'reason'],
   // POO-255: high-frequency failure families. The closure record of a
