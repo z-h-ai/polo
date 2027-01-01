@@ -48,7 +48,9 @@
 #    日志——容器销毁后工作区文件不可恢复。三个 gate 段命令后台跑＋每 60 秒
 #    心跳（照 polo-admin 先例：段零输出 10 分钟可能被 CNB 杀掉且零证据），
 #    trap INT TERM 收尾杀子进程；rc 文件先写后 cat（日志倾倒中被超时杀掉时
-#    退出码已落盘），cat 完成后再写 gate-dumped-<段>.txt 哨兵。
+#    退出码已落盘），cat 完成后再写 gate-dumped-<段>.txt 哨兵。POO-678 起
+#    判定面上报（##[set-output]）也先于 cat——倾倒被杀不丢判定，只丢证据
+#    （证据由 endStages 保底补）。
 # 7. 判定与保底分置（P0 复核定案）：红绿判定段（stages 末尾 summary：四字段
 #    ＋树哈希＋`[ "$GREEN" -eq 3 ]` 非零退出）承担判定——绝不挪进 endStages：
 #    官方语法手册明文 endStages 失败不影响流水线状态，三段测试全红时只要
@@ -57,12 +59,30 @@
 #    没倾倒成的日志）与信息性汇总（段完成清单），不承担判定。脚本侧另有
 #    阶段级闸：stages 明细里任一阶段非 success/skipped 就不放行 GREEN
 #    （release-gate-cnb.ts 终态裁决）。
+# 8. 段间传递修复（POO-678；2026-12-31 假红事故 sn=cnb-j1k-1kb7jonq3）：
+#    本流水线默认分配到数个构建节点执行（官方 FAQ：每仓库流水线固定分配
+#    3 个节点，节点本地工作区跨构建持久），旧版用相对路径 gate-rc-*.txt 做
+#    段间传递隐含「全段同节点」假设——summary 落到别的节点就读不到本构建
+#    rc、反而读到别的构建残留（残留=1 假红、残留=0 假绿）。修复＝判定面
+#    改走平台原生任务结果通道：测试段 stdout 打 ##[set-output rc_*=…/run_*=…]
+#    ＋段级 exports 导出为流水线级环境变量（官方 env 手册：生命周期＝当前
+#    Pipeline，控制面传递，跨节点可见、每次构建全新、免残留），summary 只认
+#    这六个环境变量、不读任何本地文件——缺失/流水号不匹配/rc 非法一律按红
+#    计（fail-closed，假绿假红同时堵死）。CNB_BUILD_ID 作 run-id 哨兵双保险
+#    （只认同流水号上报；比 CNB_COMMIT 更强——同树重跑流水号也变）。本地
+#    rc/runid 文件降级为纯证据面：段首 rm -f 清本节点跨构建残留，endStages
+#    保底倾倒带新鲜度门卫（gate-runid-*.txt 首字段＝本构建流水号才倒），
+#    判定不依赖任何文件。
 #
-# 段间协议：三个 gate 段无论红绿都写 gate-rc-<段>.txt 后 exit 0（保证判定
-# 段一定执行）；整体红绿由 stages 末尾判定段给出非零退出码；toolchain/
+# 段间协议（POO-678 修复后）：三个 gate 段无论红绿都 exit 0（保证判定段
+# 一定执行），红绿经 ##[set-output]＋exports 上报为流水线级环境变量
+# （GATE_RC_<段>＝退出码，GATE_RUN_<段>＝本构建流水号 CNB_BUILD_ID 哨兵）；
+# stages 末尾判定段（summary）只读这六个环境变量判红绿，缺失/流水号不匹配/
+# rc 非法一律按红计；整体红绿由判定段给出非零退出码；toolchain/
 # install-deps 失败会中断 stages（判定段不跑，构建红由 CNB 标 error），
-# endStages 保底倾倒证据并如实说明段未完成。rc 文件缺失＝该段未跑完
-# （CNB 超时杀段或在其前中断），判定段按红计。
+# endStages 保底倾倒证据并如实说明段未完成。测试段本地 gate-rc-*/gate-runid-*
+# 文件只作证据面（判定不读）：段首清理＋保底段新鲜度门卫防跨构建残留串进
+# 日志；某段 env 未上报＝该段未跑完（CNB 超时杀段或在其前中断），判定段按红计。
 #
 # 预算：段预算合计 330 分钟（20+30+30+150+90+10），锁过期取
 # 360 分钟（21600 秒）≥ 合计；脚本轮询预算同为 360 分钟（DEFAULT_TIMEOUT_MINS）。
@@ -128,8 +148,14 @@
             git fetch origin dev:refs/remotes/origin/dev || echo "[warn] origin/dev 预取失败（不挡门禁，记入首跑关注清单）"
         - name: gate-validate-ci
           timeout: 30m
+          exports:                       # POO-678 判定面：##[set-output] 上报值经此导出为
+            rc_validate: GATE_RC_VALIDATE   # 流水线级环境变量（生命周期＝本流水线构建，
+            run_validate: GATE_RUN_VALIDATE # 控制面跨节点传给 summary 段，免本地文件残留）
           script: |
             set +e
+            # POO-678 段首清理：本节点上一构建残留文件只降级证据面（判定走 env 通道
+            # 不读文件），清理让 endStages 保底倾倒不会倒出旧构建日志
+            rm -f gate-rc-validate.txt gate-runid-validate.txt gate-validate.log gate-dumped-validate.txt
             START=$(date +%s)
             bun run validate:ci > gate-validate.log 2>&1 &
             CHILD=$!
@@ -144,13 +170,21 @@
             RC=$?
             echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat：日志倾倒被超时杀掉时退出码已落盘
+            echo "$CNB_BUILD_ID $CNB_COMMIT" > gate-runid-validate.txt  # 证据面新鲜度哨兵（保底段防串用）
+            echo "##[set-output rc_validate=$RC]"             # 判定面：rc 上报（先于倾倒——cat 被杀不丢判定）
+            echo "##[set-output run_validate=$CNB_BUILD_ID]"  # 判定面：本构建流水号哨兵（summary 只认同号上报）
             cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
             echo done > gate-dumped-validate.txt  # 倾倒完成哨兵（endStages 保底段据此判断要不要补 cat）
             exit 0
         - name: gate-test-lanes
           timeout: 150m
+          exports:                       # POO-678 判定面（同 gate-validate-ci）
+            rc_lanes: GATE_RC_LANES
+            run_lanes: GATE_RUN_LANES
           script: |
             set +e
+            # POO-678 段首清理（同 gate-validate-ci：残留只降级证据面）
+            rm -f gate-rc-lanes.txt gate-runid-lanes.txt gate-lanes.log gate-dumped-lanes.txt
             START=$(date +%s)
             bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
             CHILD=$!
@@ -165,13 +199,21 @@
             RC=$?
             echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
+            echo "$CNB_BUILD_ID $CNB_COMMIT" > gate-runid-lanes.txt  # 证据面新鲜度哨兵（保底段防串用）
+            echo "##[set-output rc_lanes=$RC]"                # 判定面：rc 上报（先于倾倒）
+            echo "##[set-output run_lanes=$CNB_BUILD_ID]"     # 判定面：本构建流水号哨兵
             cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
             echo done > gate-dumped-lanes.txt     # 倾倒完成哨兵
             exit 0
         - name: gate-isolated
           timeout: 90m
+          exports:                       # POO-678 判定面（同 gate-validate-ci）
+            rc_isolated: GATE_RC_ISOLATED
+            run_isolated: GATE_RUN_ISOLATED
           script: |
             set +e
+            # POO-678 段首清理（同 gate-validate-ci：残留只降级证据面）
+            rm -f gate-rc-isolated.txt gate-runid-isolated.txt gate-isolated.log gate-dumped-isolated.txt
             START=$(date +%s)
             bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
             CHILD=$!
@@ -186,6 +228,9 @@
             RC=$?
             echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
+            echo "$CNB_BUILD_ID $CNB_COMMIT" > gate-runid-isolated.txt  # 证据面新鲜度哨兵（保底段防串用）
+            echo "##[set-output rc_isolated=$RC]"             # 判定面：rc 上报（先于倾倒）
+            echo "##[set-output run_isolated=$CNB_BUILD_ID]"  # 判定面：本构建流水号哨兵
             cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
             echo done > gate-dumped-isolated.txt  # 倾倒完成哨兵
             exit 0
@@ -194,23 +239,37 @@
           script: |                      # 流水线状态，判定放那里会把三段全红判成假绿。
             set -eu
             GREEN=0; FAIL=""
+            # POO-678：判定依据＝测试段经 ##[set-output]＋exports 上报的流水线级
+            # 环境变量（控制面跨节点传递、生命周期＝本流水线构建，天然免残留）。
+            # 不读本地 rc 文件：文件跨节点不可见＋跨构建残留＝12-31 假红根因。
+            # run-id 哨兵双保险：只认 CNB_BUILD_ID 相符的上报；缺失/不匹配/rc 非法
+            # 一律按红计（fail-closed，假绿假红同时堵死）。
             verdict() {
-              RC_FILE="$1"; NAME="$2"
-              if [ ! -f "$RC_FILE" ]; then
-                echo "✗ ${NAME}：未完成（rc 文件缺失＝段被超时杀掉或未跑到）"
+              NAME="$1"; RC_VAL="$2"; RUN_VAL="$3"
+              if [ -z "$RC_VAL" ] || [ -z "$RUN_VAL" ]; then
+                echo "✗ ${NAME}：未完成（本构建未上报 rc＝段被超时杀掉或未跑到；判定不读文件，无残留可串）"
                 return 1
               fi
-              RC=$(cat "$RC_FILE")
-              if [ "$RC" -eq 0 ]; then
+              if [ "$RUN_VAL" != "$CNB_BUILD_ID" ]; then
+                echo "✗ ${NAME}：上报流水号 ${RUN_VAL} ≠ 本构建 ${CNB_BUILD_ID}（run-id 哨兵不匹配，按红计）"
+                return 1
+              fi
+              case "$RC_VAL" in
+                ''|*[!0-9]*)
+                  echo "✗ ${NAME}：上报 rc 非法（${RC_VAL}），按红计"
+                  return 1
+                  ;;
+              esac
+              if [ "$RC_VAL" -eq 0 ]; then
                 echo "✓ ${NAME} 绿"
                 return 0
               fi
-              echo "✗ ${NAME} 红（退出码 $RC）"
+              echo "✗ ${NAME} 红（退出码 ${RC_VAL}）"
               return 1
             }
-            verdict gate-rc-validate.txt "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
-            verdict gate-rc-lanes.txt    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
-            verdict gate-rc-isolated.txt "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
+            verdict "validate:ci" "${GATE_RC_VALIDATE:-}" "${GATE_RUN_VALIDATE:-}" && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
+            verdict "test-lanes"  "${GATE_RC_LANES:-}"    "${GATE_RUN_LANES:-}"    && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
+            verdict "isolated"    "${GATE_RC_ISOLATED:-}" "${GATE_RUN_ISOLATED:-}" && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
             TREE=$(git rev-parse HEAD^{tree})
             echo "=============================================="
             echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
@@ -227,23 +286,35 @@
           script: |
             set +e
             echo "== endStages 保底证据倾倒（红绿判定见上方 stages 末尾 summary 段）"
+            # POO-678 新鲜度门卫：endStages 可能落在别的节点，其工作区里的 gate 文件
+            # 可能是上一构建残留——只倒「gate-runid-*.txt 首字段＝本构建流水号」的
+            # 证据，残留一律不倒（判定走 env 通道，不受任何文件影响）。
+            fresh() {
+              [ -n "${CNB_BUILD_ID:-}" ] && [ -f "$1" ] && grep -q "^${CNB_BUILD_ID}" "$1" 2>/dev/null
+            }
             dump() {
-              LOG="$1"; RC="$2"; DUMPED="$3"
+              LOG="$1"; RC="$2"; DUMPED="$3"; RUNID="$4"
+              if ! fresh "$RUNID"; then
+                if [ -f "$RC" ]; then
+                  echo "== [保底] $LOG 节点上的 rc/runid 文件非本构建（跨构建残留），跳过倾倒；判定走 env 通道不受影响"
+                fi
+                return
+              fi
               if [ ! -f "$RC" ] || [ ! -f "$DUMPED" ]; then
                 echo "== [保底] $LOG 段内未完整倾倒（rc: $([ -f "$RC" ] && echo 已写 || echo 缺失)；dumped: $([ -f "$DUMPED" ] && echo 已写 || echo 缺失)），此处补齐："
                 cat "$LOG" 2>/dev/null || echo "(日志文件不存在)"
               fi
             }
-            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt
-            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt
-            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt
-            echo "== [保底] 段完成情况（信息性，不判定）："
-            for pair in "gate-rc-validate.txt validate:ci" "gate-rc-lanes.txt test-lanes" "gate-rc-isolated.txt isolated"; do
+            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt gate-runid-validate.txt
+            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt    gate-runid-lanes.txt
+            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt gate-runid-isolated.txt
+            echo "== [保底] 段完成情况（信息性，不判定；判定面以 summary 段 env 上报为准）："
+            for pair in "gate-rc-validate.txt gate-runid-validate.txt validate:ci" "gate-rc-lanes.txt gate-runid-lanes.txt test-lanes" "gate-rc-isolated.txt gate-runid-isolated.txt isolated"; do
               set -- $pair
-              if [ -f "$1" ]; then
-                echo "  $2：已完成（退出码 $(cat "$1")）"
+              if fresh "$2"; then
+                echo "  $3：本构建已完成（退出码 $(cat "$1" 2>/dev/null || echo 未知)）"
               else
-                echo "  $2：未完成（rc 缺失＝段被超时杀掉或 stages 在其前中断）"
+                echo "  $3：本节点无本构建 rc（段被超时杀掉、未跑到或落在其他节点）——判定走 env 通道，不受影响"
               fi
             done
             echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
@@ -301,8 +372,14 @@
             git fetch origin dev:refs/remotes/origin/dev || echo "[warn] origin/dev 预取失败（不挡门禁，记入首跑关注清单）"
         - name: gate-validate-ci
           timeout: 30m
+          exports:                       # POO-678 判定面：##[set-output] 上报值经此导出为
+            rc_validate: GATE_RC_VALIDATE   # 流水线级环境变量（生命周期＝本流水线构建，
+            run_validate: GATE_RUN_VALIDATE # 控制面跨节点传给 summary 段，免本地文件残留）
           script: |
             set +e
+            # POO-678 段首清理：本节点上一构建残留文件只降级证据面（判定走 env 通道
+            # 不读文件），清理让 endStages 保底倾倒不会倒出旧构建日志
+            rm -f gate-rc-validate.txt gate-runid-validate.txt gate-validate.log gate-dumped-validate.txt
             START=$(date +%s)
             bun run validate:ci > gate-validate.log 2>&1 &
             CHILD=$!
@@ -317,13 +394,21 @@
             RC=$?
             echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat
+            echo "$CNB_BUILD_ID $CNB_COMMIT" > gate-runid-validate.txt  # 证据面新鲜度哨兵（保底段防串用）
+            echo "##[set-output rc_validate=$RC]"             # 判定面：rc 上报（先于倾倒——cat 被杀不丢判定）
+            echo "##[set-output run_validate=$CNB_BUILD_ID]"  # 判定面：本构建流水号哨兵（summary 只认同号上报）
             cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
-            echo done > gate-dumped-validate.txt  # 倾倒完成哨兵
+            echo done > gate-dumped-validate.txt  # 倾倒完成哨兵（endStages 保底段据此判断要不要补 cat）
             exit 0
         - name: gate-test-lanes
           timeout: 150m
+          exports:                       # POO-678 判定面（同 gate-validate-ci）
+            rc_lanes: GATE_RC_LANES
+            run_lanes: GATE_RUN_LANES
           script: |
             set +e
+            # POO-678 段首清理（同 gate-validate-ci：残留只降级证据面）
+            rm -f gate-rc-lanes.txt gate-runid-lanes.txt gate-lanes.log gate-dumped-lanes.txt
             START=$(date +%s)
             bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
             CHILD=$!
@@ -338,13 +423,21 @@
             RC=$?
             echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
+            echo "$CNB_BUILD_ID $CNB_COMMIT" > gate-runid-lanes.txt  # 证据面新鲜度哨兵（保底段防串用）
+            echo "##[set-output rc_lanes=$RC]"                # 判定面：rc 上报（先于倾倒）
+            echo "##[set-output run_lanes=$CNB_BUILD_ID]"     # 判定面：本构建流水号哨兵
             cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
             echo done > gate-dumped-lanes.txt     # 倾倒完成哨兵
             exit 0
         - name: gate-isolated
           timeout: 90m
+          exports:                       # POO-678 判定面（同 gate-validate-ci）
+            rc_isolated: GATE_RC_ISOLATED
+            run_isolated: GATE_RUN_ISOLATED
           script: |
             set +e
+            # POO-678 段首清理（同 gate-validate-ci：残留只降级证据面）
+            rm -f gate-rc-isolated.txt gate-runid-isolated.txt gate-isolated.log gate-dumped-isolated.txt
             START=$(date +%s)
             bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
             CHILD=$!
@@ -359,6 +452,9 @@
             RC=$?
             echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
             echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
+            echo "$CNB_BUILD_ID $CNB_COMMIT" > gate-runid-isolated.txt  # 证据面新鲜度哨兵（保底段防串用）
+            echo "##[set-output rc_isolated=$RC]"             # 判定面：rc 上报（先于倾倒）
+            echo "##[set-output run_isolated=$CNB_BUILD_ID]"  # 判定面：本构建流水号哨兵
             cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
             echo done > gate-dumped-isolated.txt  # 倾倒完成哨兵
             exit 0
@@ -367,23 +463,37 @@
           script: |
             set -eu
             GREEN=0; FAIL=""
+            # POO-678：判定依据＝测试段经 ##[set-output]＋exports 上报的流水线级
+            # 环境变量（控制面跨节点传递、生命周期＝本流水线构建，天然免残留）。
+            # 不读本地 rc 文件：文件跨节点不可见＋跨构建残留＝12-31 假红根因。
+            # run-id 哨兵双保险：只认 CNB_BUILD_ID 相符的上报；缺失/不匹配/rc 非法
+            # 一律按红计（fail-closed，假绿假红同时堵死）。
             verdict() {
-              RC_FILE="$1"; NAME="$2"
-              if [ ! -f "$RC_FILE" ]; then
-                echo "✗ ${NAME}：未完成（rc 文件缺失＝段被超时杀掉或未跑到）"
+              NAME="$1"; RC_VAL="$2"; RUN_VAL="$3"
+              if [ -z "$RC_VAL" ] || [ -z "$RUN_VAL" ]; then
+                echo "✗ ${NAME}：未完成（本构建未上报 rc＝段被超时杀掉或未跑到；判定不读文件，无残留可串）"
                 return 1
               fi
-              RC=$(cat "$RC_FILE")
-              if [ "$RC" -eq 0 ]; then
+              if [ "$RUN_VAL" != "$CNB_BUILD_ID" ]; then
+                echo "✗ ${NAME}：上报流水号 ${RUN_VAL} ≠ 本构建 ${CNB_BUILD_ID}（run-id 哨兵不匹配，按红计）"
+                return 1
+              fi
+              case "$RC_VAL" in
+                ''|*[!0-9]*)
+                  echo "✗ ${NAME}：上报 rc 非法（${RC_VAL}），按红计"
+                  return 1
+                  ;;
+              esac
+              if [ "$RC_VAL" -eq 0 ]; then
                 echo "✓ ${NAME} 绿"
                 return 0
               fi
-              echo "✗ ${NAME} 红（退出码 $RC）"
+              echo "✗ ${NAME} 红（退出码 ${RC_VAL}）"
               return 1
             }
-            verdict gate-rc-validate.txt "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
-            verdict gate-rc-lanes.txt    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
-            verdict gate-rc-isolated.txt "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
+            verdict "validate:ci" "${GATE_RC_VALIDATE:-}" "${GATE_RUN_VALIDATE:-}" && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
+            verdict "test-lanes"  "${GATE_RC_LANES:-}"    "${GATE_RUN_LANES:-}"    && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
+            verdict "isolated"    "${GATE_RC_ISOLATED:-}" "${GATE_RUN_ISOLATED:-}" && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
             TREE=$(git rev-parse HEAD^{tree})
             echo "=============================================="
             echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
@@ -400,23 +510,35 @@
           script: |
             set +e
             echo "== endStages 保底证据倾倒（红绿判定见上方 stages 末尾 summary 段）"
+            # POO-678 新鲜度门卫：endStages 可能落在别的节点，其工作区里的 gate 文件
+            # 可能是上一构建残留——只倒「gate-runid-*.txt 首字段＝本构建流水号」的
+            # 证据，残留一律不倒（判定走 env 通道，不受任何文件影响）。
+            fresh() {
+              [ -n "${CNB_BUILD_ID:-}" ] && [ -f "$1" ] && grep -q "^${CNB_BUILD_ID}" "$1" 2>/dev/null
+            }
             dump() {
-              LOG="$1"; RC="$2"; DUMPED="$3"
+              LOG="$1"; RC="$2"; DUMPED="$3"; RUNID="$4"
+              if ! fresh "$RUNID"; then
+                if [ -f "$RC" ]; then
+                  echo "== [保底] $LOG 节点上的 rc/runid 文件非本构建（跨构建残留），跳过倾倒；判定走 env 通道不受影响"
+                fi
+                return
+              fi
               if [ ! -f "$RC" ] || [ ! -f "$DUMPED" ]; then
                 echo "== [保底] $LOG 段内未完整倾倒（rc: $([ -f "$RC" ] && echo 已写 || echo 缺失)；dumped: $([ -f "$DUMPED" ] && echo 已写 || echo 缺失)），此处补齐："
                 cat "$LOG" 2>/dev/null || echo "(日志文件不存在)"
               fi
             }
-            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt
-            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt
-            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt
-            echo "== [保底] 段完成情况（信息性，不判定）："
-            for pair in "gate-rc-validate.txt validate:ci" "gate-rc-lanes.txt test-lanes" "gate-rc-isolated.txt isolated"; do
+            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt gate-runid-validate.txt
+            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt    gate-runid-lanes.txt
+            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt gate-runid-isolated.txt
+            echo "== [保底] 段完成情况（信息性，不判定；判定面以 summary 段 env 上报为准）："
+            for pair in "gate-rc-validate.txt gate-runid-validate.txt validate:ci" "gate-rc-lanes.txt gate-runid-lanes.txt test-lanes" "gate-rc-isolated.txt gate-runid-isolated.txt isolated"; do
               set -- $pair
-              if [ -f "$1" ]; then
-                echo "  $2：已完成（退出码 $(cat "$1")）"
+              if fresh "$2"; then
+                echo "  $3：本构建已完成（退出码 $(cat "$1" 2>/dev/null || echo 未知)）"
               else
-                echo "  $2：未完成（rc 缺失＝段被超时杀掉或 stages 在其前中断）"
+                echo "  $3：本节点无本构建 rc（段被超时杀掉、未跑到或落在其他节点）——判定走 env 通道，不受影响"
               fi
             done
             echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
