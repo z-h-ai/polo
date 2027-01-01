@@ -774,31 +774,54 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     let { cdp, main } = await runtime()
     if (!opts.fixedBot) return fail(2, '选已有路需要 --fixed-bot <固定验收机器人显示名>')
     const checks: CheckRecord[] = []
-    // clickConnectPlus 的可见性自愈会 reload 渲染进程——reload 替换页面 target，
-    // 进程内旧 main 会话死亡。先试旧会话；失败则按 session.json 重连后重试一次，
-    // 并把 main 更新为重连后的会话（后续 attachAuthWindow/exclude 都用新会话）。
-    try {
-      await clickConnectPlus(main)
-    } catch {
-      await reattachMain()
-      main = (await runtime()).main
-      await clickConnectPlus(main)
+    // U8 校准（run3 实证）：选已有步可能在上次尝试中断后续跑——卡片已 connecting
+    //（OAuth 流已触发、授权窗还开着）或已 connected。重入时不点「+」（两个入口钮
+    // 都不存在，clickConnectPlus 必炸），分别直附授权窗续授权 / 直结算。
+    const card0 = await readCardStatus(main).catch(() => null)
+    const resumingConnect = card0?.status === 'connecting'
+    const alreadyConnected = card0?.status === 'connected'
+    if (alreadyConnected) {
+      checks.push(makeCheck('18', 'resumed_connected_card', true, '进入时卡片已 connected——此前尝试的授权已生效，直接结算'))
+      const settle = await stepSettleCheck('18')
+      return { checks: [...checks, ...settle.checks], statePatch: { fixedBot: opts.fixedBot } }
+    }
+    if (resumingConnect) {
+      checks.push(makeCheck('18', 'resumed_connecting_card', true, '进入时卡片 connecting（上次选已有点选已触发 OAuth 流）——跳过再点「+」，直附授权窗续完授权'))
+    } else {
+      // clickConnectPlus 的可见性自愈会 reload 渲染进程——reload 替换页面 target，
+      // 进程内旧 main 会话死亡。先试旧会话；失败则按 session.json 重连后重试一次，
+      // 并把 main 更新为重连后的会话（后续 attachAuthWindow/exclude 都用新会话）。
+      try {
+        await clickConnectPlus(main)
+      } catch {
+        await reattachMain()
+        main = (await runtime()).main
+        await clickConnectPlus(main)
+      }
     }
     const exclude = await mainTargetId()
-    const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
+    let auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     const deadline = Date.now() + 60_000
-    let selected = false
+    let selected = resumingConnect
     let authorized = false
     // U8 校准（run3 实证）：pick 成功后每秒重跑 pickExistingApp 会把已选行点回
     // 未选态（选中即停的幂等门槛）——选中过就不再重选，只重试授权点击。
-    let pickDone = false
+    let pickDone = resumingConnect
+    let clickedSelectExisting = false
     let lastPage: string | null = null
+    // U8 校准（run3 实证）：授权面会跨 target 迁移（open.feishu.cn scope 页 →
+    // accounts.feishu.cn/oauth/v3 重授权页），旧 session 打空——连续两轮授权
+    // eval 都失败就重附着（白名单已含 accounts.feishu.cn）。
+    let authEvalFails = 0
     while (Date.now() < deadline) {
       const page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
       if (page?.page) lastPage = page.page
       if (page?.page === 'create' && !selected) {
         const r = await evalOn(auth, authPageFn('clickSelectExisting'))
-        if (r.ok === true) selected = true
+        if (r.ok === true) {
+          selected = true
+          clickedSelectExisting = true
+        }
       } else if (selected && !authorized && !pickDone) {
         const pick = await evalOn(auth, authPageFn('pickExistingApp', { name: opts.fixedBot }))
         if (pick.ok === true) {
@@ -810,22 +833,37 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
         if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
           await clickAt(auth, rect.x, rect.y)
           authorized = true
+          authEvalFails = 0
         } else {
           const authBtn = await evalOn(auth, authPageFn('clickAuthorize'))
           authorized = authBtn.ok === true
+          if (!authorized) {
+            authEvalFails += 1
+            if (authEvalFails >= 2) {
+              try {
+                auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 15_000 })
+                authEvalFails = 0
+              } catch { /* 重附着不成：保持旧 session 继续试到超时 */ }
+            }
+          }
         }
       } else if (authorized) {
         break
       }
       await sleep(1_000)
     }
-    checks.push(makeCheck('18', 'select_existing_clicked', selected, selected ? '已点「选择已有应用」' : '创建页未出现或入口点不到'))
+    checks.push(makeCheck('18', 'select_existing_clicked', resumingConnect ? true : clickedSelectExisting,
+      resumingConnect ? '重入：卡片 connecting，入口此前已走过（本次未重点）' : (clickedSelectExisting ? '已点「选择已有应用」' : '创建页未出现或入口点不到')))
     if (!checks.some((c) => c.name === 'fixed_bot_selected')) {
-      checks.push(makeCheck('18', 'fixed_bot_selected', false, `按名（${opts.fixedBot}）选中失败`))
+      if (resumingConnect) {
+        checks.push(makeCheck('18', 'fixed_bot_selected', true, `重入：行选中发生在此前尝试（按名 ${opts.fixedBot}，见前次证据）`))
+      } else {
+        checks.push(makeCheck('18', 'fixed_bot_selected', false, `按名（${opts.fixedBot}）选中失败`))
+      }
     }
     if (!selected || !authorized) {
       const rowPicked = checks.some((c) => c.name === 'fixed_bot_selected' && c.ok === true)
-      if (selected && !rowPicked) {
+      if (selected && !rowPicked && !resumingConnect) {
         // POO-666 U8（run1b 终态实证）：固定验收机器人在租户内已不存在（后台清单
         // 无此名＋选已有列表缺席＋CLI API 20069 app not enabled 三证一致；
         // 详情页 URL 直达的「已启用」是孤儿渲染）——按派发方预先裁决记 NEED_USER

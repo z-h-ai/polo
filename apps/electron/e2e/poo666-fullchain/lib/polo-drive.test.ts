@@ -39,6 +39,10 @@ describe('授权窗按 URL 白名单域附着（不按标题）', () => {
     expect(isAuthWindowUrl('https://open.larksuite.com/oauth')).toBe(true)
   })
 
+  it('accounts.feishu.cn 命中（U8 run3 选已有实证：重授权面 v3 OAuth 落此域）', () => {
+    expect(isAuthWindowUrl('https://accounts.feishu.cn/oauth/v3/authorize?flow_id=x')).toBe(true)
+  })
+
   it('仿冒域与无关域不命中', () => {
     expect(isAuthWindowUrl('https://open.feishu.cn.evil.example.com/oauth')).toBe(false)
     expect(isAuthWindowUrl('https://evil-feishu.cn/oauth')).toBe(false)
