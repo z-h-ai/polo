@@ -816,6 +816,14 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       checks.push(makeCheck('18', 'fixed_bot_selected', false, `按名（${opts.fixedBot}）选中失败`))
     }
     if (!selected || !authorized) {
+      // POO-666 U8（run1b 终态实证）：固定验收机器人在租户内已不存在（后台清单
+      // 112 条无此名＋选已有列表缺席＋CLI API 20069 app not enabled 三证一致；
+      // 详情页 URL 直达的「已启用」是孤儿渲染）——按派发方预先裁决记 NEED_USER
+      // （人来提供/恢复固定机器人），绝不硬造。
+      const fixedBotGone = selected && !authorized
+      if (fixedBotGone) {
+        return fail(3, `固定验收机器人「${opts.fixedBot}」在租户内不可用（后台清单/选已有列表/CLI API 三证一致缺席）——NEED_USER：请恢复或重建固定验收机器人后重跑`, 'fixed_bot_unavailable', checks)
+      }
       return fail(1, `选已有路未走通：selected=${selected} authorized=${authorized}`, undefined, checks)
     }
     const settle = await stepSettleCheck('18')
