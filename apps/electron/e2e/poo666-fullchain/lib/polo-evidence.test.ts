@@ -3,7 +3,6 @@
  * session needle 定位、出站条目归属会话。（665 图片落盘定位的布局用例在 U8 钉死补。）
  */
 import { describe, expect, it } from 'bun:test'
-import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
