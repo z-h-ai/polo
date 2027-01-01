@@ -459,7 +459,11 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
     const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
     expect(row?.status).toBe('connected')
     expect(row?.owner?.ids).toEqual(['ou_owner', 'uid_owner'])
-    await eventuallyU7(() => readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state === 'ready')
+    // POO-678 run4 实录：B 方案落地后本用例在 CNB 的失败点移到本就绪轮询——
+    // 欢迎语已真实发出（桩 await 通过），冷容器首个用例的 consumer spawn/ready
+    // 事件延迟超出默认 10s 窗口（同文件其余用例同机制秒级绿）。观察窗与欢迎语
+    // await 同口径放宽到 30s（裁决许可的上限），断言面不变。
+    await eventuallyU7(() => readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state === 'ready', 30_000)
     expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state).toBe('ready')
 
     // The gateway-side adapter registered for the workspace.
