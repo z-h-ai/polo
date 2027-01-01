@@ -264,28 +264,33 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           {formatHomeLastSessionLine(facts.lastSession, continueNow, t, i18n.language)}
         </p>
       )}
-      <div className="relative mt-auto flex items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground group-hover:pr-[92px] group-focus-within:pr-[92px] transition-all duration-200 motion-reduce:transition-none">
+      <div className="relative mt-auto flex items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground transition-all duration-200 motion-reduce:transition-none">
         {/* POO-679 (2026-12-31 用户拍板，取代 POO-430 Q7-A 悬停换位 — 权威
         取代声明在 design-demos/polo-home-redesign/confirmation.md Q7 条目;
         review-fix r1: 按钮回 footer 级 absolute，静止零占位 — 全 locale
-        都不换行不推挤; review-fix r3: 悬停/聚焦时左簇让位 92px — 机制与
-        实测口径见下一段注释). The LEFT cluster keeps the chats count with
-        the member faces RESIDENT beside it — the stack never hides on
-        hover or keyboard focus (the avatar context must survive the hover
-        that decides entry; the hover yield from review-fix r3 narrows the
-        row around it, it never hides it). The 文字门 fallback (old
-        backends, no preview) follows the stack to the same left spot.
-        chats span and the 文字门 span carry truncate as an AT-REST safety
-        net only: at rest the row is chats + 6px + stack, which fits every
-        locale at every grid breakpoint, so truncate never fires there —
-        it just keeps an extremely wide sidebar layout from wrapping the
-        count line or pushing the faces out of the row; on hover/focus the
-        yield does fire this truncate on chats first (see the next note).
-        The left cluster carries min-h-[22px]: with the button absolute
-        (zero footprint) it is the only in-flow child, so this floor is
-        what keeps the footer from collapsing on personal-space / 文字门
+        都不换行不推挤; review-fix r4: 悬停让位改为「精确占位」span —
+        每 locale 让位量＝该语言按钮实宽，静止零占位；r3 的固定 92px pr
+        让位已废（它把代价低报约 5 倍）— 机制与实测口径见按钮前一段注释).
+        The LEFT cluster keeps the chats count with the member faces
+        RESIDENT beside it — the stack never hides on hover or keyboard
+        focus (the avatar context must survive the hover that decides
+        entry; the review-fix r4 placeholder narrows the row around it,
+        it never hides it). The 文字门 fallback (old backends, no preview)
+        follows the stack to the same left spot. chats span and the 文字门
+        span carry truncate as an AT-REST safety net only: at rest the row
+        is chats + 6px + stack, which fits every locale at every grid
+        breakpoint, so truncate never fires there — it just keeps an
+        extremely wide sidebar layout from wrapping the count line or
+        pushing the faces out of the row; under the r4 precise yield chats
+        only gives way on hover/focus where the row's free space is
+        actually exhausted, and never by more than the button itself
+        needs (see the next note). The left cluster carries min-h-[22px]:
+        with the button absolute and the placeholder zero-width at rest,
+        this floor still guards the footer on personal-space / 文字门
         cards — same floor the pre-card right container carried (baseline
-        50fc1b3b6). */}
+        50fc1b3b6); the placeholder mirrors the button's min-h-[24px]
+        shape, so the footer's rest height rides at 24px (2px above the
+        bare cluster floor), a constant cost of the mirrored strip. */}
         <div className="flex min-h-[22px] min-w-0 items-center gap-[6px]">
           <span data-testid="home-project-chats" className="min-w-0 truncate">
             {t('home.card.chatsCount', { count: facts.chatsCount })}
@@ -311,26 +316,47 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
         (opacity-0 → group-hover:opacity-100). The pointer-events gate
         keeps the hidden button from intercepting clicks meant for the
         faces/count until hover or focus makes it interactive. review-fix
-        r3 — the hover yield: on card hover / keyboard focus the footer
-        pads its right edge by 92px (group-hover/group-focus-within
-        pr-[92px], 200ms transition, motion-reduce:transition-none keeps
-        it instant for reduced-motion users). The padding only squeezes
-        the in-flow LEFT cluster — chats (min-w-0 truncate) shrinks first
-        and the shrink-0 avatar stack rides left with it — while the
-        absolute button, anchored to the padding box, ignores the padding
-        and lands in the vacated strip. Any language × any breakpoint the
-        button therefore never overlaps the faces; where the row has room
-        to spare (zh/ja everywhere, and every locale at 1280×800) chats
-        does not shrink and nothing moves at all. Data = review-fix r3
-        measured system-font widths: the shortened labels are ≤~75px in
-        all 7 locales (review-fix r2), yet BEFORE this yield the
-        hover-revealed button still overlapped the +N badge and 1–3 faces
-        by up to 64px (en/es/hu/de/pl) inside the 1081–1274px 3-col band —
-        AFTER the yield the overlap is zero for every locale × every
-        breakpoint. The in-band cost is chats truncating on hover plus the
-        stack shifting left ≤~15px. Real-device spot checks: 1280×800 × 7
-        locales and 1100×800 × all locales should come out clean (pending
-        E2E confirmation). */}
+        r4 — the hover yield is a PRECISE placeholder span (the aria-hidden
+        span just below, between the left cluster and this button); it
+        replaces r3's fixed 92px pr, whose cost was under-reported ~5×
+        (chats could collapse to「128…」and the stack slide up to 80px,
+        already at the 1100×800 acceptance width for zh). The span mirrors
+        the button's exact label (same t() expression and lastSession
+        ternary) and shape classes, so once grown its width equals THAT
+        locale's real button width — the reserved strip (6px flex gap +
+        span) is exactly as wide as the button itself, never more. At rest
+        the span is zero-width (max-w-0 overflow-hidden; only the 6px flex
+        gap of air remains, absorbed by the at-rest fit). Color is
+        neutralized with text-transparent rather than opacity-0: opacity
+        is an animatable property and would couple with the span's
+        transition-all, while text-transparent statically mutes the glyphs
+        and cannot join the width transition. On hover/focus the span
+        grows to max-w-[120px] — safely above the widest localized button
+        (≤81px incl. padding) — over the same 200ms the button fades in,
+        so strip and button land together. Yield per locale = button real
+        width (r4 review table, system-font measured): zh 33 / ja 43 / hu
+        50 / en 54 / es 57 / de 69 / pl 70px — zh/ja concede nothing at
+        any breakpoint (their buttons still fit the 1081px 3-col floor
+        with ≥14px to spare), long-label locales concede only what the
+        button needs (worst case de@1081 leaves chats within ~4px of full
+        width). Steady state: zero overlap for every locale × every
+        breakpoint. During the 200ms transition the placeholder grows and
+        the button fades in in sync, so any residual transient overlap is
+        bounded and settles at rest; motion-reduce:transition-none makes
+        both instant (no animation, no transient) for reduced-motion
+        users. For history: before ANY yield the hover-revealed button
+        overlapped the +N badge and 1–3 faces by up to 64px
+        (en/es/hu/de/pl) inside the 1081–1274px 3-col band. Real-device
+        spot checks: 1280×800 × 7 locales and 1100×800 × zh/en/de —
+        real-device E2E measured rectangles are the authority; the r4
+        review table is a derived reference (pending E2E confirmation). */}
+        <span
+          aria-hidden="true"
+          tabIndex={-1}
+          className="shrink-0 pointer-events-none inline-flex min-h-[24px] items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-transparent max-w-0 overflow-hidden transition-all duration-200 group-hover:max-w-[120px] group-focus-within:max-w-[120px] motion-reduce:transition-none"
+        >
+          {facts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
+        </span>
         <button
           type="button"
           data-testid="home-project-resume"

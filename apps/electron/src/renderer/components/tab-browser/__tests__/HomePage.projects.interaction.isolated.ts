@@ -563,12 +563,34 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // the absolute button takes no flex slot in it.
     expect(resume.parentElement?.className).toContain('relative')
     expect(resume.parentElement?.className).not.toContain('justify-between')
-    // review-fix r3: on card hover / keyboard focus the footer pads its
-    // right edge by 92px — the yield that parks the absolute button in the
-    // vacated strip (chats truncates first, the shrink-0 stack rides left).
-    // Pre-r3 code carried no such class, so both pins fail on it.
-    expect(resume.parentElement?.className).toContain('group-hover:pr-[92px]')
-    expect(resume.parentElement?.className).toContain('group-focus-within:pr-[92px]')
+    // review-fix r4: the hover yield is a PRECISE placeholder — an
+    // aria-hidden in-flow span between the left cluster and the button,
+    // mirroring the button's exact label and shape: hidden at rest
+    // (max-w-0 overflow-hidden, text-transparent), grown on hover /
+    // keyboard focus to max-w-[120px] — i.e. THAT locale's real button
+    // width (≤81px), not r3's fixed 92px pad. Pre-r4 code (the pr case)
+    // mounts no such span, so these pins fail on it.
+    const yieldSpan = resume.previousElementSibling
+    // DOM order: cluster → placeholder → button (the strip must sit where
+    // the button will land, in flow, before it).
+    expect(yieldSpan?.tagName).toBe('SPAN')
+    expect(yieldSpan).toBe(chats.parentElement!.nextElementSibling)
+    expect(yieldSpan?.getAttribute('aria-hidden')).toBe('true')
+    expect(yieldSpan?.getAttribute('tabindex')).toBe('-1')
+    expect(yieldSpan?.className).toContain('max-w-0')
+    expect(yieldSpan?.className).toContain('overflow-hidden')
+    expect(yieldSpan?.className).toContain('group-hover:max-w-[120px]')
+    expect(yieldSpan?.className).toContain('group-focus-within:max-w-[120px]')
+    expect(yieldSpan?.className).toContain('text-transparent')
+    // Same label as the button (same t() expression + ternary) — the
+    // placeholder's grown width must equal the button's real width.
+    expect(yieldSpan?.textContent).toBe(resume.textContent)
+    // Reduced-motion gate: the yield swap is instant with no animation
+    // (r4 P3 follow-up — this class was never asserted before).
+    expect(yieldSpan?.className).toContain('motion-reduce:transition-none')
+    expect(yieldSpan?.className).toContain('duration-200')
+    // And the footer itself no longer carries the retired r3 pr classes.
+    expect(resume.parentElement?.className).not.toContain('pr-[92px]')
     // Footer DOM order: the left cluster (the chats count's wrapper) is the
     // FIRST child; the absolute button trails as the last child, occupying
     // no flex slot beside the cluster.
