@@ -27,15 +27,20 @@ import {
   inspectConnectorIdentity,
   inspectOpenExternalGuard,
   inspectWorkerLink,
+  isWow2Self,
   PRODUCTION_SHAPE_CMD_ENV,
   resolveConnectorIdentitiesDir,
   runPreflight,
   validateStagingBaseUrl,
   defaultStagingQuery,
   describeLoginStatus,
+  WOW2_STUB_ACK_ENV,
+  WOW2_STUB_ENV,
+  WOW2_FORCE_HOST_ENV,
   type AcceptanceBrowserProbe,
   type CliRunner,
   type SyncRunner,
+  type Wow2HostVerdict,
 } from '../e2e-preflight.ts'
 
 const roots: string[] = []
@@ -115,6 +120,15 @@ const benignBrowserProbe: AcceptanceBrowserProbe = {
   listUnmanaged: async () => ({ unmanaged: [], stranded: [] }),
 }
 
+/**
+ * 首项（POO-680 U1）wow2-host 的良性 stub：多数用例不关心执行位，给固定绿、
+ * 不 ssh、不碰网——单测一律不探测真 wow2。
+ */
+const benignWow2Host = async (): Promise<Wow2HostVerdict> => ({
+  host: 'local',
+  detail: 'host=local fallback=单测良性 stub（不 ssh）',
+})
+
 const baseOptions = (root: string, worktree: string, instanceRoot: string) => ({
   instanceRoot,
   worktree,
@@ -125,6 +139,7 @@ const baseOptions = (root: string, worktree: string, instanceRoot: string) => ({
   // 第 7 项（POO-546）注入不存在的夹具根：既有用例保持密闭，不读也不保活真机夹具。
   connectorIdentitiesDir: join(root, 'no-such-connector-identities'),
   acceptanceBrowser: benignBrowserProbe,
+  wow2Host: benignWow2Host,
 })
 
 describe('POO-494 e2e-preflight', () => {
@@ -434,6 +449,9 @@ describe('POO-494 e2e-preflight', () => {
           [CONNECTOR_IDENTITIES_DIR_ENV]: join(root, 'no-such-connector-identities'),
           [ACCEPTANCE_BROWSER_STUB_ENV]: '1',
           [ACCEPTANCE_BROWSER_STUB_ACK_ENV]: '1',
+          // 第 1 项密闭（POO-680）：wow2-host 旋钮生效，子进程不 ssh 探测真 wow2。
+          [WOW2_STUB_ENV]: '1',
+          [WOW2_STUB_ACK_ENV]: '1',
         },
       },
     )
@@ -442,19 +460,23 @@ describe('POO-494 e2e-preflight', () => {
     // y4：stub 生效必须显性化且措辞如实——横幅写明只有第 8 项是假的；汇总行 [STUB:第8项]。
     expect(stdoutRaw).toContain('[STUB]')
     expect(stdoutRaw).toContain('仅第 8 项（acceptance-browser）的结果来自内置假探测')
+    // POO-680：第 1 项旋钮同样显性化——横幅点名 wow2-host，汇总行带对应标记段。
+    expect(stdoutRaw).toContain('已覆盖第 1 项（wow2-host）探测')
+    expect(stdoutRaw).toContain('仅第 1 项的结果来自内置假探测')
     const lines = stdoutRaw.trim().split('\n')
     const summaryLine = lines[lines.length - 1]
-    expect(summaryLine).toMatch(/^\[STUB:第8项\] 总结论=green \| 检查=8\/8 通过 \| blocked=无 \| 日志=/)
+    expect(summaryLine).toMatch(/^\[STUB:第1项wow2-host\] \[STUB:第8项\] 总结论=green \| 检查=9\/9 通过 \| blocked=无 \| 日志=/)
     // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
     const items = lines
       .slice(0, -1)
       .filter((line) => line.startsWith('{'))
       .map((line) => JSON.parse(line) as { id: string; detail: string; status: string })
-    expect(items).toHaveLength(8)
+    expect(items).toHaveLength(9)
     expect(items.find((item) => item.id === 'acceptance-browser')?.status).toBe('pass')
-    // 只有第 8 项带 [STUB] 前缀，其余 7 项是真实检测、不带。
+    expect(items.find((item) => item.id === 'wow2-host')?.status).toBe('pass')
+    // 只有第 1 项（wow2-host，旋钮生效）与第 8 项带 [STUB] 前缀，其余 7 项是真实检测、不带。
     for (const item of items) {
-      if (item.id === 'acceptance-browser') {
+      if (item.id === 'acceptance-browser' || item.id === 'wow2-host') {
         expect(item.detail.startsWith('[STUB] ')).toBe(true)
       } else {
         expect(item.detail.startsWith('[STUB]')).toBe(false)
@@ -958,7 +980,7 @@ describe('POO-494 e2e-preflight', () => {
       runner: stubRunner([], []),
       logDir: blocker,
     })
-    expect(report.items).toHaveLength(8)
+    expect(report.items).toHaveLength(9)
     expect(report.logPath).toContain('日志未落盘')
     expect(report.summaryLine).toContain('日志未落盘')
     expect(report.exitCode).toBe(0)
@@ -984,6 +1006,9 @@ describe('POO-494 e2e-preflight', () => {
           [CONNECTOR_IDENTITIES_DIR_ENV]: join(root, 'no-such-connector-identities'),
           [ACCEPTANCE_BROWSER_STUB_ENV]: '1',
           [ACCEPTANCE_BROWSER_STUB_ACK_ENV]: '1',
+          // 第 1 项密闭（POO-680）：wow2-host 旋钮生效，子进程不 ssh 探测真 wow2。
+          [WOW2_STUB_ENV]: '1',
+          [WOW2_STUB_ACK_ENV]: '1',
         },
       },
     )
@@ -995,7 +1020,7 @@ describe('POO-494 e2e-preflight', () => {
     // pass 明细行用实际命令
     const jsonLines = stdout.trim().split('\n').filter((line) => line.startsWith('{'))
     const items = jsonLines.map((line) => JSON.parse(line) as { id: string; detail: string })
-    expect(items).toHaveLength(8)
+    expect(items).toHaveLength(9)
     const buildItem = items.find((item) => item.id === 'build-freshness')
     expect(buildItem?.detail).toContain(`${fakeShape} exit 0`)
     expect(buildItem?.detail).not.toContain('assert-production-electron-output')
@@ -1006,6 +1031,248 @@ describe('POO-494 e2e-preflight', () => {
     const logContent = readFileSync(logPath, 'utf8')
     expect(logContent).toContain(`# shape-cmd: ${fakeShape}`)
     expect(logContent).toContain(`${PRODUCTION_SHAPE_CMD_ENV} 已覆盖生产形态断言命令：${fakeShape}`)
+  })
+
+  // ── 首项：wow2-host 验收执行位判定（POO-680 U1；wow2 主力、本机兜底） ──
+
+  describe('POO-680 首项 wow2-host（验收执行位判定）', () => {
+    /** 跑一次预检，回首项与整份报告（wow2-host 一律注入，绝不 ssh 真 wow2）。 */
+    async function runWithWow2(input: { root: string; verdict?: Wow2HostVerdict | (() => Promise<Wow2HostVerdict>) }) {
+      const worktree = makeGreenWorktree(input.root)
+      const verdict = input.verdict
+      const probe =
+        verdict === undefined ? undefined : typeof verdict === 'function' ? verdict : async () => verdict
+      const report = await runPreflight({
+        ...baseOptions(input.root, worktree, input.root),
+        runner: stubRunner([], []),
+        ...(probe ? { wow2Host: probe } : {}),
+      })
+      return { report, item: report.items.find((entry) => entry.id === 'wow2-host') }
+    }
+
+    /** 设置一个环境变量并返回还原函数（进程级 env 用完即还原，单测密闭）。 */
+    function withEnv(key: string, value: string | undefined): () => void {
+      const prev = process.env[key]
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+      return () => {
+        if (prev === undefined) delete process.env[key]
+        else process.env[key] = prev
+      }
+    }
+
+    it('W-01 四条探针全过 → pass，detail 含 host=wow2 load=<load1> instances=<n>，本项排第一', async () => {
+      const root = tempRoot('w01')
+      const { report, item } = await runWithWow2({
+        root,
+        verdict: { host: 'wow2', detail: 'host=wow2 load=0.52 instances=1' },
+      })
+      expect(report.items[0]?.id).toBe('wow2-host')
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('host=wow2 load=0.52 instances=1')
+      expect(report.exitCode).toBe(0)
+      expect(report.summaryLine).toContain('总结论=green')
+      expect(report.summaryLine).toContain('检查=9/9 通过')
+    })
+
+    it('W-02 ssh 失败 → 仍 pass，detail=host=local fallback=<原因>（兜底不影响退出码）', async () => {
+      const root = tempRoot('w02')
+      const { report, item } = await runWithWow2({
+        root,
+        verdict: { host: 'local', detail: 'host=local fallback=wow2 不可达（ssh exit 255）' },
+      })
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('host=local fallback=')
+      expect(item?.detail).toContain('wow2 不可达')
+      expect(report.exitCode).toBe(0)
+    })
+
+    it('W-03 超载 → 仍 pass，fallback 原因带负载数值', async () => {
+      const root = tempRoot('w03')
+      const { report, item } = await runWithWow2({
+        root,
+        verdict: { host: 'local', detail: 'host=local fallback=wow2 负载超上限 load1=5.10 > 4' },
+      })
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('负载超上限 load1=5.10 > 4')
+      expect(report.exitCode).toBe(0)
+    })
+
+    it('W-04 并发实例达上限 → 仍 pass，fallback 原因带当前计数', async () => {
+      const root = tempRoot('w04')
+      const { report, item } = await runWithWow2({
+        root,
+        verdict: { host: 'local', detail: 'host=local fallback=wow2 并发实例已达上限（当前 3，上限 3）' },
+      })
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('当前 3，上限 3')
+      expect(report.exitCode).toBe(0)
+    })
+
+    it('W-05 探针抛异常 → local 且快速返回不挂死，异常原文不透传', async () => {
+      const root = tempRoot('w05')
+      const started = Date.now()
+      const { report, item } = await runWithWow2({
+        root,
+        verdict: async () => {
+          throw new TypeError('DECOY-WOW2-PROBE-THROW')
+        },
+      })
+      expect(Date.now() - started).toBeLessThan(5_000)
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('host=local fallback=探针异常（TypeError）')
+      expect(item?.detail).not.toContain('DECOY-WOW2-PROBE-THROW')
+      expect(report.exitCode).toBe(0)
+    })
+
+    it('W-06 FORCE=local → 恒 pass（host=local fallback=forced by env），注入探针不被调用', async () => {
+      const root = tempRoot('w06')
+      const restore = withEnv(WOW2_FORCE_HOST_ENV, 'local')
+      let probeCalls = 0
+      try {
+        const { report, item } = await runWithWow2({
+          root,
+          verdict: async () => {
+            probeCalls += 1
+            return { host: 'wow2', detail: 'host=wow2 load=0.10 instances=0' }
+          },
+        })
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).toBe('host=local fallback=forced by env')
+        expect(probeCalls).toBe(0)
+        expect(report.exitCode).toBe(0)
+      } finally {
+        restore()
+      }
+    })
+
+    it('W-07 FORCE=wow2 + 探测落到本机 → blocked（人点名的强需求不静默降级）', async () => {
+      const root = tempRoot('w07')
+      const restore = withEnv(WOW2_FORCE_HOST_ENV, 'wow2')
+      try {
+        const { report, item } = await runWithWow2({
+          root,
+          verdict: { host: 'local', detail: 'host=local fallback=wow2 不可达（ssh exit 255）' },
+        })
+        expect(item?.status).toBe('blocked')
+        expect(item?.detail).toContain(`${WOW2_FORCE_HOST_ENV}=wow2 但 wow2 不可达`)
+        expect(item?.detail).toContain('人点名的强需求不静默降级')
+        expect(report.exitCode).toBe(2)
+        expect(report.summaryLine).toContain('blocked=wow2-host')
+      } finally {
+        restore()
+      }
+    })
+
+    it('W-08 FORCE=wow2 + wow2 可用 → detail 追加 forced，仍 pass', async () => {
+      const root = tempRoot('w08')
+      const restore = withEnv(WOW2_FORCE_HOST_ENV, 'wow2')
+      try {
+        const { report, item } = await runWithWow2({
+          root,
+          verdict: { host: 'wow2', detail: 'host=wow2 load=0.30 instances=0' },
+        })
+        expect(item?.status).toBe('pass')
+        expect(item?.detail).toBe('host=wow2 load=0.30 instances=0 forced')
+        expect(report.exitCode).toBe(0)
+      } finally {
+        restore()
+      }
+    })
+
+    it('W-09 FORCE 非法值 → blocked（拒绝不静默），注入探针不被调用', async () => {
+      const root = tempRoot('w09')
+      const restore = withEnv(WOW2_FORCE_HOST_ENV, 'maybe')
+      let probeCalls = 0
+      try {
+        const { report, item } = await runWithWow2({
+          root,
+          verdict: async () => {
+            probeCalls += 1
+            return { host: 'wow2', detail: 'host=wow2 load=0.10 instances=0' }
+          },
+        })
+        expect(item?.status).toBe('blocked')
+        expect(item?.detail).toContain(`${WOW2_FORCE_HOST_ENV} 非法值「maybe」`)
+        expect(probeCalls).toBe(0)
+        expect(report.exitCode).toBe(2)
+      } finally {
+        restore()
+      }
+    })
+
+    it('W-10 自识别接线：默认链先判本机（主机名/标记文件）再 ssh，命中即 wow2(self)；ssh 硬超时 12s 钉源', () => {
+      // 运行机是否恰好自识别只影响默认链（单测一律注入/env stub，不跑默认链），
+      // 这里只钉接线与判定来源，不断言运行机的真假。
+      expect(typeof isWow2Self()).toBe('boolean')
+      const source = readFileSync(join(import.meta.dir, '..', 'e2e-preflight.ts'), 'utf8')
+      expect(source).toContain('hostname() === WOW2_SELF_HOSTNAME')
+      expect(source).toContain("join(homedir(), 'polo-acceptance', '.wow2-host-marker')")
+      expect(source).toContain('if (isWow2Self()) {')
+      expect(source).toContain("return { host: 'wow2', detail: 'host=wow2(self) probe skipped' }")
+      // 进程级硬超时：每条 ssh 12s、到点 kill 子进程，且不复用自愈跑器的 600s。
+      expect(source).toContain('export const WOW2_SSH_TIMEOUT_MS = 12_000')
+      expect(source).toContain('timeout: WOW2_SSH_TIMEOUT_MS')
+      expect(source).toContain("killSignal: 'SIGKILL'")
+    })
+
+    it('W-11 wow2 旋钮被设但缺 ACK → fail-closed blocked 并提前收口（只剩本项、绝不跑真探针）', async () => {
+      const root = tempRoot('w11')
+      const worktree = makeGreenWorktree(root)
+      const restoreStub = withEnv(WOW2_STUB_ENV, '1')
+      const restoreAck = withEnv(WOW2_STUB_ACK_ENV, undefined)
+      try {
+        const report = await runPreflight({ ...baseOptions(root, worktree, root) })
+        expect(report.items).toHaveLength(1)
+        expect(report.items[0]?.id).toBe('wow2-host')
+        expect(report.items[0]?.status).toBe('blocked')
+        expect(report.items[0]?.detail).toContain(WOW2_STUB_ACK_ENV)
+        expect(report.items[0]?.detail).toContain('误设')
+        expect(report.exitCode).toBe(2)
+      } finally {
+        restoreStub()
+        restoreAck()
+      }
+    })
+
+    it('W-12 子进程 env stub 路径：旋钮生效 → 第 1 项固定绿，横幅与汇总行显性化 [STUB:第1项wow2-host]', () => {
+      const root = tempRoot('w12')
+      const worktree = makeGreenWorktree(root)
+      mkdirSync(join(root, 'x'), { recursive: true })
+      const instanceDir = realpathSync(join(root, 'x'))
+      const script = join(import.meta.dir, '..', 'e2e-preflight.ts')
+      const proc = spawnSync(
+        'bun',
+        [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache'), '--fake-admin'],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0',
+            // 第 7 项密闭（POO-546）：不读/不保活真机夹具；第 8 项旋钮防真解析/真 sweep。
+            [CONNECTOR_IDENTITIES_DIR_ENV]: join(root, 'no-such-connector-identities'),
+            [ACCEPTANCE_BROWSER_STUB_ENV]: '1',
+            [ACCEPTANCE_BROWSER_STUB_ACK_ENV]: '1',
+            // 第 1 项密闭（POO-680）：wow2-host 旋钮生效，子进程不 ssh 探测真 wow2。
+            [WOW2_STUB_ENV]: '1',
+            [WOW2_STUB_ACK_ENV]: '1',
+          },
+        },
+      )
+      expect(proc.status).toBe(0)
+      const stdout = proc.stdout ?? ''
+      expect(stdout).toContain('已覆盖第 1 项（wow2-host）探测')
+      const jsonLines = stdout.trim().split('\n').filter((line) => line.startsWith('{'))
+      const items = jsonLines.map((line) => JSON.parse(line) as { id: string; detail: string; status: string })
+      expect(items).toHaveLength(9)
+      const wow2Item = items.find((entry) => entry.id === 'wow2-host')
+      expect(wow2Item?.status).toBe('pass')
+      expect(wow2Item?.detail.startsWith('[STUB] ')).toBe(true)
+      expect(wow2Item?.detail).toContain('host=wow2(stub) probe skipped')
+      const summaryLine = stdout.trim().split('\n').filter((line) => !line.startsWith('{')).pop() ?? ''
+      // 本用例同时密闭了第 8 项旋钮：汇总行两个 [STUB] 标记段都在。
+      expect(summaryLine).toMatch(/^\[STUB:第1项wow2-host\] \[STUB:第8项\] 总结论=green \| 检查=9\/9 通过 \| blocked=无 \| 日志=/)
+    })
   })
 
   describe('POO-547 第 8 项 acceptance-browser 两态', () => {
@@ -1461,7 +1728,7 @@ exit 3
       const item = report.items.find((entry) => entry.id === 'connector-identity')
       expect(item?.status).toBe('autofixed')
       expect(item?.detail).toContain('已自动保活')
-      expect(report.items).toHaveLength(8)
+      expect(report.items).toHaveLength(9)
       expect(report.exitCode).toBe(0)
       expect(report.summaryLine).toContain('总结论=green')
     })
@@ -1758,7 +2025,7 @@ exit 3
       expect(report.summaryLine).toContain('总结论=green')
     })
 
-    describe('auth-partition 夹具验活（POO-588 第 7 项追加；同一项、永不阻塞、总数仍八项）', () => {
+    describe('auth-partition 夹具验活（POO-588 第 7 项追加；同一项、永不阻塞；总数随 POO-680 首项变九项）', () => {
       /** 在夹具根下造一份分区 Cookies（真实 Chrome 纪元 1601 微秒；名与值是诱饵串）。 */
       function makeFixtureCookies(identitiesRoot: string, atMs: number): void {
         const dir = join(identitiesRoot, 'feishu', 'auth-partition')
@@ -1793,13 +2060,13 @@ exit 3
         }
       }
 
-      it('AP-01 分区夹具缺失：detail 两段拼接（身份 + 分区），状态仍 pass，总数八项、退出 0', async () => {
+      it('AP-01 分区夹具缺失：detail 两段拼接（身份 + 分区），状态仍 pass，总数九项、退出 0', async () => {
         const root = tempRoot('ap01')
         const { report, item } = await runItem(root, join(root, 'no-such-identities'))
         expect(item?.status).toBe('pass')
         // 两段拼接：身份侧（无夹具跳过）+ 分区侧（POO-588），同一项内以「；」相连。
         expect(item?.detail).toBe('无连接器身份夹具，跳过保活；无授权窗登录态夹具（首次使用先登录一次采集）')
-        expect(report.items).toHaveLength(8)
+        expect(report.items).toHaveLength(9)
         expect(report.exitCode).toBe(0)
         expect(report.summaryLine).toContain('总结论=green')
       })
@@ -1826,7 +2093,7 @@ exit 3
         expect(item?.detail).toContain('⚠️ 授权窗登录态夹具已过期')
         expect(item?.detail).toContain('重新登录一次飞书授权窗采集')
         expect(item?.detail).toContain('只影响需要授权窗登录态的旅程')
-        expect(report.items).toHaveLength(8)
+        expect(report.items).toHaveLength(9)
         expect(report.exitCode).toBe(0)
         expect(report.summaryLine).toContain('总结论=green')
       })
@@ -1919,12 +2186,12 @@ exit 3
         expect(ok.requirement).toContain('随包 lark-cli 1.0.101')
       })
 
-      it('FF-01 旗标关：行为逐字不变（既定两段拼接 detail、状态 pass、总数八项、退出 0）', async () => {
+      it('FF-01 旗标关：行为逐字不变（既定两段拼接 detail、状态 pass、总数九项、退出 0）', async () => {
         const root = tempRoot('ff01')
         const { report, item } = await runFlagItem({ root, flag: false, cliPath: null, identitiesRoot: join(root, 'no-such-ff-identities') })
         expect(item?.status).toBe('pass')
         expect(item?.detail).toBe('无连接器身份夹具，跳过保活；无授权窗登录态夹具（首次使用先登录一次采集）')
-        expect(report.items).toHaveLength(8)
+        expect(report.items).toHaveLength(9)
         expect(report.exitCode).toBe(0)
       })
 
@@ -1964,7 +2231,7 @@ exit 3
         const { report, item } = await runFlagItem({ root, flag: true, cliPath: fake.cliPath, cliRunner: fake.runner, identitiesRoot, withLockVersion: '1.0.101' })
         expect(item?.status).toBe('pass')
         expect(item?.detail).not.toContain('飞书全链旅程新建路需要')
-        expect(report.items).toHaveLength(8)
+        expect(report.items).toHaveLength(9)
         expect(report.exitCode).toBe(0)
       })
     })

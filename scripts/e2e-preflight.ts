@@ -12,6 +12,28 @@
  * 退出码：全绿或全部自愈成功 = 0；任何 blocked = 2。
  *
  * 检查项与分级行为（对应 SKILL.md §1）：
+ *   wow2-host（POO-680，新增首项、最先执行；其后八项为 POO-494 原有项，语义与顺序零变化）
+ *                   验收执行位判定：wow2 主力、本机兜底。任何 ssh 探测前先自识别——本机
+ *                   主机名 = wowdeMac-mini.local 或存在标记文件 ~/polo-acceptance/.wow2-host-marker
+ *                   → 直接 pass（detail=host=wow2(self) probe skipped），不发 ssh。否则跑
+ *                   四条探针，每条 ssh 包 12s 进程级硬超时（spawnSync timeout 到点 kill 子
+ *                   进程；ConnectTimeout=5 只盖建连，命令执行由硬超时兜底；严禁复用自愈跑器
+ *                   的 600s）：①可达（ssh wow2 true）②负载（uptime 解析 load1，超过
+ *                   POO_ACCEPTANCE_WOW2_MAX_LOAD 缺省 4.0 → 兜底）③重活（ps 命中
+ *                   release-gate.sh / run-test-lanes.sh / electron:build / vite build /
+ *                   bun run build → 兜底原因带进程行）④并发（launch-wrapper.cjs 实例数达
+ *                   POO_ACCEPTANCE_WOW2_MAX_CONCURRENT 缺省 3 → 兜底原因带当前计数）。
+ *                   四条全过 = pass（detail 含 host=wow2 load=<load1> instances=<n>）；任一
+ *                   不过或探针异常 = 仍 pass（detail=host=local fallback=<具体原因>，兜底不是
+ *                   失败、不影响退出码）。POO_ACCEPTANCE_FORCE_HOST：=local 恒 pass
+ *                   （host=local fallback=forced by env）；=wow2 走探测且 detail 追加 forced，
+ *                   wow2 不可达 → blocked（人点名的强需求不静默降级）；非法值 → blocked
+ *                   （沿用非法值拒绝不静默惯例）。注入面 PreflightOptions.wow2Host 供进程内
+ *                   测试与程序化调用方注入良性 stub（传了就不走默认探针）；子进程测试用
+ *                   POO_E2E_PREFLIGHT_WOW2_STUB + _ACK（镜像第 8 项旋钮模式，缺省 unset =
+ *                   真探针；被设但缺 ACK = fail-closed blocked 并提前收口）。探针本体
+ *                   probeWow2Host 可独立调用（只 ssh 四条、无账号登录），供 U4 并发实测
+ *                   单独取并发计数证据（不整跑 runPreflight——staging-config 项会真实登录）。
  *   dir-realpath    实例目录/工作树必须 realpath（软链 → autofixed 改用真实路径继续）
  *   build-freshness 构建产物 vs 源树新鲜度 + 生产形态证明。陈旧 → 自动重构建并显式
  *                   检查退出码（非 0 或拿不到退出码一律 blocked——BUILD_EXIT=1 被吞
@@ -86,7 +108,8 @@
  *                   （「发现 N 个非入口启动的验收浏览器」，只提醒不关）
  *
  * 检测本体目标 ≤1 分钟（第 7 项保活最长约 90 秒：状态查询 30s + 保活调用 60s；
- * 自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
+ * 新增首项 wow2-host 的 ssh 探针每条独立 12s 硬超时、顺序判定首个不过即兜底，
+ * 不可达时 5s 建连超时即收；自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
  */
 
 import { spawnSync } from 'node:child_process'
@@ -99,7 +122,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
@@ -255,6 +278,216 @@ export const WORKER_PACKAGES = [
   { id: 'messaging-wechat-worker', buildCmd: 'bun run build:wechat-worker' },
 ]
 
+// ---------------------------------------------------------------------------
+// 新增首项（POO-680 U1）：wow2-host 验收执行位判定（wow2 主力、本机兜底）
+// ---------------------------------------------------------------------------
+
+/** 注入面（评审 P1-1）的本项判定结果：blocked=true 组装成 blocked 项，否则 pass。 */
+export interface Wow2HostVerdict {
+  host: 'wow2' | 'local'
+  detail: string
+  /** 只有人点名 FORCE=wow2 而探测不可达、FORCE 非法值、或旋钮误设时为 true；兜底一律不 blocked。 */
+  blocked?: boolean
+}
+/** 可注入的 wow2-host 探测；缺省走 defaultWow2HostChain（自识别 + 四条 ssh 探针）。 */
+export type Wow2HostProbe = () => Promise<Wow2HostVerdict>
+
+export const WOW2_FORCE_HOST_ENV = 'POO_ACCEPTANCE_FORCE_HOST'
+export const WOW2_MAX_LOAD_ENV = 'POO_ACCEPTANCE_WOW2_MAX_LOAD'
+export const WOW2_MAX_CONCURRENT_ENV = 'POO_ACCEPTANCE_WOW2_MAX_CONCURRENT'
+export const DEFAULT_WOW2_MAX_LOAD = 4.0
+export const DEFAULT_WOW2_MAX_CONCURRENT = 3
+
+/**
+ * 测试旋钮（镜像 POO_E2E_PREFLIGHT_AB_STUB+_ACK 模式）：`POO_E2E_PREFLIGHT_WOW2_STUB`
+ * 设了、且配套确认变量 `POO_E2E_PREFLIGHT_WOW2_STUB_ACK=1` 也在，第 1 项才换内置假探测
+ * （固定 wow2 可用，不 ssh、不碰网），单测跑真脚本时不探测真 wow2。只设旋钮不设确认
+ * （真实运行被误设/残留）→ 第 1 项 fail-closed 判不通过并提前收口，绝不假绿。
+ * 正常使用两个都不要设置。
+ */
+export const WOW2_STUB_ENV = 'POO_E2E_PREFLIGHT_WOW2_STUB'
+export const WOW2_STUB_ACK_ENV = 'POO_E2E_PREFLIGHT_WOW2_STUB_ACK'
+
+/** wow2 自识别主机名（验收主力机的本机名）。 */
+export const WOW2_SELF_HOSTNAME = 'wowdeMac-mini.local'
+/** wow2 自识别标记文件：存在即视为本机就是 wow2（与主机名判定任一命中即可）。 */
+export const WOW2_SELF_MARKER = join(homedir(), 'polo-acceptance', '.wow2-host-marker')
+
+/** 任何 ssh 探测前先判「自己就在 wow2 上」：主机名或标记文件任一命中，直接 pass 不发 ssh。 */
+export function isWow2Self(): boolean {
+  if (hostname() === WOW2_SELF_HOSTNAME) return true
+  return existsSync(WOW2_SELF_MARKER)
+}
+
+/**
+ * wow2 探针的进程级硬超时：每条 ssh 独立 12s（spawnSync timeout 到点按 killSignal
+ * 结束子进程、exitCode=null → 该条按失败分流）。ConnectTimeout=5 只盖建连阶段，命令
+ * 执行阶段由这里兜底；严禁改用自愈跑器的 RUNNER_TIMEOUT_MS（600s）——探针挂 10 分钟
+ * 会把整次预检拖穿检测预算。
+ */
+export const WOW2_SSH_TIMEOUT_MS = 12_000
+export const WOW2_SSH_CONNECT_TIMEOUT_SECONDS = 5
+
+export interface Wow2ProbeRun {
+  exitCode: number | null
+  stdout: string
+  stderrTail: string
+}
+export type Wow2SshRunner = (cmd: string[]) => Wow2ProbeRun
+
+export const defaultWow2SshRunner: Wow2SshRunner = (cmd) => {
+  const res = spawnSync(cmd[0], cmd.slice(1), {
+    encoding: 'utf8',
+    timeout: WOW2_SSH_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
+  })
+  if (res.error) return { exitCode: null, stdout: '', stderrTail: String(res.error) }
+  return {
+    exitCode: res.status,
+    stdout: res.stdout ?? '',
+    stderrTail: (res.stderr ?? '').trim().split('\n').slice(-4).join('\n'),
+  }
+}
+
+/** 四条探针共用的 ssh 参数前缀（RemoteCommand=none 防远端 shell 配置劫持非交互会话）。 */
+const WOW2_SSH_BASE_ARGS = [
+  'ssh',
+  '-o',
+  'RemoteCommand=none',
+  '-o',
+  'BatchMode=yes',
+  '-o',
+  `ConnectTimeout=${WOW2_SSH_CONNECT_TIMEOUT_SECONDS}`,
+]
+
+const WOW2_HEAVY_PROCS_CMD =
+  'ps -Ao args= | grep -E "release-gate\\.sh|run-test-lanes\\.sh|electron:build|vite build|bun run build" | grep -v grep'
+const WOW2_CONCURRENT_PROCS_CMD = 'ps -Ao args= | grep "launch-wrapper.cjs" | grep -v grep | wc -l'
+
+/** 探针没全过时的统一兜底 verdict（兜底不是失败，绝不 blocked、不影响退出码）。 */
+const wow2Fallback = (reason: string): Wow2HostVerdict => ({ host: 'local', detail: `host=local fallback=${reason}` })
+
+/** 阈值/上限 env 解析：缺省或读不出非负数 → 用缺省值（软旋钮不静默改判级）。 */
+function parseWow2Threshold(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number.parseFloat(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+}
+
+/**
+ * 四条 ssh 探针本体（POO-680 U1；导出供 U4 并发实测单独调用）：①可达 ②负载
+ * （load1 ≤ 上限）③无重活进程 ④并发实例数 < 上限，顺序判定、首个不过即兜底。
+ * 只做 ssh 四条探测、不做任何账号登录——U4 取并发计数证据时直接调本函数（完整
+ * runPreflight 的 staging-config 项会真实登录账号，会在三实例并发运行期间把实例
+ * 登录态踢掉，不能整跑）。自识别与强制开关不在这里：它们包在预检项组装层
+ * （defaultWow2HostChain / resolveWow2HostVerdict）外侧，所以在本机（含 wow2 自己）
+ * 调本函数也照跑 ssh 四条、拿得到 instances 计数。单测一律注入 wow2Host 或用
+ * env 旋钮，不跑真探针、不 ssh 真 wow2。
+ */
+export const probeWow2Host: Wow2HostProbe = async () => {
+  const run = defaultWow2SshRunner
+  // a. 可达：不通则 b/c/d 同样不可能通，直接兜底。
+  const reachable = run([...WOW2_SSH_BASE_ARGS, 'wow2', 'true'])
+  if (reachable.exitCode !== 0) {
+    return wow2Fallback(`wow2 不可达（ssh exit ${reachable.exitCode ?? 'unknown'}）`)
+  }
+  // b. 负载：load1 超过阈值 → 兜底。
+  const maxLoad = parseWow2Threshold(process.env[WOW2_MAX_LOAD_ENV], DEFAULT_WOW2_MAX_LOAD)
+  const uptime = run([...WOW2_SSH_BASE_ARGS, 'wow2', 'uptime'])
+  const load1 = uptime.exitCode === 0 ? /load averages?:\s*([\d.]+)/i.exec(uptime.stdout)?.[1] : undefined
+  if (load1 === undefined) {
+    return wow2Fallback(`uptime 读不出 load1（ssh exit ${uptime.exitCode ?? 'unknown'}）`)
+  }
+  if (Number.parseFloat(load1) > maxLoad) {
+    return wow2Fallback(`wow2 负载超上限 load1=${load1} > ${maxLoad}`)
+  }
+  // c. 重活：ps 命中即兜底，原因带上进程行（截前 3 行、每行 120 字符）。
+  const heavy = run([...WOW2_SSH_BASE_ARGS, 'wow2', WOW2_HEAVY_PROCS_CMD])
+  const heavyLines =
+    heavy.exitCode === 0
+      ? heavy.stdout
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line !== '')
+          .slice(0, 3)
+      : []
+  if (heavyLines.length > 0) {
+    return wow2Fallback(`wow2 有重活进程：${heavyLines.map((line) => line.slice(0, 120)).join('；')}`)
+  }
+  // d. 并发：launch-wrapper.cjs 实例数达到上限 → 兜底，原因带当前计数。
+  const maxConcurrent = parseWow2Threshold(process.env[WOW2_MAX_CONCURRENT_ENV], DEFAULT_WOW2_MAX_CONCURRENT)
+  const counter = run([...WOW2_SSH_BASE_ARGS, 'wow2', WOW2_CONCURRENT_PROCS_CMD])
+  const instances = counter.exitCode === 0 ? Number.parseInt(counter.stdout.trim(), 10) : Number.NaN
+  if (!Number.isFinite(instances)) {
+    return wow2Fallback(`实例计数读不出（ssh exit ${counter.exitCode ?? 'unknown'}）`)
+  }
+  if (instances >= maxConcurrent) {
+    return wow2Fallback(`wow2 并发实例已达上限（当前 ${instances}，上限 ${maxConcurrent}）`)
+  }
+  return { host: 'wow2', detail: `host=wow2 load=${load1} instances=${instances}` }
+}
+
+/**
+ * 预检首项的默认真实现：先自识别（命中即 wow2(self)、不发 ssh），否则跑
+ * probeWow2Host 的四条 ssh 探针。
+ */
+export const defaultWow2HostChain: Wow2HostProbe = async () => {
+  if (isWow2Self()) {
+    return { host: 'wow2', detail: 'host=wow2(self) probe skipped' }
+  }
+  return probeWow2Host()
+}
+
+/** 内置假探测（env 旋钮专用）：固定 wow2 可用，不 ssh、不碰网。 */
+export const stubbedWow2HostProbe: Wow2HostProbe = async () => ({
+  host: 'wow2',
+  detail: 'host=wow2(stub) probe skipped（内置测试假探测：固定 wow2 可用）',
+})
+
+/**
+ * 第 1 项判定组装（POO-680 U1）：强制开关 → 选探针（注入 > env stub > 默认链）→
+ * 探针异常按兜底（本项 fail-open，只记类名不带原文）→ FORCE=wow2 的 blocked/forced
+ * 收口。注入面（评审 P1-1 核心）：传了 wow2Host 就用注入结果组装本项、不走默认探针。
+ */
+export async function resolveWow2HostVerdict(
+  wow2Host: Wow2HostProbe | undefined,
+  wow2Stubbed: boolean,
+): Promise<Wow2HostVerdict> {
+  const force = process.env[WOW2_FORCE_HOST_ENV]?.trim()
+  if (force === 'local') {
+    return { host: 'local', detail: 'host=local fallback=forced by env' }
+  }
+  if (force !== undefined && force !== '' && force !== 'wow2') {
+    return {
+      host: 'local',
+      blocked: true,
+      detail: `${WOW2_FORCE_HOST_ENV} 非法值「${force}」：只接受 local 与 wow2——非法值拒绝不静默`,
+    }
+  }
+  const forced = force === 'wow2'
+  let verdict: Wow2HostVerdict
+  try {
+    const probe = wow2Host ?? (wow2Stubbed ? stubbedWow2HostProbe : defaultWow2HostChain)
+    verdict = await probe()
+  } catch (error) {
+    const errName = error instanceof Error ? error.name : 'Unknown'
+    verdict = wow2Fallback(`探针异常（${errName}）`)
+  }
+  if (forced && verdict.host === 'local' && verdict.blocked !== true) {
+    // 人点名的强需求不静默降级：FORCE=wow2 而探测落到本机 → blocked。
+    const inner = verdict.detail.replace(/^host=local fallback=/, '')
+    return {
+      host: 'local',
+      blocked: true,
+      detail: `${WOW2_FORCE_HOST_ENV}=wow2 但 ${inner}——人点名的强需求不静默降级`,
+    }
+  }
+  if (forced && verdict.host === 'wow2' && !verdict.detail.includes(' forced')) {
+    return { ...verdict, detail: `${verdict.detail} forced` }
+  }
+  return verdict
+}
+
 export interface PreflightOptions {
   instanceRoot: string
   worktree: string
@@ -278,6 +511,11 @@ export interface PreflightOptions {
   connectorCliRunner?: CliRunner
   /** 可注入：验收浏览器三件探测（单测用 stub，不真解析/不真 sweep，POO-547） */
   acceptanceBrowser?: AcceptanceBrowserProbe
+  /**
+   * POO-680 U1：可注入 wow2-host 执行位判定（进程内测试与程序化调用方注入良性 stub，
+   * 不 ssh、不碰网）。传了就用注入结果组装第 1 项、不走默认探针（自识别+四条 ssh 探针）。
+   */
+  wow2Host?: Wow2HostProbe
   /** 可注入的时钟（毫秒时间戳），缺省 Date.now；单测用它把自愈/检测计时定死，不依赖真实时间。 */
   now?: () => number
   /**
@@ -1171,6 +1409,41 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     }
   }
 
+  // ── 新增首项（POO-680 U1）：wow2-host 验收执行位判定 ─────────────────
+  // 最先执行并 push：dir-realpath blocked 与第 8 项旋钮误设的提前 return 输出里都带
+  // 本项。兜底（wow2 不可用/超载/重活/并发满/探针异常）一律 pass、不影响退出码；只有
+  // FORCE=wow2 而探测不可达、FORCE 非法值、或测试旋钮误设才 blocked。
+  const wow2StubEnvValue = process.env[WOW2_STUB_ENV]
+  const wow2StubAcked = process.env[WOW2_STUB_ACK_ENV] === '1'
+  const wow2Stubbed = Boolean(wow2StubEnvValue) && wow2StubAcked
+  // y4：假探测的结果不能冒充真的——汇总行按生效的旋钮带 [STUB] 标记段。
+  const stubSummaryPrefix = (browserStubbed: boolean): string =>
+    [wow2Stubbed ? '[STUB:第1项wow2-host]' : '', browserStubbed ? '[STUB:第8项]' : ''].filter(Boolean).join(' ')
+  // 旋钮被设但缺确认变量：真实运行被误设/残留——fail-closed 判不通过并提前收口
+  // （镜像第 8 项同款旋钮），绝不带病跑真探针。
+  if (wow2StubEnvValue && !wow2StubAcked) {
+    logLine(log, `# ${WOW2_STUB_ENV}=${wow2StubEnvValue} 被设但缺 ${WOW2_STUB_ACK_ENV}=1：真实运行不使用该旋钮，第 1 项判不通过`)
+    items.push({
+      id: 'wow2-host',
+      status: 'blocked',
+      detail: `测试旋钮 ${WOW2_STUB_ENV} 被设为「${wow2StubEnvValue}」但缺确认变量 ${WOW2_STUB_ACK_ENV}=1——该旋钮只供测试配套使用，真实运行里出现说明环境被误设/残留；取消两个变量后重跑预检`,
+    })
+    return finish(items, log, options, startedAt, healMs, resolve(options.instanceRoot), resolve(options.worktree), stubSummaryPrefix(false), now)
+  }
+  if (wow2Stubbed) {
+    const banner = `── [STUB] ${WOW2_STUB_ENV} + ${WOW2_STUB_ACK_ENV} 已覆盖第 1 项（wow2-host）探测：仅第 1 项的结果来自内置假探测，其余各项为真实检测（仅供测试驱动，正常使用不要设置）`
+    console.log(banner)
+    logLine(log, banner)
+  }
+  const wow2Verdict = await resolveWow2HostVerdict(options.wow2Host, wow2Stubbed)
+  logLine(log, `# wow2-host: host=${wow2Verdict.host} blocked=${wow2Verdict.blocked === true} detail=${wow2Verdict.detail}`)
+  items.push({
+    id: 'wow2-host',
+    status: wow2Verdict.blocked === true ? 'blocked' : 'pass',
+    // 旋钮生效必须显性化（y4）：本项明细带 [STUB] 前缀，其余各项不受影响。
+    detail: wow2Stubbed ? `[STUB] ${wow2Verdict.detail}` : wow2Verdict.detail,
+  })
+
   // ── 第 1 项：目录真实路径（实例目录 + 工作树都过 realpath） ──────────
   let instanceRoot = resolve(options.instanceRoot)
   let worktree = resolve(options.worktree)
@@ -1181,7 +1454,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       status: 'blocked',
       detail: `实例目录不存在：${instanceRoot}`,
     })
-    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, '', now)
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubSummaryPrefix(false), now)
   }
   if (!existsSync(worktree)) {
     items.push({
@@ -1189,7 +1462,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       status: 'blocked',
       detail: `工作树不存在：${worktree}`,
     })
-    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, '', now)
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubSummaryPrefix(false), now)
   }
   const realInstance = realpathSync(instanceRoot)
   if (realInstance !== instanceRoot) {
@@ -1566,7 +1839,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       status: 'blocked',
       detail: `测试旋钮 ${ACCEPTANCE_BROWSER_STUB_ENV} 被设为「${stubEnvValue}」但缺确认变量 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1——该旋钮只供测试配套使用，真实运行里出现说明环境被误设/残留；取消两个变量后重跑预检`,
     })
-    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, '', now)
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubSummaryPrefix(false), now)
   }
   if (stubbed) {
     // 旋钮生效必须显性化（y4：措辞如实——只有第 8 项是假的）：stdout 醒目横幅 + 第 8 项
@@ -1655,7 +1928,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     const stubbedItem = items.find((item) => item.id === 'acceptance-browser')
     if (stubbedItem) stubbedItem.detail = `[STUB] ${stubbedItem.detail}`
   }
-  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第8项]' : '', now)
+  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubSummaryPrefix(stubbed), now)
 }
 
 function finish(

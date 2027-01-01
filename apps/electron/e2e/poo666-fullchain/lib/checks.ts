@@ -22,7 +22,7 @@ export interface CheckRecord {
 /** 检查名 → ACC 映射（新检查名必须登记，否则按 not-mapped 记 ACC-07 旅程本身）。 */
 export const ACC_MAP: Record<string, string> = {
   // 起步（步骤 01-02）
-  preflight_eight_items: 'ACC-07',
+  preflight_items: 'ACC-07',
   fixture_backup_made: 'ACC-06',
   space_match: 'ACC-01',
   instance_seeded_started: 'ACC-01',
