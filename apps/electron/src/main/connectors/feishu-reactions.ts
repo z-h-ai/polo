@@ -328,12 +328,18 @@ export function createFeishuReactionFeedback(
         cacheSet(target.messageId, entry)
         if (outcome.kind === 'failed') {
           // 办砸: Typing 换 CrossMark。删不掉就不叠第二个 — an already-known
-          // (or just-failed) CrossMark is never attempted again.
+          // (or just-failed) CrossMark is never attempted again. The decision
+          // is RE-CHECKED at job execution time (`|| entry.reactionIds.CrossMark`):
+          // the FIFO may have run an earlier finish's CrossMark add to
+          // completion (and cached it) while this job sat queued — trusting
+          // only the finish-time snapshot would add a SECOND CrossMark
+          // (在飞双 finish 竞态, POO-678 发车修复; regression-pinned with a
+          // delayed fake CLI).
           const crossKnown = Boolean(entry.reactionIds.CrossMark)
           entry.state = 'removing'
           enqueue(async () => {
             await removeReaction(target, 'Typing', entry)
-            if (crossKnown) {
+            if (crossKnown || entry.reactionIds.CrossMark) {
               entry.state = 'added'
               return
             }
