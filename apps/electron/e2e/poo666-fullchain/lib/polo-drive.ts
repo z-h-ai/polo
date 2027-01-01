@@ -132,6 +132,26 @@ export async function ensureConnectorPageVisible(main: CdpSession, timeoutMs = 3
     return r.width > 0 && r.height > 0;
   })()`).catch(() => false)
   if (visible) return
+  // 首选：连接器已在标签条上（run1b 实证：它作为后台标签存在，div.hidden 容器）——
+  // 点可见的「连接器」topbar 标签激活它。
+  const tab = await evaluate(main, `(() => {
+    const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const hits = [...document.querySelectorAll('[data-testid="topbar-tab"]')].filter((el) => vis(el) && String(el.innerText || '').trim() === '连接器');
+    if (hits.length === 0) return null;
+    const r = hits[0].getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`).catch(() => null)
+  if (tab && typeof tab.x === 'number' && typeof tab.y === 'number') {
+    await clickAt(main, tab.x, tab.y)
+    const nowVisible = await evaluate(main, `(() => {
+      const card = document.querySelector('[data-testid="connector-card-feishu"]');
+      if (!card) return false;
+      const r = card.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    })()`).catch(() => false)
+    if (nowVisible) return
+  }
+  // 次选：reload 回主页（窗口恢复可能直接带回连接器标签）。
   await evaluate(main, 'location.reload()').catch(() => {})
   // reload 后恢复的标签可能就是连接器页（窗口恢复含标签集）——等卡片可见或主页
   // 出现，二者任一即继续；卡片可见时无需再走连接器行。
