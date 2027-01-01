@@ -3,6 +3,7 @@
  * session needle 定位、出站条目归属会话。（665 图片落盘定位的布局用例在 U8 钉死补。）
  */
 import { describe, expect, it } from 'bun:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +22,7 @@ import {
   readConnectorRows,
   readDiagEvents,
   readOutboundLog,
+  readOutboundLogAcrossWorkspaces,
   userRecordQuotes,
 } from './polo-evidence.ts'
 import { expectedTextPrefix } from './naming.ts'
@@ -160,6 +162,26 @@ describe('outbound 送达判定（outbound-messages.json）', () => {
 
   it('缺文件/坏形状返回空表', () => {
     expect(readOutboundLog('/nonexistent-poo666').size).toBe(0)
+  })
+
+  it('U8 校准：跨工作区聚合（通道网关工作区＋会话工作区分文件合并）', () => {
+    const root = join(poloFixtures, 'outbound-multi-ws')
+    mkdirSync(join(root, 'ws-channel', 'messaging'), { recursive: true })
+    mkdirSync(join(root, 'ws-session', 'messaging'), { recursive: true })
+    writeFileSync(
+      join(root, 'ws-channel', 'messaging', 'outbound-messages.json'),
+      JSON.stringify({ platforms: { lark: [{ platform: 'lark', messageId: 'om-route-1', sessionId: 'ses-x', at: 100, textPrefix: '路由工作区投递' }] } }),
+    )
+    writeFileSync(
+      join(root, 'ws-session', 'messaging', 'outbound-messages.json'),
+      JSON.stringify({ platforms: { lark: [{ platform: 'lark', messageId: 'om-sess-1', sessionId: 'ses-x', at: 200, textPrefix: '会话工作区投递' }] } }),
+    )
+    const merged = readOutboundLogAcrossWorkspaces(root)
+    expect(merged.get('lark')).toHaveLength(2)
+    // 送达匹配：跨网关场景里 sessionId 相同、两个工作区的条目都可命中
+    const m = matchOutboundForReply(merged.get('lark')!, { sessionId: 'ses-x', replyText: '路由工作区投递' })
+    expect(m.matched).toBe(true)
+    rmSync(root, { recursive: true, force: true })
   })
 })
 

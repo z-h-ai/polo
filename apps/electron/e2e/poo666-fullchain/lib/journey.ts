@@ -47,6 +47,7 @@ import {
   readConnectorRows,
   readDiagEvents,
   readOutboundLog,
+  readOutboundLogAcrossWorkspaces,
   readSessionRecords,
   reactionDiagNotes,
 } from './polo-evidence.ts'
@@ -563,7 +564,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const { configDir } = await runtime()
     const checks: CheckRecord[] = []
     const sessions = listSessionFiles(join(configDir, 'workspaces'))
-    const outboundLark = readOutboundLog(join(configDir, 'workspaces')).get('lark') ?? []
+    const outboundLark = readOutboundLogAcrossWorkspaces(join(configDir, 'workspaces')).get('lark') ?? []
 
     const readAgentJson = (num: string, handoff: string): Record<string, unknown> | null => {
       const file = join(paths.agentDir, `${num}-${handoff}.json`)
@@ -834,7 +835,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const { configDir } = await runtime()
     const checks: CheckRecord[] = []
     const sessions = listSessionFiles(join(configDir, 'workspaces'))
-    const outboundLark = readOutboundLog(join(configDir, 'workspaces')).get('lark') ?? []
+    const outboundLark = readOutboundLogAcrossWorkspaces(join(configDir, 'workspaces')).get('lark') ?? []
     const hit = findUserNeedleHit(sessions, T4_NEEDLE)
     checks.push(makeCheck('20', 'chat_t4_reached', hit !== null, hit ? `T4 到达：session ${hit.sessionId}` : 'T4 未到达'))
     if (hit) {
