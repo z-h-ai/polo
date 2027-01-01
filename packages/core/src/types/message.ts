@@ -437,7 +437,7 @@ export interface Message {
   // as the remnant divider, never a chat bubble.
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined' | 'memory_notice';
   /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
@@ -445,6 +445,15 @@ export interface Message {
   /** POO-567 review P2-1: the base permission mode AT ACCEPT TIME (see the
    *  StoredMessage leaf below). */
   planApprovedBaseMode?: 'ask' | 'allow-all';
+  /**
+   * POO-260 U-C12: the per-turn memory references the 「参考了 N 条记忆」 row
+   * renders (预召回注入集；工具命中由渲染层从 memory_search 工具消息并集).
+   * Stamped by the server on the FINAL assistant message of a turn
+   * (takeMemoryReferencesForTurn 的生产调用)；absent → the row renders
+   * nothing. Persists with the message (reload-safe, same face as
+   * PC_REFS_V1).
+   */
+  memoryReferences?: Array<{ id: string; title?: string }>;
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
   // renders a 「让它接着做」 affordance for it instead of the plain resend one.
@@ -580,11 +589,13 @@ export interface StoredMessage {
   // union above).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined' | 'memory_notice';
   /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to (persisted for reload). */
   planSummary?: PlanMessageSummary;
+  /** POO-260 U-C12: same face as the live Message above (persisted for reload). */
+  memoryReferences?: Array<{ id: string; title?: string }>;
   // Info level for info messages (persisted for reload)
   infoLevel?: 'info' | 'warning' | 'error' | 'success';
   // Error display fields

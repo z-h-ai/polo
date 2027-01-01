@@ -35,6 +35,8 @@ import {
   SUPPORT_REPORT_DIAG_TAIL_MAX_LINES,
   buildDelegateRecordsAttachment,
   buildDiagTailAttachment,
+  buildMemoryRecordsAttachment,
+  SUPPORT_REPORT_MEMORY_RECORDS_MAX_ENTRIES,
   buildRecentFailuresAttachment,
   invalidSupportReportOutcome,
   latestFailedRequestId,
@@ -62,6 +64,11 @@ import {
 // Main process only: the client builds on AdminClient and must never reach
 // the renderer bundle (see packages/shared/src/support/index.ts).
 import { submitSupportReport } from '@polo-ai/shared/support/report-client'
+import type { MemoryRecordFeedbackLine } from '@polo-ai/shared/support'
+// POO-260 U-C4 (D13): the memory-records source — the personal-memory internal
+// log (same untickable family as the delegate records; the redacted view lives
+// in server-core's internal-log and never carries keywords原文).
+import { readMemoryLogForFeedbackAllSessions } from '@polo-ai/server-core/memory/internal-log'
 import type { CredentialStoreStatus } from '@polo-ai/shared/credentials'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from './handler-deps'
@@ -95,6 +102,14 @@ export interface SupportHandlerPorts {
    * delegate-log.jsonl tails) merged with the in-process ring; tests override.
    */
   readDelegateRecords?: () => Promise<readonly DelegateLogEntry[]> | readonly DelegateLogEntry[]
+  /**
+   * POO-260 U-C4 (D13): the personal-memory internal log for the feedback
+   * package's `memory-records.ndjson` attachment. Default = disk (the fixed
+   * `{CONFIG_DIR}/memory/memory-log.jsonl`), same redacted shape as the
+   * per-session feedback view (ts/kind/outcome/ids only — keywords never
+   * leave the machine). Tests override.
+   */
+  readMemoryRecords?: () => Promise<readonly MemoryRecordFeedbackLine[]> | readonly MemoryRecordFeedbackLine[]
   diagLog: () => { enabled: boolean; path: string }
   inspectCredentialStore: () => Promise<CredentialStoreStatus>
   appInfo: () => DiagAppInfo
@@ -188,6 +203,11 @@ async function defaultReadDelegateRecords(): Promise<readonly DelegateLogEntry[]
   return merged
 }
 
+/** POO-260 U-C4: the memory-records default source — disk, redacted view. */
+async function defaultReadMemoryRecords(): Promise<readonly MemoryRecordFeedbackLine[]> {
+  return readMemoryLogForFeedbackAllSessions({ limit: SUPPORT_REPORT_MEMORY_RECORDS_MAX_ENTRIES })
+}
+
 /** The renderer's toggles; anything missing or malformed means "on". */
 function parsePreviewInput(raw: unknown): SupportReportPreviewInput {
   const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
@@ -247,6 +267,12 @@ async function buildPreview(input: SupportReportPreviewInput, ports: SupportHand
     const delegateEntries = await readDelegateRecords()
     const delegateRecords = buildDelegateRecordsAttachment(delegateEntries)
     if (delegateRecords) add(delegateRecords, delegateRecords.content.trimEnd().split('\n').length)
+    // POO-260 U-C4 (D13): the memory-records row rides the same untickable
+    // family — disk-first, redacted (ts/kind/outcome/ids), capped.
+    const readMemoryRecords = ports.readMemoryRecords ?? defaultReadMemoryRecords
+    const memoryEntries = await readMemoryRecords()
+    const memoryRecords = buildMemoryRecordsAttachment(memoryEntries)
+    if (memoryRecords) add(memoryRecords, memoryRecords.content.trimEnd().split('\n').length)
   }
   if (input.includeRecentFailures) {
     const attachment = buildRecentFailuresAttachment(failures)

@@ -140,7 +140,7 @@ import {
   setLastPlanFilePath,
   getSessionScopedToolCallbacks,
 } from './session-scoped-tools.ts';
-import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
+import { sessionAllowsProjectAutomations, sessionMemoryChannelActive } from './session-scoped-tool-callback-registry.ts';
 import { attachSessionSelfManagementBindings } from './session-self-management-bindings.ts';
 
 // Session tool proxy definitions (for registering with subprocess)
@@ -1712,6 +1712,10 @@ export class PiAgent extends BaseAgent {
       // main-session turns bound to the current space, or PAIRED headless
       // turns). Participates in the drift detection below.
       allowPoloCapabilities: this.allowPoloCapabilities,
+      // POO-260 U-C6: memory_search rides the personal-memory channel fact —
+      // the session layer stamps it per registration; no channel → the tool
+      // is absent (not visible-but-refusing).
+      allowMemoryTools: sessionMemoryChannelActive(this.config.session?.id || ''),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -3439,9 +3443,15 @@ export class PiAgent extends BaseAgent {
       // POO-486 U2: same live factory forward for the connector facade —
       // resolved at tool-call time, never cached.
       getConnectorTools: () => this.getConnectorTools?.() ?? null,
+      // POO-667 C0 (C7-D1): same live factory forward for the capability
+      // facade — the 13 capability handlers read it AT TOOL-CALL TIME.
+      getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
       // POO-450 (U6): same live factory forward for the file-edit facade —
       // resolved at tool-call time, never cached.
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
+      // POO-260 U-C6: same live factory forward for the personal-memory
+      // channel facade — resolved at tool-call time, never cached.
+      getPersonalMemoryChannel: () => this.getPersonalMemoryChannel?.() ?? null,
       // POO-361 (rule 05): a rejected session-tool call lands in the
       // diagnostic log (and from there in the feedback diag-tail and the
       // polo-admin client-error mirror). `this._model` is the RUNTIME model —
@@ -4885,6 +4895,10 @@ export class PiAgent extends BaseAgent {
           getProjectContext: () => this.getProjectContext?.() ?? null,
           // POO-486 U2: same live factory forward for the connector facade.
           getConnectorTools: () => this.getConnectorTools?.() ?? null,
+          // POO-667 C0 (C7-D1): same live factory forward for the capability
+          // facade — the per-turn merge keeps the registry record current
+          // across generation refreshes.
+          getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
           // POO-450 (U6): same live factory forward for the file-edit facade.
           getFileEditAt: () => this.getFileEditAt?.() ?? null,
           queryFn: (request) => this.queryLlm(request),
@@ -4992,6 +5006,9 @@ export class PiAgent extends BaseAgent {
         {
           compact: onDemandActive,
           projectAutomations: sessionAllowsProjectAutomations(this.config.session?.id || ''),
+          // POO-260 U-C6: the memory guide section — same session-scoped
+          // channel fact (未登录窗口/关闭态 keeps the legacy guide).
+          memoryGuide: sessionMemoryChannelActive(this.config.session?.id || ''),
         }
       );
       // POO-196 R3 P12-5: project context metadata rides EVERY turn of a
@@ -5758,7 +5775,13 @@ export class PiAgent extends BaseAgent {
    * Run a simple text completion via the subprocess.
    * Sends a mini_completion request and waits for the result.
    */
-  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
+  async runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null> {
     // If subprocess isn't running, spawn it
     await this.ensureSubprocess();
 
@@ -5796,6 +5819,13 @@ export class PiAgent extends BaseAgent {
 
     const text = await Promise.race([resultPromise, timeout]);
     this.debug(`[runMiniCompletion] Result: ${text ? `"${text.slice(0, 200)}"` : 'null'}`);
+    // P1-3（裁决④）：pi 子进程的 mini_completion 通道当前不回传用量——显式
+    // 回 null（D13：调用方落 costSource:'unavailable'，禁止字段缺失）。
+    try {
+      opts?.onUsage?.(null);
+    } catch {
+      // 用量回调失败不影响补全结果。
+    }
     return text;
   }
 

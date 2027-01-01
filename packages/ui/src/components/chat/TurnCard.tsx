@@ -43,8 +43,10 @@ import { getDiffStats, getUnifiedDiffStats } from '../code-viewer'
 import { TurnCardActionsMenu } from './TurnCardActionsMenu'
 import { GenUICard } from './GenUICard'
 import { splitGenUiByReply } from './genui-placement'
-import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
+import { DistillSuggestionCard, isDistillCapableActivity, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
+import { MemoryReferencesLine, type MemoryReferenceItem } from './MemoryReferencesLine'
+import { parseMemoryRefs } from './memory-refs'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
 import { ChatTransferRows, type ChatTransferRowActions } from './ChatTransferRow'
 import { chatTransferMemoSignature, chatTransferToolUseIdsOf, type ChatTransferProgressSnapshot } from './chat-transfer-result'
@@ -435,6 +437,19 @@ export interface TurnCardProps {
   /** POO-261 C7/D12: host open for a referenced fact ENTRY — POO-304 U3
    * (D12): the read-only sidebar tab (same item ride). */
   onOpenProjectEntry?: (entryId: string, item?: ProjectRefItem) => void
+  /**
+   * POO-260 U-C6/U-C12 先位: this turn's used-memory items（口径＝预召回注入
+   * ∪ memory_search 工具命中）for the 「参考了 N 条记忆」 row. Empty → the
+   * row renders nothing (batch 3 wires the data chain + click-through).
+   */
+  memoryReferences?: MemoryReferenceItem[]
+  /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
+  onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
+  /** POO-260 U-C12: open ONE history digest's source session (the host
+   * navigates + top-aligns the user message, 原则 22). Returning false (or
+   * absent) → the row shows the notOnDevice hint instead. May be async
+   * （批 3 终轮 P1：host 先内存后存储两级解析）. */
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean | Promise<boolean>
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */
@@ -3196,6 +3211,9 @@ export const TurnCard = React.memo(function TurnCard({
   onLoadRelatedEntry,
   onOpenProjectAsset,
   onOpenProjectEntry,
+  memoryReferences,
+  onOpenHistorySession,
+  onOpenMemoryEntry,
   onAcceptPlan,
   onAcceptPlanWithCompact,
   onRevisePlan,
@@ -3448,7 +3466,7 @@ export const TurnCard = React.memo(function TurnCard({
   // envelopes render nothing rather than a broken checklist.
   const distillSuggestionGroups = useMemo(
     () => sortedActivities
-      .filter(a => a.type === 'tool' && isDistillSuggestToolName(a.toolName) && a.status === 'completed')
+      .filter(a => a.type === 'tool' && a.status === 'completed' && isDistillCapableActivity(a.toolName, a.content))
       .map(a => ({ key: a.id, suggestions: parseDistillSuggestions(a.content) }))
       .filter((group): group is { key: string; suggestions: DistillSuggestion[] } => group.suggestions !== null),
     [sortedActivities]
@@ -3472,6 +3490,15 @@ export const TurnCard = React.memo(function TurnCard({
   const projectRefs = useMemo(
     () => parseProjectRefs(sortedActivities),
     [sortedActivities]
+  )
+
+  // POO-260 U-C12 「参考了 N 条记忆」: the injected set (stamped on the
+  // turn's final assistant message by the server — takeMemoryReferencesForTurn)
+  // unions the memory_search tool hits parsed from this turn's completed tool
+  // messages (parseMemoryRefs — PC_REFS_V1 discipline). Empty → no row.
+  const memoryRefs = useMemo(
+    () => parseMemoryRefs(sortedActivities, memoryReferences),
+    [sortedActivities, memoryReferences]
   )
 
   // Don't render if nothing to show and turn is complete
@@ -3926,6 +3953,15 @@ export const TurnCard = React.memo(function TurnCard({
         />
       )}
 
+      {/* POO-260 U-C6/U-C12 先位: 「参考了 N 条记忆」— the memory reference
+          row rides the SAME slot family right after the project refs row.
+          Empty (no injected ∪ tool-hit items this turn) renders nothing. */}
+      <MemoryReferencesLine
+        items={memoryRefs}
+        onOpenMemoryEntry={onOpenMemoryEntry}
+        onOpenHistorySession={onOpenHistorySession}
+      />
+
       {/* POO-331 S5 (D7) + POO-332 T5: the chat-side transfer result rows —
           the app-decision lifecycle rides the install/upload tool messages'
           CHAT_TRANSFER_RESULT_V1 marker lines, re-derived from the message
@@ -3986,6 +4022,9 @@ export const TurnCard = React.memo(function TurnCard({
   // binds late — same stale-callback hazard as onOpenSourceUrl.
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
+  if (prev.memoryReferences !== next.memoryReferences) return false
+  if (prev.onOpenHistorySession !== next.onOpenHistorySession) return false
+  if (prev.onOpenMemoryEntry !== next.onOpenMemoryEntry) return false
 
   // POO-416 review fix 2: once a completed card truly skips a render, every
   // prop outside this comparator stays frozen at its LAST rendered value.

@@ -179,6 +179,25 @@ describe('ExternalAccessOverlays — AC-C3-5 high-risk confirmation', () => {
     expect(screen.getByTestId('ext-access-confirm-source').textContent).toBe('Conversation')
     await act(async () => { firePush('confirmResolved', { requestId: 'confirm-0003', outcome: 'denied' }) })
   })
+
+  // POO-673 C6 (summaryKey 渲染贯通): a payload carrying the structured key
+  // renders the CURRENT locale's leaf copy (not the server-rendered zh
+  // fallback); the fallback path is covered by the first test above.
+  it('renders the structured summaryKey per locale when the payload carries it', async () => {
+    renderHost()
+    await act(async () => {
+      firePush('confirmRequested', confirmRequest({
+        requestId: 'confirm-0004',
+        summaryKey: 'capability.connector.feishu.connect.summary.default',
+        summaryParams: { name: 'acme' },
+      }))
+    })
+    expect(screen.getByTestId('ext-access-confirm-summary').textContent)
+      .toBe(i18n.t('capability.connector.feishu.connect.summary.default', { name: 'acme' }))
+    // English, not the server fallback string riding `summary`.
+    expect(screen.getByTestId('ext-access-confirm-summary').textContent).not.toBe('connect feishu workspace "acme"')
+    await act(async () => { firePush('confirmResolved', { requestId: 'confirm-0004', outcome: 'approved' }) })
+  })
 })
 
 describe('ExternalAccessOverlays — AC-C3-10 pairing request across windows', () => {
@@ -235,5 +254,93 @@ describe('ExternalAccessOverlays — AC-C3-10 pairing request across windows', (
     })
     expect(screen.getAllByTestId('ext-access-pair-overlay')).toHaveLength(1)
     await act(async () => { firePush('pairResolved', { pairId: 'pair-overlay-0004', status: 'denied' }) })
+  })
+})
+
+// ============================================================
+// C7-D2 压力：FIFO 队列在 20 连发 + 乱序 resolved/超时混合下不得卡队。
+// 真机验收 D2（16:01-16:12）的持续形态 = 过期队头占位（服务端已
+// confirm_timeout 结算），resolved 推送缺位时整队 headBlocked，后续确认
+// 全部不渲染，推送恢复才冲出。队头必须有自主出队路径（看门狗）。
+// ============================================================
+
+describe('ExternalAccessOverlays — C7-D2 压力（20 连发 + 乱序 resolved）', () => {
+  function pressureRequest(index: number, overrides: Partial<CapabilityConfirmRequest> = {}): CapabilityConfirmRequest {
+    return confirmRequest({
+      requestId: `confirm-press-${String(index).padStart(2, '0')}`,
+      summary: `pressure-summary-${String(index).padStart(2, '0')}`,
+      ...overrides,
+    })
+  }
+
+  it('20 个 confirm 连发 + 乱序 resolved：恒一卡、恒队头、resolved 各归各、队列可正常推进', async () => {
+    renderHost()
+    const requests = Array.from({ length: 20 }, (_, i) => pressureRequest(i))
+    await act(async () => {
+      for (const request of requests) firePush('confirmRequested', request)
+    })
+
+    // 恒一卡且恒队头：无论乱序 resolved 命中谁，渲染的始终是 pendingConfirms[0]。
+    const visibleHeadIs = async (index: number) => {
+      await waitFor(() => {
+        expect(screen.queryByTestId('ext-access-confirm-overlay')).toBeTruthy()
+        expect(screen.getByTestId('ext-access-confirm-summary').textContent).toBe(requests[index]!.summary)
+      })
+    }
+    await visibleHeadIs(0)
+
+    // 乱序 resolved：跳过队头，只摘各自的 id（多窗口/迟到推送的乱序形态）。
+    await act(async () => {
+      for (const index of [7, 3, 19, 12, 5]) {
+        firePush('confirmResolved', { requestId: requests[index]!.requestId, outcome: 'timeout' })
+      }
+    })
+    // 队头未动，仍是第 0 张；其余未 resolved 的照旧排队（不渲染第二张）。
+    expect(screen.getByTestId('ext-access-confirm-summary').textContent).toBe(requests[0]!.summary)
+    expect(screen.getAllByTestId('ext-access-confirm-overlay')).toHaveLength(1)
+
+    // 队头逐一 resolved → 队列按序推进；乱序批次已摘掉的（3,5,7…）被跳过。
+    const headsInOrder = [0, 1, 2, 4, 6, 8]
+    for (let i = 0; i < headsInOrder.length - 1; i++) {
+      await act(async () => {
+        firePush('confirmResolved', { requestId: requests[headsInOrder[i]!]!.requestId, outcome: 'denied' })
+      })
+      await visibleHeadIs(headsInOrder[i + 1]!)
+    }
+  })
+
+  it('队头 resolved 丢失且已过期 → 无点击自动出队，下一张浮现（看门狗防 headBlocked）', async () => {
+    const warnSpy: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnSpy.push(args.map(arg => typeof arg === 'object' ? JSON.stringify(arg) : String(arg)).join(' '))
+      originalWarn(...args)
+    }
+
+    try {
+      renderHost()
+      // 队头：已过期且超出看门狗宽限（服务端 confirm_timeout 结算的迟到形态）。
+      const stalledHead = pressureRequest(0, { expiresAt: new Date(Date.now() - 60_000).toISOString() })
+      const second = pressureRequest(1)
+      await act(async () => {
+        firePush('confirmRequested', stalledHead)
+        firePush('confirmRequested', second)
+      })
+
+      // 起初渲染过期队头（expired face）。
+      expect(screen.getByTestId('ext-access-confirm-summary').textContent).toBe(stalledHead.summary)
+      expect(screen.getByTestId('ext-access-confirm-dismiss')).toBeTruthy()
+
+      // 无点击、无 resolved 推送 → 看门狗本地出队，第二张自动浮现。
+      await waitFor(() => {
+        expect(screen.getByTestId('ext-access-confirm-summary').textContent).toBe(second.summary)
+      }, { timeout: 5_000 })
+      // 出队是本地行为：respond 零调用（服务端按自己的时限结算）。
+      expect(confirmRespondMock).toHaveBeenCalledTimes(0)
+      // 可观测：卡头停滞被记录（id + 过期时刻），排查有抓手。
+      expect(warnSpy.some(line => line.includes('confirm-press-00'))).toBe(true)
+    } finally {
+      console.warn = originalWarn
+    }
   })
 })

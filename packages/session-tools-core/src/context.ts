@@ -23,6 +23,7 @@ import type { AppDecisionRequest } from './chat-transfer-types.ts';
 // POO-196 project context facade — interface canonicalized in its own module
 // so handlers and tool-defs share one cycle-free source of truth.
 import type { ProjectContextFacade } from './project-context-types.ts';
+import type { PersonalMemoryChannelFacade } from './memory-types.ts';
 
 // ============================================================
 // Tool Argument Rejections (POO-361)
@@ -68,6 +69,15 @@ export interface LoadedSource {
 // ============================================================
 
 export type { ProjectContextFacade, ProjectContextSearchHit } from './project-context-types.ts';
+export type {
+  PersonalMemoryChannelFacade,
+  MemoryRememberItem,
+  MemoryRememberItemResult,
+  MemoryRememberOutcome,
+  MemoryForgetOutcome,
+  MemorySearchToolHit,
+  MemorySearchToolOutcome,
+} from './memory-types.ts';
 
 // ============================================================
 // Callback Interface
@@ -390,6 +400,14 @@ export interface SessionToolContext {
    * that left the project fence mid-turn stops resolving immediately.
    */
   getProjectContext?: () => ProjectContextFacade | null;
+
+  /**
+   * POO-260 U-C6: per-call re-authorized personal-memory channel facade.
+   * Null/absent = the memory channel is NOT effective (未登录窗口/运营未配/
+   * 用户开关关) — the remember/forget routing keeps the exact pre-memory
+   * behavior and memory_search answers unavailable. Read AT TOOL-CALL TIME.
+   */
+  getPersonalMemoryChannel?: () => PersonalMemoryChannelFacade | null;
 
   /**
    * POO-450 (U6): per-call re-authorized file-edit facade. Null/absent = the

@@ -377,6 +377,30 @@ describe('ExternalAccessSettingsPage — AC-C3-6 audit rows', () => {
     expect(screen.queryByTestId('ext-access-audit-table')).toBeNull()
   })
 
+  // POO-673 C6 (summaryKey 渲染贯通): a line carrying the structured key
+  // renders the CURRENT locale's leaf copy; a line without one keeps the
+  // server-rendered `summary` fallback (first row vs second row).
+  it('audit summary prefers the per-locale summaryKey and falls back to summary', async () => {
+    auditTailMock.mockImplementation(async () => ({
+      lines: [
+        auditLine(1, {
+          summaryKey: 'capability.project.create.summary.default',
+          summaryParams: { name: '季度OKR' },
+        }),
+        auditLine(2, { summary: 'legacy server-rendered summary' }),
+      ],
+    }))
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('ext-access-audit-row-2')).toBeTruthy())
+    // The keyed line renders the leaf copy (locale interpolation, not the raw
+    // key and not the legacy summary); the unkeyed line keeps `summary`.
+    const keyed = screen.getByTestId('ext-access-audit-row-1').textContent
+    expect(keyed).toContain(String(i18n.t('capability.project.create.summary.default', { name: '季度OKR' })))
+    expect(keyed).not.toContain('legacy server-rendered summary')
+    expect(keyed).not.toContain('capability.project.create.summary.default')
+    expect(screen.getByTestId('ext-access-audit-row-2').textContent).toContain('legacy server-rendered summary')
+  })
+
   it('a coded EXT_ACCESS_* failure surfaces the per-code copy (error.* family stays C0)', async () => {
     const coded = new Error('polo-rpc-code:EXT_ACCESS_RATE_LIMITED:stub')
     ;(coded as { code?: string }).code = 'EXT_ACCESS_RATE_LIMITED'

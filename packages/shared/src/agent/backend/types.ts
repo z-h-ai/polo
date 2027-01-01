@@ -307,11 +307,31 @@ export interface CoreBackendConfig {
   getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
 
   /**
+   * POO-260 U-C6: per-call re-authorized personal-memory channel facade
+   * factory, injected by the session layer (same discipline as
+   * getProjectContext). Null/absent = the memory channel is NOT effective
+   * (未登录窗口/运营未配/用户开关关) — update_user_preferences keeps its
+   * legacy behavior and memory_search answers unavailable.
+   */
+  getPersonalMemoryChannel?: () => import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null;
+
+  /**
    * POO-486 U2: per-call re-authorized connector facade factory, injected by
    * the session layer (same discipline as getProjectContext). Null/absent =
    * the connector_* handlers fail closed (未连接) — never a fabricated answer.
    */
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
+
+  /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): per-call re-authorized
+   * capability facade factory, injected by the session layer (same discipline
+   * as getConnectorTools — server-core owns the registry bridge; shared
+   * backends only see this factory). Null/absent = all 13 capability tool
+   * handlers fail closed with plain words (本回合没有开启 Polo 能力工具).
+   * Read AT TOOL-CALL TIME so a mid-turn demotion (pair revoked, space
+   * switched, plan mode armed) stops resolving immediately.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
 
   /** Workspace configuration */
   workspace: Workspace;
@@ -670,7 +690,14 @@ export interface AgentBackend {
    * with a real thinking level (POO-516 修复轮 P1-4 — the front desk's
    * escalated judge tier); without them the legacy mini shape applies.
    */
-  runMiniCompletion(prompt: string, opts?: { thinkingLevel?: string }): Promise<string | null>;
+  /** P1-3（裁决④）：可选 onUsage——后端尽力回报单次补全用量（取不到回 null）。 */
+  runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: string
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null>;
 
   /**
    * Clean up resources (MCP connections, watchers, etc.)

@@ -104,6 +104,7 @@ import {
   setAdminConfigVersion,
   setAdminCompactionAutomation,
   setAdminDelegatePolicy,
+  setAdminPersonalMemory,
   setAdminThinkingPolicy,
   setBrowserFastDeciderEnabled,
   setDefaultLlmConnection,
@@ -112,6 +113,19 @@ import {
   updateLlmConnection,
   type LlmConnection,
 } from '@polo-ai/shared/config'
+import { parsePersonalMemory } from '@polo-ai/shared/admin/personal-memory'
+import {
+  installMemorySwitchScopeListener,
+  refreshMemorySpaceSwitchCache,
+  setMemoryCapabilitiesFetcher,
+} from '../../memory/switch-cache'
+import { setMemoryAdminSessionFactory } from '../../memory/session-funnel'
+import {
+  MemoryAdminClient,
+  MemoryDisabledError,
+  MemoryFeatureDisabledError,
+  MemoryUnavailable,
+} from '@polo-ai/shared/admin/memory-admin-client'
 import { CredentialStorageError, getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
 import { machineWordDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import {
@@ -1433,6 +1447,64 @@ export function registerAdminHandlers(
     const snapshot = await sessions.capture(manager)
     if (!snapshot || !await sessions.isCurrent(manager, snapshot)) return null
     return { accountId: snapshot.tokens.userId, adminOrigin }
+  })
+
+  // POO-260 U-C13: the memory user-switch cache fetcher — same shape as the
+  // trusted product-space list fetcher (adminUrl + current-session token
+  // resolved here, per call). Typed memory outcomes (pm_disabled /
+  // pm_feature_disabled / pm_unavailable) are rethrown so
+  // refreshMemorySpaceSwitchCache owns them (D7/D8: cache write-off, ops-flag
+  // clear, cache untouched); every other local failure resolves to the
+  // structured "not fetched" result and never escapes.
+  setMemoryCapabilitiesFetcher(async scope => {
+    try {
+      const adminUrl = requireAdminUrl()
+      const manager = getCredentialManager()
+      const tokenResult = await ensureValidTokens(adminUrl, manager, sessions, deps)
+      if (!tokenResult.tokens) return { ok: false as const, reason: 'not_logged_in' as const }
+      const client = new MemoryAdminClient({
+        adminUrl,
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+        accessToken: tokenResult.tokens.accessToken,
+      })
+      const capabilities = await client.getCapabilities(scope.productSpaceId)
+      return { ok: true as const, capabilities }
+    } catch (error) {
+      if (
+        error instanceof MemoryDisabledError
+        || error instanceof MemoryFeatureDisabledError
+        || error instanceof MemoryUnavailable
+      ) {
+        throw error
+      }
+      return { ok: false as const, reason: 'fetcher_error' as const }
+    }
+  })
+  // POO-260 U-C13: 提交空间/撤销提交（runtime fence 变更）是第二个刷新时机。
+  // Once-per-process; the listener itself is synchronous registration and the
+  // refresh inside is fire-and-forget + single-flight + silent.
+  installMemorySwitchScopeListener()
+
+  // POO-260 U-C4/C5: 提取排水的生产客户端工厂——与 capabilities 取数器同一
+  // 鉴权链路（ensureValidTokens 的 bearer 交给 MemoryAdminClient 的 fetch
+  // transport）。未登录 → null（排水跳过）；SessionManager 只见本工厂接口。
+  setMemoryAdminSessionFactory(async scope => {
+    try {
+      const adminUrl = requireAdminUrl()
+      const manager = getCredentialManager()
+      const tokenResult = await ensureValidTokens(adminUrl, manager, sessions, deps)
+      if (!tokenResult.tokens) return null
+      return new MemoryAdminClient({
+        adminUrl,
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+        accessToken: tokenResult.tokens.accessToken,
+      })
+    } catch {
+      // 鉴权链路故障按「本次不可用」处理：排水方按 MemoryUnavailable 语义退避。
+      return null
+    }
   })
 
   // The Main-side switch transaction verifies the target space against the
@@ -5328,6 +5400,12 @@ async function syncAdminConnections(args: {
         // only the literal `true` stores the switch; anything else clears it
         // and the feature stays off (fail closed, 运营不配即关).
         setAdminCompactionAutomation(parseCompactionAutomation(response.compactionAutomation))
+        // POO-260 U-C1: consume the optional personal-memory switch (memory
+        // app card + every memory entry point). Same lenient contract — only
+        // the literal `true` stores it; absent/malformed stays hidden
+        // (fail closed, 运营不配即关). U-C13: the per-space user-switch cache
+        // refresh fires AFTER the commit below (outside the mutation locks).
+        setAdminPersonalMemory(parsePersonalMemory(response.personalMemory))
         // POO-611: consume the optional official sub-agents roster. Lenient
         // per-entry parse — an absent/malformed field writes an empty cache
         // (built-in roster applies, no diag); a wrong version lands
@@ -5383,6 +5461,14 @@ async function syncAdminConnections(args: {
         )
       }
     }
+    // POO-260 U-C13: refresh the per-space memory user-switch cache after a
+    // sync lands (提交空间之外的另一刷新时机). Fire-and-forget and error-
+    // isolated — a memory API failure must never fail the sync itself (same
+    // contract as the post-sync listeners above). 运营不配即关: when the
+    // feature is not configured the refresh skips without any network call.
+    void refreshMemorySpaceSwitchCache('sync_connections').catch(() => {
+      // 静默：refreshMemorySpaceSwitchCache 结构化为 outcome，不抛业务错误。
+    })
     // POO-242: the commit landed (connections + credentials persisted), so the
     // host can now re-resolve the default connection and re-apply process
     // auth. Fire the listener only when the committed set actually changed

@@ -74,6 +74,7 @@ export { handleConnectorFeishuSearch, handleConnectorFeishuFetch, handleConnecto
 
 // Update Preferences
 export { handleUpdatePreferences } from './update-preferences.ts';
+export { handleMemorySearch, MEMORY_SEARCH_UNAVAILABLE_TEXT } from './memory-search.ts';
 export type { UpdatePreferencesArgs } from './update-preferences.ts';
 
 // Transform Data

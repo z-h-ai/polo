@@ -122,11 +122,30 @@ export interface SessionScopedToolCallbacks {
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
 
   /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): per-call re-authorized
+   * capability facade, registered/merged by the agent backend from its
+   * host-injected factory (construction registration + per-turn merge, same
+   * seams as getConnectorTools). Read by the 13 capability tool handlers AT
+   * TOOL-CALL TIME (never cached) so a mid-turn demotion (pair revoked,
+   * space switched, plan mode armed) stops resolving immediately.
+   * Absent/null = the handlers fail closed with plain words.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
+
+  /**
    * POO-498 (PA-CHAT): per-call project automations facade, registered by the
    * host (SessionManager). Read by the automations_* handlers AT TOOL-CALL
    * TIME. Null/absent = not a managed project conversation — fail closed.
    */
   getProjectAutomationsFn?: () => import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null;
+  /**
+   * POO-260 U-C6 (D11): whether the personal-memory channel is effective for
+   * THIS session (logged in x operations on x user switch not off x space
+   * fence) — the session layer stamps it per registration like
+   * getProjectAutomationsFn. Read per turn for the system-prompt guide
+   * section swap; the not-signed-in window keeps the legacy guide.
+   */
+  memoryChannelActive?: () => boolean;
 
   /**
    * Agent-native LLM query callback for call_llm tool (OAuth path).
@@ -513,6 +532,15 @@ export function getSessionScopedToolCallbacks(sessionId: string): SessionScopedT
  */
 export function sessionAllowsProjectAutomations(sessionId: string): boolean {
   return typeof getSessionScopedToolCallbacks(sessionId)?.getProjectAutomationsFn === 'function'
+}
+
+/**
+ * POO-260 U-C6 (D11): the session's personal-memory channel effectiveness —
+ * drives the system-prompt guide section swap AND the backend's
+ * allowMemoryTools tool-visibility arm. Absent registration = not effective.
+ */
+export function sessionMemoryChannelActive(sessionId: string): boolean {
+  return getSessionScopedToolCallbacks(sessionId)?.memoryChannelActive?.() === true
 }
 
 /**

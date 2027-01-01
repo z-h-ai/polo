@@ -2,6 +2,7 @@ import {
   ArrowLeftRight,
   BarChart3,
   BookOpen,
+  Brain,
   Boxes,
   Calculator,
   CalendarCheck,
@@ -99,6 +100,17 @@ export function ConnectorAppIconTile() {
   )
 }
 
+/** POO-260 U-C11: the memory built-in's fixed tile — the Brain glyph on the
+ * accent-soft ground, the same face family as the connector tile (one app
+ * looks the same in the strip and the grid). */
+export function MemoryAppIconTile() {
+  return (
+    <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
+      <Brain className="size-[18px]" aria-hidden="true" />
+    </span>
+  )
+}
+
 /** The 42px icon tile shared by the strip and the mid cards. Priority:
  * iconUrl image (an admin-set picture) → fixed-library glyph on its pastel
  * ground (Q13-A) → the letter tile every home surface has always painted. */
@@ -148,11 +160,13 @@ export interface HomeAppCardModel {
 
 export type HomeAppCardSortMode = 'recent' | 'frequent' | 'name'
 
-/** The RESIDENT row (POO-486 connector) — the always-present entry pinned
- * ahead of every usage-ordered row. M3 (复查): usage records must never
- * bury a resident door (「入口恒可达」— eight opened apps stay behind it).
- * POO-582: the second resident (the brain library) retired from the UI. */
-const RESIDENT_HOME_APP_KEYS: ReadonlySet<string> = new Set(['connector'])
+/** The RESIDENT rows — always-present entries pinned ahead of every
+ * usage-ordered row, in the caller's array order (comparator: both resident
+ * → array index). M3 (复查): usage records must never bury a resident door.
+ * POO-582: the brain library resident retired from the UI; POO-260 U-C11
+ * adds the memory manage page as the second resident (条带第二槽位——
+ * workbench r2 落位). */
+const RESIDENT_HOME_APP_KEYS: ReadonlySet<string> = new Set(['connector', 'memory'])
 
 /**
  * The D4 order over generic rows: the resident row (the connector) first,

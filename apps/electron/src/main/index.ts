@@ -2248,6 +2248,17 @@ app.whenReady().then(async () => {
       recreateMainWindowFromSavedState()
     }
   })
+
+  // POO-260 U-C13: 应用回前台是记忆用户开关缓存的第三个刷新时机（前两个：
+  // SYNC_CONNECTIONS 提交段、runtime fence 变更）。Fire-and-forget：节流、
+  // 单飞与静默都在 switch-cache 模块内；运营未配置时零网络调用。
+  app.on('browser-window-focus', () => {
+    void import('@polo-ai/server-core/memory/switch-cache')
+      .then(({ noteMemoryAppForeground }) => noteMemoryAppForeground())
+      .catch(() => {
+        // 静默：开关缓存刷新失败不得影响窗口生命周期。
+      })
+  })
 })
 
 app.on('window-all-closed', () => {
