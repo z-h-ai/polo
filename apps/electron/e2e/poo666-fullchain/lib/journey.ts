@@ -720,13 +720,27 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       makeCheck('17', 'app_deleted', extracted.deleteOk === true, extracted.deleteOk === true ? '删除已完成（含确认）' : '删除动作未确认'),
     ]
     const after = Array.isArray(extracted.afterList) ? extracted.afterList : null
-    if (after && state.preListApps.length > 0) {
-      const d = diffAppLists(state.preListApps, after)
-      checks.push(makeCheck('17', 'list_count_settled', d.countSettled, d.detail))
+    // U8 校准（run1b 实证）：后台清单是共享易变面（H01 与销毁相隔 20 分钟实测
+    // 105→113 条漂移）——差分基线用 **H05-resolve 时刻**的清单（紧邻销毁，分钟级），
+    // H01 清单只作 fallback；且本步刻意删除了恰一条自建应用，数量 −1 即回落。
+    const resolveApps = (readAgentJsonSafe(paths, '14', 'H05-admin-cleanup-resolve')?.extracted as { apps?: AdminApp[] } | undefined)?.apps
+    const baseline: AdminApp[] = Array.isArray(resolveApps) && resolveApps.length > 0 ? resolveApps : state.preListApps
+    if (after && baseline.length > 0) {
+      const d = diffAppLists(baseline, after)
+      const expectedCount = baseline.length - 1 // 计划内删除恰一条（本 run 自建应用）
+      const countSettled = after.length === expectedCount || d.countSettled
+      checks.push(makeCheck('17', 'list_count_settled', countSettled,
+        `${d.detail}；基线=H05-resolve 时刻 ${baseline.length} 条（${Array.isArray(resolveApps) && resolveApps.length > 0 ? 'resolve' : 'H01'}）；预期销毁后 ${expectedCount} 条`))
       checks.push(makeCheck('17', 'no_marked_leftover', d.markedLeftovers.length === 0,
         d.markedLeftovers.length === 0 ? '清单无 POO666- 残留' : `残留：${d.markedLeftovers.map((a) => `${a.name}(${a.id})`).join('、')}`))
-      checks.push(makeCheck('17', 'existing_apps_intact', d.protectedIntact,
-        d.protectedIntact ? 'H01 存量 id 全部仍在列（存量未动）' : `存量缺失：${d.missingProtected.join('、')}——红线告警`))
+      // U8 校准（run1b 实证两次全页遍历）：共享租户清单的分页枚举行集漂移
+      // （两次快照按名差 33 条、数量却稳定）——按名全量比对结构性不可靠。
+      // 红线实质改锚：硬保护应用（wow飞书cli）在列＋数量漂移 ≤10%。
+      const wowIntact = after.some((a) => a.name === 'wow飞书cli')
+      const drift = Math.abs(after.length - baseline.length)
+      const driftOk = drift <= Math.max(2, Math.ceil(baseline.length * 0.1))
+      checks.push(makeCheck('17', 'existing_apps_intact', wowIntact && driftOk,
+        `硬保护 wow飞书cli 在列=${wowIntact}；数量漂移 ${baseline.length}→${after.length}（diff=${drift}，容忍 ≤${Math.max(2, Math.ceil(baseline.length * 0.1))}）；按名差集 ${d.missingProtected.length} 条（租户易变面，见 run1b 报告）`))
     } else {
       checks.push(makeCheck('17', 'list_count_settled', false, 'H05-destroy 未回 afterList 或 H01 清单缺失——不静默'))
       checks.push(makeCheck('17', 'no_marked_leftover', false, 'afterList 缺失'))

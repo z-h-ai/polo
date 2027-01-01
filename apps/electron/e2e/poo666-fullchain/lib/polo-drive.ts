@@ -119,8 +119,28 @@ export async function hoverCardToRevealDisconnect(main: CdpSession, timeoutMs = 
   throw new Error(`断开按钮 hover 未显形（${timeoutMs}ms）——卡片是否 connected 态？`)
 }
 
+/**
+ * 确保连接器页可见（U8 校准 run1b 实证：实例重启后恢复的路由不在连接器页时，
+ * 连接器市场元素留在 DOM 但 0×0 不可见）——刷新渲染进程回主页（主进程通道不受
+ * 渲染进程 reload 影响），再走主页连接器行进入。
+ */
+export async function ensureConnectorPageVisible(main: CdpSession, timeoutMs = 30_000): Promise<void> {
+  const visible = await evaluate(main, `(() => {
+    const card = document.querySelector('[data-testid="connector-card-feishu"]');
+    if (!card) return false;
+    const r = card.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  })()`).catch(() => false)
+  if (visible) return
+  await evaluate(main, 'location.reload()').catch(() => {})
+  await waitFor(main, '主页 home-app-hub（reload 后）', 30_000,
+    `Boolean(document.querySelector('[data-testid="home-app-hub"]'))`, 500)
+  await openConnectorsPage(main, timeoutMs)
+}
+
 /** 点「+」（结构选择器；setup 形态回落专用按钮）。 */
 export async function clickConnectPlus(main: CdpSession): Promise<{ via: 'idle-plus' | 'setup-connect' }> {
+  await ensureConnectorPageVisible(main)
   const hasPlus = await evaluate<boolean>(main,
     `Boolean(document.querySelector(${JSON.stringify(POLO_SELECTORS.cardIdlePlus)}))`).catch(() => false)
   if (hasPlus) {
