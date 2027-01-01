@@ -120,6 +120,9 @@ async function makeRegistry(
   for (const adapter of adapters) {
     gateway.registerAdapter(adapter)
   }
+  // POO-666 U8：投递路由表进程级全局化后，跨测试用例须清底（上一用例注册的路由
+  // 会经共享表泄漏进下一用例的 dedupe/差分断言）。
+  ;(gateway as unknown as { deliveryRoutes: Map<string, unknown> }).deliveryRoutes.clear()
   return { registry, gateway, store }
 }
 
