@@ -359,6 +359,9 @@ export function createClaudeSessionToolContext(
     getProjectContext: () => getSessionScopedToolCallbacks(sessionId)?.getProjectContext?.() ?? null,
     // POO-486 U2: the connector facade resolves at tool-call time.
     getConnectorTools: () => getSessionScopedToolCallbacks(sessionId)?.getConnectorTools?.() ?? null,
+    // POO-667 C0 (C7-D1): the capability facade resolves at tool-call time —
+    // same live registry read as the connector facade above.
+    getCapabilityTools: () => getSessionScopedToolCallbacks(sessionId)?.getCapabilityTools?.() ?? null,
     // POO-450 (U6): same live factory read for the file-edit facade — the
     // session layer injects it through the callback registry; null/absent
     // fails the tools closed.

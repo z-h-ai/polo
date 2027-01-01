@@ -357,6 +357,14 @@ export interface ClaudeAgentConfig {
    */
   sessionCallbackOwnerToken?: string;
   /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): host-injected per-call
+   * re-authorized capability facade factory. MUST survive the constructor's
+   * BackendConfig copy (backendConfig rebuild below) — dropped fields leave
+   * `this.getCapabilityTools` null and the 13 capability handlers fail
+   * closed on every Claude-backend turn.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
+  /**
    * R51/R53: notified with the exact named lease returned by the
    * constructor's registration so the SessionManager can re-bind its owned
    * lease without re-reading the registry. Shared contract — no anonymous
@@ -1000,6 +1008,11 @@ export class ClaudeAgent extends BaseAgent {
       // the change notification. Both must survive the config copy.
       sessionCallbackOwnerToken: config.sessionCallbackOwnerToken,
       onSessionCallbackLeaseChanged: config.onSessionCallbackLeaseChanged,
+      // POO-667 C0 (C7-D1): the capability facade factory must survive the
+      // config copy — the constructor's registration forwards it from
+      // BaseAgent's consumed field, so a dropped entry fails every Claude-
+      // backend capability call closed.
+      getCapabilityTools: config.getCapabilityTools,
     };
 
     // Call BaseAgent constructor - initializes model, thinkingLevel, permissionManager, sourceManager, etc.
@@ -1098,6 +1111,9 @@ export class ClaudeAgent extends BaseAgent {
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
       // POO-486 U2: same live factory forward for the connector facade.
       getConnectorTools: () => this.getConnectorTools?.() ?? null,
+      // POO-667 C0 (C7-D1): same live factory forward for the capability
+      // facade — the 13 capability handlers read it AT TOOL-CALL TIME.
+      getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
       queryFn: (request) => this.queryLlm(request),
       spawnSessionFn: (input) => this.preExecuteSpawnSession(input),
       // POO-535: the delegate tool's execution route — the session-stamped

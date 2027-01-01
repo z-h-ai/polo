@@ -3439,6 +3439,9 @@ export class PiAgent extends BaseAgent {
       // POO-486 U2: same live factory forward for the connector facade —
       // resolved at tool-call time, never cached.
       getConnectorTools: () => this.getConnectorTools?.() ?? null,
+      // POO-667 C0 (C7-D1): same live factory forward for the capability
+      // facade — the 13 capability handlers read it AT TOOL-CALL TIME.
+      getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
       // POO-450 (U6): same live factory forward for the file-edit facade —
       // resolved at tool-call time, never cached.
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
@@ -4885,6 +4888,10 @@ export class PiAgent extends BaseAgent {
           getProjectContext: () => this.getProjectContext?.() ?? null,
           // POO-486 U2: same live factory forward for the connector facade.
           getConnectorTools: () => this.getConnectorTools?.() ?? null,
+          // POO-667 C0 (C7-D1): same live factory forward for the capability
+          // facade — the per-turn merge keeps the registry record current
+          // across generation refreshes.
+          getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
           // POO-450 (U6): same live factory forward for the file-edit facade.
           getFileEditAt: () => this.getFileEditAt?.() ?? null,
           queryFn: (request) => this.queryLlm(request),

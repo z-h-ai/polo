@@ -122,6 +122,17 @@ export interface SessionScopedToolCallbacks {
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
 
   /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): per-call re-authorized
+   * capability facade, registered/merged by the agent backend from its
+   * host-injected factory (construction registration + per-turn merge, same
+   * seams as getConnectorTools). Read by the 13 capability tool handlers AT
+   * TOOL-CALL TIME (never cached) so a mid-turn demotion (pair revoked,
+   * space switched, plan mode armed) stops resolving immediately.
+   * Absent/null = the handlers fail closed with plain words.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
+
+  /**
    * POO-498 (PA-CHAT): per-call project automations facade, registered by the
    * host (SessionManager). Read by the automations_* handlers AT TOOL-CALL
    * TIME. Null/absent = not a managed project conversation — fail closed.

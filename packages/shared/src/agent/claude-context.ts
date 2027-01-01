@@ -123,6 +123,14 @@ export interface ClaudeContextOptions {
    */
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
   /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): per-call re-authorized
+   * capability facade factory. Read by the 13 capability tool handlers AT
+   * TOOL-CALL TIME — a null/absent factory fails the tools closed with plain
+   * words (本回合没有开启 Polo 能力工具). Optional: hosts without the
+   * capability registry bridge omit it.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
+  /**
    * POO-498 (PA-CHAT): per-call project automations facade factory. Read by
    * the automations_* handlers AT TOOL-CALL TIME — null/absent fails the
    * tools closed (只有在项目对话里才能设置). Optional: hosts without the
@@ -161,7 +169,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getProjectAutomations, onArgsRejected } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getCapabilityTools, getProjectAutomations, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -297,6 +305,7 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     getProjectContext,
     ...(getFileEditAt ? { getFileEditAt } : {}),
     ...(getConnectorTools ? { getConnectorTools } : {}),
+    ...(getCapabilityTools ? { getCapabilityTools } : {}),
     ...(getProjectAutomations ? { getProjectAutomations } : {}),
     onArgsRejected,
     get sourcesPath() { return join(workspacePath, 'sources'); },

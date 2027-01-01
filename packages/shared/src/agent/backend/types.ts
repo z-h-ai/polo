@@ -313,6 +313,17 @@ export interface CoreBackendConfig {
    */
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
 
+  /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): per-call re-authorized
+   * capability facade factory, injected by the session layer (same discipline
+   * as getConnectorTools — server-core owns the registry bridge; shared
+   * backends only see this factory). Null/absent = all 13 capability tool
+   * handlers fail closed with plain words (本回合没有开启 Polo 能力工具).
+   * Read AT TOOL-CALL TIME so a mid-turn demotion (pair revoked, space
+   * switched, plan mode armed) stops resolving immediately.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
+
   /** Workspace configuration */
   workspace: Workspace;
 

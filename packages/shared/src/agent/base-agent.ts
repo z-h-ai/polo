@@ -560,6 +560,13 @@ export abstract class BaseAgent implements AgentBackend {
    */
   protected readonly getConnectorTools: (() => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null) | null;
   /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): host-injected per-call
+   * re-authorized capability facade factory (from
+   * {@link BackendConfig.getCapabilityTools}). Same fail-closed discipline:
+   * null/absent = the 13 capability_* handlers fail closed with plain words.
+   */
+  protected readonly getCapabilityTools: (() => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null) | null;
+  /**
    * The processing generation of the turn whose events this agent is
    * currently processing. Injected by the SessionManager at every turn start
    * (and after agent creation) so tool-call callbacks can carry their
@@ -831,6 +838,9 @@ export abstract class BaseAgent implements AgentBackend {
     // POO-486 U2: the connector facade factory — same host-injected,
     // fail-closed discipline as getProjectContext.
     this.getConnectorTools = config.getConnectorTools ?? null;
+    // POO-667 C0 (C7-D1): the capability facade factory — same host-injected,
+    // fail-closed discipline as getConnectorTools.
+    this.getCapabilityTools = config.getCapabilityTools ?? null;
 
     // Initialize core modules
     // PermissionManager: handles permission evaluation, mode management, and command whitelisting
