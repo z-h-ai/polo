@@ -38,6 +38,11 @@
 //   选项：--repo z-h-ai/polo --git-url https://cnb.cool/z-h-ai/polo.git
 //        --cnb-cli <路径>（缺省 $CNB_CLI 或 PATH 上的 cnb）
 //        --timeout-mins 360 --poll-secs 30 --force --title "..."
+//        --reclaim-new（POO-673 附带修）：只认「本次推送新触发的构建」——同
+//        sha 重推不产生 ref 变化（git up-to-date，无 push 事件），CNB 不会
+//        触发新构建；缺省认领会捞到旧构建轮询旧结论（重挂语义，适合「推送
+//        后脚本中断、重新接上看进度」）。真重跑＝换 gate 分支名或追加新提交
+//        后配本参数断言 freshness；捞不到新构建＝显性失联＋重跑指引。
 
 import { parseArgs } from 'node:util'
 import { formatGateSummary } from './gate-summary'
@@ -241,21 +246,46 @@ export function extractCnbLogRecords(text: string): CnbBuildLogRecord[] {
 /**
  * 认领（首跑实测口径）：sha 完全相等（大小写不敏感）＋sourceRef 等于 --branch
  * ＋event=push（api_trigger 造的记录拒收——信任链承重件），取 createTime 最新
- * 一条。查无匹配＝null：调用方继续重试到认领预算（push 构建登记有延迟），
- * 预算耗尽按「未查到构建」走既有指引——绝不从文本抓 sn 顶数。
+ * 一条。excludeSns（--reclaim-new，POO-673）：推前快照的既有构建号集合——
+ * 只接受不在集合里的构建，即「本次推送新触发的构建」。查无匹配＝null：
+ * 调用方继续重试到认领预算（push 构建登记有延迟），预算耗尽按「未查到构建」
+ * 走既有指引——绝不从文本抓 sn 顶数。
  */
 export function parseBuildClaim(
   text: string,
-  opts: { sha: string; branch: string },
+  opts: { sha: string; branch: string; excludeSns?: ReadonlySet<string> },
 ): { sn: string; url?: string; sha?: string; createTime?: string } | null {
   const wantSha = opts.sha.toLowerCase()
   const candidates = extractCnbLogRecords(text).filter(
-    (r) => r.event === 'push' && r.sn && r.sha?.toLowerCase() === wantSha && r.sourceRef === opts.branch,
+    (r) =>
+      r.event === 'push' &&
+      r.sn &&
+      r.sha?.toLowerCase() === wantSha &&
+      r.sourceRef === opts.branch &&
+      !opts.excludeSns?.has(r.sn),
   )
   if (candidates.length === 0) return null
   candidates.sort((a, b) => (b.createTime ?? '').localeCompare(a.createTime ?? ''))
   const best = candidates[0]!
   return { sn: best.sn!, url: best.buildLogUrl, sha: best.sha, createTime: best.createTime }
+}
+
+/**
+ * --reclaim-new 的推前快照：同 sha＋分支＋event=push 的既有构建号全集。
+ * 2026-12-31 班教训：同 sha 重推不会产生 ref 变化（git 视为 up-to-date，无
+ * push 事件），CNB 不触发新构建；缺省认领会捞到旧构建并轮询旧结论，操作者
+ * 误以为「重跑了一轮」。本快照让 --reclaim-new 只认推后新增的构建，捞不到
+ * 新构建＝显性失联＋重跑指引，绝不把旧结论冒充新轮次。
+ */
+export function collectClaimSns(text: string, opts: { sha: string; branch: string }): Set<string> {
+  const wantSha = opts.sha.toLowerCase()
+  const sns = new Set<string>()
+  for (const r of extractCnbLogRecords(text)) {
+    if (r.event === 'push' && r.sn && r.sha?.toLowerCase() === wantSha && r.sourceRef === opts.branch) {
+      sns.add(r.sn)
+    }
+  }
+  return sns
 }
 
 /**
@@ -577,6 +607,10 @@ const USAGE = `用法：bun scripts/release-gate-cnb.ts [选项]
   --timeout-mins <n>     轮询预算（缺省 ${DEFAULT_TIMEOUT_MINS}，盖住流水线段预算合计 330 分钟）
   --poll-secs <n>        轮询间隔（缺省 ${DEFAULT_POLL_SECS}）
   --force                git push --force（非快进时用，缺省关）
+  --reclaim-new          只认「本次推送新触发的构建」作认领结果（真重跑断言，POO-673）。
+                         注意：同 sha 重推不产生 ref 变化（git up-to-date，无 push 事件），
+                         CNB 不会触发新构建——预算耗尽按失联退出并给重跑指引（换 gate 分支名
+                         或追加新提交）；要「重挂旧构建看结论」就别加本参数（缺省行为）。
   --dry-run              只打印计划与树哈希，零远端写入
   --help                 本说明
 出口码：绿=0 红=1 失联/本地设置缺失=2（失联面四字段总结论=失联）`
@@ -591,6 +625,7 @@ interface ResolvedOptions {
   timeoutMins: number
   pollSecs: number
   force: boolean
+  reclaimNew: boolean
   dryRun: boolean
 }
 
@@ -607,6 +642,7 @@ function parseArgv(argv: string[]): ResolvedOptions {
       'timeout-mins': { type: 'string' },
       'poll-secs': { type: 'string' },
       force: { type: 'boolean' },
+      'reclaim-new': { type: 'boolean' },
       'dry-run': { type: 'boolean' },
       help: { type: 'boolean' },
     },
@@ -626,6 +662,7 @@ function parseArgv(argv: string[]): ResolvedOptions {
     timeoutMins: num(values['timeout-mins'], DEFAULT_TIMEOUT_MINS),
     pollSecs: num(values['poll-secs'], DEFAULT_POLL_SECS),
     force: values.force === true,
+    reclaimNew: values['reclaim-new'] === true,
     dryRun: values['dry-run'] === true,
   }
 }
@@ -708,6 +745,9 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     deps.log('dry-run：以下命令将被执行（本次未写任何远端）：')
     deps.log(`  ${pushArgs.join(' ')}`)
     deps.log(`  认领：${claimArgs.join(' ')}（push 事件自动触发构建后按 sha+分支认领，预算 ${CLAIM_BUDGET_SECS}s）`)
+    if (opts.reclaimNew) {
+      deps.log('  --reclaim-new：推前快照同构建 sn，认领只接受推后新增的构建（同 sha 重推不触发新构建——预算耗尽显性失联＋重跑指引）')
+    }
     deps.log(`  轮询：${['<cnb>', 'build', 'get-build-status', '-v', '--repo', opts.repo, '--sn', '<sn>'].join(' ')}（每 ${opts.pollSecs}s，至多 ${opts.timeoutMins}m）`)
     deps.log(`  树绑定：终态后 ${['<cnb>', 'build', 'get-build-logs', '-v', '--repo', opts.repo, '--sn', '<sn>'].join(' ')} 读构建提交号 → git cat-file 换算树比对`)
     deps.log(`期望树=${expectedTree}（提交 ${sha}，分支 ${branch}）→ 结论行带该树哈希`)
@@ -810,6 +850,36 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
     return 2
   }
 
+  // --reclaim-new（POO-673 附带修）：推前快照同 sha+分支的既有构建号。同 sha
+  // 重推不产生 ref 变化（git up-to-date，无 push 事件），CNB 不触发新构建——
+  // 缺省认领会捞到旧构建轮询旧结论，操作者误以为「重跑了一轮」。快照让本
+  // 参数只认推后新增的构建；快照本身查不了＝守不住「只认新构建」的承诺，
+  // 显性失联退出 2（绝不带着不可靠快照去断言新构建，也绝不静默退化成接受
+  // 任意构建——那正是本参数要拦的假重跑）。
+  let preExistingSns: ReadonlySet<string> = new Set<string>()
+  if (opts.reclaimNew) {
+    let snapshot: Set<string> | null = null
+    for (let attempt = 0; attempt < 3 && snapshot === null; attempt++) {
+      if (attempt > 0) await deps.sleep(opts.pollSecs * 1_000)
+      const res = await deps.exec(claimArgs, { timeoutMs: 30_000 })
+      if (res.code === 0) snapshot = collectClaimSns(res.stdout, { sha, branch })
+    }
+    if (snapshot === null) {
+      const logPath = `https://cnb.cool/${opts.repo}/-/builds`
+      const reason = '--reclaim-new：推前快照查询连续失败，无法断言「只认推后新增的构建」——拒绝本轮（防挂旧构建的假重跑）'
+      deps.log(reason)
+      deps.log(formatLostSummary({ failures: [reason], logPath }))
+      deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, url: logPath }))
+      return 2
+    }
+    preExistingSns = snapshot
+    if (preExistingSns.size > 0) {
+      deps.log(
+        `--reclaim-new：推前已有 ${preExistingSns.size} 条同构建（${[...preExistingSns].join('、')}），认领只接受推后新增的构建`,
+      )
+    }
+  }
+
   // 首推是全量历史（本仓 pack 约 880MB），给足 60 分钟；后续为增量。
   const push = await deps.exec(pushArgsRemote, { timeoutMs: 3_600_000 })
   if (push.code !== 0) {
@@ -822,14 +892,15 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   deps.log(`已直推 ${sha.slice(0, 7)} → ${remote.url}（远端 ${remote.name}）分支 ${branch}；push 事件将自动触发构建`)
 
   // 认领：push 构建的登记有延迟，容忍重试到预算为止。只认结构化匹配
-  // （sha＋sourceRef＋event=push，createTime 最新）——首跑教训：登记前接口
-  // 返回「成功＋空记录」，绝不为凑 sn 退化到文本抓取。
+  // （sha＋sourceRef＋event=push，createTime 最新；--reclaim-new 时再排除
+  // 推前快照）——首跑教训：登记前接口返回「成功＋空记录」，绝不为凑 sn
+  // 退化到文本抓取。
   const claimDeadline = deps.now() + CLAIM_BUDGET_SECS * 1_000
   let claimed: { sn?: string; url?: string } = {}
   while (deps.now() < claimDeadline) {
     const res = await deps.exec(claimArgs, { timeoutMs: 30_000 })
     if (res.code === 0) {
-      const parsed = parseBuildClaim(res.stdout, { sha, branch })
+      const parsed = parseBuildClaim(res.stdout, { sha, branch, excludeSns: preExistingSns })
       if (parsed) {
         claimed = parsed
         break
@@ -839,8 +910,19 @@ export async function run(argv: string[], deps: RunDeps = defaultDeps): Promise<
   }
   const sn = claimed.sn
   if (!sn) {
-    deps.log(`认领构建失败（push 事件可能未触发流水线，预算 ${CLAIM_BUDGET_SECS}s 内未查到构建）`)
     const logPath = `https://cnb.cool/${opts.repo}/-/builds`
+    if (opts.reclaimNew) {
+      deps.log(
+        `认领失败：--reclaim-new 预算 ${CLAIM_BUDGET_SECS}s 内未等到「推后新增的构建」` +
+          `（推前已有 ${preExistingSns.size} 条同构建）。同 sha 重推不产生 ref 变化（git up-to-date、无 push 事件），` +
+          'CNB 不会触发新构建——真重跑二选一：①换一个 gate 分支名直推（新分支首推必触发）；' +
+          '②在该分支追加新提交后推（新 sha 必触发）。要重挂旧构建看结论，去掉 --reclaim-new 再跑（缺省认领语义）。',
+      )
+      deps.log(formatLostSummary({ failures: ['--reclaim-new：未等到推后新增的构建（同 sha 重推不触发新构建）'], logPath }))
+      deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, url: logPath }))
+      return 2
+    }
+    deps.log(`认领构建失败（push 事件可能未触发流水线，预算 ${CLAIM_BUDGET_SECS}s 内未查到构建）`)
     deps.log(formatLostSummary({ failures: ['构建未认领（无 sn）'], logPath }))
     deps.log(buildConclusionLine({ verdict: 'LOST', expectedTree, url: logPath }))
     return 2

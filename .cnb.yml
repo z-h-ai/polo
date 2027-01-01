@@ -48,7 +48,8 @@
 #    日志——容器销毁后工作区文件不可恢复。三个 gate 段命令后台跑＋每 60 秒
 #    心跳（照 polo-admin 先例：段零输出 10 分钟可能被 CNB 杀掉且零证据），
 #    trap INT TERM 收尾杀子进程；rc 文件先写后 cat（日志倾倒中被超时杀掉时
-#    退出码已落盘），cat 完成后再写 gate-dumped-<段>.txt 哨兵。
+#    退出码已落盘），cat 完成后再写 gate-dumped-<构建键>-<段>.txt 哨兵
+#    （构建键控见下方「段间协议」与「构建键控」两节）。
 # 7. 判定与保底分置（P0 复核定案）：红绿判定段（stages 末尾 summary：四字段
 #    ＋树哈希＋`[ "$GREEN" -eq 3 ]` 非零退出）承担判定——绝不挪进 endStages：
 #    官方语法手册明文 endStages 失败不影响流水线状态，三段测试全红时只要
@@ -58,11 +59,26 @@
 #    阶段级闸：stages 明细里任一阶段非 success/skipped 就不放行 GREEN
 #    （release-gate-cnb.ts 终态裁决）。
 #
-# 段间协议：三个 gate 段无论红绿都写 gate-rc-<段>.txt 后 exit 0（保证判定
-# 段一定执行）；整体红绿由 stages 末尾判定段给出非零退出码；toolchain/
-# install-deps 失败会中断 stages（判定段不跑，构建红由 CNB 标 error），
-# endStages 保底倾倒证据并如实说明段未完成。rc 文件缺失＝该段未跑完
-# （CNB 超时杀段或在其前中断），判定段按红计。
+# 段间协议（POO-673 修订）：三个 gate 段无论红绿都写 gate-rc-<构建键>-<段>.txt
+# 后 exit 0（保证判定段一定执行）；整体红绿由 stages 末尾判定段给出非零退出
+# 码；toolchain/install-deps 失败会中断 stages（判定段不跑，构建红由 CNB 标
+# error），endStages 保底倾倒证据并如实说明段未完成。本构建键控的 rc 文件
+# 缺失＝该段未跑完（CNB 超时杀段或在其前中断），判定段按红计。
+#
+# 构建键控（POO-673 事故修复，2026-12-31 班）：rc/dumped 文件名带构建唯一键
+# CNB_BUILD_ID（＝构建序列号 sn；探针构建 cnb-krj-1kb7udrh9 实证 stage 容器
+# 注入该 env，显式探测 CNB_BUILD_SN/CNB_BUILD_NUMBER/CNB_PIPELINE_SN 均
+# UNSET）。原设计用裸相对路径 gate-rc-<段>.txt，隐含「全段落同一
+# 持久工作区」假设——实测 CNB 各 stage 独立调度到不同 runner（各有持久
+# workspace），2026-12-31 19:30 班 summary 段落到带 gate/poo635 红构建残留
+# rc=1 文件的 runner 上，读到陈旧文件报 0/3 假红（真实三段 840s 全绿）。
+# 键控后跨构建/跨 runner 的残留文件与本构建键不匹配，天然失效；键控文件
+# 缺失＝段未完成＝红（fail-safe，绝不假绿）。构建键 env 缺失时 gate 段直接
+# 非零退出中断 stages（宁可早红也不跑无法绑定本构建的测试）。同构建原地
+# 重试（CNB_IS_RETRY，探针实证该 env 存在）键不变：键控文件按「同树同键」
+# 聚合，未重跑的段沿用本构建上一次尝试的 rc，语义仍正确绑定同一提交树。
+# 日志文件（gate-*.log）不键控：只作证据不作判定，本构建自己的 cat 在写 rc
+# 后立即倾倒，陈旧日志最多被 endStages 重复 cat，永远进不了红绿判定。
 #
 # 预算：段预算合计 330 分钟（20+30+30+150+90+10），锁过期取
 # 360 分钟（21600 秒）≥ 合计；脚本轮询预算同为 360 分钟（DEFAULT_TIMEOUT_MINS）。
@@ -130,6 +146,11 @@
           timeout: 30m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
+            if [ -z "$SN" ]; then
+              echo "FATAL: 构建唯一键 env 未注入——rc 键控失效，本段拒绝执行（fail-safe：宁可早红，不跑无法绑定本构建的测试）"
+              exit 1
+            fi
             START=$(date +%s)
             bun run validate:ci > gate-validate.log 2>&1 &
             CHILD=$!
@@ -142,15 +163,20 @@
             done
             wait "$CHILD"
             RC=$?
-            echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat：日志倾倒被超时杀掉时退出码已落盘
+            echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒（构建键 ${SN}）"
+            echo "$RC" > "gate-rc-${SN}-validate.txt"    # rc 先写后 cat：日志倾倒被超时杀掉时退出码已落盘；键控文件名，跨构建/跨 runner 残留与本键不匹配
             cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
-            echo done > gate-dumped-validate.txt  # 倾倒完成哨兵（endStages 保底段据此判断要不要补 cat）
+            echo done > "gate-dumped-${SN}-validate.txt"  # 倾倒完成哨兵（endStages 保底段据此判断要不要补 cat）
             exit 0
         - name: gate-test-lanes
           timeout: 150m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
+            if [ -z "$SN" ]; then
+              echo "FATAL: 构建唯一键 env 未注入——rc 键控失效，本段拒绝执行（fail-safe：宁可早红，不跑无法绑定本构建的测试）"
+              exit 1
+            fi
             START=$(date +%s)
             bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
             CHILD=$!
@@ -163,15 +189,20 @@
             done
             wait "$CHILD"
             RC=$?
-            echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
+            echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒（构建键 ${SN}）"
+            echo "$RC" > "gate-rc-${SN}-lanes.txt"       # rc 先写后 cat；键控文件名
             cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
-            echo done > gate-dumped-lanes.txt     # 倾倒完成哨兵
+            echo done > "gate-dumped-${SN}-lanes.txt"     # 倾倒完成哨兵
             exit 0
         - name: gate-isolated
           timeout: 90m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
+            if [ -z "$SN" ]; then
+              echo "FATAL: 构建唯一键 env 未注入——rc 键控失效，本段拒绝执行（fail-safe：宁可早红，不跑无法绑定本构建的测试）"
+              exit 1
+            fi
             START=$(date +%s)
             bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
             CHILD=$!
@@ -184,23 +215,30 @@
             done
             wait "$CHILD"
             RC=$?
-            echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
+            echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒（构建键 ${SN}）"
+            echo "$RC" > "gate-rc-${SN}-isolated.txt"    # rc 先写后 cat；键控文件名
             cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
-            echo done > gate-dumped-isolated.txt  # 倾倒完成哨兵
+            echo done > "gate-dumped-${SN}-isolated.txt"  # 倾倒完成哨兵
             exit 0
         - name: summary                  # 判定段（P0 复核定案）：红绿判定只在这里，
           timeout: 10m                   # 绝不挪进 endStages——endStages 失败不影响
           script: |                      # 流水线状态，判定放那里会把三段全红判成假绿。
             set -eu
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
             GREEN=0; FAIL=""
             verdict() {
               RC_FILE="$1"; NAME="$2"
               if [ ! -f "$RC_FILE" ]; then
-                echo "✗ ${NAME}：未完成（rc 文件缺失＝段被超时杀掉或未跑到）"
+                echo "✗ ${NAME}：未完成（本构建键控 rc 文件缺失＝段被超时杀掉、未跑到或键不一致）"
                 return 1
               fi
               RC=$(cat "$RC_FILE")
+              case "$RC" in
+                ''|*[!0-9]*)
+                  echo "✗ ${NAME}：rc 文件内容异常（非数字：${RC:-空}）——按红计"
+                  return 1
+                  ;;
+              esac
               if [ "$RC" -eq 0 ]; then
                 echo "✓ ${NAME} 绿"
                 return 0
@@ -208,16 +246,19 @@
               echo "✗ ${NAME} 红（退出码 $RC）"
               return 1
             }
-            verdict gate-rc-validate.txt "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
-            verdict gate-rc-lanes.txt    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
-            verdict gate-rc-isolated.txt "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
+            if [ -z "$SN" ]; then
+              echo "✗ 构建唯一键 env 未注入——无法定位本构建的键控 rc 文件，三段一律按红计（绝不读无键陈旧文件假绿）"
+            fi
+            verdict "gate-rc-${SN}-validate.txt" "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
+            verdict "gate-rc-${SN}-lanes.txt"    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
+            verdict "gate-rc-${SN}-isolated.txt" "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
             TREE=$(git rev-parse HEAD^{tree})
             echo "=============================================="
             echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
             echo "绿段数: ${GREEN}/3（validate:ci、三泳道、逐文件隔离）"
             echo "失败清单: ${FAIL:-无}"
             echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段；缺失时见 endStages 保底倾倒）；构建详情见 CNB 构建页"
-            echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
+            echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}，构建键 ${SN:-缺失}；结论只对本树负责）"
             echo "标注: 不含 macOS 段，mac 结论未覆盖（CNB 无 mac 机器）"
             echo "=============================================="
             [ "$GREEN" -eq 3 ]
@@ -226,6 +267,7 @@
           timeout: 10m            # 手册），判定放这里会把三段全红判成假绿（见头注第 7 项）。
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
             echo "== endStages 保底证据倾倒（红绿判定见上方 stages 末尾 summary 段）"
             dump() {
               LOG="$1"; RC="$2"; DUMPED="$3"
@@ -234,35 +276,20 @@
                 cat "$LOG" 2>/dev/null || echo "(日志文件不存在)"
               fi
             }
-            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt
-            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt
-            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt
+            dump gate-validate.log "gate-rc-${SN}-validate.txt" "gate-dumped-${SN}-validate.txt"
+            dump gate-lanes.log    "gate-rc-${SN}-lanes.txt"    "gate-dumped-${SN}-lanes.txt"
+            dump gate-isolated.log "gate-rc-${SN}-isolated.txt" "gate-dumped-${SN}-isolated.txt"
             echo "== [保底] 段完成情况（信息性，不判定）："
-            for pair in "gate-rc-validate.txt validate:ci" "gate-rc-lanes.txt test-lanes" "gate-rc-isolated.txt isolated"; do
+            for pair in "gate-rc-${SN}-validate.txt validate:ci" "gate-rc-${SN}-lanes.txt test-lanes" "gate-rc-${SN}-isolated.txt isolated"; do
               set -- $pair
               if [ -f "$1" ]; then
                 echo "  $2：已完成（退出码 $(cat "$1")）"
               else
-                echo "  $2：未完成（rc 缺失＝段被超时杀掉或 stages 在其前中断）"
+                echo "  $2：未完成（本构建键控 rc 缺失＝段被超时杀掉或 stages 在其前中断）"
               fi
             done
-            echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
+            echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}，构建键 ${SN:-缺失}）"
             exit 0
-
-"gate/env-probe":             # 临时探针（POO-673 链修复：实证 CNB 注入 env 清单，验证后删除本键）
-  push:
-    - name: env-probe
-      runner:
-        tags: cnb:arch:amd64
-      docker:
-        image: node:22-bookworm-slim
-      stages:
-        - name: dump-cnb-env
-          timeout: 5m
-          script: |
-            echo "== CNB_* env 清单（脱敏 token/secret/password）"
-            env | grep '^CNB_' | grep -viE 'TOKEN|SECRET|PASSWORD|CREDENTIAL' | sort
-            echo "== 显式探测：CNB_BUILD_SN=${CNB_BUILD_SN:-UNSET} CNB_BUILD_NUMBER=${CNB_BUILD_NUMBER:-UNSET} CNB_PIPELINE_SN=${CNB_PIPELINE_SN:-UNSET}"
 
 "gate/*":                     # 冒烟/补轮分支（POO-623 真跑取证走 gate/poo623-smoke）
   push:
@@ -318,6 +345,11 @@
           timeout: 30m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
+            if [ -z "$SN" ]; then
+              echo "FATAL: 构建唯一键 env 未注入——rc 键控失效，本段拒绝执行（fail-safe：宁可早红，不跑无法绑定本构建的测试）"
+              exit 1
+            fi
             START=$(date +%s)
             bun run validate:ci > gate-validate.log 2>&1 &
             CHILD=$!
@@ -330,15 +362,20 @@
             done
             wait "$CHILD"
             RC=$?
-            echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            echo "$RC" > gate-rc-validate.txt    # rc 先写后 cat
+            echo "== gate-validate-ci 退出码 $RC 用时 $(( $(date +%s) - START )) 秒（构建键 ${SN}）"
+            echo "$RC" > "gate-rc-${SN}-validate.txt"    # rc 先写后 cat；键控文件名
             cat gate-validate.log                 # 证据全量进构建日志（容器销毁后文件不可恢复）
-            echo done > gate-dumped-validate.txt  # 倾倒完成哨兵
+            echo done > "gate-dumped-${SN}-validate.txt"  # 倾倒完成哨兵
             exit 0
         - name: gate-test-lanes
           timeout: 150m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
+            if [ -z "$SN" ]; then
+              echo "FATAL: 构建唯一键 env 未注入——rc 键控失效，本段拒绝执行（fail-safe：宁可早红，不跑无法绑定本构建的测试）"
+              exit 1
+            fi
             START=$(date +%s)
             bash scripts/run-test-lanes.sh > gate-lanes.log 2>&1 &
             CHILD=$!
@@ -351,15 +388,20 @@
             done
             wait "$CHILD"
             RC=$?
-            echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            echo "$RC" > gate-rc-lanes.txt       # rc 先写后 cat
+            echo "== gate-test-lanes 退出码 $RC 用时 $(( $(date +%s) - START )) 秒（构建键 ${SN}）"
+            echo "$RC" > "gate-rc-${SN}-lanes.txt"       # rc 先写后 cat；键控文件名
             cat gate-lanes.log                    # 三泳道全量输出（含每泳道 tee 流）＋四字段
-            echo done > gate-dumped-lanes.txt     # 倾倒完成哨兵
+            echo done > "gate-dumped-${SN}-lanes.txt"     # 倾倒完成哨兵
             exit 0
         - name: gate-isolated
           timeout: 90m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
+            if [ -z "$SN" ]; then
+              echo "FATAL: 构建唯一键 env 未注入——rc 键控失效，本段拒绝执行（fail-safe：宁可早红，不跑无法绑定本构建的测试）"
+              exit 1
+            fi
             START=$(date +%s)
             bash scripts/run-isolated-tests.sh > gate-isolated.log 2>&1 &
             CHILD=$!
@@ -372,23 +414,30 @@
             done
             wait "$CHILD"
             RC=$?
-            echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒"
-            echo "$RC" > gate-rc-isolated.txt    # rc 先写后 cat
+            echo "== gate-isolated 退出码 $RC 用时 $(( $(date +%s) - START )) 秒（构建键 ${SN}）"
+            echo "$RC" > "gate-rc-${SN}-isolated.txt"    # rc 先写后 cat；键控文件名
             cat gate-isolated.log                 # 逐文件隔离全量输出＋末尾逐文件汇总
-            echo done > gate-dumped-isolated.txt  # 倾倒完成哨兵
+            echo done > "gate-dumped-${SN}-isolated.txt"  # 倾倒完成哨兵
             exit 0
         - name: summary                  # 判定段：红绿判定只在这里（不进 endStages）。
           timeout: 10m
           script: |
             set -eu
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
             GREEN=0; FAIL=""
             verdict() {
               RC_FILE="$1"; NAME="$2"
               if [ ! -f "$RC_FILE" ]; then
-                echo "✗ ${NAME}：未完成（rc 文件缺失＝段被超时杀掉或未跑到）"
+                echo "✗ ${NAME}：未完成（本构建键控 rc 文件缺失＝段被超时杀掉、未跑到或键不一致）"
                 return 1
               fi
               RC=$(cat "$RC_FILE")
+              case "$RC" in
+                ''|*[!0-9]*)
+                  echo "✗ ${NAME}：rc 文件内容异常（非数字：${RC:-空}）——按红计"
+                  return 1
+                  ;;
+              esac
               if [ "$RC" -eq 0 ]; then
                 echo "✓ ${NAME} 绿"
                 return 0
@@ -396,16 +445,19 @@
               echo "✗ ${NAME} 红（退出码 $RC）"
               return 1
             }
-            verdict gate-rc-validate.txt "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
-            verdict gate-rc-lanes.txt    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
-            verdict gate-rc-isolated.txt "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
+            if [ -z "$SN" ]; then
+              echo "✗ 构建唯一键 env 未注入——无法定位本构建的键控 rc 文件，三段一律按红计（绝不读无键陈旧文件假绿）"
+            fi
+            verdict "gate-rc-${SN}-validate.txt" "validate:ci"  && GREEN=$((GREEN+1)) || FAIL="${FAIL} validate:ci"
+            verdict "gate-rc-${SN}-lanes.txt"    "test-lanes"   && GREEN=$((GREEN+1)) || FAIL="${FAIL} test-lanes"
+            verdict "gate-rc-${SN}-isolated.txt" "isolated"     && GREEN=$((GREEN+1)) || FAIL="${FAIL} isolated"
             TREE=$(git rev-parse HEAD^{tree})
             echo "=============================================="
             echo "总结论: $([ "$GREEN" -eq 3 ] && echo GREEN || echo RED)"
             echo "绿段数: ${GREEN}/3（validate:ci、三泳道、逐文件隔离）"
             echo "失败清单: ${FAIL:-无}"
             echo "日志指引: 三段全量输出已打印进本次构建日志（上方 cat 段；缺失时见 endStages 保底倾倒）；构建详情见 CNB 构建页"
-            echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}；结论只对本树负责）"
+            echo "树哈希: ${TREE}（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}，构建键 ${SN:-缺失}；结论只对本树负责）"
             echo "标注: 不含 macOS 段，mac 结论未覆盖（CNB 无 mac 机器）"
             echo "=============================================="
             [ "$GREEN" -eq 3 ]
@@ -414,6 +466,7 @@
           timeout: 10m
           script: |
             set +e
+            SN="${CNB_BUILD_ID:-${CNB_BUILD_SN:-}}"   # 构建唯一键＝CNB 构建序列号（探针 cnb-krj-1kb7udrh9 实证注入 CNB_BUILD_ID；POO-673 键控 rc 文件名）
             echo "== endStages 保底证据倾倒（红绿判定见上方 stages 末尾 summary 段）"
             dump() {
               LOG="$1"; RC="$2"; DUMPED="$3"
@@ -422,17 +475,17 @@
                 cat "$LOG" 2>/dev/null || echo "(日志文件不存在)"
               fi
             }
-            dump gate-validate.log gate-rc-validate.txt gate-dumped-validate.txt
-            dump gate-lanes.log    gate-rc-lanes.txt    gate-dumped-lanes.txt
-            dump gate-isolated.log gate-rc-isolated.txt gate-dumped-isolated.txt
+            dump gate-validate.log "gate-rc-${SN}-validate.txt" "gate-dumped-${SN}-validate.txt"
+            dump gate-lanes.log    "gate-rc-${SN}-lanes.txt"    "gate-dumped-${SN}-lanes.txt"
+            dump gate-isolated.log "gate-rc-${SN}-isolated.txt" "gate-dumped-${SN}-isolated.txt"
             echo "== [保底] 段完成情况（信息性，不判定）："
-            for pair in "gate-rc-validate.txt validate:ci" "gate-rc-lanes.txt test-lanes" "gate-rc-isolated.txt isolated"; do
+            for pair in "gate-rc-${SN}-validate.txt validate:ci" "gate-rc-${SN}-lanes.txt test-lanes" "gate-rc-${SN}-isolated.txt isolated"; do
               set -- $pair
               if [ -f "$1" ]; then
                 echo "  $2：已完成（退出码 $(cat "$1")）"
               else
-                echo "  $2：未完成（rc 缺失＝段被超时杀掉或 stages 在其前中断）"
+                echo "  $2：未完成（本构建键控 rc 缺失＝段被超时杀掉或 stages 在其前中断）"
               fi
             done
-            echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}）"
+            echo "== [保底] 树哈希: $(git rev-parse HEAD^{tree} 2>/dev/null || echo 不可得)（提交 ${CNB_COMMIT}，分支 ${CNB_BRANCH}，构建键 ${SN:-缺失}）"
             exit 0
