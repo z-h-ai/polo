@@ -1,6 +1,6 @@
 ---
 name: polo-ai-client-acceptance-facts
-description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号与登录、自主/必问边界、E2E 起跑前八项自检、验收预算与资源前置、能力存在性预检、真机红线、证据判定纪律、驱动配方、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、登录验收实例、跑 E2E、定验收场景时先读本文。
+description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号与登录、自主/必问边界、E2E 起跑前九项自检（第 0 项执行位：wow2 主力、本机兜底）、验收预算与资源前置、能力存在性预检、真机红线、证据判定纪律、驱动配方、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、登录验收实例、跑 E2E、定验收场景时先读本文。
 ---
 
 # polo 客户端验收事实与自主边界
@@ -33,9 +33,19 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 用户自有第三方 key（自带 key 回归类）。
 - 一切**生产**运营配置写入（生产算力配置、生产兑换码）——配方在 references，执行前必问。
 
-## 1. E2E 起跑前自检八项（不过不起跑；保活最长约 90 秒）
+## 1. E2E 起跑前自检九项＝第 0 项执行位＋八项环境自检（不过不起跑；保活最长约 90 秒）
 
-任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面八项文档查法。**查法细节见 `references/client-driving.md`。
+任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494 起脚本化；POO-680 起九项），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面文档查法。**查法细节见 `references/client-driving.md`。原第 1–8 项编号与语义不变；第 7 项/第 8 项等既有引用不受影响。
+
+**第 0 项·执行位（wow2-host，POO-680）：wow2 主力、本机兜底，机器判定不靠人记。**
+
+- 真机验收默认跑在 wow2（同事 Mac mini：`ssh wow2`＝WowdeMac-mini，arm64 10 核 16GB），只有 wow2 不可用才回本机兜底。
+- **判定**：四条探针顺序判定，首个不过即兜底——①ssh 可达（`ssh -o RemoteCommand=none -o BatchMode=yes wow2 true`）②load1 ≤ `POO_ACCEPTANCE_WOW2_MAX_LOAD`（缺省 4.0）③无重活（release-gate.sh／run-test-lanes.sh／electron:build／vite build／bun run build）④活跃实例数 < `POO_ACCEPTANCE_WOW2_MAX_CONCURRENT`（缺省 3）。全过＝detail `host=wow2 load=… instances=…`；任一不过或探针异常＝仍 pass、detail `host=local fallback=<原因>`（兜底不是失败，不影响退出码）；只有 `POO_ACCEPTANCE_FORCE_HOST=wow2` 强制而不可达才 blocked（人点名的强需求不静默降级）。会话读该项 detail 决定这趟验收在哪跑。每条探针 12 秒进程级硬超时＋ssh ConnectTimeout 5 秒——任何探测失败都秒级落兜底、不挂死（「连上但不应答」也由 ConnectTimeout 约束，2027-01-01 实测 5.06s 兜底）。
+- **自识别**：在 wow2 上跑预检/旅程时（hostname＝wowdeMac-mini.local 或 `~/polo-acceptance/.wow2-host-marker` 在）＝detail `host=wow2(self) probe skipped`，不发 ssh、不误报「本机兜底」。
+- **wow2 实例操作**：一律显式 `--instance-root ~/polo-acceptance`（wow2 ssh 非登录会话 TMPDIR 空→tmpdir 落 /tmp 形态会被 `validateInstanceRoot` 拒）；`export PATH=$HOME/.bun/bin:/opt/homebrew/bin:$PATH`；证据目录绝对路径。环境清单与完整配方见 `references/client-driving.md`「远端实例（wow2）操作」节。
+- **凭据边界（QB-A，2027-01-01 拍板）**：账号档案三档（enterprise/personal/third）过滤复制上 wow2（0600）＋Chrome for Testing 缓存已同步；生产账号档案、obs358 专用档案、运营凭据、部署凭据**永不上 wow2**；**连接器夹具不上 wow2**——刷新凭据滚动「用新废旧」，两机各存一份必互废且本机预检保活即刷新，所以**连接器旅程（飞书等）一期只在执行位=本机时跑**，wow2 只承接不涉连接器的验收；`--seed-connectors` 在 wow2 不可用。后续要迁另开小卡做「起跑前同步、回采后推回」。
+- **破坏性真机项**：整机重启、电源/睡眠类验收项**不在 wow2 跑**（会打断并发实例）；留本机兜底跑或约窗口。系统通知、⌘Q 退出、专注模式随执行位跑。
+- **并发上限 3**：wow2 同时最多 3 个活跃验收实例，第 4 路自动本机兜底并在回执标注原因（2027-01-01 三路实测：802/803/804 分账 enterprise/personal/third 并跑，各自旅程全绿；2 路=host=wow2、3 路=fallback 边界精确）。已知局限：判定先查后做、无锁——两会话同时判可用可能瞬时超一路；需要硬保证时 `POO_ACCEPTANCE_FORCE_HOST=local` 人工兜底。
 
 1. 实例目录是真实路径：项目工作目录与实例目录先 `realpath`，落在软链（如 `/var/folders`）会被文件校验拒绝。
 2. 构建产物与源树一致：显式检查构建退出码（`BUILD_EXIT=1` 被吞会跑旧产物假绿）；产物 mtime/哈希对不上就重建。
@@ -164,7 +174,7 @@ staging 库只读查询、AI 服务配置点亮、计费核验、兑换码、真
 
 ## 9. 驱动真实客户端（入口）
 
-CDP 连接方式、webview guest target、手写驱动的用法坑、登录选择器与登录卡住时的自救对照表、预检八项的具体查法、验收浏览器入口用法、打包版登录配方与错误码：`references/client-driving.md`。
+CDP 连接方式、webview guest target、手写驱动的用法坑、登录选择器与登录卡住时的自救对照表、预检九项的具体查法、验收浏览器入口用法、打包版登录配方与错误码、远端实例（wow2）操作：`references/client-driving.md`。
 
 ## 10. 证据与回执（入口）
 
@@ -252,7 +262,7 @@ CDP 连接方式、webview guest target、手写驱动的用法坑、登录选�
 
 由 Agent 全程自助走通飞书两条连接路＋聊天闭环＋自动清理的旅程：隔离实例里真新建带标记机器人→授权→连接，再用飞书网页版发文字/图/引用验双向证据，最后自动停用并删除本轮自建机器人。Plan：`~/reports/2026-12-31-connector-phase2/plan-666.md`（r1 锁定）。
 
-- **入口**：`apps/electron/e2e/poo666-fullchain/run.mjs`，子命令 `preflight｜next｜cleanup --app <id> --marker <标记>｜abort｜compare <dirA> <dirB>｜report`。起跑前置＝八项预检带 `--require-feishu-fullchain`（第 7 项追加门只在此旗标下生效）。浏览器腿（飞书网页版/管理后台）按 `AGENT-STEPS.md` 的 handoff 协议执行：旅程脚本写出 `E/handoff/<NN>-<名>.json`（page function 源码内联，执行方只复制执行、不自拟选择器），执行方写回 `E/agent/<NN>-<名>.json` 后再跑 `next`；飞书平台侧页面走 ZCode 内置浏览器（§4 第 5 条例外），绝不进用户日常 Chrome。
+- **入口**：`apps/electron/e2e/poo666-fullchain/run.mjs`，子命令 `preflight｜next｜cleanup --app <id> --marker <标记>｜abort｜compare <dirA> <dirB>｜report`。起跑前置＝九项预检（含首项执行位）带 `--require-feishu-fullchain`（第 7 项追加门只在此旗标下生效）。浏览器腿（飞书网页版/管理后台）按 `AGENT-STEPS.md` 的 handoff 协议执行：旅程脚本写出 `E/handoff/<NN>-<名>.json`（page function 源码内联，执行方只复制执行、不自拟选择器），执行方写回 `E/agent/<NN>-<名>.json` 后再跑 `next`；飞书平台侧页面走 ZCode 内置浏览器（§4 第 5 条例外），绝不进用户日常 Chrome。
 - **两路顺序**：一轮先走「新建路」——点 + → 附着授权窗（按 URL 白名单域，不按标题）→ 创建页读预填值、写入带标记全名（双读回逐字相等才点创建，防 663 代改覆盖；读回不等绝不点）→ 授权 → 结算五项（连接记录 connected、diag finished ok 且无 reason、owner=connect_identity、卡片 connected 且无配对按钮、授权窗目标消失）→ 身份落点核对＋`created-app.json` 立即落盘 → 飞书网页版 T1 文字/T2 先图后字/T3 引用三轮（双向证据以 needle 锚定）→ 产品内断开烧身份 → 后台两段式清理（resolve 只读读回、三源 appId 全等＋allow-list 通过才发销毁 handoff：停用→删除→清单差分核对）→ 再走「选已有路」（固定验收机器人按名选中→授权→结算→T4 一轮）。两轮 run 的 `compare` 检查名集合相同且全绿才算可复现。
 - **人的参与点**：正常全程无人在场。三个 NEED_USER 红态（退 3）：飞书网页版登录态过期（请用户在 ZCode 内置浏览器登录一次）、授权窗登录态过期且夹具②不可用、验收账号无测试租户管理员权限或固定机器人不可用。
 - **退出码**（所有子命令一致）：0 全绿；1 有检查未过（`ok:null`=not_run 不算绿）；2 前置不满足且未起任何东西（预检 blocked、SPACE_MISMATCH、用法错）；3 NEED_USER 红单；4 handoff 已写出等浏览器腿结果（仅 next）；5 仍有带 `POO666-` 标记的测试应用残留（stdout 给应用 id、名字与两个直达 URL 的人工兜底步骤；`cleanup` 子命令可择日重跑）。

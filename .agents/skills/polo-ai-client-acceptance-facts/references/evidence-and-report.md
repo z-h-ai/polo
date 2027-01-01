@@ -12,7 +12,7 @@
 ## 2. REPORT.md 最小结构
 
 1. **一句话结论**：VERDICT=pass/fail + 通过数（如 9/9）。
-2. **预检记录**：八项逐项 PASS/AUTO-FIXED/BLOCKED（含 AUTO-FIXED 做了什么）——「为什么能起跑」可追溯。
+2. **预检记录**：九项逐项 PASS/AUTO-FIXED/BLOCKED（含 AUTO-FIXED 做了什么；首项 wow2-host＝执行位判定，detail 带 `host=wow2 …` 或 `host=local fallback=<原因>`——「为什么能起跑、为什么落在哪台机器」可追溯）。
 3. **逐场景表**：ID｜结论｜证据文件｜一句话偏差。
 4. **修复记录**：发现的高风险缺陷与修复提交号，修复后复验结论。
 5. **已知偏差与 SKIP**：如实记（上游限制、staging 不具备项），不粉饰。
@@ -22,13 +22,13 @@
 - `verdict`：pass / fail / pass-with-notes
 - `candidate`：被测树 commit + 构建产物标识（防「验的不是发的那棵树」）
 - `scenarios`：`[{id, verdict, evidence}]`
-- `preflight`：八项状态
+- `preflight`：九项状态（首项 wow2-host 的 `host=local fallback=…` 即执行位兜底原因，照抄进回执不解读）
 - `open_items`：遗留缺陷/未验项（同步开卡或进台账标红）
 
 ## 4. 大输出落盘纪律
 
 - 测试门禁全量日志、长驱动输出：**结论 + 数字 + 失败用例清单 + 日志文件路径** 回传会话，全文落盘不进上下文。
-- 预检脚本（`scripts/e2e-preflight.ts`，POO-494）的逐项 JSON 结果写入 E2E 回执的 `preflight` 字段，四字段汇总行原样留存。
+- 预检脚本（`scripts/e2e-preflight.ts`，POO-494 起脚本化、POO-680 起九项含首项执行位）的逐项 JSON 结果写入 E2E 回执的 `preflight` 字段，四字段汇总行原样留存。
 - 门禁/测试输出只回传四字段汇总（总结论 / 数字 / 失败清单 / 日志路径，如 `总结论=… | 泳道=… | 失败=… | 日志=…`），全量日志一律落盘不进上下文。
 - 重复唤醒/等待期：不重跑同内容审计；事件驱动恢复（详见 token 优化线 spec 的 S2）。
 - 截图矩阵只重拍受影响组件的状态集，不整套重出；确需全量出图时注明理由与张数。

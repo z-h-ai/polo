@@ -1792,7 +1792,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     }
   }
   for (const note of connectorIdentity.notes) logLine(log, note)
-  // 授权窗登录态夹具（POO-588）追加在同一项里（预检保持八项，D5）：只读验活、永不阻塞，
+  // 授权窗登录态夹具（POO-588）追加在同一项里（预检项数保持不变；POO-680 起总九项＝首项执行位＋此八项）：只读验活、永不阻塞，
   // 状态不参与裁决——分区夹具任何状态都只改 detail，不把本项推离 pass/autofixed。
   let authPartitionDetail = ''
   let authPartitionStatus: 'valid' | 'expired' | 'missing' | 'unknown' = 'unknown'

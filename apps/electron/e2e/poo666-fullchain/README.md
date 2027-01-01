@@ -9,7 +9,7 @@
 从仓库根（**只走 launch.ts 起停，绝不用 `bun run electron:dev`；实例根不用 /tmp**）：
 
 ```sh
-# 1) 建 run + 预检（步骤 01；预检八项带 --require-feishu-fullchain，夹具①自动备份）
+# 1) 建 run + 预检（步骤 01；预检九项＝首项执行位＋八项环境，带 --require-feishu-fullchain，夹具①自动备份）
 bun apps/electron/e2e/poo666-fullchain/run.mjs preflight \
   --evidence-dir /Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-666/<运行编号> \
   --instance 66 --instance-root ~/polo-acceptance --account enterprise \

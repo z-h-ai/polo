@@ -1,8 +1,10 @@
 # 驱动真实客户端：配方、坑与起跑预检
 
-> 配套 SKILL.md 第 1 节（起跑自检八项）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
+> 配套 SKILL.md 第 1 节（起跑自检九项＝第 0 项执行位＋八项环境自检）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
 
-## 1. 起跑自检八项的具体查法
+## 1. 起跑自检的具体查法（第 0 项执行位＋八项环境）
+
+第 0 项执行位（wow2-host，POO-680）的查法即跑脚本首项，语义见 SKILL.md §1「第 0 项」块；本机不 ssh 探针的手工对照＝`ssh -o RemoteCommand=none -o BatchMode=yes wow2 true`（可达）＋`ssh wow2 uptime`（load1）＋`ssh wow2 'ps -Ao args= | grep launch-wrapper.cjs | grep -v grep | wc -l'`（活跃实例数）＋远端 `ps -Ao args=` 查重活签名。
 
 1. **实例目录真实路径**：`realpath <项目实例目录>`；macOS `/var` 是 `/private/var` 的软链，落在里面的路径会被客户端文件校验（POO-330 约束）拒绝。起实例时显式传真实目录（如 `~/polo-acceptance-<N>`）。
 2. **构建产物一致**：记录构建命令退出码再看产物（后台构建 `BUILD_EXIT=1` 被吞，E2E 会跑旧产物假绿）；比 `apps/electron/dist/main.cjs` 的 mtime 与源树最新提交时间，落后就重建。
@@ -153,3 +155,25 @@ ST-04/ST-05 证据清单：`E/stop-discovery-before.json`（收尾前 dry-run）
 - **删除**：开 `https://open.feishu.cn/app/<appId>/baseinfo` → 点「删除」主按钮（`adminDeleteClick`）→ 确认框按文案「删除/确认删除」点。
 - **核对**：删除后逐页枚举清单——数量回到 H01 基线、无名字含 `POO666-` 的残留、H01 全部存量 id 仍在列；三者任一不满足退 5 并打印人工兜底（应用 id＋停用/删除两个直达 URL）。
 - **重试纪律**：每个后台动作失败重导航重试 ≤2 次；仍失败 `status:'failed'` 如实记录（脚本判残留退 5），不硬造成功。
+
+## 11. 远端实例（wow2）操作（POO-680，2027-01-01 全链实证配方）
+
+wow2 是验收主力宿主（执行位判定见 SKILL.md §1 第 0 项）。驱动链（launch→login→旅程→stop）整条在 wow2 本地跑、经 `ssh -o RemoteCommand=none wow2 '…'` 派发（ssh 配置带 RemoteCommand，裸 `ssh wow2 '命令'` 会掉进交互会话）；CDP 驱动写死 127.0.0.1，**不做跨机隧道**。全部命令的前置：
+
+```bash
+export PATH="$HOME/.bun/bin:/opt/homebrew/bin:$PATH"   # bun 1.3.14 钉版＋homebrew bash
+```
+
+- **环境清单（2027-01-01 就绪并实证）**：clone `~/project/z-h-ai/polo`（跟 dev）；`node_modules/electron` 二进制在；`apps/electron/dist` 构建过生产形状断言；账号档案 `~/.polo-acceptance/accounts.json`＝三档过滤复制（enterprise/personal/third，0600；生产/obs358 档案、运营与部署凭据不上机）；Chrome for Testing 缓存 `~/Library/Caches/polo-acceptance/chrome-for-testing/`；实例根 `~/polo-acceptance`（自识别标记 `.wow2-host-marker` 在此）；**无连接器夹具**（QB-A：连接器旅程一期只在执行位=本机跑，`--seed-connectors` 在 wow2 不可用）。
+- **实例根必须显式传**：`--instance-root /Users/wow/polo-acceptance`——wow2 ssh 非登录会话 TMPDIR 为空、bun tmpdir() 回落 /tmp（符号路径形态），会被 `validateInstanceRoot` 拒。证据目录用绝对路径（`assertOutsideRepo` 拒工作树内落点）。
+- **全链命令形态**（实例号用 801+ 段，与常见本地实例错开）：
+  ```bash
+  bun apps/electron/e2e/live-admin/launch.ts launch --admin-url https://staging.admin.z-h-ai.com/ --account enterprise --instance 801 --instance-root /Users/wow/polo-acceptance --evidence-dir /Users/wow/polo-acceptance/evidence/<卡号>/<run>
+  bun scripts/e2e-preflight.ts --instance-root /Users/wow/polo-acceptance --worktree /Users/wow/project/z-h-ai/polo
+  bun apps/electron/e2e/live-admin/login.ts --account enterprise --instance 801 --instance-root /Users/wow/polo-acceptance --evidence-dir <同上绝对路径>
+  bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts home-scan --instance 801 --instance-root /Users/wow/polo-acceptance --evidence-dir <同上绝对路径>
+  bun apps/electron/e2e/live-admin/launch.ts stop --instance 801 --instance-root /Users/wow/polo-acceptance --evidence-dir <同上绝对路径>
+  ```
+- **证据口径**：证据落 wow2 本地（`/Users/wow/polo-acceptance/evidence/<卡号>/…`），本机会话只回传四字段与关键截图（scp 拉回 `polo-dir/.task/acceptance/<卡号>/`），全量日志不进上下文。
+- **并发纪律**：上限 3 活跃实例（探针机器判定）；三实例分账 enterprise/personal/third（同账号他实例登录会互踢令牌）；并发期间**不要整跑预检**（第 4 项会真实登录 staging、踢掉实例登录态）——只调探针或 `POO_ACCEPTANCE_FORCE_HOST`。
+- **坏账与还原**：`~/.ssh/config` 的 wow2 块改前备份改后还原（U4 不可达模拟的做法）；`~/.docker-config-for-gate` 是门禁专用（验收链不用 docker、不起 colima）；清理按精确 PID，禁 pkill。
