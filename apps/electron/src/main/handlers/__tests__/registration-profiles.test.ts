@@ -229,9 +229,8 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     // snapshot did, and the profile test could only keep passing because it
     // compared against the stale pin itself.
     ...frontDesk.HANDLED_CHANNELS,
-    // POO-260 U-C11 — personal-memory manage page family registers in the
-    // GUI group too (the dev-merge into this line brought it in; this
-    // expected set never listed the module — same gap shape as POO-259).
+    // POO-260 U-C11 — personal-memory manage page handlers (GUI group,
+    // LOCAL_ONLY); batch 2 registered the module without listing it here.
     ...memory.HANDLED_CHANNELS,
   ])
 }

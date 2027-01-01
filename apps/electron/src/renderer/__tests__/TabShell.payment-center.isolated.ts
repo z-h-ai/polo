@@ -54,11 +54,12 @@ mock.module('@/components/tab-browser/GenUiCanvasBridge', () => ({
 }))
 mock.module('@/components/projects/projects-bus', () => ({
   activeProjectRefOf: () => null,
-  publishProjectUpdated: () => {},
   clearActiveProjectIfStale: () => {},
   getActiveProjectRaw: () => null,
   setActiveProject: () => {},
   subscribeProjectDirectory: () => () => {},
+  // POO-670 转派（基线红收敛 2027-01-01）：projects-bus 新增 publishProjectUpdated，partial mock 缺键＝import 绑定即崩
+  publishProjectUpdated: () => {},
 }))
 mock.module('@/components/projects/reconcile', () => ({
   closeProjectTabForLostProject: () => {},

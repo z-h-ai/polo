@@ -224,12 +224,12 @@ async function getExpectedChannels(): Promise<Set<string>> {
     // rides the ../index re-export because a standalone import('../first-run')
     // here hangs bun's module graph (see handlers/index.ts).
     ...handlersIndex.FIRST_RUN_HANDLED_CHANNELS,
-    // POO-514 V8 — session-menu 钉住/解除钉住/list (front-desk).
-    ...frontDesk.HANDLED_CHANNELS,
     // POO-260 U-C11 — personal-memory manage page handlers (GUI group,
     // LOCAL_ONLY); same ../index re-export ride as first-run (module-graph
     // hang caution), batch 2 registered the module without listing it here.
     ...handlersIndex.MEMORY_HANDLED_CHANNELS,
+    // POO-514 V8 — session-menu 钉住/解除钉住/list (front-desk).
+    ...frontDesk.HANDLED_CHANNELS,
     ...localApps.HANDLED_CHANNELS,
     ...genui.HANDLED_CHANNELS,
     ...support.GUI_HANDLED_CHANNELS,
