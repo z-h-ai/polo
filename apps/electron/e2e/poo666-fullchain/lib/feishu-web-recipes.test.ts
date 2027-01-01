@@ -260,6 +260,36 @@ describe('记录器时间线（ACC-05 判定）', () => {
     expect(v.reactionWindowMissed).toBe(true)
   })
 
+  it('U8 校准：同 needle 重发（首条回复投递失败后重试）→ 锚点取最近一条命中消息', () => {
+    // 旧 T1（表情早已撤掉，恒 0）在前；重发的 T1 带完整「出现→回复→消失」周期。
+    // 锚点若取首条会盯住旧消息（reaction_window_missed 假红）；取最近一条才对。
+    const oldMsg = { idx: 0, sender: 'me' as const, needle: T1_NEEDLE, reactions: [] as string[], textLen: T1_TEXT.length }
+    const frames: RecordingFrame[] = [
+      { t: 0, msgs: [oldMsg] },
+      { t: 1000, msgs: [oldMsg, { idx: 1, sender: 'me' as const, needle: T1_NEEDLE, reactions: [], textLen: T1_TEXT.length }] },
+      { t: 1500, msgs: [oldMsg, { idx: 1, sender: 'me' as const, needle: T1_NEEDLE, reactions: ['⏳'], textLen: T1_TEXT.length }] },
+      { t: 2000, msgs: [
+        oldMsg,
+        { idx: 1, sender: 'me' as const, needle: T1_NEEDLE, reactions: ['⏳'], textLen: T1_TEXT.length },
+        { idx: 2, sender: 'bot' as const, needle: null, reactions: [], textLen: 60 },
+      ] },
+      { t: 2500, msgs: [
+        oldMsg,
+        { idx: 1, sender: 'me' as const, needle: T1_NEEDLE, reactions: [], textLen: T1_TEXT.length },
+        { idx: 2, sender: 'bot' as const, needle: null, reactions: [], textLen: 60 },
+      ] },
+      { t: 6000, msgs: [
+        oldMsg,
+        { idx: 1, sender: 'me' as const, needle: T1_NEEDLE, reactions: [], textLen: T1_TEXT.length },
+        { idx: 2, sender: 'bot' as const, needle: null, reactions: [], textLen: 60 },
+      ] },
+    ]
+    const v = analyzeReactionTimeline(frames, T1_NEEDLE, { afterReplyMs: 3000 })
+    expect(v.appeared).toBe(true)
+    expect(v.goneAfterReply).toBe(true)
+    expect(v.reactionWindowMissed).toBe(false)
+  })
+
   it('合成帧：出现但回复后未消失 → goneAfterReply=false', () => {
     const frames: RecordingFrame[] = [
       { t: 0, msgs: [{ idx: 0, sender: 'me', needle: T1_NEEDLE, reactions: [], textLen: T1_TEXT.length }] },

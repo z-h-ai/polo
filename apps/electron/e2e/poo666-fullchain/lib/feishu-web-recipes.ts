@@ -474,9 +474,15 @@ export function analyzeReactionTimeline(
 ): ReactionVerdict {
   const afterReplyMs = opts.afterReplyMs ?? 3_000
   // needle 消息的帧序列（按帧序，取该消息在每帧中的 reactions）。
+  // U8 校准（run1b）：同一 needle 在一次旅程里可能重发（首条回复投递失败后重试），
+  // 锚点取**最近一条**命中消息——表情观测对象是正在处理的这条，不是更早的同文案。
   const needleFrames: Array<{ t: number; reactions: number; msgIdx: number }> = []
   for (const f of frames) {
-    const idx = f.msgs.findIndex((m) => m.sender === 'me' && m.needle === needle)
+    let idx = -1
+    for (let i = 0; i < f.msgs.length; i++) {
+      const m = f.msgs[i]!
+      if (m.sender === 'me' && m.needle === needle) idx = i
+    }
     if (idx >= 0) needleFrames.push({ t: f.t, reactions: f.msgs[idx]!.reactions.length, msgIdx: idx })
   }
   if (needleFrames.length === 0) {
@@ -488,7 +494,11 @@ export function analyzeReactionTimeline(
   let baseline: number | null = null
   let replyT: number | null = null
   for (const f of frames) {
-    const meIdx = f.msgs.findIndex((m) => m.sender === 'me' && m.needle === needle)
+    let meIdx = -1
+    for (let i = 0; i < f.msgs.length; i++) {
+      const m = f.msgs[i]!
+      if (m.sender === 'me' && m.needle === needle) meIdx = i
+    }
     if (meIdx < 0) continue
     const botLenAfter = f.msgs.slice(meIdx + 1)
       .filter((m) => m.sender === 'bot')
