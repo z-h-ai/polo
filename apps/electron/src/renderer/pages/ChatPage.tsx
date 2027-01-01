@@ -1720,6 +1720,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   ref={chatDisplayRef}
                   session={skeletonSession}
                   onSendMessage={() => {}}
+                  onOpenMemoryEntry={openMemoryEntry}
+                  onOpenHistorySession={openHistorySession}
+                  onOpenMemoryManage={openMemoryManage}
                   submitGate={submitGate}
                   gateNotice={gateNotice}
                   onOpenFile={handleOpenFile}
@@ -1840,6 +1843,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
             <ChatDisplay
               ref={chatDisplayRef}
               session={session}
+              onOpenMemoryEntry={openMemoryEntry}
+              onOpenHistorySession={openHistorySession}
+              onOpenMemoryManage={openMemoryManage}
               focusMessageId={focusMessageId}
               onFocusMessageHandled={handleFocusMessageHandled}
               onSendMessage={handleComposerSendMessage}
