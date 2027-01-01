@@ -44,7 +44,7 @@ import { extractResourceKeys, type FeishuResourceKey } from './feishu-message-ch
 export type FeishuResourceDownload =
   | { outcome: 'ok'; localPath: string; size: number }
   | { outcome: 'too_large'; limitBytes: number | null }
-  | { outcome: 'download_failed' }
+  | { outcome: 'download_failed'; cliDetail?: string }
 
 /** Per-call spawn env — ensureEnv wins (a rebuilt temp entry never dangles). */
 function spawnEnv(ctx: FeishuChannelContext): NodeJS.ProcessEnv {
@@ -190,7 +190,7 @@ export async function downloadMessageResource(
 ): Promise<FeishuResourceDownload> {
   const token = randomBytes(8).toString('hex')
   const outputName = `lark-${token}`
-  const run = await runCli(ctx, [
+  const downloadArgs = [
     'im', '+messages-resources-download',
     '--as', 'bot',
     '--message-id', input.messageId,
@@ -198,14 +198,24 @@ export async function downloadMessageResource(
     '--type', input.type,
     '--output', `./${outputName}`,
     '--json',
-  ])
+  ]
+  const run = await runCli(ctx, downloadArgs)
   const dir = tmpRealPath()
   const expectedPath = join(dir, outputName)
 
   if (run.code !== 0) {
     // The CLI may still have written something before failing — clean it.
     await unlink(expectedPath).catch(() => {})
-    return { outcome: 'download_failed' }
+    // POO-666 U8 诊断留痕：两次真机 download_failed 均无法归因（CLI stderr 被
+    // 丢弃）——失败时把 CLI stderr/stdout 尾部与参数带回，由 orchestrator 写进
+    // diag 事件（run1b：同参数手动成功、产品内失败，判别信息只能靠这条留痕）。
+    const cliDetail = [
+      `exit=${run.code}`,
+      ...downloadArgs,
+      `stderr=${run.stderr.slice(-300)}`,
+      `stdout=${run.stdout.slice(-300)}`,
+    ].join(' | ')
+    return { outcome: 'download_failed', cliDetail }
   }
 
   const savedPath = deepFindString(safeJson(run.stdout), 'saved_path')

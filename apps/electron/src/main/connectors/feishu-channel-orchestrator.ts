@@ -1443,7 +1443,7 @@ export class FeishuChannelOrchestrator {
           return { ...attachment, error: 'too_large' }
         }
         try {
-          writeDiagEvent({ event: 'connector_inbound_media_failed', connector: 'feishu', ok: false, reason: 'download_failed' })
+          writeDiagEvent({ event: 'connector_inbound_media_failed', connector: 'feishu', ok: false, reason: 'download_failed', ...(result.cliDetail ? { cliDetail: result.cliDetail } : {}) })
         } catch {
           // Diagnostics are best-effort.
         }
