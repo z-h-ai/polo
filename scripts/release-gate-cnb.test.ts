@@ -776,23 +776,42 @@ describe('.cnb.yml pinned structure', () => {
       const stageByName = new Map(
         (pipeline.stages as Array<Record<string, string>>).map((s) => [s.name, s.script ?? '']),
       )
+      const stageEntries = new Map(
+        (pipeline.stages as Array<Record<string, any>>).map((s) => [s.name, s]),
+      )
       for (const name of GATE_STAGE_NAMES) {
         const script = stageByName.get(name)
         expect(script).toBeDefined()
         const lines = (script ?? '').split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
+        const suffix = name === 'gate-validate-ci' ? 'validate' : name === 'gate-test-lanes' ? 'lanes' : 'isolated'
         const rcAt = lines.findIndex((l) => l.startsWith('echo "$RC" > ') && l.includes('gate-rc-${SN}-'))
-        const catAt = lines.findIndex((l) => l.startsWith(`cat gate-${name === 'gate-validate-ci' ? 'validate' : name === 'gate-test-lanes' ? 'lanes' : 'isolated'}.log`))
+        const catAt = lines.findIndex((l) => l.startsWith(`cat gate-${suffix}.log`))
         expect(rcAt).toBeGreaterThanOrEqual(0)
         expect(catAt).toBeGreaterThan(rcAt)
         expect(lines[lines.length - 1]).toBe('exit 0')
         // 键控三件套：SN 取自构建唯一键 env（CNB_BUILD_ID，探针实证）、键缺失时
-        // 段拒绝执行（fail-safe 早红）、rc 与 dumped 哨兵都带键。
+        // 段拒绝执行（fail-safe 早红）、rc 与 dumped 哨兵都带键（证据层）。
         expect(script).toContain('SN="${CNB_BUILD_ID:-')
         expect(script).toContain('构建唯一键 env 未注入')
         expect(script).toContain(`gate-dumped-\${SN}-`)
-        // 判定段读的也是本构建键控的 rc 文件；绝不回读无键陈旧文件。
-        expect(stageScripts[stageScripts.length - 1]).toContain('gate-rc-${SN}-')
-        // endStages 保底倾倒同样按键控文件判断（信息性，不判定）。
+        // POO-678 判定面：每段必须经 ##[set-output] 上报 rc 与流水号哨兵（先于
+        // cat 倾倒），并经段级 exports 映射到 GATE_RC_*/GATE_RUN_* 流水线级
+        // 环境变量（控制面跨节点传给 summary——键控文件只作证据层）。
+        expect(script).toContain('##[set-output rc_')
+        expect(script).toContain('##[set-output run_')
+        const exportsMap = (stageEntries.get(name)?.exports ?? {}) as Record<string, string>
+        expect(exportsMap).toEqual({
+          [`rc_${suffix}`]: `GATE_RC_${suffix.toUpperCase()}`,
+          [`run_${suffix}`]: `GATE_RUN_${suffix.toUpperCase()}`,
+        })
+        // 判定段（summary）只读 env 上报：含 GATE_RC_*/GATE_RUN_* 取参、SN 同源
+        // 哨兵比对（run-id 不匹配按红计）；绝不引用任何键控 rc 文件名——键控
+        // 文件的判定职能由 env 通道取代（跨节点不可见面由 env 消灭，POO-678）。
+        expect(stageScripts[stageScripts.length - 1]).toContain('GATE_RC_')
+        expect(stageScripts[stageScripts.length - 1]).toContain('GATE_RUN_')
+        expect(stageScripts[stageScripts.length - 1]).toContain('run-id 哨兵不匹配')
+        expect(stageScripts[stageScripts.length - 1]).not.toContain('gate-rc-${SN}-')
+        // endStages 保底倾倒仍按键控文件判断（信息性，不判定）。
         expect(endScripts.join('\n')).toContain('gate-rc-${SN}-')
       }
     }
