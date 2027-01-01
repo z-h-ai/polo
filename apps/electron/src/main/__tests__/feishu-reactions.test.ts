@@ -8,7 +8,9 @@
  *     records only) and deletes through it;
  *   - a failing create (non-zero exit) is swallowed — the channel never
  *     rejects (表情失败绝不阻塞主链);
- *   - CrossMark is NEVER double-added (删不掉就不叠第二个 — Hermes 原则);
+ *   - CrossMark is NEVER double-added (删不掉就不叠第二个 — Hermes 原则),
+ *     not even when a second failed finish is queued while the first
+ *     CrossMark add is still in flight (在飞竞态 — POO-678 发车修复转正);
  *   - the cache is bounded (LRU).
  */
 
@@ -47,6 +49,9 @@ const FAIL_ALL = join(TEMP_CONFIG_DIR, 'fail-all')
 let testSeq = 0
 let activeLogPath = ''
 let activeCntPath = ''
+/** The CURRENT test's frozen env snapshot — tests may derive a custom ctx
+ * from it (e.g. a delayed CLI) and still write into this test's own files. */
+let activeEnv: NodeJS.ProcessEnv = {}
 let ctx: () => FeishuChannelContext = () => ({
   cliPath: CLI,
   home: TEMP_CONFIG_DIR,
@@ -99,6 +104,7 @@ beforeEach(() => {
   env.U7_FAIL_CREATE = FAIL_CREATE
   env.U7_FAIL_ALL = FAIL_ALL
   env.U7_CNT = activeCntPath
+  activeEnv = env
   // FROZEN per-test closure: instances created in THIS test keep writing into
   // THIS test's files even when their trailing ops run late (inside the next
   // test's window). Rebinding the shared `ctx` binding per beforeEach is what
@@ -158,6 +164,44 @@ describe('feishu reaction feedback (POO-664 U3)', () => {
     await feedback.finish([{ channelId: 'ou_x', messageId: 'om-3' }], { kind: 'succeeded' })
     await eventually(() => argsLines().some(l => l.includes('reactions list')))
   })
+
+  test('a second failed finish queued while the first CrossMark add is in flight adds it exactly once (在飞竞态钉测)', async () => {
+    // A delayed fake CLI (~150ms per op) opens a REAL in-flight window: the
+    // first finish's CrossMark create has ECHOED into the log long before its
+    // envelope lands in the cache, so the second finish is queued while the
+    // first add is still running. The CrossMark decision must be made at JOB
+    // execution time (the FIFO guarantees the earlier job — and its cache
+    // write — completed), not from the finish-time snapshot alone.
+    const slowCli = join(BIN_DIR, 'lark-cli-slow')
+    writeFileSync(
+      slowCli,
+      CLI_SCRIPT.replace('echo "args: $*" >> "$U7_LOG"', 'echo "args: $*" >> "$U7_LOG"\nsleep 0.15'),
+      { mode: 0o755 },
+    )
+    const feedback = createFeishuReactionFeedback(() => ({ cliPath: slowCli, home: TEMP_CONFIG_DIR, env: activeEnv }))
+    await feedback.start([{ channelId: 'ou_x', messageId: 'om-7' }])
+    await eventually(() => argsLines().some(l => l.includes('reactions create')))
+    await feedback.finish([{ channelId: 'ou_x', messageId: 'om-7' }], { kind: 'failed', category: 'network', offerRetry: true })
+    // Fires while the first CrossMark create is mid-flight (echoed, ~150ms
+    // before its envelope is cached) — the second finish snapshots no
+    // CrossMark yet.
+    await eventually(() => argsLines().filter(l => l.includes('emoji_type')).length >= 2)
+    await feedback.finish([{ channelId: 'ou_x', messageId: 'om-7' }], { kind: 'failed', category: 'network', offerRetry: true })
+    // Deterministic drain SENTINEL: a final succeeded finish enqueues a last
+    // job behind everything. By FIFO, once job 3's ops are echoing (its 3rd
+    // delete), job 2 has FULLY completed — including a buggy second
+    // CrossMark create, whose echo necessarily precedes job 3's first spawn.
+    // Counting only after that echo keeps the assertion final in both the
+    // fixed and the unfixed sequencing (a bare "N deletes" check is NOT
+    // final: the unfixed job 2 creates its extra CrossMark after its delete).
+    await feedback.finish([{ channelId: 'ou_x', messageId: 'om-7' }], { kind: 'succeeded' })
+    await eventually(
+      () => argsLines().filter(l => l.includes('reactions delete') && l.includes('om-7')).length >= 3,
+      8_000,
+    )
+    const crossCreates = argsLines().filter(l => l.includes('emoji_type') && l.includes('CrossMark'))
+    expect(crossCreates).toHaveLength(1)
+  }, 15_000)
 
   test('failed outcome swaps Typing for CrossMark; CrossMark is NEVER double-added', async () => {
     const feedback = createFeishuReactionFeedback(ctx)
