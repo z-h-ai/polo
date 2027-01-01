@@ -167,7 +167,12 @@ export interface SessionRecord {
   [key: string]: unknown
 }
 
-/** 读一个 session.jsonl（坏行跳过）。 */
+/**
+ * 读一个 session.jsonl（坏行跳过）。
+ * U8 校准（run1b 实证）：真实 pi 会话记录的形状是 `type`（user/assistant/tool）
+ * ＋ `timestamp`（epoch ms），不是合成样本的 role/at——读取时归一到 role/at，
+ * 判定函数保持单一形状。
+ */
 export function readSessionRecords(sessionFile: string): SessionRecord[] {
   if (!existsSync(sessionFile)) return []
   let raw = ''
@@ -176,7 +181,12 @@ export function readSessionRecords(sessionFile: string): SessionRecord[] {
   for (const line of raw.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed) continue
-    try { records.push(JSON.parse(trimmed) as SessionRecord) } catch { /* 坏行跳过 */ }
+    try {
+      const parsed = JSON.parse(trimmed) as SessionRecord
+      const role = typeof parsed.role === 'string' ? parsed.role : typeof parsed.type === 'string' ? parsed.type : undefined
+      const at = typeof parsed.at === 'number' ? parsed.at : typeof parsed.timestamp === 'number' ? parsed.timestamp : undefined
+      records.push({ ...parsed, ...(role !== undefined ? { role } : {}), ...(at !== undefined ? { at } : {}) })
+    } catch { /* 坏行跳过 */ }
   }
   return records
 }

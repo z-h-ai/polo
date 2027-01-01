@@ -162,6 +162,12 @@ async function clickUncovered(main: CdpSession, selector: string, timeoutMs: num
  * 等卡片回 idle。（新建路起步烧播种身份、收尾烧测试机器人身份，都走这条真实用户路径。）
  */
 export async function disconnectInProduct(main: CdpSession, timeoutMs = 30_000): Promise<DisconnectOutcome> {
+  // U8 校准（run1b 实证）：实例重启后 UI 落在主页，连接器页未挂载（卡片元素不在
+  // DOM）——hover 前先确认卡片在页，缺页则走主页连接器行重新进入。
+  const before = await readCardStatus(main).catch(() => null)
+  if (!before || before.status === 'missing') {
+    await openConnectorsPage(main)
+  }
   await hoverCardToRevealDisconnect(main, timeoutMs)
   await clickSelector(main, POLO_SELECTORS.disconnect, 5_000)
   // 弹层出现（容器 testid，ConnectorMarketView.tsx:127）+ 其动作按钮不遮挡后真实点击。
