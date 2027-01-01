@@ -1236,6 +1236,11 @@ export class FeishuChannelOrchestrator {
           // The honesty row write must never break the consumer loop.
         }
       }
+    // POO-678: the ready line can fire BEFORE this wiring (the spawn→wiring
+    // window contains an await; CNB Linux hit it deterministically on the
+    // first spawn) — the consumer holds that one-shot signal; replay it now
+    // that the seam exists. No-op when nothing was held.
+    ;(channel.consumer as unknown as { flushPendingReady?: () => void }).flushPendingReady?.()
   }
 
   /**

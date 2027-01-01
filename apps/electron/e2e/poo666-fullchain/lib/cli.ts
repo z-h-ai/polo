@@ -114,7 +114,7 @@ export async function main(): Promise<void> {
       const c = parseCommon(values)
       const state = initRun(journeyOptions(c))
       console.log(`[poo666] run 已建：runId=${state.runId} marker=${state.marker} evidence=${c.evidenceDir}`)
-      // 只跑到步骤 01（预检八项 + 夹具①备份），不自动起实例；blocked 退 2。
+      // 只跑到步骤 01（预检全部项（POO-680 起含首项 wow2-host）+ 夹具①备份），不自动起实例；blocked 退 2。
       const r = await runNext(journeyOptionsLimited(c, '01'))
       printOutcome('preflight', r)
     }
