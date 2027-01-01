@@ -352,13 +352,31 @@ export interface ChatSnapshot {
   messages: SnapshotMessage[]
 }
 
-/** chatSnapshot 原始回值的归一校验（坏形状返回 null，判 selector_failed）。 */
+/** chatSnapshot 原始回值的归一校验（坏形状返回 null，判 selector_failed）。
+ * U8 校准（run1b H02 实证）：执行方速记形状 {msgs:[{s:'me'|'bot', t, reactions}]}
+ * 也接受（s/t → sender/text 归一），判定不因执行方键名简写而假红。 */
 export function parseChatSnapshot(raw: unknown): ChatSnapshot | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
-  if (r.ok !== true || !Array.isArray(r.messages)) return null
+  const rawMessages = Array.isArray(r.messages)
+    ? (r.messages as unknown[])
+    : Array.isArray(r.msgs)
+      ? (r.msgs as unknown[]).map((m) => {
+          if (!m || typeof m !== 'object') return m
+          const mm = m as Record<string, unknown>
+          return {
+            idx: mm.idx,
+            sender: mm.s,
+            text: mm.t,
+            hasImage: mm.hasImage === true,
+            quoteText: typeof mm.quoteText === 'string' ? mm.quoteText : '',
+            reactions: Array.isArray(mm.reactions) ? mm.reactions : [],
+          }
+        })
+    : null
+  if (rawMessages === null) return null
   const messages: SnapshotMessage[] = []
-  for (const m of r.messages) {
+  for (const m of rawMessages) {
     if (!m || typeof m !== 'object') return null
     const mm = m as Record<string, unknown>
     if (mm.sender !== 'me' && mm.sender !== 'bot') return null
@@ -376,24 +394,6 @@ export function parseChatSnapshot(raw: unknown): ChatSnapshot | null {
     header: typeof r.header === 'string' ? r.header : '',
     messages,
   }
-}
-
-function normalizeMessages(rawMessages: unknown[]): ChatSnapshot | null {
-  const messages: SnapshotMessage[] = []
-  for (const m of rawMessages) {
-    if (!m || typeof m !== 'object') return null
-    const mm = m as Record<string, unknown>
-    if (mm.sender !== 'me' && mm.sender !== 'bot') return null
-    messages.push({
-      idx: typeof mm.idx === 'number' ? mm.idx : messages.length,
-      sender: mm.sender,
-      text: typeof mm.text === 'string' ? mm.text : '',
-      hasImage: mm.hasImage === true,
-      quoteText: typeof mm.quoteText === 'string' ? mm.quoteText : '',
-      reactions: Array.isArray(mm.reactions) ? mm.reactions.map(String) : [],
-    })
-  }
-  return { messages, url: typeof r.url === 'string' ? r.url : '', header: '' }
 }
 
 /** 回复首行是否带来源行（` › ` 分隔符；「回复带来源行」在飞书侧 DOM 快照上验）。 */
