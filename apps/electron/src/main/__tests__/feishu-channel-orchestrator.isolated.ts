@@ -81,7 +81,8 @@ const {
   removeConnectorInstance,
 } = await import('@polo-ai/shared/connectors/storage')
 const { connectorInstanceKey, CONNECTOR_PACKAGES } = await import('@polo-ai/shared/connectors')
-const { feishuHomeDirName, feishuHomeRootForTests } = await import('../connectors/feishu-driver')
+const { feishuHomeDirName, feishuHomeRootForTests, instanceCliEnv } = await import('../connectors/feishu-driver')
+const { FeishuMessageConsumer } = await import('../connectors/feishu-message-channel')
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount, resetProductSpaceExecutionRegistryForTests } = await import('@polo-ai/server-core/runtime/product-space-executions')
 const { setTrustedProductSpaceAccountProvider } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
 const { enableDiagLog, onDiagEvent } = await import('@polo-ai/shared/diagnostics')
@@ -487,6 +488,39 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
     // run4 同一调用 <1s resolve＝负载方差）。用例超时放宽 60s 纯机械适配观察窗，
     // 断言面零变化。
   }, 60_000)
+
+  test('POO-678: ready 先于 onState 接线到达 → 挂起待冲刷（一次性信号不丢，connect 路径首 spawn 实钉）', async () => {
+    configure()
+    writeChannelCli()
+    // The CNB-real window, modelled deterministically: a consumer whose state
+    // seam is ABSENT at construction — the fake CLI's immediate `[event] ready`
+    // stderr line fires while `opts.onState` does not exist (the orchestrator
+    // wires it only after adoptChannel's await). The signal must be HELD, and
+    // wireConsumerExitHandler's flush must replay exactly once.
+    const consumer = new FeishuMessageConsumer({
+      ctx: { cliPath: getFeishuConnectorDriver().resolveCliPath(), home: TEMP_CONFIG_DIR, env: instanceCliEnv(TEMP_CONFIG_DIR) },
+      onEvent: () => {},
+      logger: LEAF_LOGGER as never,
+    })
+    try {
+      consumer.start()
+      await eventuallyU7(() => readLog().includes('args: event consume'))
+      const seen: Array<'ready' | 'unavailable'> = []
+      ;(consumer as unknown as { opts: { onState?: (state: 'ready' | 'unavailable') => void } }).opts.onState =
+        (state) => { seen.push(state) }
+      // Deterministic under BOTH interleavings: if the ready line already
+      // landed pre-wiring it is held and this flush replays it; if the chunk
+      // is still in flight the (now present) seam receives the direct
+      // markReady delivery. Exactly ONE 'ready' either way.
+      consumer.flushPendingReady()
+      await Bun.sleep(50)
+      expect(seen).toEqual(['ready'])
+      consumer.flushPendingReady()
+      expect(seen).toEqual(['ready'])
+    } finally {
+      await consumer.stop()
+    }
+  }, 30_000)
 
   test('无主人不欢迎：outcome.owner 缺省 → 无 im-send；行保持无 owner', async () => {
     configure()
