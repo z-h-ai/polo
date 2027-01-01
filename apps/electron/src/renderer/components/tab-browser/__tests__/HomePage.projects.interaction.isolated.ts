@@ -563,6 +563,12 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // the absolute button takes no flex slot in it.
     expect(resume.parentElement?.className).toContain('relative')
     expect(resume.parentElement?.className).not.toContain('justify-between')
+    // review-fix r3: on card hover / keyboard focus the footer pads its
+    // right edge by 92px — the yield that parks the absolute button in the
+    // vacated strip (chats truncates first, the shrink-0 stack rides left).
+    // Pre-r3 code carried no such class, so both pins fail on it.
+    expect(resume.parentElement?.className).toContain('group-hover:pr-[92px]')
+    expect(resume.parentElement?.className).toContain('group-focus-within:pr-[92px]')
     // Footer DOM order: the left cluster (the chats count's wrapper) is the
     // FIRST child; the absolute button trails as the last child, occupying
     // no flex slot beside the cluster.

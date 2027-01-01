@@ -264,25 +264,28 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           {formatHomeLastSessionLine(facts.lastSession, continueNow, t, i18n.language)}
         </p>
       )}
-      <div className="relative mt-auto flex items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
+      <div className="relative mt-auto flex items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground group-hover:pr-[92px] group-focus-within:pr-[92px] transition-all duration-200 motion-reduce:transition-none">
         {/* POO-679 (2026-12-31 用户拍板，取代 POO-430 Q7-A 悬停换位 — 权威
         取代声明在 design-demos/polo-home-redesign/confirmation.md Q7 条目;
         review-fix r1: 按钮回 footer 级 absolute，静止零占位 — 全 locale
-        都不换行不推挤). The LEFT cluster keeps the chats count with the
-        member faces RESIDENT beside it — the stack never hides on hover or
-        keyboard focus (the avatar context must survive the hover that
-        decides entry). The 文字门 fallback (old backends, no preview)
-        follows the stack to the same left spot. chats span and the 文字门
-        span carry truncate as an AT-REST safety net only: at rest the row is
-        chats + 6px + stack, which fits every locale at every grid
-        breakpoint, so truncate never fires there — it just keeps an
-        extremely wide sidebar layout from wrapping the count line or
-        pushing the faces out of the row (hover overlap is decided by the
-        button label width, not by truncate). The left cluster carries
-        min-h-[22px]: with the button absolute (zero footprint) it is the
-        only in-flow child, so this floor is what keeps the footer from
-        collapsing on personal-space / 文字门 cards — same floor the
-        pre-card right container carried (baseline 50fc1b3b6). */}
+        都不换行不推挤; review-fix r3: 悬停/聚焦时左簇让位 92px — 机制与
+        实测口径见下一段注释). The LEFT cluster keeps the chats count with
+        the member faces RESIDENT beside it — the stack never hides on
+        hover or keyboard focus (the avatar context must survive the hover
+        that decides entry; the hover yield from review-fix r3 narrows the
+        row around it, it never hides it). The 文字门 fallback (old
+        backends, no preview) follows the stack to the same left spot.
+        chats span and the 文字门 span carry truncate as an AT-REST safety
+        net only: at rest the row is chats + 6px + stack, which fits every
+        locale at every grid breakpoint, so truncate never fires there —
+        it just keeps an extremely wide sidebar layout from wrapping the
+        count line or pushing the faces out of the row; on hover/focus the
+        yield does fire this truncate on chats first (see the next note).
+        The left cluster carries min-h-[22px]: with the button absolute
+        (zero footprint) it is the only in-flow child, so this floor is
+        what keeps the footer from collapsing on personal-space / 文字门
+        cards — same floor the pre-card right container carried (baseline
+        50fc1b3b6). */}
         <div className="flex min-h-[22px] min-w-0 items-center gap-[6px]">
           <span data-testid="home-project-chats" className="min-w-0 truncate">
             {t('home.card.chatsCount', { count: facts.chatsCount })}
@@ -302,17 +305,32 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           )}
         </div>
         {/* The resume button floats at the footer's right edge as an
-        absolute overlay: zero footprint at rest (no row height, no squeezing
-        the left cluster in any locale), fading in only on card hover /
-        keyboard focus (opacity-0 → group-hover:opacity-100). The
-        pointer-events gate keeps the hidden button from intercepting clicks
-        meant for the faces/count until hover or focus makes it interactive.
-        The label is shortened in all 7 locales (POO-679 review-fix r2,
-        ≤~75px), so the hover-revealed button clears the avatar stack at
-        every locale × breakpoint — worst case de at the narrowest 3-col
-        viewport (~1081–1085px) has a theoretical ≤3px brush on the +N
-        badge edge; the 1100×800 real-device spot check should come out
-        clean (pending E2E confirmation). */}
+        absolute overlay anchored to the padding box's right edge: zero
+        footprint at rest (no row height, no squeezing the left cluster in
+        any locale), fading in only on card hover / keyboard focus
+        (opacity-0 → group-hover:opacity-100). The pointer-events gate
+        keeps the hidden button from intercepting clicks meant for the
+        faces/count until hover or focus makes it interactive. review-fix
+        r3 — the hover yield: on card hover / keyboard focus the footer
+        pads its right edge by 92px (group-hover/group-focus-within
+        pr-[92px], 200ms transition, motion-reduce:transition-none keeps
+        it instant for reduced-motion users). The padding only squeezes
+        the in-flow LEFT cluster — chats (min-w-0 truncate) shrinks first
+        and the shrink-0 avatar stack rides left with it — while the
+        absolute button, anchored to the padding box, ignores the padding
+        and lands in the vacated strip. Any language × any breakpoint the
+        button therefore never overlaps the faces; where the row has room
+        to spare (zh/ja everywhere, and every locale at 1280×800) chats
+        does not shrink and nothing moves at all. Data = review-fix r3
+        measured system-font widths: the shortened labels are ≤~75px in
+        all 7 locales (review-fix r2), yet BEFORE this yield the
+        hover-revealed button still overlapped the +N badge and 1–3 faces
+        by up to 64px (en/es/hu/de/pl) inside the 1081–1274px 3-col band —
+        AFTER the yield the overlap is zero for every locale × every
+        breakpoint. The in-band cost is chats truncating on hover plus the
+        stack shifting left ≤~15px. Real-device spot checks: 1280×800 × 7
+        locales and 1100×800 × all locales should come out clean (pending
+        E2E confirmation). */}
         <button
           type="button"
           data-testid="home-project-resume"
