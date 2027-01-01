@@ -167,6 +167,8 @@ const lazyBoundary = await import('../../../../../../../packages/ui/src/componen
 const fileClassification = await import('../../../../../../../packages/ui/src/lib/file-classification')
 
 mock.module('@polo-ai/ui', () => ({
+  // POO-678 fixture addendum: POO-260 U-C6 mounts MemoryNoticeLine (named barrel import) in ChatDisplay — inert here, not this suite's subject.
+  MemoryNoticeLine: () => null,
   ...turnUtils,
   ...layout,
   TurnCard: RealTurnCard,

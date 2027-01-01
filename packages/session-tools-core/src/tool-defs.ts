@@ -2604,6 +2604,10 @@ export const NON_CAPABILITY_SESSION_TOOLS: readonly string[] = [
   'connector_wecom_fetch',
   'use_tool',
   'delegate',
+  // POO-260 U-C6: read-only personal-memory search, gated by the session-layer
+  // user toggle (fail-closed) — no capability-manifest exit, stays
+  // capability-less (POO-678: batch 2 added the tool without this 登记).
+  'memory_search',
 ];
 
 // ============================================================

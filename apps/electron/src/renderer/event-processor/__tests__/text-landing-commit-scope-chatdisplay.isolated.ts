@@ -209,6 +209,8 @@ const layout = await import('../../../../../../packages/ui/src/lib/layout')
 const CountingTurnCard = (props: any) => { bump('TurnCardWrapper'); return h(RealTurnCard, props) }
 
 mock.module('@polo-ai/ui', () => ({
+  // POO-678 fixture addendum: POO-260 U-C6 mounts MemoryNoticeLine (named barrel import) in ChatDisplay — inert here, not this suite's subject.
+  MemoryNoticeLine: () => null,
   ...turnUtils,
   ...layout,
   TurnCard: CountingTurnCard,

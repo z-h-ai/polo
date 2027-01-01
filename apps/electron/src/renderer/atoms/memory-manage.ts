@@ -33,11 +33,17 @@ export function useMemoryManageVisibility(accountId?: string | null): MemoryMana
     let cancelled = false
     const fetchVisibility = (): void => {
       const seq = ++refreshSeq
-      void window.electronAPI.memoryVisibility()
-        .then(outcome => {
+      // POO-678: `?.` — the bridge can be absent/partial (isolated renderer
+      // suites stand up curated electronAPI doubles; an early mount before
+      // the bridge is fully up would otherwise throw SYNCHRONOUSLY here and
+      // crash the tree, breaking the fail-closed contract documented below:
+      // 取不到＝保持 undefined → 门内入口不渲染). Same guard convention as
+      // the onLlmConnectionsChanged listener line below.
+      void window.electronAPI.memoryVisibility?.()
+        ?.then(outcome => {
           if (!cancelled && seq === refreshSeq) setVisibility(outcome.visible === true)
         })
-        .catch(() => {
+        ?.catch(() => {
           // 取不到（桥未就绪等）＝保持 undefined → 门内入口不渲染（fail closed）。
         })
     }
