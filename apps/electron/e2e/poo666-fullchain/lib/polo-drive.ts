@@ -125,53 +125,31 @@ export async function hoverCardToRevealDisconnect(main: CdpSession, timeoutMs = 
  * 渲染进程 reload 影响），再走主页连接器行进入。
  */
 export async function ensureConnectorPageVisible(main: CdpSession, timeoutMs = 30_000): Promise<void> {
-  const visible = await evaluate(main, `(() => {
+  const cardVisibleExpr = `(() => {
     const card = document.querySelector('[data-testid="connector-card-feishu"]');
     if (!card) return false;
     const r = card.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
-  })()`).catch(() => false)
-  if (visible) return
-  // 首选：连接器已在标签条上（run1b 实证：它作为后台标签存在，div.hidden 容器）——
-  // 点可见的「连接器」topbar 标签激活它。
-  const tab = await evaluate(main, `(() => {
-    const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-    const hits = [...document.querySelectorAll('[data-testid="topbar-tab"]')].filter((el) => vis(el) && String(el.innerText || '').trim() === '连接器');
-    if (hits.length === 0) return null;
-    const r = hits[0].getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  })()`).catch(() => null)
-  if (tab && typeof tab.x === 'number' && typeof tab.y === 'number') {
-    await clickAt(main, tab.x, tab.y)
-    const nowVisible = await evaluate(main, `(() => {
-      const card = document.querySelector('[data-testid="connector-card-feishu"]');
-      if (!card) return false;
-      const r = card.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    })()`).catch(() => false)
-    if (nowVisible) return
-  }
-  // 次选：reload 回主页（窗口恢复可能直接带回连接器标签）。
+  })()`
+  // ① 已可见直接返回。
+  if (await evaluate(main, cardVisibleExpr).catch(() => false)) return
+  // ② 首选：从主页连接器行进入（新启动实例的常规形态——连接器页只是没打开）。
+  try {
+    await openConnectorsPage(main, timeoutMs)
+    if (await waitFor(main, '连接器卡可见（行进入）', 20_000, cardVisibleExpr, 400).catch(() => false)) return
+  } catch { /* 不在主页（行不存在）→ 走 ③ */ }
+  // ③ 兜底：reload 回主页再进入（渲染进程完整恢复实测偏慢，等 120s）。
   await evaluate(main, 'location.reload()').catch(() => {})
-  // reload 后恢复的标签可能就是连接器页（窗口恢复含标签集）——等卡片可见或主页
-  // 出现，二者任一即继续；卡片可见时无需再走连接器行。
-  await waitFor(main, 'reload 后主页或连接器卡可见', 75_000,
-    `(() => {
-      const card = document.querySelector('[data-testid="connector-card-feishu"]');
-      if (card) { const r = card.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return true; }
-      return Boolean(document.querySelector('[data-testid="home-app-hub"]'));
-    })()`, 500)
-  const visibleAfter = await evaluate(main, `(() => {
+  await waitFor(main, 'reload 后主页或连接器卡可见', 120_000, `(() => {
     const card = document.querySelector('[data-testid="connector-card-feishu"]');
-    if (!card) return false;
-    const r = card.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  })()`).catch(() => false)
+    if (card) { const r = card.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return true; }
+    return Boolean(document.querySelector('[data-testid="home-app-hub"]'));
+  })()`, 500).catch(() => {})
+  const visibleAfter = await evaluate(main, cardVisibleExpr).catch(() => false)
   if (visibleAfter) return
   await openConnectorsPage(main, timeoutMs)
 }
 
-/** ensureConnectorPageVisible 两轮（reload 完整恢复实测 >40s，单轮 30-40s 会误判）。 */
 export async function ensureConnectorPageVisibleRetry(main: CdpSession, attempts = 2): Promise<void> {
   for (let i = 0; i < attempts; i++) {
     try {

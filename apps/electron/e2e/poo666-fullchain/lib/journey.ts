@@ -770,19 +770,19 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   }
 
   const stepSelectExisting = async (): Promise<ScriptStepOutcome> => {
-    const { cdp } = await runtime()
+    let { cdp, main } = await runtime()
     if (!opts.fixedBot) return fail(2, '选已有路需要 --fixed-bot <固定验收机器人显示名>')
     const checks: CheckRecord[] = []
     // clickConnectPlus 的可见性自愈会 reload 渲染进程——reload 替换页面 target，
-    // 进程内旧 main 会话死亡。先试旧会话；失败则按 session.json 重连后重试一次。
+    // 进程内旧 main 会话死亡。先试旧会话；失败则按 session.json 重连后重试一次，
+    // 并把 main 更新为重连后的会话（后续 attachAuthWindow/exclude 都用新会话）。
     try {
       await clickConnectPlus(main)
     } catch {
       await reattachMain()
-      const fresh = (await runtime()).main
-      await clickConnectPlus(fresh)
+      main = (await runtime()).main
+      await clickConnectPlus(main)
     }
-    const main = (await runtime()).main
     const exclude = await mainTargetId()
     const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     const deadline = Date.now() + 60_000
