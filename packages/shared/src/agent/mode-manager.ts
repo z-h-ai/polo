@@ -2285,6 +2285,12 @@ export function shouldAllowToolInMode(
         // lifecycle tools are 'allow' because their confirmation is the
         // dedicated high-risk card, never the generic session-config block).
         allowPoloCapabilities: true,
+        // POO-260 批 3 真机修复（P1-① 终轮必修）：memory_search 是 safeMode
+        // 'allow' 的只读检索（readOnly: true）——分类是权限不是可见性。漏
+        // 声明会让 safe mode 把它当会话「写」拦：ask 模式每次检索弹确认卡
+        // （PROMPT mcp_mutation）、计划叠加层开着直接 BLOCK session-config
+        // （POO-214 教训同款：漏声明＝只读检索被当写入拦）。
+        allowMemoryTools: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

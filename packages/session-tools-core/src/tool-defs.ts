@@ -2655,6 +2655,14 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowPlanModeRequest?: boolean;
   /** POO-667 C0: the 13 capability tools' per-turn gate (default false, fail closed). */
   allowPoloCapabilities?: boolean;
+  /**
+   * POO-260 U-C6（批 3 真机修复 P1-①）：memory_search 的会话层旗标——此前
+   * 本函数签名**漏收**该旗标，转发给 getSessionToolDefs 时缺省 false，
+   * memory_search 在 Pi 链路（getSessionToolProxyDefs → 本函数）上**永远
+   * 不注册**（真机 MEM-12：引导段宣称可用而调度拒绝）。缺省 false 不变
+   * （fail closed）。
+   */
+  allowMemoryTools?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2678,6 +2686,9 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowChatFileSend: opts?.allowChatFileSend,
     allowPlanModeRequest: opts?.allowPlanModeRequest,
     allowPoloCapabilities: opts?.allowPoloCapabilities,
+    // 批 3 真机修复 P1-①：旗标贯通（此前漏转发 → Pi 链路 memory_search
+    // 恒不注册）。
+    allowMemoryTools: opts?.allowMemoryTools,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 
