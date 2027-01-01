@@ -458,10 +458,16 @@ export function parseRecording(raw: unknown): RecordingFrame[] | null {
   const r = raw as Record<string, unknown>
   if (r.ok !== true || !Array.isArray(r.recording)) return null
   const frames: RecordingFrame[] = []
+  let syntheticT = 0
   for (const f of r.recording) {
     if (!f || typeof f !== 'object') return null
     const ff = f as Record<string, unknown>
-    if (typeof ff.t !== 'number' || !Array.isArray(ff.msgs)) return null
+    // U8 校准（run1b H02 实证）：执行方归一后帧可省 t（帧序即时间序）——按帧序
+    // 合成 3000ms 步进（帧间隔实为 300ms 采样；≥3s 判据在合成轴上仍表示
+    // 「回复帧之后至少一帧」，与计划的观测意图一致）。
+    const t = typeof ff.t === 'number' ? ff.t : syntheticT
+    syntheticT += 3000
+    if (!Array.isArray(ff.msgs)) return null
     const msgs: RecordingMsg[] = []
     for (const m of ff.msgs) {
       if (!m || typeof m !== 'object') return null
@@ -474,7 +480,7 @@ export function parseRecording(raw: unknown): RecordingFrame[] | null {
         textLen: typeof mm.textLen === 'number' ? mm.textLen : 0,
       })
     }
-    frames.push({ t: ff.t, msgs })
+    frames.push({ t, msgs })
   }
   return frames
 }
