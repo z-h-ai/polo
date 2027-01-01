@@ -172,6 +172,11 @@ beforeEach(async () => {
       enterpriseSummaries: [],
     }),
     pmEnsureDefaultProject: (...args: unknown[]) => pmEnsureDefaultProject(...(args as [])),
+    // POO-260 批 3 wired the memory visibility gate into HomePage's mount —
+    // without this stub every test crashed in the effect (dev 既有破损,
+    // 2026-12-31). Fail closed (no memory tile) keeps these suites exactly
+    // the pre-POO-260 face they were written against.
+    memoryVisibility: async () => ({ visible: false }),
   }
   appCatalogHook = {
     productSpace: null,
@@ -451,14 +456,30 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // proved nothing about the fallback); it rides INSIDE the max=4 slice.
     expect(stack.textContent).toContain('未')
 
+    // POO-679: the stack mounts in the footer's LEFT cluster — the SAME
+    // wrapper as the chats count (structural proof it left the retired
+    // Q7-A same-spot swap container on the right).
+    const workChats = card('pj-r5').querySelector('[data-testid="home-project-chats"]')
+    expect(workChats).toBeTruthy()
+    expect(stack.parentElement).toBe(workChats!.parentElement)
+
     // The r1 row (no members key) keeps the frozen fallback: the 「N 位成员」
     // text gate, no avatar stack at all — the 回落证明 for old backends
     // (审查修复 e: assert the DIGIT — 「2 位成员」, not just the suffix).
     const plainCard = card('pj-b')
     expect(plainCard.querySelector('[data-testid="home-project-members"]')).toBeNull()
     expect(plainCard.textContent).toContain('2 位成员')
-    // 复验 P2: with NO stack to swap with, the resume button stays in flow —
-    // none of the same-spot overlay machinery is applied to it.
+    // POO-679: the 文字门 fallback follows the stack to the LEFT cluster —
+    // the same wrapper as the chats count, no longer beside the resume
+    // button in the old right swap container.
+    const plainGate = Array.from(plainCard.querySelectorAll('span'))
+      .find(span => span.textContent?.includes('2 位成员'))
+    const plainChats = plainCard.querySelector('[data-testid="home-project-chats"]')
+    expect(plainGate).toBeTruthy()
+    expect(plainChats).toBeTruthy()
+    expect(plainGate!.parentElement).toBe(plainChats!.parentElement)
+    // 复验 P2 (POO-679 形态): the resume button is ordinary in flow on EVERY
+    // card — none of the retired same-spot overlay machinery exists anywhere.
     const plainResume = plainCard.querySelector('[data-testid="home-project-resume"]')
     expect(plainResume?.className).not.toContain('absolute')
     expect(plainResume?.className).not.toContain('pointer-events-none')
@@ -475,7 +496,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(card('pj-empty').textContent).toContain('2 位成员')
   })
 
-  it('POO-624 c·Q7A) 工作卡悬停同位换位：堆叠挂 group-hover:opacity-0 淡出、resume 按钮绝对定位同位浮现（pointer-events 同步门），移出类不丢', async () => {
+  it('POO-679) 工作卡头像组常驻左簇：堆叠与「N 个对话」同侧、不随 hover/键盘聚焦隐藏（无 group-hover:opacity-0），resume 按钮独占右簇普通 in-flow（无 absolute/pointer-events 门、无 relative 同位容器），悬停浮现类保留、往返节点不换', async () => {
     installProjectDirectory([
       projectSummary('pj-hover', '悬停项目', { memberCount: 5, members: r5MembersFixture() }),
     ], 'poo205-contract-r5')
@@ -485,39 +506,44 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const cardEl = card('pj-hover')
     const stack = screen.getByTestId('home-project-members')
     const resume = screen.getByTestId('home-project-resume')
-    // The Q7-A swap CONTRACT (CSS :hover is not simulated in the harness —
-    // the class pair is what the same-spot swap rides on, the
-    // ConnectCard.states precedent):
-    // the stack sits in flow and hides INSTANTLY on card hover — 复验 P3:
-    // the design's `.ph-members` fade has NO transition (only the button
-    // fades in), so none is pinned here;
-    expect(stack.className).toContain('group-hover:opacity-0')
-    expect(stack.className).not.toContain('transition-opacity')
-    expect(stack.className).not.toContain('duration-')
-    // 复验 P2: keyboard focus alone must ALSO clear the stack — the card is
-    // a Tab stop, so focusing it (focus-within) floats the resume button
-    // over a still-visible stack otherwise.
-    expect(stack.className).toContain('group-focus-within:opacity-0')
-    // the resume button overlays the SAME spot (absolute, right-aligned,
-    // vertically centered on the 22px row) and only takes pointers while
-    // shown — an invisible button must not swallow the card's clicks.
+    // POO-679 (2026-12-31 用户拍板，取代 POO-430 Q7-A 悬停换位；CSS :hover
+    // is not simulated in the harness — the class presence/absence IS the
+    // contract, the ConnectCard.states precedent):
+    // the stack mounts in the footer's LEFT cluster, the SAME wrapper as the
+    // chats count — structural proof it left the retired right same-spot
+    // swap container (which the chats span was never inside).
+    const chats = screen.getByTestId('home-project-chats')
+    expect(stack.parentElement).toBe(chats.parentElement)
+    // RESIDENT: the stack never hides on card hover or keyboard focus —
+    // both swap classes are gone from the stack root. The avatar context
+    // must survive the very hover that decides whether to enter.
+    expect(stack.className).not.toContain('group-hover:opacity-0')
+    expect(stack.className).not.toContain('group-focus-within:opacity-0')
+    // The resume button owns the right cluster ALONE, ordinary in flow —
+    // none of the old same-spot overlay machinery (absolute positioning,
+    // pointer-events gating) rides on it, and its container is the footer
+    // itself, not the retired relative swap zone.
+    expect(resume.className).not.toContain('absolute')
+    expect(resume.className).not.toContain('pointer-events-none')
+    expect(resume.className).not.toContain('pointer-events-auto')
+    expect(resume.parentElement).toBe(chats.parentElement!.parentElement)
+    expect(resume.parentElement?.className).not.toContain('relative')
+    // The hover float itself stays: opacity-0 → group-hover/group-focus-within
+    // fade-in, and min-h keeps the in-flow row from collapsing.
+    expect(resume.className).toContain('opacity-0')
     expect(resume.className).toContain('group-hover:opacity-100')
-    expect(resume.className).toContain('absolute right-0 top-1/2 -translate-y-1/2')
-    expect(resume.className).toContain('pointer-events-none')
-    expect(resume.className).toContain('group-hover:pointer-events-auto')
-    // The swap zone keeps its height (the min-h guard on the relative
-    // container) so the footer never collapses.
-    expect(resume.parentElement?.className).toContain('relative')
-    expect(resume.parentElement?.className).toContain('min-h-[22px]')
+    expect(resume.className).toContain('group-focus-within:opacity-100')
+    expect(resume.className).toContain('min-h-[24px]')
 
-    // mouseEnter / mouseLeave round-trip: the visual flip is owned entirely
-    // by CSS (the classes above are static and cannot change), so there is
-    // nothing stateful to assert across the round trip — these events just
-    // prove both nodes stay mounted through it.
+    // mouseEnter / mouseLeave round-trip: nothing is stateful across the
+    // round trip (the stack is resident, the button's fade is pure CSS) —
+    // these events just prove both nodes stay mounted through it.
     fireEvent.mouseEnter(cardEl)
     expect(screen.getByTestId('home-project-members')).toBe(stack)
+    expect(screen.getByTestId('home-project-resume')).toBe(resume)
     fireEvent.mouseLeave(cardEl)
     expect(screen.getByTestId('home-project-members')).toBe(stack)
+    expect(screen.getByTestId('home-project-resume')).toBe(resume)
   })
 
   it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {
