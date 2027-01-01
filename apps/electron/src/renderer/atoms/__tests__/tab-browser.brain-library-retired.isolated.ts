@@ -29,7 +29,13 @@ import { restoreTabs } from '../../context/TabShellContext'
 
 describe('POO-582 脑库入口下线：接线断言（HB-01/02/03）', () => {
   it('HB-01: 内置应用清单不存在 id 为 brain-library 的项', () => {
-    expect(BUILTIN_APP_DEFINITIONS.map(app => app.id)).toEqual([POLO_APP_ID, CONNECTOR_APP_ID])
+    // POO-678: the resident ids stay present, but the list is no longer pinned
+    // to exactly two entries — POO-260 U-C11 added the `memory` builtin app
+    // (home 记忆 tile). This test's contract is brain-library's absence (the
+    // line below), not the full inventory.
+    const ids = BUILTIN_APP_DEFINITIONS.map(app => app.id)
+    expect(ids).toContain(POLO_APP_ID)
+    expect(ids).toContain(CONNECTOR_APP_ID)
     expect(BUILTIN_APP_IDS.has('brain-library')).toBe(false)
     // The retired POO-562 row model (kind 'brain-library') is gone from
     // HomePage — asserted by source walkthrough + the residual-grep gate in

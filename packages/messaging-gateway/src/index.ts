@@ -6,6 +6,9 @@
 
 export { MessagingGateway, type GatewayOptions } from './gateway'
 export { TelegramAdapter } from './adapters/telegram/index'
+// POO-665 U6: the feishu host media module renames downloaded images with
+// the SAME magic-byte rule as the lark adapter (一处事实一个识别器).
+export { sniffImageExtension } from './adapters/lark/index'
 export {
   WhatsAppAdapter,
   type WhatsAppConfig,
@@ -39,6 +42,47 @@ export {
   OUTBOUND_LOG_MAX_PER_PLATFORM,
   type OutboundLogEntry,
 } from './outbound-log'
+// POO-664 U2: the chat processing-feedback surface. 665's merge layer
+// consumes `isChatRetryText` (exclude a bare retry word from merging) and
+// `begin(adapter, targets[])` (one token per batch).
+export {
+  ProcessingFeedbackCoordinator,
+  classifyFailure,
+  isChatRetryText,
+  type FailureCategory,
+  type FeedbackBinding,
+  type FeedbackOutcome,
+  type FeedbackTarget,
+  type FeedbackToken,
+  type FrontDeskSettleInput,
+  type ProcessingFeedbackChannel,
+  type ProcessingFeedbackOptions,
+  type RetryRecord,
+} from './processing-feedback'
+
+// POO-665 U1/U2: the inbound merge + enrichment surface (constants, the
+// manual-clock scheduler seam, the landing-text composer).
+export {
+  InboundMergeLayer,
+  composeBatchMessage,
+  defaultMergeScheduler,
+  isMergeExemptBuiltIn,
+  DEFAULT_MERGE_CONFIG,
+  MERGE_SILENCE_MS,
+  MERGE_IMAGE_PAIR_WAIT_MS,
+  MERGE_MAX_MESSAGES,
+  MERGE_MAX_CHARS,
+  MERGE_MEDIA_PREPARE_TIMEOUT_MS,
+  type MergeConfig,
+  type MergeFlushMode,
+  type MergeScheduler,
+} from './inbound-merge'
+export {
+  composeLandingText,
+  enrichInboundBatch,
+  landingTextOf,
+  QUOTE_TEXT_MAX_CHARS,
+} from './inbound-enrich'
 
 export type {
   PlatformType,
@@ -59,8 +103,12 @@ export type {
   MessagingPlatformRuntimeState,
   ConnectorChannelDeps,
   ConnectorMessagingCopy,
+  ConnectorInboundMediaPort,
   FrontDeskRouteContext,
   FrontDeskRouteDecision,
+  IncomingAttachment,
+  MergedBatchMeta,
+  QuotedOriginal,
 } from './types'
 
 export {
@@ -70,6 +118,9 @@ export {
   normalizeBindingConfig,
 } from './types'
 
+// POO-665 U6: the copy resolver for the host-side media receipts (下载失败/
+// 超限回执走同一张文案表 — one fact, one table).
+export { attachmentCopy, setAttachmentCopyResolver, type AttachmentCopyParams } from './attachment-copy'
 export { createFanOutSink, type EventSinkFn } from './event-fanout'
 export {
   MessagingGatewayRegistry,

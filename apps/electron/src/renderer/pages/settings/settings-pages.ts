@@ -41,6 +41,9 @@ const ConversationSettingsPage = lazy(() => import('./ConversationSettingsPage')
 // POO-613: the「子智能体」section joins the other Polo-scope lazy pages —
 // never through the settings index barrel (first-screen closure).
 const SubAgentsSettingsPage = lazy(() => import('./SubAgentsSettingsPage'))
+// POO-670 C3: 「外部访问」is a lazy Polo-scope page for the same reason —
+// the settings index barrel must not pull it into the first-screen closure.
+const ExternalAccessSettingsPage = lazy(() => import('./ExternalAccessSettingsPage'))
 const AboutSettingsPage = lazy(() => import('./AboutSettingsPage'))
 
 /**
@@ -67,6 +70,7 @@ export const SETTINGS_PAGE_COMPONENTS: Record<Exclude<SettingsSubpage, 'diagnost
   'sub-agents': SubAgentsSettingsPage,
   about: AboutSettingsPage,
   'permission-grants': PermissionGrantsSettingsPage,
+  'external-access': ExternalAccessSettingsPage,
   appearance: AppearanceSettingsPage,
   input: InputSettingsPage,
   tools: ToolsSettingsPage,

@@ -2277,6 +2277,20 @@ export function shouldAllowToolInMode(
         // invocable under the plan overlay itself (a model asking to ENTER
         // plan mode can never be a session "configuration change").
         allowPlanModeRequest: true,
+        // POO-667 C0: the 13 capability tools classify here so an invoked
+        // tool is judged by its REAL safeMode metadata regardless of its
+        // per-turn visibility verdict (classification is PERMISSION, not
+        // visibility — reads are 'allow', project/member writes are 'block'
+        // and still hit the generic card, and the two high-risk connector
+        // lifecycle tools are 'allow' because their confirmation is the
+        // dedicated high-risk card, never the generic session-config block).
+        allowPoloCapabilities: true,
+        // POO-260 批 3 真机修复（P1-① 终轮必修）：memory_search 是 safeMode
+        // 'allow' 的只读检索（readOnly: true）——分类是权限不是可见性。漏
+        // 声明会让 safe mode 把它当会话「写」拦：ask 模式每次检索弹确认卡
+        // （PROMPT mcp_mutation）、计划叠加层开着直接 BLOCK session-config
+        // （POO-214 教训同款：漏声明＝只读检索被当写入拦）。
+        allowMemoryTools: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

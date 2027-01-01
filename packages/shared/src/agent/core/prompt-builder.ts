@@ -13,7 +13,7 @@
  */
 
 import { isLocalMcpEnabled } from '../../workspaces/storage.ts';
-import { formatPreferencesForPrompt, resolveNotesScopeKey, resolvePromptIdentityName } from '../../config/preferences.ts';
+import { formatPreferencesForPrompt, resolveLegacyNotesFrozen, resolveNotesScopeKey, resolvePromptIdentityName } from '../../config/preferences.ts';
 import { formatSessionState } from '../mode-manager.ts';
 import { getDateTimeContext, getWorkingDirectoryContext } from '../../prompts/system.ts';
 import {
@@ -226,6 +226,9 @@ Please continue the conversation naturally from where we left off.
       // POO-516 V15: the CURRENT space's 了解 entries ride the pinned prompt
       // (拿不到 space → undefined → byte-identical output).
       notesScopeKey: resolveNotesScopeKey(this.config.session),
+      // POO-260 U-C10：已登录且运营开 → 旧 Notes 常驻段冻结（与迁移完成度、
+      // 每空间开关无关；未登录窗口 false → 旧段保留，MEM-41）。
+      legacyNotesFrozen: resolveLegacyNotesFrozen(this.config.session),
     });
     return this.pinnedPreferencesPrompt;
   }

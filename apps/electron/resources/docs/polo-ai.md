@@ -30,6 +30,10 @@ This guide covers `polo`, the terminal client bundled with the Polo AI desktop a
 | `session delete <id>` | Delete a session |
 | `send <id> <message>` | Send a message and stream the AI response |
 | `cancel <id>` | Cancel in-progress processing |
+| `pair` | Pair this terminal with the running app (approved in Settings › 外部访问) |
+| `unpair` | Revoke the pairing and remove local credentials |
+| `cap list` | List Polo capabilities (works unpaired; `--all`/`--json`) |
+| `cap <id>` | Invoke a capability over the paired connection (`--args`/`-a`, `--wait`, `--confirm-timeout`) |
 | `invoke <channel> [args]` | Raw RPC call with JSON args |
 | `listen <channel>` | Subscribe to push events (Ctrl+C to stop) |
 | `--validate-server` | Multi-step test of the app or an explicit `--url` server |

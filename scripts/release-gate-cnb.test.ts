@@ -17,6 +17,7 @@ import {
   buildPushArgs,
   cnbCliFromArgv,
   cnbYmlGuardVerdict,
+  collectClaimSns,
   parseBuildClaim,
   CNB_GIT_URL,
   CNB_REPO,
@@ -656,7 +657,7 @@ function routerDeps(routes: Route[]): {
  * 认领匹配要求 sha 完全相等＋sourceRef=分支＋event=push——run() 夹具里
  * 分支恒为 dev，commitSha 缺省时不带 sha 字段（「响应未带 sha」容错面钉）。
  */
-function claimJson(buildSn: string, commitSha: string | undefined): string {
+function claimJson(buildSn: string, commitSha: string | undefined, branch = 'dev'): string {
   return JSON.stringify({
     status: 200,
     trace: null,
@@ -671,8 +672,8 @@ function claimJson(buildSn: string, commitSha: string | undefined): string {
           createTime: '2026-12-30T17:09:17.000Z',
           status: 'pending',
           event: 'push',
-          sourceRef: 'dev',
-          targetRef: 'dev',
+          sourceRef: branch,
+          targetRef: branch,
           ...(commitSha !== undefined ? { sha: commitSha } : {}),
           buildLogUrl: `https://cnb.cool/z-h-ai/polo/-/build/logs/${buildSn}`,
         },
@@ -770,18 +771,48 @@ describe('.cnb.yml pinned structure', () => {
       expect(endScripts.join('\n')).not.toContain('-eq 3')
       expect(endScripts.join('\n')).toContain('cat "$LOG"')
       // ③ 每个 gate 段先写 rc 再 cat、末行 exit 0（rc 先落盘，倾倒被杀不丢退出码）。
+      // POO-673：rc/dumped 文件名必须键控（gate-rc-${SN}-<段>.txt）——裸相对
+      // 路径会读到跨 runner/旧构建的残留文件（2026-12-31 班 0/3 假红事故）。
       const stageByName = new Map(
         (pipeline.stages as Array<Record<string, string>>).map((s) => [s.name, s.script ?? '']),
+      )
+      const stageEntries = new Map(
+        (pipeline.stages as Array<Record<string, any>>).map((s) => [s.name, s]),
       )
       for (const name of GATE_STAGE_NAMES) {
         const script = stageByName.get(name)
         expect(script).toBeDefined()
         const lines = (script ?? '').split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
-        const rcAt = lines.findIndex((l) => l.startsWith('echo "$RC" > gate-rc-'))
-        const catAt = lines.findIndex((l) => l.startsWith(`cat gate-${name === 'gate-validate-ci' ? 'validate' : name === 'gate-test-lanes' ? 'lanes' : 'isolated'}.log`))
+        const suffix = name === 'gate-validate-ci' ? 'validate' : name === 'gate-test-lanes' ? 'lanes' : 'isolated'
+        const rcAt = lines.findIndex((l) => l.startsWith('echo "$RC" > ') && l.includes('gate-rc-${SN}-'))
+        const catAt = lines.findIndex((l) => l.startsWith(`cat gate-${suffix}.log`))
         expect(rcAt).toBeGreaterThanOrEqual(0)
         expect(catAt).toBeGreaterThan(rcAt)
         expect(lines[lines.length - 1]).toBe('exit 0')
+        // 键控三件套：SN 取自构建唯一键 env（CNB_BUILD_ID，探针实证）、键缺失时
+        // 段拒绝执行（fail-safe 早红）、rc 与 dumped 哨兵都带键（证据层）。
+        expect(script).toContain('SN="${CNB_BUILD_ID:-')
+        expect(script).toContain('构建唯一键 env 未注入')
+        expect(script).toContain(`gate-dumped-\${SN}-`)
+        // POO-678 判定面：每段必须经 ##[set-output] 上报 rc 与流水号哨兵（先于
+        // cat 倾倒），并经段级 exports 映射到 GATE_RC_*/GATE_RUN_* 流水线级
+        // 环境变量（控制面跨节点传给 summary——键控文件只作证据层）。
+        expect(script).toContain('##[set-output rc_')
+        expect(script).toContain('##[set-output run_')
+        const exportsMap = (stageEntries.get(name)?.exports ?? {}) as Record<string, string>
+        expect(exportsMap).toEqual({
+          [`rc_${suffix}`]: `GATE_RC_${suffix.toUpperCase()}`,
+          [`run_${suffix}`]: `GATE_RUN_${suffix.toUpperCase()}`,
+        })
+        // 判定段（summary）只读 env 上报：含 GATE_RC_*/GATE_RUN_* 取参、SN 同源
+        // 哨兵比对（run-id 不匹配按红计）；绝不引用任何键控 rc 文件名——键控
+        // 文件的判定职能由 env 通道取代（跨节点不可见面由 env 消灭，POO-678）。
+        expect(stageScripts[stageScripts.length - 1]).toContain('GATE_RC_')
+        expect(stageScripts[stageScripts.length - 1]).toContain('GATE_RUN_')
+        expect(stageScripts[stageScripts.length - 1]).toContain('run-id 哨兵不匹配')
+        expect(stageScripts[stageScripts.length - 1]).not.toContain('gate-rc-${SN}-')
+        // endStages 保底倾倒仍按键控文件判断（信息性，不判定）。
+        expect(endScripts.join('\n')).toContain('gate-rc-${SN}-')
       }
     }
   })
@@ -1149,6 +1180,107 @@ describe('run() real path: terminal outcomes (exit 0/1/2)', () => {
 })
 
 // ---------------------------------------------------------------------------
+// POO-673 --reclaim-new：同 sha 重推不触发新构建（git up-to-date，无 push
+// 事件），推前快照＋只认推后新增的构建；捞不到＝显性失联＋重跑指引，绝不
+// 把旧构建结论冒充「重跑了一轮」。缺省（不加参数）认领语义不变。
+// ---------------------------------------------------------------------------
+describe('run() real path: --reclaim-new (POO-673 reclaim semantics)', () => {
+  const oldSn = 'cnb-old-1kb34dr64'
+  const newSn = 'cnb-new-1kb34dr64'
+
+  function reclaimRoutes(overrides: { claim: () => ExecResult }): Route[] {
+    return [
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseAbbrev, handler: () => ok('gate/rerun\n') },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
+      { match: isCnbStatus, handler: () => LOGIN_OK },
+      { match: isGetById, handler: () => REPO_OK },
+      { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
+      { match: isClaim, handler: overrides.claim },
+      { match: isPush, handler: () => ok() },
+      { match: isPoll, handler: () => ok(STATUS_JSON_SUCCESS) },
+      { match: isLogsBySn, handler: () => ok(claimJson(newSn, builtSha, 'gate/rerun')) },
+      { match: isCatFile, handler: () => ok(`tree ${tree}\n`) },
+    ]
+  }
+
+  it('goes green when the push creates a new build (snapshot excludes pre-existing sns)', async () => {
+    let claimCalls = 0
+    const { deps, lines } = routerDeps(
+      reclaimRoutes({
+        claim: () => {
+          claimCalls++
+          // 第 1 次＝推前快照（只有旧构建）；其后＝认领查询（新一轮已登记）。
+          return claimCalls === 1 ? ok(claimJson(oldSn, sha, "gate/rerun")) : ok(claimJson(newSn, sha, "gate/rerun"))
+        },
+      }),
+    )
+    const code = await run(['--branch', 'gate/rerun', '--reclaim-new'], deps)
+    expect(code).toBe(0)
+    const out = lines.join('\n')
+    expect(out).toContain('--reclaim-new：推前已有 1 条同构建')
+    expect(out).toContain(`已认领构建 sn=${newSn}`)
+    expect(out).toContain('CNB_GATE GREEN')
+    // 旧构建 sn 不可能被当作认领结果。
+    expect(out).not.toContain(`已认领构建 sn=${oldSn}`)
+  })
+
+  it('stays lost with rerun guidance when no new build appears (same-sha push is a no-op, exit 2)', async () => {
+    let claimCalls = 0
+    const { deps, lines } = routerDeps(
+      reclaimRoutes({
+        claim: () => {
+          claimCalls++
+          // 快照与之后的认领查询永远只有旧构建＝推送没触发新构建。
+          return ok(claimJson(oldSn, sha, "gate/rerun"))
+        },
+      }),
+    )
+    const code = await run(['--branch', 'gate/rerun', '--reclaim-new', '--poll-secs', '30'], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('未等到「推后新增的构建」')
+    expect(out).toContain('换一个 gate 分支名')
+    expect(out).toContain('追加新提交')
+    expect(out).toContain('去掉 --reclaim-new')
+    expect(out).toContain('总结论=失联')
+    expect(claimCalls).toBeGreaterThan(1) // 快照＋认领预算内反复查询
+  })
+
+  it('refuses to run when the pre-push snapshot cannot be read (cannot promise "new build only", exit 2)', async () => {
+    const { deps, calls, lines } = routerDeps(
+      reclaimRoutes({
+        claim: () => ({ code: 1, stdout: '', stderr: 'api unreachable' }),
+      }),
+    )
+    const code = await run(['--branch', 'gate/rerun', '--reclaim-new', '--poll-secs', '1'], deps)
+    expect(code).toBe(2)
+    const out = lines.join('\n')
+    expect(out).toContain('推前快照查询连续失败')
+    expect(out).toContain('总结论=失联')
+    // 快照失败必须在推送前拦下——全程零 push。
+    expect(calls.some(isPush)).toBe(false)
+  })
+
+  it('dry-run previews the reclaim-new plan without touching the remote', async () => {
+    const { deps, calls, lines } = routerDeps([
+      { match: isRevParseHead, handler: () => ok(`${sha}\n`) },
+      { match: isRevParseTree, handler: () => ok(`${tree}\n`) },
+      { match: isRevParseCnbYml, handler: () => ok(`poo628guardblob${'0'.repeat(28)}\n`) },
+      { match: isRemoteV, handler: () => ok(REMOTE_WITH_CNB) },
+    ])
+    const code = await run(['--dry-run', '--branch', 'gate/rerun', '--reclaim-new'], deps)
+    expect(code).toBe(0)
+    expect(lines.join('\n')).toContain('--reclaim-new：推前快照同构建 sn')
+    for (const cmd of calls) {
+      expect(cmd[0]).toBe('git')
+      expect(cmd).not.toContain('push')
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
 // POO-628（r3.2 第 2 条）机器守卫：拒推 .cnb.yml blob ≠ origin/dev 的分支。
 // ---------------------------------------------------------------------------
 describe('cnbYmlGuardVerdict (POO-628 push guard)', () => {
@@ -1319,6 +1451,84 @@ describe('parseBuildClaim（首跑实测口径回写）', () => {
   it('非 JSON 输出＝null（fail-closed，不猜）', () => {
     expect(parseBuildClaim('<html>502</html>', { sha, branch: 'dev' })).toBeNull()
     expect(parseBuildClaim('', { sha, branch: 'dev' })).toBeNull()
+  })
+})
+
+describe('collectClaimSns 与 excludeSns（POO-673 --reclaim-new：同 sha 重推不触发新构建）', () => {
+  // 同款实测形状：两条 push 构建同 sha 同分支（旧轮＋新一轮）＋一条 api_trigger。
+  function claimListJson(sns: string[]): string {
+    return JSON.stringify({
+      status: 200,
+      data: {
+        hasMore: false,
+        data: sns.map((s, i) => ({
+          sn: s,
+          createTime: `2026-12-31T10:0${i}:00.000Z`,
+          status: 'success',
+          event: 'push',
+          sourceRef: 'gate/rerun',
+          sha,
+        })),
+      },
+    })
+  }
+  const mixed = JSON.stringify({
+    status: 200,
+    data: {
+      hasMore: false,
+      data: [
+        { sn: 'cnb-old-round-1', createTime: '2026-12-31T10:00:00.000Z', status: 'success', event: 'push', sourceRef: 'dev', sha },
+        { sn: 'cnb-api-triggered', createTime: '2026-12-31T10:01:00.000Z', status: 'success', event: 'api_trigger', sourceRef: 'dev', sha },
+        { sn: 'cnb-old-round-2', createTime: '2026-12-31T10:02:00.000Z', status: 'success', event: 'push', sourceRef: 'dev', sha },
+        { sn: 'cnb-other-sha', createTime: '2026-12-31T10:03:00.000Z', status: 'success', event: 'push', sourceRef: 'dev', sha: 'e'.repeat(40) },
+      ],
+    },
+  })
+
+  it('collectClaimSns 只收「sha+分支+event=push」的既有构建号（api_trigger/他 sha 不收）', () => {
+    const sns = collectClaimSns(mixed, { sha, branch: 'dev' })
+    expect(sns.has('cnb-old-round-1')).toBe(true)
+    expect(sns.has('cnb-old-round-2')).toBe(true)
+    expect(sns.has('cnb-api-triggered')).toBe(false)
+    expect(sns.has('cnb-other-sha')).toBe(false)
+    expect(sns.size).toBe(2)
+  })
+
+  it('无既有构建＝空集合（首推场景）', () => {
+    expect(collectClaimSns('', { sha, branch: 'dev' }).size).toBe(0)
+    expect(
+      collectClaimSns(JSON.stringify({ status: 200, data: { hasMore: false, data: [] } }), { sha, branch: 'dev' }).size,
+    ).toBe(0)
+  })
+
+  it('excludeSns 排除推前快照：只剩旧构建时＝null（绝不把旧结论冒充新轮次）', () => {
+    const known = new Set(['cnb-old-round-1', 'cnb-old-round-2'])
+    expect(parseBuildClaim(mixed, { sha, branch: 'dev', excludeSns: known })).toBeNull()
+  })
+
+  it('excludeSns 放行推后新增的构建（认领命中新一轮）', () => {
+    const known = new Set(['cnb-old-round-1', 'cnb-old-round-2'])
+    const withNew = JSON.stringify({
+      status: 200,
+      data: {
+        hasMore: false,
+        data: [
+          { sn: 'cnb-old-round-2', createTime: '2026-12-31T10:02:00.000Z', status: 'success', event: 'push', sourceRef: 'dev', sha },
+          { sn: 'cnb-new-round-3', createTime: '2026-12-31T11:00:00.000Z', status: 'pending', event: 'push', sourceRef: 'dev', sha },
+        ],
+      },
+    })
+    expect(parseBuildClaim(withNew, { sha, branch: 'dev', excludeSns: known })?.sn).toBe('cnb-new-round-3')
+  })
+
+  it('不传 excludeSns＝缺省认领语义完全不变（重挂旧构建合法）', () => {
+    expect(parseBuildClaim(mixed, { sha, branch: 'dev' })?.sn).toBe('cnb-old-round-2')
+  })
+
+  it('claimListJson 自检：collectClaimSns 与 parseBuildClaim 同一口径', () => {
+    const text = claimListJson(['cnb-a', 'cnb-b'])
+    const sns = collectClaimSns(text, { sha, branch: 'gate/rerun' })
+    expect(sns).toEqual(new Set(['cnb-a', 'cnb-b']))
   })
 })
 

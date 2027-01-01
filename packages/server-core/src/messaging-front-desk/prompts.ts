@@ -4,11 +4,19 @@
  * 输入 = 当前消息 / 手势信息（none 时为空）/ 项目名片（名称+用途+最近焦点）/
  * 每项目焦点会话+话题摘要 / 最近列表. 输出 = 严格 JSON (JudgeResult) — the
  * model must answer with JSON ONLY; the server validates every id.
+ *
+ * POO-665: a merged batch may carry media (【附件】) and a quote-forward line
+ * (【引用的消息】) — the judge sees them so a media-only message still
+ * lands somewhere sensible (拿不出判断 → 兜底链).
  */
 import type { FrontDeskProjectCard, FrontDeskSessionSummary } from './types.ts'
 
 export interface JudgePromptInput {
   text: string
+  /** POO-665: the batch's media (type/name/error only — never file ids). */
+  attachments?: Array<{ type: string; fileName?: string; error?: string }>
+  /** POO-665: the rendered quote-forward line. */
+  quoteLine?: string
   /** Per project: the session a plain message would continue in. */
   candidates: Array<{
     card: FrontDeskProjectCard
@@ -47,13 +55,28 @@ function describeProject(
 }
 
 export function buildJudgePrompt(input: JudgePromptInput): string {
+  const hasAttachments = (input.attachments?.length ?? 0) > 0
   const lines: string[] = [
     '你是 Polo 的消息前台调度器。用户从聊天软件发来一句话，你要判断它应该落到哪个项目的哪个会话。',
     '',
     '【用户消息】',
-    input.text,
+    // POO-665: a media-only message has no words — say so instead of an
+    // empty user segment (the judge still decides from the attachments).
+    input.text.trim() === '' && hasAttachments ? '（没有文字，只发了附件）' : input.text,
     '',
   ]
+  if (input.quoteLine) {
+    lines.push('【引用的消息】', input.quoteLine, '')
+  }
+  if (hasAttachments) {
+    lines.push('【附件】')
+    for (const attachment of input.attachments!) {
+      const parts = [`- ${attachment.type}`, ...(attachment.fileName ? [`（文件名：${attachment.fileName}）`] : [])]
+      if (attachment.error) parts.push(`（未能接收：${attachment.error}）`)
+      lines.push(parts.join(' '))
+    }
+    lines.push('')
+  }
   if (input.focus) {
     lines.push('【当前焦点会话】', `- ${input.focus.title ?? ''}（会话id：${input.focus.sessionId}，项目id：${input.focus.projectId ?? '无'}）`, '')
   }

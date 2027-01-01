@@ -74,6 +74,7 @@ export { handleConnectorFeishuSearch, handleConnectorFeishuFetch, handleConnecto
 
 // Update Preferences
 export { handleUpdatePreferences } from './update-preferences.ts';
+export { handleMemorySearch, MEMORY_SEARCH_UNAVAILABLE_TEXT } from './memory-search.ts';
 export type { UpdatePreferencesArgs } from './update-preferences.ts';
 
 // Transform Data
@@ -139,3 +140,22 @@ export type { AutomationsCreateArgs, AutomationsUpdateArgs, AutomationsSetEnable
 // POO-552 (U6): send_chat_file
 export { handleSendChatFile } from './chat-file.ts';
 export type { SendChatFileArgs } from '../chat-file-types.ts';
+
+// POO-667 (C0): the 13 capability tool handlers — fail-closed, shared
+// facade contract (ctx.getCapabilityTools), one schema source in
+// ../capability-types.ts.
+export {
+  handleProjectList,
+  handleProjectCreate,
+  handleProjectUpdate,
+  handleProjectArchive,
+  handleProjectRestore,
+  handleProjectMemberList,
+  handleProjectColleagueSearch,
+  handleProjectMemberAdd,
+  handleProjectMemberUpdateRole,
+  handleProjectMemberRemove,
+  handleConnectorFeishuStatus,
+  handleConnectorFeishuConnect,
+  handleConnectorFeishuDisconnect,
+} from './capabilities.ts';

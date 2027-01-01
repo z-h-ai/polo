@@ -24,7 +24,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { OutboundLog } from '../outbound-log'
 import { MessagingGateway } from '../gateway'
-import type { ConnectorChannelDeps, IncomingMessage, PlatformAdapter } from '../types'
+import type { ConnectorChannelDeps, FrontDeskRouteDecision, IncomingMessage, PlatformAdapter } from '../types'
 
 let dir: string
 
@@ -130,7 +130,7 @@ function makeDeps(state: ManagedState): ConnectorChannelDeps {
 
 async function makeGateway(
   deps: ConnectorChannelDeps | undefined,
-  opts: { platform?: 'wechat' | 'telegram'; seedOutbound?: Array<{ messageId: string; sessionId: string }> } = {},
+  opts: { platform?: 'wechat' | 'telegram'; seedOutbound?: Array<{ messageId: string; sessionId: string }>; fastMerge?: boolean } = {},
 ): Promise<{
   gateway: MessagingGateway
   sessionManager: { sendMessage: ReturnType<typeof mock>; getSession: ReturnType<typeof mock> }
@@ -156,6 +156,10 @@ async function makeGateway(
     storageDir: dir,
     ...(deps ? { connectorChannel: deps } : {}),
     onInbound: onInbound as never,
+    // POO-665: tests that push image-only batches (the 10s pair window on
+    // defaults) shrink the windows to real milliseconds so the drain face
+    // resolves instantly.
+    ...(opts.fastMerge ? { merge: { config: { silenceMs: 10, imagePairWaitMs: 20 } } } : {}),
   })
   const adapter = makeFakeAdapter(opts.platform ?? 'wechat')
   // Real lifecycle (P1-1): initialize BEFORE registration, exactly like the
@@ -164,7 +168,14 @@ async function makeGateway(
   gateway.registerAdapter(adapter)
   await gateway.start()
   expect(adapter.handlers).toHaveLength(1)
-  const handle = adapter.handlers[0]!
+  // POO-665: owner messages now pass the merge layer — the test face drains
+  // it so `await handle()` keeps the route-completed semantics (生产路径不
+  // 等待；strangers never enter the layer, so their drain is a no-op).
+  const rawHandle = adapter.handlers[0]!
+  const handle = async (m: IncomingMessage): Promise<void> => {
+    await rawHandle(m)
+    await gateway.drainInboundMerge()
+  }
   return { gateway, sessionManager, adapter, deps, onInbound, handle }
 }
 
@@ -394,5 +405,78 @@ describe('已托管平台（wechat）：主人门与路由', () => {
     await handle(makeMsg({ messageId: 'in-n5-2', channelId: 'other-peer', text: '/etc/hosts 里 localhost 指向哪' }))
     expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
     expect(sessionManager.sendMessage.mock.calls[0]?.[0]).toBe('sess-b')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-665 U2 — the merge layer's position guarantees: strangers / claim
+// codes never enter a window; owner messages DO (and dispatch with the full
+// batch's messageIds); the PAGE-03 flag fires per RAW message, not per batch.
+// ---------------------------------------------------------------------------
+
+import { writeFileSync } from 'node:fs'
+
+describe('managed platform merge layer (POO-665)', () => {
+  function pendingKeys(gateway: MessagingGateway): string[] {
+    return (gateway as unknown as { inboundMerge: { pendingKeys(): string[] } }).inboundMerge.pendingKeys()
+  }
+
+  it('stranger / claim-code messages never enter a merge window (owner gate BEFORE the layer)', async () => {
+    const deps = makeDeps({ owners: [], redeemOk: true, resolvedTarget: 'sess-x' })
+    const { gateway, adapter, sessionManager, handle } = await makeGateway(deps)
+
+    await handle(makeMsg({ senderId: 'wx-s', text: '/claim 123456' }))
+    await handle(makeMsg({ senderId: 'wx-t', text: '你好' }))
+    // No window pending, nothing dispatched into a session.
+    expect(pendingKeys(gateway)).toHaveLength(0)
+    expect(sessionManager.sendMessage).not.toHaveBeenCalled()
+    expect(adapter.sends.some((s) => s.text.includes('认主成功'))).toBe(true)
+    expect(adapter.sends.some((s) => s.text === COPY.strangerReply)).toBe(true)
+  })
+
+  it('owner message enters the window (合并层在认主之后) and dispatches with merged.messageIds; 首条标志 fires per RAW message', async () => {
+    const fdMsgs: IncomingMessage[] = []
+    const deps = makeDeps({ owners: ['wx-owner'], redeemOk: false, resolvedTarget: null })
+    const withDesk: ConnectorChannelDeps = {
+      ...deps,
+      routeWithFrontDesk: mock(async (_ws, _p, msg, _ctx): Promise<FrontDeskRouteDecision> => {
+        fdMsgs.push(msg)
+        return { kind: 'session', sessionId: 'sess-merged' }
+      }),
+    }
+    const { gateway, sessionManager, handle, onInbound } = await makeGateway(withDesk)
+
+    // Burst of two, admitted WITHOUT draining in between: both handle()
+    // calls kick off synchronously, so both admissions land inside the same
+    // window before the first drain resolves.
+    const h1 = handle(makeMsg({ messageId: 'om-1', text: '帮我把这段话翻译成英文' }))
+    const h2 = handle(makeMsg({ messageId: 'om-2', text: '顺便看看今天的天气' }))
+    await h1
+    await h2
+
+    // ONE merged batch reached the route with BOTH ids; the PAGE-03 flag
+    // fired TWICE (per raw message — the batch head carries only om-2).
+    expect(fdMsgs).toHaveLength(1)
+    expect(fdMsgs[0]!.merged?.messageIds).toEqual(['om-1', 'om-2'])
+    expect(fdMsgs[0]!.text).toBe('帮我把这段话翻译成英文\n顺便看看今天的天气')
+    expect(onInbound).toHaveBeenCalledTimes(2)
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    expect(pendingKeys(gateway)).toHaveLength(0)
+  })
+
+  it('the merge layer rides the DEFAULT windows unless GatewayOptions.merge shrinks them; attachments survive the batch (e2e shape)', async () => {
+    const media = join(dir, 'lark-img-pipe.png')
+    writeFileSync(media, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7]))
+    const deps = makeDeps({ owners: ['wx-owner'], redeemOk: false, resolvedTarget: 'sess-media' })
+    const { sessionManager, handle } = await makeGateway(deps, { fastMerge: true })
+    await handle(makeMsg({
+      messageId: 'om-img',
+      text: '',
+      attachments: [{ type: 'photo', fileId: 'img_p', fileName: 'lark-img-pipe.png', localPath: media }],
+    }))
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    const call = sessionManager.sendMessage.mock.calls[0] as unknown as Array<unknown>
+    expect(call[0]).toBe('sess-media')
+    expect(((call[2] ?? []) as Array<{ path?: string }>).some((a) => a.path === media)).toBe(true)
   })
 })

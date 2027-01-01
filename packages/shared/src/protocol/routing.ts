@@ -724,6 +724,26 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.insight.START,
   RPC_CHANNELS.insight.CANCEL,
   RPC_CHANNELS.insight.PROGRESS,
+  // POO-260 U-C11: the personal-memory manage page family — the trusted Admin
+  // session is derived Main-side on every call (never from renderer args) and
+  // the visibility gate reads Main-owned storage, so the whole family is
+  // LOCAL_ONLY like the insight block above it.
+  RPC_CHANNELS.memory.VISIBILITY,
+  RPC_CHANNELS.memory.CAPABILITIES,
+  RPC_CHANNELS.memory.GET_SETTINGS,
+  RPC_CHANNELS.memory.UPDATE_SETTINGS,
+  RPC_CHANNELS.memory.LIST_ENTRIES,
+  RPC_CHANNELS.memory.ENTRY_DETAIL,
+  RPC_CHANNELS.memory.UPDATE_ENTRY,
+  RPC_CHANNELS.memory.TRASH_ENTRY,
+  RPC_CHANNELS.memory.RESTORE_ENTRY,
+  RPC_CHANNELS.memory.RESTORE_ENTRY_VERSION,
+  RPC_CHANNELS.memory.LIST_HISTORY,
+  RPC_CHANNELS.memory.TRASH_HISTORY,
+  RPC_CHANNELS.memory.RESTORE_HISTORY,
+  RPC_CHANNELS.memory.LIST_SUPPRESSIONS,
+  RPC_CHANNELS.memory.RELEASE_SUPPRESSION,
+  RPC_CHANNELS.memory.LIST_ORGANIZE_RUNS,
 
   // productSpace — device-local space selection state and the local runtime
   // execution gate (active executions live on the local session runtime)
@@ -748,6 +768,37 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // Space skill catalog reads run on the local trusted Admin session fence,
   // same boundary as the rest of productSpace.*.
   RPC_CHANNELS.productSpace.LIST_SKILLS,
+
+  // 能力直通 (POO-667 C0): the extAccess family — CLI pairing, capability
+  // catalog, the ONE audited invoke entry, the renderer management channels
+  // and the pushes. Pairing secrets, the pair store and the audit log live
+  // in THIS device's ~/.polo-ai/external-access/ (C1) and the caller-class
+  // policy (renderer / paired / legacy-cli / remote) is enforced Electron
+  // main-side; a remote workspace server has no pair store, so the whole
+  // family must never proxy (plan 调用方策略表, patch 19 — 配对方调 pm:* 、
+  // pc:* 原始通道一律被拒，外部写操作必须走 cap).
+  RPC_CHANNELS.extAccess.PAIR_REQUEST,
+  RPC_CHANNELS.extAccess.PAIR_STATUS,
+  RPC_CHANNELS.extAccess.CAPABILITIES,
+  RPC_CHANNELS.extAccess.INVOKE,
+  RPC_CHANNELS.extAccess.PAIR_RESPOND,
+  RPC_CHANNELS.extAccess.LIST_PAIRS,
+  RPC_CHANNELS.extAccess.REVOKE_PAIR,
+  RPC_CHANNELS.extAccess.SET_ENABLED,
+  RPC_CHANNELS.extAccess.CONFIRM_RESPOND,
+  RPC_CHANNELS.extAccess.AUDIT_TAIL,
+  // Pushes (Main → renderer): same boundary as the channels they mirror.
+  RPC_CHANNELS.extAccess.PAIR_REQUESTED,
+  RPC_CHANNELS.extAccess.PAIR_RESOLVED,
+  RPC_CHANNELS.extAccess.CONFIRM_REQUESTED,
+  RPC_CHANNELS.extAccess.CONFIRM_RESOLVED,
+  RPC_CHANNELS.extAccess.CHANGED,
+
+  // 能力直通 (POO-667 C0): the project-directory refresh push. Fired by C4's
+  // change executors on the LOCAL server that owns the trusted space scope;
+  // like the rest of the pm namespace it re-proves the committed fence
+  // server-side and has no remote consumer.
+  RPC_CHANNELS.projectMembers.CHANGED,
 ])
 
 // ---------------------------------------------------------------------------

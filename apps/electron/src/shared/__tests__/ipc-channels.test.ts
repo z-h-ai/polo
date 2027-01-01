@@ -14,7 +14,8 @@ function flattenValues(obj: Record<string, unknown>): string[] {
 // channel strings exactly (`flattenValues(RPC_CHANNELS).sort()`); to
 // regenerate after adding or renaming channels, rewrite this block from
 // `JSON.stringify(flattenValues(RPC_CHANNELS).sort(), null, 2)`.
-const EXPECTED_CHANNELS: string[] = [
+const EXPECTED_CHANNELS: string[] = (
+[
   "LLM_Connection:changed",
   "LLM_Connection:delete",
   "LLM_Connection:get",
@@ -221,6 +222,21 @@ const EXPECTED_CHANNELS: string[] = [
   "drafts:set",
   "errorReporting:getEnabled",
   "errorReporting:setEnabled",
+  "extAccess:auditTail",
+  "extAccess:capabilities",
+  "extAccess:changed",
+  "extAccess:confirmRequested",
+  "extAccess:confirmResolved",
+  "extAccess:confirmRespond",
+  "extAccess:invoke",
+  "extAccess:listPairs",
+  "extAccess:pairRequest",
+  "extAccess:pairRequested",
+  "extAccess:pairResolved",
+  "extAccess:pairRespond",
+  "extAccess:pairStatus",
+  "extAccess:revokePair",
+  "extAccess:setEnabled",
   "file:convert-legacy-office",
   "file:describeAttachment",
   "file:edit",
@@ -289,6 +305,22 @@ const EXPECTED_CHANNELS: string[] = [
   "memberCircles:list",
   "memberCircles:listMemberships",
   "memberCircles:previewRenewal",
+  "memory:capabilities",
+  "memory:entryDetail",
+  "memory:getSettings",
+  "memory:listEntries",
+  "memory:listHistory",
+  "memory:listOrganizeRuns",
+  "memory:listSuppressions",
+  "memory:releaseSuppression",
+  "memory:restoreEntry",
+  "memory:restoreEntryVersion",
+  "memory:restoreHistory",
+  "memory:trashEntry",
+  "memory:trashHistory",
+  "memory:updateEntry",
+  "memory:updateSettings",
+  "memory:visibility",
   "menu:closeTab",
   "menu:copy",
   "menu:cut",
@@ -491,6 +523,7 @@ const EXPECTED_CHANNELS: string[] = [
   "product-space:stopExecution",
   "product-space:stopSwitchExecutions",
   "product-space:uninstallSkill",
+  "projectMembers:changed",
   "pskill:copySpaceSkillToProject",
   "pskill:create",
   "pskill:decideProposal",
@@ -686,7 +719,7 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:get",
   "workspaces:recoveryTake",
   "workspaces:updateRemote"
-];
+]);
 
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length
 // End auto-generated

@@ -247,6 +247,14 @@ export interface AdminLlmConnectionsResponse {
    */
   compactionAutomation?: boolean;
   /**
+   * POO-260 U-C1: optional personal-memory operational switch (memory app
+   * card + every memory entry point). Leniently parsed by the consumer
+   * (`parsePersonalMemory`) — only the literal `true` enables it; an absent
+   * or malformed field stays off (fail closed, 运营不配即关). Backward
+   * compatible: an older admin never sends the field, which parses as off.
+   */
+  personalMemory?: boolean;
+  /**
    * POO-611: optional official sub-agents roster delivered alongside the
    * compute configuration. Leniently parsed by the consumer
    * (`parseOfficialSubAgents`) — an absent or malformed field counts as "not

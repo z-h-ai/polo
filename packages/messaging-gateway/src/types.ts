@@ -5,6 +5,9 @@
  * messaging-stack logging contracts.
  */
 
+// POO-664 U2: type-only — the optional adapter capability surface.
+import type { ProcessingFeedbackChannel } from './processing-feedback'
+
 // ---------------------------------------------------------------------------
 // Platform types
 // ---------------------------------------------------------------------------
@@ -32,6 +35,33 @@ export interface ConnectorMessagingCopy {
    * Optional — absent falls back to the server-fixed zh-Hans literal.
    */
   unpinAck?: string
+}
+
+/**
+ * POO-665 U0 — the host-side INBOUND media port for one (workspace, platform).
+ * The merge layer's enrichment stage calls it to download an attachment's
+ * bytes and to fetch a quoted message's original content. Optional per deps:
+ * a host without the port degrades to text-only enrichment (the pipeline
+ * skips attachments without a localPath, as today).
+ */
+export interface ConnectorInboundMediaPort {
+  /**
+   * Download ONE attachment. Fills `localPath` on success or sets `error`
+   * (`download_failed` | `too_large`) — NEVER throws (the enrichment stage
+   * must not break the message chain).
+   */
+  downloadAttachment(input: { messageId: string; attachment: IncomingAttachment }): Promise<IncomingAttachment>
+  /**
+   * Fetch the original content of a quoted message. null = not retrievable
+   * (the quote then degrades to id-only). Never throws.
+   */
+  fetchQuotedOriginal?(messageId: string): Promise<QuotedOriginal | null>
+}
+
+/** POO-665 U0: what a quoted message's original carried (best-effort). */
+export interface QuotedOriginal {
+  text?: string
+  attachments?: Array<{ type: 'photo' | 'document'; fileId: string; fileName?: string }>
 }
 
 /**
@@ -99,6 +129,18 @@ export interface ConnectorChannelDeps {
     sessionId: string,
     platform: PlatformType,
   ): Promise<{ text: string; linkUrl?: string } | null>
+  /**
+   * POO-665 U0: the host's INBOUND media port for this platform (download +
+   * quote fetch). null/absent = no media surface — the enrichment stage
+   * passes messages through unchanged.
+   */
+  getInboundMediaPort?(workspaceId: string, platform: PlatformType): ConnectorInboundMediaPort | null
+  /**
+   * POO-665 U0: the host's EXTRA merge-exempt predicate (gestures etc.).
+   * OR-ed with the built-in exempt set (slash / bare number / retry word) —
+   * an exempt message never waits in a merge window.
+   */
+  isMergeExempt?(text: string): boolean
 }
 
 /**
@@ -131,7 +173,19 @@ export interface FrontDeskRouteContext {
  * {@link ConnectorChannelDeps.routeWithFrontDesk} for who acts on each kind.
  */
 export type FrontDeskRouteDecision =
-  | { kind: 'session'; sessionId: string; pin?: boolean }
+  | {
+      kind: 'session'
+      sessionId: string
+      pin?: boolean
+      /**
+       * POO-665 U2/U3: the landing text the gateway must deliver through the
+       * `sendToSession` pipeline (quote-forward line + user text + notes).
+       * Absent = send `msg.text` (the pure-text front desk path, byte
+       * unchanged). Present ⇒ the gateway takes the attachment-bearing
+       * pipeline path so the batch's media actually lands.
+       */
+      text?: string
+    }
   | {
       kind: 'replied'
       /**
@@ -139,10 +193,26 @@ export type FrontDeskRouteDecision =
        * gateway keeps a non-pinned final_only delivery binding for it —
        * the reply-delivery route — without re-arming an inbound bypass
        * (the front desk still sees every next message; 易错 #1 intact).
-       * When the landing differs from the channel's PINNED session the
+       * When the landing DIFFERS from the channel's PINNED session the
        * gateway releases the pin (ROUTE-14: 新开一个/换个话题 不再被钉死).
        */
       landedSessionId?: string
+      /**
+       * POO-664 r2 (P1-1 dispatched): true ⇔ this decision REALLY dispatched
+       * the user's text into `landedSessionId` via sessionPort.sendMessage —
+       * a session event WILL arrive. false ⇔ landing/focus move only (新开
+       * 一个 with empty text, list acks, 选项问句) — no session event can
+       * ever settle the feedback, so the consumer settles immediately.
+       * Absent = an OLD front desk (pre-dispatched) — consumers settle
+       * (向不残留失败; the old behavior never had feedback to strand).
+       */
+      dispatched?: boolean
+      /**
+       * POO-664: true ⇔ the decision ALSO delivered a visible reply text on
+       * the platform (问句/回执 — the question IS a response, FEED-10).
+       * The controller maps it from `decision.reply !== undefined`.
+       */
+      replySent?: boolean
     }
   | { kind: 'unavailable' }
   | { kind: 'passthrough' }
@@ -332,10 +402,37 @@ export interface IncomingMessage {
   quotedText?: string
   timestamp: number
   raw: unknown
+  /**
+   * POO-665 U0 — the merge layer stamps EVERY message it dispatches (single
+   * batches included): `batchId` is the LAST message's id of the batch,
+   * `messageIds` lists every original id in arrival order (664's token
+   * binding settles each one).
+   */
+  merged?: MergedBatchMeta
+  /**
+   * POO-665 U0 — the rendered quote-forward line (七语, from the shared copy
+   * table). The landing text composes it as the FIRST line; gesture matching
+   * never sees it.
+   */
+  quoteLine?: string
+  /**
+   * POO-665 U0 — model-face notes (zh-Hans literals, NOT i18n) for media the
+   * model cannot see (failed downloads, voice/sticker/video). Composed into
+   * the landing text AFTER the user's own words.
+   */
+  attachmentNotes?: string[]
+}
+
+/** POO-665 U0: one dispatched merge batch's identity. */
+export interface MergedBatchMeta {
+  /** The batch's LAST message id. */
+  batchId: string
+  /** Every original message id, arrival order. */
+  messageIds: string[]
 }
 
 export interface IncomingAttachment {
-  type: 'photo' | 'document' | 'voice' | 'video' | 'audio'
+  type: 'photo' | 'document' | 'voice' | 'video' | 'audio' | 'sticker' | 'other'
   fileId: string
   fileName?: string
   mimeType?: string
@@ -348,6 +445,28 @@ export interface IncomingAttachment {
    * dropped by the router.
    */
   localPath?: string
+  /**
+   * POO-665 U0: `'quote'` = this attachment belongs to the QUOTED message
+   * (fetched via fetchQuotedOriginal). It ingests into the session so the
+   * model sees the quoted image/file, but the background ARCHIVE leg skips
+   * it (首次到达已归档 — re-archiving would fire a 同名改名 receipt).
+   */
+  role?: 'quote'
+  /**
+   * POO-665 U0: why this attachment has no localPath. `'unsupported'` =
+   * the platform reports a kind Polo cannot process (voice/video/sticker) —
+   * the message still routes (the model gets a note) and the 10s image-pair
+   * window is NOT armed for it.
+   */
+  error?: 'unsupported' | 'download_failed' | 'too_large' | 'prepare_timeout'
+  /**
+   * POO-665 (实现注记): the ORIGINAL message id this attachment rode in on.
+   * A merge batch dispatches under the LAST message's id, but a platform
+   * resource key is scoped to its own message — the download must address
+   * the attachment's source message, not the batch's head. Absent (legacy
+   * adapters) → the batch message's id is used, as the Plan's literal shape.
+   */
+  sourceMessageId?: string
 }
 
 export interface SentMessage {
@@ -450,6 +569,14 @@ export interface PlatformAdapter {
 
   /** Webhook handler for headless server (Telegram only). */
   handleWebhook?(request: Request): Promise<Response>
+
+  /**
+   * POO-664 U2: the OPTIONAL processing-feedback surface (飞书表情 / 微信
+   * 正在输入). Absent → the coordinator treats the platform as 无表现
+   * (企微/钉钉 today). Every method swallows its own failures — the
+   * feedback must never block the message main chain.
+   */
+  processingFeedback?: ProcessingFeedbackChannel
 }
 
 // ---------------------------------------------------------------------------

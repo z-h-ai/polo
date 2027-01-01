@@ -12,7 +12,7 @@ import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
 import { SurfaceLeaveDismiss } from './SurfaceLeaveDismiss'
 import { useTabShell } from '@/context/TabShellContext'
-import { CONNECTOR_TAB_ID, type TabInstance } from '../../../shared/tab-browser-types'
+import { CONNECTOR_TAB_ID, MEMORY_TAB_ID, type TabInstance } from '../../../shared/tab-browser-types'
 
 /**
  * POO-486 U0: the connector market rides a DYNAMIC import (same discipline
@@ -22,6 +22,15 @@ import { CONNECTOR_TAB_ID, type TabInstance } from '../../../shared/tab-browser-
  */
 const ConnectorMarketView = lazy(() =>
   import('@/components/connectors/ConnectorMarketView').then(m => ({ default: m.ConnectorMarketView })),
+)
+
+/**
+ * POO-260 U-C11: the personal-memory manage page rides the same dynamic-import
+ * discipline as the connector market above — the page (its data plumbing
+ * included) must not enter the first-screen static closure.
+ */
+const MemoryManagePage = lazy(() =>
+  import('@/components/memory/MemoryManagePage').then(m => ({ default: m.MemoryManagePage })),
 )
 
 interface TabContentProps {
@@ -81,7 +90,15 @@ function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
               <ConnectorMarketView />
             </Suspense>
           )
-          : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
+          : tab.id === MEMORY_TAB_ID
+            ? (
+              // POO-260 U-C11: `polo://memory` is a marker URL (same discipline
+              // as the connector) — the manage page is a pure React surface.
+              <Suspense fallback={null}>
+                <MemoryManagePage />
+              </Suspense>
+            )
+            : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
     </div>
   )
 }

@@ -86,7 +86,15 @@ export interface ConnectorOwner {
  * whole row (disconnect), never on its own.
  */
 export interface ConnectorMessagingState {
-  state: 'starting' | 'ready' | 'unavailable'
+  /**
+   * POO-664: `reconnecting` = a TRANSIENT channel interruption inside the
+   * connected row (feishu consumer restart backoff / bus bounce, wecom
+   * bounded reconnect window, wechat worker respawn) — the card must show
+   * 「连接中断，正在重连」 instead of pretending online. The boot paths never
+   * write it (a fresh process starts on 'starting' → 'ready'), so the value
+   * never survives a restart.
+   */
+  state: 'starting' | 'ready' | 'unavailable' | 'reconnecting'
   /** ISO timestamp of the first accepted owner message (PAGE-03 flag). */
   firstInboundAt?: string
 }

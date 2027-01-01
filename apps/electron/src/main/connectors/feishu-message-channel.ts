@@ -149,6 +149,125 @@ export interface FeishuInboundEvent {
   replyToMessageId?: string
   /** Raw chat_type when the envelope carried one ('p2p' expected). */
   chatType?: string
+  /**
+   * POO-665 U5: the media the event carries (RESOURCE KEYS ONLY — the
+   * download happens in the gateway's enrichment stage, never here: the
+   * consumer stays synchronous so 664's 表情 can fire on arrival).
+   */
+  attachments?: Array<{ type: 'photo' | 'document'; fileId: string; fileName?: string }>
+  /**
+   * POO-665 U5: kinds Polo cannot process (voice/video/sticker/other) — the
+   * gateway answers one honest sentence instead of silently swallowing.
+   */
+  unsupported?: Array<'voice' | 'video' | 'sticker' | 'other'>
+}
+
+/** One extracted media resource key (photo = image_key, document = file_key). */
+export interface FeishuResourceKey {
+  type: 'photo' | 'document'
+  fileId: string
+  fileName?: string
+}
+
+/**
+ * POO-665 U5 — the ONE resource-key extraction table (U6's quote fetch
+ * reuses it, 一处事实一个识别器). Three content shapes, all tolerated:
+ *   1. JSON: `{"image_key":"img_…"}` / `{"file_key":"file_…","file_name":"…"}`
+ *   2. rendered markers: `<image key="img_…"/>` / `<file key="file_…" name="…"/>`
+ *   3. bare keys: `img_[A-Za-z0-9_]+` / `file_[A-Za-z0-9_]+`
+ */
+export function extractResourceKeys(content: string): FeishuResourceKey[] {
+  const out: FeishuResourceKey[] = []
+  const seen = new Set<string>()
+  const push = (type: 'photo' | 'document', fileId: string, fileName?: string): void => {
+    if (!fileId || seen.has(fileId)) return
+    seen.add(fileId)
+    out.push({ type, fileId, ...(fileName !== undefined ? { fileName } : {}) })
+  }
+  const trimmed = content.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      const imageKey = str(parsed['image_key'])
+      if (imageKey) push('photo', imageKey)
+      const fileKey = str(parsed['file_key'])
+      if (fileKey) push('document', fileKey, str(parsed['file_name']) ?? undefined)
+    } catch {
+      // Not JSON — the marker/bare scans below still apply.
+    }
+  }
+  for (const match of content.matchAll(/<image\s+key="([^"]+)"/g)) push('photo', match[1]!)
+  for (const match of content.matchAll(/<file\s+key="([^"]+)"(?:\s+name="([^"]*)")?/g)) {
+    push('document', match[1]!, match[2] || undefined)
+  }
+  if (out.length === 0) {
+    // POO-666 U8 立证修复（run1b H03 四次真机失败）：Feishu v3 图片键含连字符
+    // （img_v3_0218u_<uuid 带连字符>），裸键扫描的字符类不带 `-` 时在第一个
+    // 连字符处截断——产品拿半截键调 resources-download，CLI 恒 exit 4
+    // （234003 File not in msg），四次 download_failed 全是这一刀。
+    // 事件内容为格式化串（[Image: …]）时 JSON 分支不命中，走的就是这里。
+    const img = content.match(/img_[A-Za-z0-9_-]+/)
+    if (img) push('photo', img[0].replace(/-+$/, ''))
+    const file = content.match(/file_[A-Za-z0-9_-]+/)
+    if (file) push('document', file[0].replace(/-+$/, ''))
+  }
+  return out
+}
+
+/** The declared Feishu message_type → the Polo-side unsupported kind. */
+const DECLARED_UNSUPPORTED: Record<string, 'voice' | 'video' | 'sticker' | 'other'> = {
+  audio: 'voice',
+  media: 'video',
+  sticker: 'sticker',
+}
+
+/** The content string the event carried (JSON text or object serialization). */
+function rawEventContent(event: Record<string, unknown>): string | null {
+  const content = event['content']
+  if (typeof content === 'string') return content
+  if (content && typeof content === 'object') return JSON.stringify(content)
+  return null
+}
+
+/**
+ * POO-665 U5: parse one event's content into (text | media keys | unsupported
+ * kinds). `message_type` drives when present (missing → infer from the
+ * content's keys; no keys → today's text behavior, byte-identical). Text/
+ * post/interactive keep the legacy text extraction.
+ */
+function parseEventContent(event: Record<string, unknown>): {
+  text: string
+  attachments: FeishuResourceKey[]
+  unsupported: Array<'voice' | 'video' | 'sticker' | 'other'>
+} {
+  const declared = str(event['message_type']) ?? undefined
+  const raw = rawEventContent(event)
+  if (declared === 'image' || declared === 'file' || (declared === undefined && raw !== null)) {
+    const keys = raw !== null ? extractResourceKeys(raw) : []
+    const wantPhotos = declared === 'image'
+      || (declared === undefined && keys.some(key => key.type === 'photo'))
+    const wantFiles = declared === 'file'
+      || (declared === undefined && keys.length > 0 && keys.every(key => key.type === 'document'))
+    if (wantPhotos) {
+      return { text: '', attachments: keys.filter(key => key.type === 'photo'), unsupported: [] }
+    }
+    if (wantFiles) {
+      return { text: '', attachments: keys.filter(key => key.type === 'document'), unsupported: [] }
+    }
+    // A declared image/file whose content yields no key: empty text (never
+    // route the raw JSON/markers as user words).
+    if (declared === 'image' || declared === 'file') {
+      return { text: '', attachments: [], unsupported: [] }
+    }
+  }
+  if (declared !== undefined && DECLARED_UNSUPPORTED[declared] !== undefined) {
+    return { text: '', attachments: [], unsupported: [DECLARED_UNSUPPORTED[declared]!] }
+  }
+  // 其余非 text/post/interactive 的已知类型 → other (如实回「还没法看」).
+  if (declared !== undefined && !['text', 'post', 'interactive'].includes(declared)) {
+    return { text: '', attachments: [], unsupported: ['other'] }
+  }
+  return { text: extractEventText(event), attachments: [], unsupported: [] }
 }
 
 /**
@@ -196,18 +315,26 @@ export function mapConsumeLine(line: string, seen: Set<string>): FeishuInboundEv
   const senderId = str(event['sender_id'])
   if (!senderId) return null
 
-  const replyTo = str(event['reply_to']) ?? str(event['root_id']) ?? undefined
+  const replyTo = str(event['reply_to'])
+    ?? str(event['root_id'])
+    // POO-665 U5: 零成本兜底 — some envelopes carry the direct parent instead.
+    ?? str(event['parent_id'])
+    ?? str(event['upper_message_id'])
+    ?? undefined
   const senderName = str(event['sender_name']) ?? undefined
 
+  const media = parseEventContent(event)
   return {
     channelId: senderId,
     messageId,
     senderId,
     ...(senderName ? { senderName } : {}),
-    text: extractEventText(event),
+    text: media.text,
     timestamp: extractEventTimestamp(event),
     ...(replyTo ? { replyToMessageId: replyTo } : {}),
     ...(chatType ? { chatType } : {}),
+    ...(media.attachments.length > 0 ? { attachments: media.attachments } : {}),
+    ...(media.unsupported.length > 0 ? { unsupported: media.unsupported } : {}),
   }
 }
 
@@ -299,6 +426,21 @@ export class FeishuMessageConsumer {
   private restartRound = 0
   /** POO-576 review: monotonic exit counter — lets a watcher tell WHICH exit it already handled. */
   private exitSeqCounter = 0
+  /**
+   * POO-664 U5: the per-process readiness signal — fired at most once by
+   * {@link markReady} so the orchestrator can flip the row's 'reconnecting'
+   * back to 'ready' (the consumer never spoke 'ready' before this; the
+   * feishu-connector-driver.test.ts pins :461's 'unavailable' contract,
+   * which stays untouched).
+   */
+  private readyReported = false
+  /**
+   * POO-678: a ready line that landed before `opts.onState` existed — the
+   * state seam is wired late (post-await in the orchestrator's adoptChannel),
+   * and the one-shot signal must be HELD, not dropped, until
+   * {@link flushPendingReady} replays it.
+   */
+  private pendingReadyFlush = false
 
   constructor(options: FeishuMessageConsumerOptions) {
     this.opts = options
@@ -348,6 +490,54 @@ export class FeishuMessageConsumer {
   }
 
   /**
+   * POO-664 U5: report readiness AT MOST ONCE PER PROCESS — from the CLI's
+   * stderr ready line AND from the first successfully dispatched inbound
+   * event (a restart whose stderr line was missed still proves liveness by
+   * delivering an event). The orchestrator's handleChannelState('ready')
+   * uses it to flip 'reconnecting' → 'ready' and send the one-shot recovery
+   * notice. A backoff RESTART spawns a fresh process — start() resets the
+   * flag so the restarted consumer can report ready again (the reconnecting
+   * row must come back).
+   */
+  private markReady(): void {
+    if (this.readyReported) return
+    this.readyReported = true
+    // POO-678 (CNB 门禁实钉): the ready line can land BEFORE the orchestrator
+    // wires `opts.onState` — the connect path's adoptChannel wires the state
+    // seam only AFTER an await (registerExternalAdapter), and on Linux the
+    // first spawn's immediate `[event] ready` stderr chunk is delivered inside
+    // that window (gate cnb-skb-1kb8d3hri trace: `markReady fired
+    // onState=undefined`). Dropping the one-shot signal left the row on
+    // 'starting' forever — hold it; wireConsumerExitHandler flushes once the
+    // seam exists.
+    if (this.opts.onState) {
+      try {
+        this.opts.onState('ready')
+      } catch {
+        // A broken state callback must not kill the consumer.
+      }
+      return
+    }
+    this.pendingReadyFlush = true
+  }
+
+  /**
+   * POO-678: flush a ready that fired before the state seam was wired
+   * (see markReady). Idempotent — a second call is a no-op; when nothing
+   * was held this is a no-op too. Callers: the orchestrator's
+   * wireConsumerExitHandler, right after it assigns `opts.onState`.
+   */
+  flushPendingReady(): void {
+    if (!this.pendingReadyFlush) return
+    this.pendingReadyFlush = false
+    try {
+      this.opts.onState?.('ready')
+    } catch {
+      // Same tolerance as markReady.
+    }
+  }
+
+  /**
    * POO-576 review: the spawn env for THIS spawn — ensureEnv (rebuild a
    * cleaned entry) wins over the construction-time snapshot.
    */
@@ -381,6 +571,12 @@ export class FeishuMessageConsumer {
     // tail — a tail carried over from a previous run would classify this
     // run's exit by the LAST run's output.
     this.outputTail = ''
+    // POO-664 U5: a fresh PROCESS may report ready again (the restart after
+    // a transient exit is what flips 'reconnecting' back to 'ready').
+    this.readyReported = false
+    // POO-678: a pre-wiring hold belongs to the DEAD process — the restarted
+    // child reports its own ready (never replay a stale hold).
+    this.pendingReadyFlush = false
     this.log.info('feishu message consumer started', { event: 'feishu_consumer_started' })
 
     const admitTail = (chunk: Buffer | string): void => {
@@ -396,6 +592,9 @@ export class FeishuMessageConsumer {
       if (readySignaled) return
       if (/\[event\]\s+ready\b/.test(chunk)) {
         readySignaled = true
+        // POO-664 U5: the stderr readiness line is also the row's honest
+        // 'ready' signal (reconnecting → ready recovery rides it).
+        this.markReady()
         try {
           this.opts.onReady?.()
         } catch {
@@ -581,7 +780,15 @@ export class FeishuMessageConsumer {
       event: 'feishu_inbound',
       channelId: event.channelId,
       messageId: event.messageId,
+      // POO-666 U8 引用链观测：reply_to 映射与原始消费行尾部落盘——网页版回复
+      // 的 reply 字段形状两次实测不一致（第一次带、重做不带），留痕定位映射缺口。
+      replyToMessageId: event.replyToMessageId ?? null,
+      rawLineTail: line.slice(-400),
     })
+    // POO-664 U5: a delivered event proves the channel is serving even when
+    // the stderr readiness line was missed (restart edge) — same once-per-
+    // process 'ready' report.
+    this.markReady()
     try {
       this.opts.onEvent(event)
     } catch (err) {

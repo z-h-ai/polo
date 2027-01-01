@@ -9,6 +9,7 @@ import {
   Bell,
   Bot,
   Building2,
+  Globe,
   Info,
   Keyboard,
   LockKeyhole,
@@ -36,6 +37,8 @@ export const AboutIcon = ({ className }: IconProps) => <Info className={classNam
 export const AppSettingsIcon = ({ className }: IconProps) => <Settings className={className} />
 export const AccountSecurityIcon = ({ className }: IconProps) => <ShieldCheck className={className} />
 export const PermissionGrantsIcon = ({ className }: IconProps) => <LockKeyhole className={className} />
+// POO-670 C3: the globe reads as「外部访问」— access reaching beyond this device.
+export const ExternalAccessSettingsIcon = ({ className }: IconProps) => <Globe className={className} />
 export const AppearanceIcon = ({ className }: IconProps) => <Palette className={className} />
 export const InputIcon = ({ className }: IconProps) => <Keyboard className={className} />
 export const ToolsSettingsIcon = ({ className }: IconProps) => <Wrench className={className} />
@@ -61,6 +64,7 @@ export const SETTINGS_ICONS: Record<SettingsSubpage, React.ComponentType<IconPro
   'sub-agents': SubAgentsSettingsIcon,
   about: AboutIcon,
   'permission-grants': PermissionGrantsIcon,
+  'external-access': ExternalAccessSettingsIcon,
   appearance: AppearanceIcon,
   input: InputIcon,
   tools: ToolsSettingsIcon,

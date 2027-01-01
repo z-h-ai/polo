@@ -220,6 +220,102 @@ polo listen <channel>
 
 For a TLS server, use a `wss://` URL and optionally `--tls-ca <path>`.
 
+## External access (Polo capabilities)
+
+A paired terminal can call Polo capabilities directly — the same audited
+surface the conversation uses. Pairing is approved in the desktop app
+(Settings › 外部访问), every call is audited to
+`~/.polo-ai/external-access/audit.jsonl`, and the master switch in the app
+pauses all paired callers immediately.
+
+### `polo pair`
+
+Ask the running Polo App to pair this terminal. The CLI generates a local
+secret (only its SHA-256 is uploaded), the app shows an approval card, and on
+approval the credentials are written to `~/.polo-ai/external-access/cli-pair.json`
+(`0600`). Pending requests expire after 5 minutes; at most 3 wait at once.
+
+```bash
+polo pair                       # name defaults to user@host
+polo pair --name "work laptop"  # self-reported label on the approval card
+polo pair --approve-timeout 120 # approval wait (default 300s; the 5-min request TTL bounds it)
+polo pair --json                # {ok, pairId, name, workspaceId, pairedAt}
+```
+
+### `polo unpair`
+
+Revoke the pairing server-side and delete the local credentials. When the App
+is not running (or the server no longer knows the pairing), the local file is
+still removed with a note on stderr; both cases exit `0`.
+
+```bash
+polo unpair
+polo unpair --json   # {ok, pairId, serverRevoked}
+```
+
+### `polo cap list`
+
+List the capability catalog. Works unpaired (discovery token, read-only).
+Default rows are the exposed, CLI-callable capabilities; `--all` also lists
+not-yet-exposed placeholders. `--json` prints the machine-readable rows
+(each row's `summary` is rendered through the locale catalog from the
+structured `summaryKey`).
+
+```bash
+polo cap list
+polo cap list --all --json
+```
+
+### `polo cap <id>`
+
+Invoke one capability through the paired connection. stdout always carries
+exactly one `CapabilityInvokeResult` JSON document; failures are a single
+error JSON on stderr. High-risk capabilities raise an approval card in the
+app — the CLI holds the connection and waits for the verdict.
+
+```bash
+polo cap project.list
+polo cap project.create --args '{"name":"季度OKR整理","purpose":"对齐"}'
+polo cap project.create -a name=季度OKR整理 -a purpose=对齐   # -a overrides --args keys
+polo cap connector.feishu.connect --wait                      # poll the manifest's completion probe
+polo cap connector.feishu.connect --confirm-timeout 300       # approval window 1..600s (default 150)
+polo cap library.upload -a projectId=proj-1 -a filePath=/tmp/x.md -a onConflict=replace
+```
+
+- `--workspace <id>`: declare the target workspace. The server rejects the
+  call when it differs from the active workspace
+  (`EXT_ACCESS_WORKSPACE_REQUIRED`); without the flag the call lands in the
+  active workspace.
+- `--wait`: only valid where the manifest defines a completion probe
+  (currently `connector.feishu.connect` → `connector.feishu.status`). stdout
+  carries only the final probe result; connection loss during the wait
+  surfaces as `POLO_NOT_RUNNING`. `--wait-timeout <s>` bounds the wait
+  (default 180s).
+
+### Exit codes (external access commands)
+
+| Result | Code |
+|---|---:|
+| Success | `0` |
+| Transport/internal error | `1` |
+| Usage, unknown capability, bad args | `2` |
+| Pairing needed, revoked, expired, or handshake rejected | `3` |
+| Polo unavailable (not running / version mismatch) | `4` |
+| Denied or policy refusal (kill switch, confirm denied/timeout, workspace mismatch, rate limit) | `5` |
+| Business failure (conflict, service error passthrough) | `6` |
+
+### Paired turns (polo send)
+
+A message sent with `polo send` from a paired terminal runs as a **paired
+headless turn**: the server stamps the turn with the pairing identity, the
+session's capability tools stay armed, and every capability the model invokes
+is re-authorized per call — the master switch or a revoke stops the
+mid-flight turn's subsequent calls immediately. High-risk capabilities in a
+paired turn confirm through the same app-level card as direct CLI calls
+(120-second window; no answer counts as a denial), and the audit line
+attributes the call to the pairing (`cli-turn` source with the pair
+id/name).
+
 ## Standalone execution authority
 
 The bundled one-shot runtime supports user-owned connections. Before listening,

@@ -53,7 +53,8 @@ const {
   removeConnectorInstance,
 } = await import('@polo-ai/shared/connectors/storage')
 const { connectorInstanceKey } = await import('@polo-ai/shared/connectors')
-const { feishuHomeDirName, feishuHomeRootForTests } = await import('../connectors/feishu-driver')
+const { feishuHomeDirName, feishuHomeRootForTests, instanceCliEnv } = await import('../connectors/feishu-driver')
+const { FeishuMessageConsumer } = await import('../connectors/feishu-message-channel')
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount, resetProductSpaceExecutionRegistryForTests } = await import('@polo-ai/server-core/runtime/product-space-executions')
 const { setTrustedProductSpaceAccountProvider } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
 const { enableDiagLog, onDiagEvent } = await import('@polo-ai/shared/diagnostics')
@@ -188,6 +189,8 @@ function writeChannelCli(): void {
   process.env.U7_DRYRUN_NETPERM = join(TEMP_CONFIG_DIR, 'dryrun-netperm')
   process.env.U7_PERMANENT_SEEN = join(TEMP_CONFIG_DIR, 'permanent-seen')
   process.env.U7_STATUS_READY = join(TEMP_CONFIG_DIR, 'status-ready')
+  process.env.U7_REACT_CNT = join(TEMP_CONFIG_DIR, 'react-cnt')
+  process.env.U7_FLAP_CNT = join(TEMP_CONFIG_DIR, 'flap-cnt')
   writeFileSync(join(dir, 'lark-cli'), `#!/bin/sh
 echo "args: $*" >> "$U7_CALL_LOG"
 if [ "$1 $2 $3" = "auth status --json" ]; then
@@ -195,9 +198,47 @@ if [ "$1 $2 $3" = "auth status --json" ]; then
   exit 0
 fi
 if [ "$1" = "im" ]; then
+  # POO-665 U6: the media verbs. +messages-resources-download writes a PNG
+  # to the CWD-relative --output; +messages-mget answers the envelope in
+  # $U7_MGET_JSON (absent = a miss); a --file/--image send answers om-file.
+  if [ "$2" = "+messages-resources-download" ]; then
+    prev=""
+    out=""
+    for a in "$@"; do
+      if [ "$prev" = "--output" ]; then out="$a"; fi
+      prev="$a"
+    done
+    printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' | base64 -d > "$out"
+    echo "{\"ok\":true,\"data\":{\"saved_path\":\"$(pwd)/$out\",\"size_bytes\":70}}"
+    exit 0
+  fi
+  if [ "$2" = "+messages-mget" ]; then
+    if [ -n "$U7_MGET_JSON" ] && [ -f "$U7_MGET_JSON" ]; then
+      cat "$U7_MGET_JSON"
+    else
+      echo '{"ok":true,"data":{"items":[]}}'
+    fi
+    exit 0
+  fi
+  if [ "$2 $3" = "reactions create" ]; then
+    # POO-664 U3: the reaction surface — a unique reaction_id per create.
+    n=$(cat "$U7_REACT_CNT" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "$U7_REACT_CNT"
+    echo "args: $*" >> "$U7_CALL_LOG"
+    echo "{\"ok\":true,\"data\":{\"reaction_id\":\"rid-$n\"}}"
+    exit 0
+  fi
   echo "im-send: $*" >> "$U7_CALL_LOG"
   cat > /dev/null
-  echo '{"ok":true,"data":{"message_id":"om-welcome"}}'
+  case "$*" in
+    *--file*|*--image*)
+      echo '{"ok":true,"data":{"message_id":"om-file"}}'
+      ;;
+    *)
+      echo '{"ok":true,"data":{"message_id":"om-welcome"}}'
+      ;;
+  esac
   exit 0
 fi
 if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
@@ -246,6 +287,24 @@ if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   if [ "$FAKE_CONSUME_MODE" = "auth-crash" ]; then
     echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
     exit 3
+  fi
+  # POO-664 U5: transient FLAP mode — each of the first $U7_FLAP_MAX spawns
+  # goes ready then dies a network-shaped death ~0.3s later (the row must go
+  # 'reconnecting' and come back); every later spawn is healthy.
+  if [ "$FAKE_CONSUME_MODE" = "transient-flap" ]; then
+    n=$(cat "$U7_FLAP_CNT" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "$U7_FLAP_CNT"
+    echo '[event] ready event_key=im.message.receive_v1' >&2
+    sleep 0.3
+    if [ "$n" -le "\${U7_FLAP_MAX:-1}" ]; then
+      echo 'consume: read ECONNRESET' >&2
+      exit 1
+    fi
+    if read _; then :; fi
+    if [ -n "$U7_CONSUME_EOF_DELAY" ]; then sleep "$U7_CONSUME_EOF_DELAY"; fi
+    echo "stdin-eof" >> "$U7_CALL_LOG"
+    exit 0
   fi
   echo '[event] ready event_key=im.message.receive_v1' >&2
   if read _; then :; fi
@@ -308,8 +367,11 @@ beforeEach(() => {
   rmSync(join(TEMP_CONFIG_DIR, 'dryrun-deny'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'permanent-seen'), { force: true })
+  rmSync(join(TEMP_CONFIG_DIR, 'flap-cnt'), { force: true })
+  rmSync(join(TEMP_CONFIG_DIR, 'react-cnt'), { force: true })
   delete process.env.U7_DRYRUN_DELAY
   delete process.env.U7_CONSUME_EOF_DELAY
+  delete process.env.FAKE_CONSUME_MODE
   diagRecords.length = 0
   currentPushes = []
 })
@@ -341,12 +403,17 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
     // under load — poll for the im-send line instead of a fixed sleep.
     await eventuallyU7(() => readLog().split('\n').some(l => l.startsWith('im-send:')))
 
-    // Row merged: owner + messaging starting (the ready stamp rides the
-    // driver hook path in production).
+    // Row merged: owner + messaging (POO-664 U5 行为变更: the consumer's
+    // readiness now ALSO stamps the row honestly — the orchestrator wires
+    // `onState` on the connect path (manageExits gate), so the fake CLI's
+    // `[event] ready` line flips the row 'starting' → 'ready'. Poll for the
+    // settled value; the old pin ('starting') described the pre-U5 gap
+    // where nothing observed consumer readiness on this path).
     const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
     expect(row?.status).toBe('connected')
     expect(row?.owner?.ids).toEqual(['ou_owner', 'uid_owner'])
-    expect(row?.messaging?.state).toBe('starting')
+    await eventuallyU7(() => readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state === 'ready')
+    expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state).toBe('ready')
 
     // The gateway-side adapter registered for the workspace.
     expect(registryDouble.registered).toEqual([{ workspaceId: WORKSPACE_ID, platform: 'lark' }])
@@ -363,6 +430,39 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
 
     // Clean up the live channel for the next test.
     await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+  }, 30_000)
+
+  test('POO-678: ready 先于 onState 接线到达 → 挂起待冲刷（一次性信号不丢，connect 路径首 spawn 实钉）', async () => {
+    configure()
+    writeChannelCli()
+    // The CNB-real window, modelled deterministically: a consumer whose state
+    // seam is ABSENT at construction — the fake CLI's immediate `[event] ready`
+    // stderr line fires while `opts.onState` does not exist (the orchestrator
+    // wires it only after adoptChannel's await). The signal must be HELD, and
+    // wireConsumerExitHandler's flush must replay exactly once.
+    const consumer = new FeishuMessageConsumer({
+      ctx: { cliPath: getFeishuConnectorDriver().resolveCliPath(), home: TEMP_CONFIG_DIR, env: instanceCliEnv(TEMP_CONFIG_DIR) },
+      onEvent: () => {},
+      logger: LEAF_LOGGER as never,
+    })
+    try {
+      consumer.start()
+      await eventuallyU7(() => readLog().includes('args: event consume'))
+      const seen: Array<'ready' | 'unavailable'> = []
+      ;(consumer as unknown as { opts: { onState?: (state: 'ready' | 'unavailable') => void } }).opts.onState =
+        (state) => { seen.push(state) }
+      // Deterministic under BOTH interleavings: if the ready line already
+      // landed pre-wiring it is held and this flush replays it; if the chunk
+      // is still in flight the (now present) seam receives the direct
+      // markReady delivery. Exactly ONE 'ready' either way.
+      consumer.flushPendingReady()
+      await Bun.sleep(50)
+      expect(seen).toEqual(['ready'])
+      consumer.flushPendingReady()
+      expect(seen).toEqual(['ready'])
+    } finally {
+      await consumer.stop()
+    }
   }, 30_000)
 
   test('无主人不欢迎：outcome.owner 缺省 → 无 im-send；行保持无 owner', async () => {
@@ -977,3 +1077,203 @@ function dirTree(root: string): Record<string, number> {
   walk(root)
   return out
 }
+
+// ---------------------------------------------------------------------------
+// POO-664 U5 — 断线不装在线（FEED-06/07/08）：运行中瞬时退出 → 行
+// reconnecting；再 ready → 行 ready + 恰一条恢复说明；10 分钟冷却内第二次
+// 抖动 → 不发第二条；bounce → 同一恢复路径；启动恢复 → 零说明。
+// ---------------------------------------------------------------------------
+describe('feishu channel honesty (POO-664 U5)', () => {
+  test('运行中两次抖动：行两度 reconnecting→ready，恢复说明恰好一条（FEED-07+08 冷却）', async () => {
+    configure()
+    writeChannelCli()
+    // Two flaps, then healthy — the second recovery lands INSIDE the 10-min
+    // cooldown, so the notice must NOT repeat.
+    process.env.FAKE_CONSUME_MODE = 'transient-flap'
+    process.env.U7_FLAP_MAX = '2'
+    // A pre-owned row: no welcome — every im-send line is a recovery notice.
+    connectedRow({ owner: { ids: ['ou_owner'], source: 'connect_identity', claimedAt: new Date().toISOString() } })
+    const orchestrator = getFeishuChannelOrchestrator()
+    await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
+    const rowState = (): string | undefined =>
+      readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state
+    const noticeCount = (): number =>
+      readLog().split('\n').filter(l => l.startsWith('im-send:')).length
+
+    // First process ready → the honest 'ready' stamp.
+    await eventuallyU7(() => rowState() === 'ready')
+    expect(noticeCount()).toBe(0)
+    // Flap 1 (~0.3s): transient exit → 'reconnecting' (FEED-06, 不装在线).
+    await eventuallyU7(() => rowState() === 'reconnecting')
+    // The backoff restart (~1s) → ready again + EXACTLY ONE recovery notice.
+    await eventuallyU7(() => rowState() === 'ready', 15_000)
+    await eventuallyU7(() => noticeCount() >= 1, 10_000)
+    expect(noticeCount()).toBe(1)
+    // Flap 2 within the cooldown: reconnecting → ready again, still ONE line.
+    await eventuallyU7(() => rowState() === 'reconnecting', 15_000)
+    await eventuallyU7(() => rowState() === 'ready', 15_000)
+    await Bun.sleep(600)
+    expect(noticeCount()).toBe(1)
+    // The diag trail: two reconnecting entries, two recoveries, one noticeSent.
+    const reconnecting = diagRecords.filter(r => r.event === 'connector_channel_reconnecting')
+    const recovered = diagRecords.filter(r => r.event === 'connector_channel_recovered')
+    expect(reconnecting.length).toBeGreaterThanOrEqual(2)
+    expect(recovered.length).toBeGreaterThanOrEqual(2)
+    expect(recovered.filter(r => r.noticeSent === true)).toHaveLength(1)
+    await orchestrator.stopAllChannels()
+  }, 40_000)
+
+  test('bus bounce：行 reconnecting→ready + 恰一条恢复说明（新通道首个 ready 走同一恢复逻辑）', async () => {
+    configure()
+    writeChannelCli()
+    connectedRow({ owner: { ids: ['ou_owner'], source: 'connect_identity', claimedAt: new Date().toISOString() } })
+    const orchestrator = getFeishuChannelOrchestrator()
+    await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
+    const rowState = (): string | undefined =>
+      readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state
+    const noticeCount = (): number =>
+      readLog().split('\n').filter(l => l.startsWith('im-send:')).length
+    await eventuallyU7(() => rowState() === 'ready')
+    expect(noticeCount()).toBe(0)
+
+    // Drive the bounce through its real entry (same determinism as journey C1).
+    const channel = orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })
+    expect(channel).toBeDefined()
+    await bounceOf(orchestrator, channel)
+    // The bounce wrote 'reconnecting' BEFORE the respawn; the NEW channel's
+    // first ready flips it back and sends the ONE notice (FEED-07).
+    await eventuallyU7(() => rowState() === 'ready', 15_000)
+    await eventuallyU7(() => noticeCount() >= 1, 10_000)
+    expect(noticeCount()).toBe(1)
+    await orchestrator.stopAllChannels()
+  }, 40_000)
+
+  test('启动恢复：starting→ready，零 reconnecting、零说明（残留 reconnecting 行被覆盖）', async () => {
+    configure()
+    writeChannelCli()
+    // A row LEFT reconnecting by the previous process — the boot restore
+    // must overwrite it (never survive a restart) and never speak.
+    connectedRow({
+      owner: { ids: ['ou_owner'], source: 'connect_identity', claimedAt: new Date().toISOString() },
+      messaging: { state: 'reconnecting', firstInboundAt: new Date().toISOString() },
+    })
+    // The instance home must EXIST (a gone home means the orphan-cleanup
+    // reset path, not a restore).
+    const home = join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu')))
+    mkdirSync(home, { recursive: true })
+    const orchestrator = getFeishuChannelOrchestrator()
+    await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    const rowState = (): string | undefined =>
+      readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')?.messaging?.state
+    await eventuallyU7(() => rowState() === 'ready')
+    expect(readLog().split('\n').filter(l => l.startsWith('im-send:'))).toHaveLength(0)
+    expect(diagRecords.filter(r => r.event === 'connector_channel_reconnecting')).toHaveLength(0)
+    expect(diagRecords.filter(r => r.event === 'connector_channel_recovered')).toHaveLength(0)
+    await orchestrator.stopAllChannels()
+  }, 30_000)
+})
+
+// ---------------------------------------------------------------------------
+// POO-665 U6 — the channel's media face: toIncoming mapping (keys only +
+// unsupported stubs), the media port's CLI verbs, and the adapter's sendFile
+// delegation.
+// ---------------------------------------------------------------------------
+
+describe('feishu channel media (POO-665 U6)', () => {
+  const PNG_DATA = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64',
+  )
+
+  test('toIncoming 映射: 附件只带键 + sourceMessageId；unsupported 变 error 桩', () => {
+    const orchestrator = getFeishuChannelOrchestrator()
+    const toIncoming = (orchestrator as unknown as {
+      toIncoming: (event: unknown) => { attachments?: Array<Record<string, unknown>>; text: string }
+    }).toIncoming.bind(orchestrator)
+
+    const withMedia = toIncoming({
+      channelId: 'ou_owner', messageId: 'om_img', senderId: 'ou_owner',
+      text: '', timestamp: 1,
+      attachments: [{ type: 'photo', fileId: 'img_k1' }, { type: 'document', fileId: 'file_k1', fileName: '表.xlsx' }],
+    }) as { attachments?: Array<Record<string, unknown>>, unsupported?: unknown }
+    expect(withMedia.attachments).toEqual([
+      { type: 'photo', fileId: 'img_k1', sourceMessageId: 'om_img' },
+      { type: 'document', fileId: 'file_k1', fileName: '表.xlsx', sourceMessageId: 'om_img' },
+    ])
+
+    const withUnsupported = toIncoming({
+      channelId: 'ou_owner', messageId: 'om_voice', senderId: 'ou_owner',
+      text: '', timestamp: 1,
+      unsupported: ['voice', 'sticker'],
+    }) as { attachments?: Array<Record<string, unknown>> }
+    expect(withUnsupported.attachments).toEqual([
+      { type: 'voice', fileId: 'om_voice', sourceMessageId: 'om_voice', error: 'unsupported' },
+      { type: 'sticker', fileId: 'om_voice', sourceMessageId: 'om_voice', error: 'unsupported' },
+    ])
+
+    const plain = toIncoming({
+      channelId: 'ou_owner', messageId: 'om_txt', senderId: 'ou_owner',
+      text: '普通话', timestamp: 1,
+    }) as { attachments?: unknown }
+    expect('attachments' in plain).toBe(false)
+  })
+
+  test('media port: downloadAttachment 走 CLI 回 localPath；fetchQuotedOriginal 走 mget；非 lark/无通道 → null', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    mkdirSync(join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu'))), { recursive: true })
+    process.env.U7_MGET_JSON = join(TEMP_CONFIG_DIR, 'mget.json')
+    writeFileSync(process.env.U7_MGET_JSON, JSON.stringify({
+      ok: true,
+      data: { items: [{ message_id: 'om_q', msg_type: 'text', content: JSON.stringify({ text: '被引用的原话' }) }] },
+    }))
+    try {
+      await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+      await eventuallyU7(() => orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE }) !== undefined)
+      const port = orchestrator.mediaPortFor(WORKSPACE_ID, 'lark')
+      expect(port).not.toBeNull()
+      expect(orchestrator.mediaPortFor(WORKSPACE_ID, 'wechat')).toBeNull()
+
+      const downloaded = await port!.downloadAttachment({ messageId: 'om_dl', attachment: { type: 'photo', fileId: 'img_t1' } })
+      expect(downloaded.localPath).toBeDefined()
+      expect((downloaded as { localPath?: string }).localPath!.includes('lark-')).toBe(true)
+      rmSync((downloaded as { localPath: string }).localPath, { force: true })
+
+      expect(await port!.fetchQuotedOriginal!('om_q')).toEqual({ text: '被引用的原话' })
+    } finally {
+      delete process.env.U7_MGET_JSON
+      await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    }
+  }, 30_000)
+
+  test('adapter sendFile 委托 → im +messages-send --file ./名 → om-file', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    mkdirSync(join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu'))), { recursive: true })
+    try {
+      await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+      await eventuallyU7(() => registryDouble.slots.get(WORKSPACE_ID) !== undefined)
+      const adapter = registryDouble.slots.get(WORKSPACE_ID) as unknown as {
+        sendFile: (channelId: string, file: Buffer, filename: string, caption?: string) => Promise<{ messageId: string }>
+        capabilities: { media?: { inbound: string[]; outboundImage: boolean; outboundFile: boolean } }
+      }
+      // The capability face is declared on the bridged adapter.
+      expect(adapter.capabilities.media).toEqual({ inbound: ['photo', 'document'], outboundImage: true, outboundFile: true })
+      const sent = await adapter.sendFile('ou_peer', PNG_DATA, '报告.xlsx', '给你')
+      expect(sent.messageId).toBe('om-file')
+      await eventuallyU7(() => readLog().includes('--file ./报告.xlsx'))
+    } finally {
+      await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    }
+  }, 30_000)
+
+  test('mediaPortFor: 未连接通道的 workspace → null（enrichment 原样放行）', () => {
+    configure()
+    const orchestrator = getFeishuChannelOrchestrator()
+    expect(orchestrator.mediaPortFor('ws-none', 'lark')).toBeNull()
+  })
+})

@@ -30,16 +30,17 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
  * the new scope's own tabs hydrate (Review R33 fail-closed boundary).
  */
 
-import { useInsertionEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useInsertionEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, Plug, RefreshCw, Settings, X } from "lucide-react"
+import { Brain, ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, Plug, RefreshCw, Settings, X } from "lucide-react"
 import { useAtomValue, useStore } from "jotai"
 import { sessionMetaMapAtom } from "@/atoms/sessions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
 import { useOptionalClientPage } from "@/context/ClientPageContext"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
 import { useAdminPaymentHandoff } from "@/hooks/useAdminPaymentHandoff"
+import { useBellProjectDirectory } from "@/hooks/use-bell-project-directory"
 import { useTabShell } from "@/context/TabShellContext"
 import { navigate, routes } from "@/lib/navigate"
 import { cn } from "@/lib/utils"
@@ -60,7 +61,7 @@ import {
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
-import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, CONNECTOR_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
+import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, CONNECTOR_TAB_ID, HOME_TAB_ID, MEMORY_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
 import { NotificationBell } from "./NotificationBell"
 import { UserAvatar } from "@/components/identity/UserAvatar"
@@ -84,6 +85,11 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   // `polo://connector` never yields a favicon, so the icon is NEVER empty.
   if (tab.id === CONNECTOR_TAB_ID) {
     return <Plug className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
+  }
+  // POO-260 U-C11: the memory manage page tab shows the Brain mark —
+  // `polo://memory` never yields a favicon (same marker-URL discipline).
+  if (tab.id === MEMORY_TAB_ID) {
+    return <Brain className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
   }
   // POO-259 (review F10): production CSP `img-src` allows https:/data: but
   // NOT http: — a mask image fed from an http: admin origin (dev/self-hosted)
@@ -383,9 +389,6 @@ export function TopBar() {
   // per space (the same pmListProjects read the home grid uses), fetched on
   // first unresolved row and applied on arrival (the panel re-renders with
   // the names when the read lands).
-  const [bellProjectNames, setBellProjectNames] = useState<Map<string, string>>(() => new Map())
-  const bellDirectorySpaceRef = useRef<string | null>(null)
-  const bellDirectoryLoadingRef = useRef(false)
   // POO-586 (恢复双入口, review P0-1 修订): the 「已归档」 tab badge is a
   // POPOVER trigger — the only restore entry that works from EVERY surface
   // (the badge renders wherever the tab strip does, including inside another
@@ -412,29 +415,11 @@ export function TopBar() {
   const homeTabButtonRef = useRef<HTMLButtonElement | null>(null)
   const unarchiveInFlightRef = useRef(false)
   const jotaiStore = useStore()
-  const ensureBellProjectDirectory = () => {
-    const live = visibleProductSpaceRef.current
-    const active = live?.activeProductSpace
-    if (!live || !active) return
-    const spaceKey = `${live.accountId}:${live.activeProductSpaceId}`
-    if (bellDirectoryLoadingRef.current || bellDirectorySpaceRef.current === spaceKey) return
-    bellDirectoryLoadingRef.current = true
-    const scope = active.kind === "enterprise"
-      ? { accountId: live.accountId, productSpaceId: live.activeProductSpaceId, organizationEnterpriseId: active.enterpriseId }
-      : { accountId: live.accountId, productSpaceId: live.activeProductSpaceId }
-    window.electronAPI.pmListProjects(scope)
-      .then((response) => {
-        const names = new Map<string, string>()
-        for (const project of response.projects) names.set(project.id, project.name)
-        bellDirectorySpaceRef.current = spaceKey
-        setBellProjectNames(names)
-      })
-      .catch(() => {
-        // A failed directory read stays retryable (no spaceKey commit) — the
-        // next unresolved row fires another read; rows keep the session name.
-      })
-      .finally(() => { bellDirectoryLoadingRef.current = false })
-  }
+  // POO-670 review P3: the bell's lazily-fetched per-space directory (state +
+  // ensure + the directory_changed subscription) moved to
+  // useBellProjectDirectory — the extraction is verbatim except the in-flight
+  // invalidation race fix (the「待重取」dirty marker) documented there.
+  const { bellProjectNames, ensureBellProjectDirectory } = useBellProjectDirectory(visibleProductSpaceRef)
   const resolveProjectNameForBell = (projectId?: string): string | null | undefined => {
     if (!projectId) return null
     const tab = openTabs.find((candidate) => candidate.type === "project" && candidate.project?.projectId === projectId)

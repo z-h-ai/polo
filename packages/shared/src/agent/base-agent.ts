@@ -493,6 +493,18 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowPlanModeRequest = false;
   /**
+   * POO-667 C0: per-turn capability flag — whether this turn exposes the 13
+   * Polo capability tools (project lifecycle, member management, Feishu
+   * connector lifecycle). C0 ships the pass-through plumbing ONLY — the
+   * SessionManager arms it per turn with computeCapabilityToolsEligibility
+   * in C1, so the default false (fail closed) keeps every existing
+   * consumer's tool set byte-for-byte unchanged. Visibility only: every
+   * call is re-authorized behind the per-call facade
+   * (ctx.getCapabilityTools), and plan mode refuses writes there before any
+   * confirmation card.
+   */
+  allowPoloCapabilities = false;
+  /**
    * POO-533 (B1): the sub-activity event seam. The delegate coordinator
    * emits the brain's tool_start/tool_result events ONLY through this hook;
    * it MUST NOT call SessionManager.sendEvent directly (that pushes the
@@ -547,6 +559,20 @@ export abstract class BaseAgent implements AgentBackend {
    * factory; null/absent = the connector_* handlers fail closed.
    */
   protected readonly getConnectorTools: (() => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null) | null;
+  /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): host-injected per-call
+   * re-authorized capability facade factory (from
+   * {@link BackendConfig.getCapabilityTools}). Same fail-closed discipline:
+   * null/absent = the 13 capability_* handlers fail closed with plain words.
+   */
+  protected readonly getCapabilityTools: (() => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null) | null;
+  /**
+   * POO-260 U-C6: host-injected per-call re-authorized personal-memory
+   * channel facade factory (from {@link BackendConfig.getPersonalMemoryChannel}).
+   * Same fail-closed discipline as {@link getProjectContext}: null/absent =
+   * the memory channel is not effective and the handlers keep legacy behavior.
+   */
+  protected readonly getPersonalMemoryChannel: (() => import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null) | null;
   /**
    * The processing generation of the turn whose events this agent is
    * currently processing. Injected by the SessionManager at every turn start
@@ -819,6 +845,12 @@ export abstract class BaseAgent implements AgentBackend {
     // POO-486 U2: the connector facade factory — same host-injected,
     // fail-closed discipline as getProjectContext.
     this.getConnectorTools = config.getConnectorTools ?? null;
+    // POO-667 C0 (C7-D1): the capability facade factory — same host-injected,
+    // fail-closed discipline as getConnectorTools.
+    this.getCapabilityTools = config.getCapabilityTools ?? null;
+    // POO-260 U-C6: the personal-memory channel facade factory — same
+    // host-injected, fail-closed discipline as getProjectContext.
+    this.getPersonalMemoryChannel = config.getPersonalMemoryChannel ?? null;
 
     // Initialize core modules
     // PermissionManager: handles permission evaluation, mode management, and command whitelisting
@@ -1947,7 +1979,18 @@ ${formattedMessages}
    * @param prompt - The prompt to send
    * @returns The model's response text, or null if completion fails
    */
-  abstract runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null>;
+  /**
+   * P1-3（裁决④）：可选 onUsage——后端尽力回报单次补全的用量（取不到时
+   * 回 null，绝不算成功计费）；runHeadlessCompletion 借它把花费落到 D13
+   * 内部记录与 batch cost 信封（政策 4 花费落盘）。
+   */
+  abstract runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null>;
 
   /**
    * Execute an LLM query using the agent's auth infrastructure.

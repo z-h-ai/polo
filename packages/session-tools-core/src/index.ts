@@ -244,6 +244,68 @@ export type {
   ConnectorToolsFacade,
 } from './connector-tools-types.ts';
 
+// 能力直通 (POO-667 C0): the capability tool contract leaf — tool names +
+// shared zod schemas (CLI / handler / executor share ONE copy), the facade
+// and result types. The wire mirror lives in @polo-ai/shared
+// protocol/types.ts (equality type-pinned there); this package never
+// imports @polo-ai/shared.
+export {
+  CAPABILITY_TOOL_NAMES,
+  CAPABILITY_TOOL_NAME_SET,
+  PROJECT_LIST_TOOL_NAME,
+  PROJECT_CREATE_TOOL_NAME,
+  PROJECT_UPDATE_TOOL_NAME,
+  PROJECT_ARCHIVE_TOOL_NAME,
+  PROJECT_RESTORE_TOOL_NAME,
+  PROJECT_MEMBER_LIST_TOOL_NAME,
+  PROJECT_COLLEAGUE_SEARCH_TOOL_NAME,
+  PROJECT_MEMBER_ADD_TOOL_NAME,
+  PROJECT_MEMBER_UPDATE_ROLE_TOOL_NAME,
+  PROJECT_MEMBER_REMOVE_TOOL_NAME,
+  CONNECTOR_FEISHU_STATUS_TOOL_NAME,
+  CONNECTOR_FEISHU_CONNECT_TOOL_NAME,
+  CONNECTOR_FEISHU_DISCONNECT_TOOL_NAME,
+  ProjectListArgsSchema,
+  ProjectCreateArgsSchema,
+  ProjectUpdateArgsSchema,
+  ProjectArchiveArgsSchema,
+  ProjectRestoreArgsSchema,
+  ProjectMemberListArgsSchema,
+  ProjectColleagueSearchArgsSchema,
+  ProjectMemberAddArgsSchema,
+  ProjectMemberUpdateRoleArgsSchema,
+  ProjectMemberRemoveArgsSchema,
+  ConnectorFeishuStatusArgsSchema,
+  ConnectorFeishuConnectArgsSchema,
+  ConnectorFeishuDisconnectArgsSchema,
+  LibrarySearchArgsSchema,
+  LibraryReadArgsSchema,
+  LibraryListArgsSchema,
+  LibraryUploadArgsSchema,
+  LIBRARY_UPLOAD_ON_CONFLICTS,
+} from './capability-types.ts';
+export type {
+  CapabilityInvokeResult,
+  CapabilityToolsFacade,
+  ProjectListArgs,
+  ProjectCreateArgs,
+  ProjectUpdateArgs,
+  ProjectArchiveArgs,
+  ProjectRestoreArgs,
+  ProjectMemberListArgs,
+  ProjectColleagueSearchArgs,
+  ProjectMemberAddArgs,
+  ProjectMemberUpdateRoleArgs,
+  ProjectMemberRemoveArgs,
+  ConnectorFeishuStatusArgs,
+  ConnectorFeishuConnectArgs,
+  ConnectorFeishuDisconnectArgs,
+  LibrarySearchArgs,
+  LibraryReadArgs,
+  LibraryListArgs,
+  LibraryUploadArgs,
+} from './capability-types.ts';
+
 export type {
   ProjectContextSearchHit,
   ProjectContextLineFileRef,
@@ -271,6 +333,17 @@ export type {
   UploadProjectFilesArgs,
   UploadProjectFilesResult,
 } from './project-context-types.ts';
+
+// POO-260 U-C6: the personal-memory channel facade + outcome shapes.
+export type {
+  PersonalMemoryChannelFacade,
+  MemoryRememberItem,
+  MemoryRememberItemResult,
+  MemoryRememberOutcome,
+  MemoryForgetOutcome,
+  MemorySearchToolHit,
+  MemorySearchToolOutcome,
+} from './memory-types.ts';
 
 // Chat transfer result markers + app-decision payload (POO-331 S3 / POO-332 T3)
 export {
@@ -423,6 +496,21 @@ export {
 export {
   // SubmitPlan
   handleSubmitPlan,
+  // POO-667 C0: the 13 capability tool handlers (fail-closed via
+  // ctx.getCapabilityTools; one schema source in capability-types.ts).
+  handleProjectList,
+  handleProjectCreate,
+  handleProjectUpdate,
+  handleProjectArchive,
+  handleProjectRestore,
+  handleProjectMemberList,
+  handleProjectColleagueSearch,
+  handleProjectMemberAdd,
+  handleProjectMemberUpdateRole,
+  handleProjectMemberRemove,
+  handleConnectorFeishuStatus,
+  handleConnectorFeishuConnect,
+  handleConnectorFeishuDisconnect,
   // POO-566 D4: the proactive plan-mode request (name + schema ride the
   // handler module; re-exported here from the handlers barrel)
   handleRequestPlanMode,
@@ -554,6 +642,9 @@ export {
   SESSION_SAFE_ALLOWED_TOOL_NAMES,
   SESSION_SAFE_BLOCKED_TOOL_NAMES,
   SESSION_TOOL_REGISTRY,
+  // POO-667 C0: the closed complement of the 13 capability tools — CI
+  // requires every registry tool to carry a capabilityId or appear here.
+  NON_CAPABILITY_SESSION_TOOLS,
   // Filtered helper views
   getSessionToolDefs,
   getSessionToolNames,

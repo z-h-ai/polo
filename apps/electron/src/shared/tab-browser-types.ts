@@ -184,9 +184,27 @@ export const CONNECTOR_APP_DEFINITION: AppDefinition = {
   order: 1,
 }
 
+// POO-260 U-C11: the third built-in — the personal-memory manage page
+// (「记忆」tab). Same discipline as the connector: `polo://memory` is a marker
+// URL, never a webview location; the manage page is a pure React surface
+// routed by the constant tab id in TabContent. capabilities-as-apps：内置
+// 应用＝原生页、全空间共享（不进目录、不按空间分档）。
+export const MEMORY_APP_ID = 'memory'
+export const MEMORY_TAB_ID = MEMORY_APP_ID
+
+export const MEMORY_APP_DEFINITION: AppDefinition = {
+  id: MEMORY_APP_ID,
+  name: '记忆',
+  url: 'polo://memory',
+  type: 'builtin',
+  createdAt: 0,
+  order: 2,
+}
+
 export const BUILTIN_APP_DEFINITIONS: AppDefinition[] = [
   POLO_APP_DEFINITION,
   CONNECTOR_APP_DEFINITION,
+  MEMORY_APP_DEFINITION,
 ]
 
 export const BUILTIN_APP_IDS = new Set(BUILTIN_APP_DEFINITIONS.map((a) => a.id))
@@ -233,6 +251,16 @@ export const CONNECTOR_TAB: TabInstance = {
   appId: CONNECTOR_APP_ID,
   type: 'webapp',
   title: '连接器',
+}
+
+/** POO-260 U-C11: the singleton memory manage page tab. Its title rides the
+ * i18n (`memory.app.tabTitle`) like the connector's, so a restored tab
+ * displays in the CURRENT language. It persists (restore keeps it). */
+export const MEMORY_TAB: TabInstance = {
+  id: MEMORY_TAB_ID,
+  appId: MEMORY_APP_ID,
+  type: 'webapp',
+  title: '记忆',
 }
 
 /** Stable tab id for a project tab — re-entering the same project focuses

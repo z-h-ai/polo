@@ -348,7 +348,8 @@ describe('SA-C6-05 缓存键：清单变→键变；不变→同键；未武装�
       allowDingtalkConnectorTools: false, allowWecomConnectorTools: false,
       projectFilesWritable: true, allowFileEditAt: false, allowProjectAutomations: false,
       allowHostTools: false, allowDelegate, allowChatFileSend: false,
-      allowPlanModeRequest: false, renderUiCatalogKey: '', officialSubAgentsKey,
+      allowPlanModeRequest: false, allowPoloCapabilities: false,
+      allowMemoryTools: false, renderUiCatalogKey: '', officialSubAgentsKey,
     });
   }
 
@@ -400,8 +401,12 @@ describe('SA-C6-05 缓存键：清单变→键变；不变→同键；未武装�
 // POO-614 review R4 缓存键前缀金样（改前字面量进仓）
 // ---------------------------------------------------------------------------
 
-/** POO-614 review R4 金样：改前（无 ::sa- 段）缓存键字面量，逐字节录自基线探针输出。 */
-const BEFORE_CACHE_KEY_LITERAL = 'sa-sample-session::/tmp/sa-ws/sessions/sa-sample-session::rui-0::gui-1::gap-0::goal-0::pctx-0::cntf-0::cntdk-0::cntw-0::pfw-1::fea-0::pa-0::host-0::dlg-1::cfs-0::pmr-0::cat-stat-card,table';
+/** POO-614 review R4 金样：改前（无 ::sa- 段）缓存键字面量，逐字节录自基线探针输出。
+ * POO-667 C0：模板按卡在 ::pmr- 与 ::cat- 之间追加 ::cap-<0|1> 段（13 个能力
+ * 工具的每回合门入键）——金样随之更新；除此之外任何段名/顺序/分隔漂移仍断。
+ * POO-260 U-C6：同一区间再追加 ::mem-<0|1> 段（memory_search 的每回合门入键），
+ * 金样同录两段；段序 ::pmr- → ::cap- → ::mem- → ::cat-。 */
+const BEFORE_CACHE_KEY_LITERAL = 'sa-sample-session::/tmp/sa-ws/sessions/sa-sample-session::rui-0::gui-1::gap-0::goal-0::pctx-0::cntf-0::cntdk-0::cntw-0::pfw-1::fea-0::pa-0::host-0::dlg-1::cfs-0::pmr-0::cap-0::mem-0::cat-stat-card,table';
 
 describe('POO-614 review R4：现缓存键＝改前键字面量 + ::sa-<签名>', () => {
   it('同字段键恰为金样前缀接 ::sa- 段；模板任何无意识改动（段名/顺序/分隔）都断', () => {
@@ -414,7 +419,9 @@ describe('POO-614 review R4：现缓存键＝改前键字面量 + ::sa-<签名>'
       allowDingtalkConnectorTools: false, allowWecomConnectorTools: false,
       projectFilesWritable: true, allowFileEditAt: false, allowProjectAutomations: false,
       allowHostTools: false, allowDelegate: true, allowChatFileSend: false,
-      allowPlanModeRequest: false, renderUiCatalogKey: 'stat-card,table', officialSubAgentsKey: sig,
+      allowPlanModeRequest: false, allowPoloCapabilities: false,
+      allowMemoryTools: false,
+      renderUiCatalogKey: 'stat-card,table', officialSubAgentsKey: sig,
     });
     expect(key).toBe(`${BEFORE_CACHE_KEY_LITERAL}::sa-${sig}`);
   });

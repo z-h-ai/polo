@@ -549,6 +549,31 @@ export const RPC_CHANNELS = {
     /** Main → renderer push: { state: reading|thinking|done|capped|empty|failed, source? }. */
     PROGRESS: 'insight:progress',
   },
+  // POO-260 U-C11 — the personal-memory manage page (管理面): LOCAL_ONLY
+  // channels; the trusted Admin session is derived Main-side on every call
+  // (never from renderer arguments) and the MemoryAdminClient rides it. Every
+  // reply is a STRUCTURED outcome ({ok:true,data}|{ok:false,code,message}) —
+  // pm_* codes ride the body so the renderer can map them to copy (失败三分
+  // 语义保持：故障绝不折叠成空列表，见 handlers/memory.ts 头注)。
+  memory: {
+    /** Cheap local-only gate: {visible:boolean}（已登录＋运营开；不发网络）。 */
+    VISIBILITY: 'memory:visibility',
+    CAPABILITIES: 'memory:capabilities',
+    GET_SETTINGS: 'memory:getSettings',
+    UPDATE_SETTINGS: 'memory:updateSettings',
+    LIST_ENTRIES: 'memory:listEntries',
+    ENTRY_DETAIL: 'memory:entryDetail',
+    UPDATE_ENTRY: 'memory:updateEntry',
+    TRASH_ENTRY: 'memory:trashEntry',
+    RESTORE_ENTRY: 'memory:restoreEntry',
+    RESTORE_ENTRY_VERSION: 'memory:restoreEntryVersion',
+    LIST_HISTORY: 'memory:listHistory',
+    TRASH_HISTORY: 'memory:trashHistory',
+    RESTORE_HISTORY: 'memory:restoreHistory',
+    LIST_SUPPRESSIONS: 'memory:listSuppressions',
+    RELEASE_SUPPRESSION: 'memory:releaseSuppression',
+    LIST_ORGANIZE_RUNS: 'memory:listOrganizeRuns',
+  },
   productSpace: {
     LIST: 'product-space:list',
     CATALOG: 'product-space:catalog',
@@ -788,6 +813,11 @@ export const RPC_CHANNELS = {
     // the diag-log write is main-only, and the list gate requires the Main
     // fence already committed to the target space.
     ENSURE_DEFAULT_PROJECT: 'pm:ensureDefaultProject',
+    // 能力直通 (POO-667 C0): the project directory refresh push. Payload
+    // ProjectMembersChangedEvent (patch 32); C4's change executors send it
+    // after every successful mutation, C3's bridge consumes it. LOCAL_ONLY
+    // like the rest of the namespace (see routing.ts).
+    CHANGED: 'projectMembers:changed',
   },
   // Member apps (POO-205, Q7/Q11): each space's "我的应用" area. Member-private
   // uploads (visibility `member`), publish to the current space (enterprise
@@ -1145,6 +1175,46 @@ export const RPC_CHANNELS = {
     PIN_CONNECTOR_CHANNEL: 'messaging:pinConnectorChannel',
     UNPIN_CONNECTOR_CHANNEL: 'messaging:unpinConnectorChannel',
     LIST_CONNECTOR_PINS: 'messaging:listConnectorPins',
+  },
+  // 能力直通 (POO-667 C0): the external-access (extAccess) family — CLI
+  // pairing, the capability catalog and the ONE audited invoke entry, plus
+  // the renderer management/confirmation channels. ALL LOCAL_ONLY (see
+  // routing.ts): pairing secrets, the pair store and the audit log live in
+  // this device's ~/.polo-ai/external-access/ (C1); none of it can ever be
+  // served by a remote workspace server. Channel names per patch 36; the
+  // full payload contract lives in protocol/types.ts. C0 registers the
+  // contract only — handlers arrive with C1.
+  extAccess: {
+    // CLI → server: open a pairing request (5-min TTL, one-shot, ≤3 pending).
+    PAIR_REQUEST: 'extAccess:pairRequest',
+    // CLI → server: poll one pairing request's status.
+    PAIR_STATUS: 'extAccess:pairStatus',
+    // CLI → server: the capability catalog (works unpaired; read-only list).
+    CAPABILITIES: 'extAccess:capabilities',
+    // paired CLI → server: the ONLY capability execution entry (audited,
+    // caller-classified, high-risk confirms). 10-min RPC ceiling (types.ts).
+    INVOKE: 'extAccess:invoke',
+    // Renderer only: approve/deny a pending pairing request.
+    PAIR_RESPOND: 'extAccess:pairRespond',
+    // Renderer only: the pair store read (enabled flag + records, no secrets).
+    LIST_PAIRS: 'extAccess:listPairs',
+    // Renderer (any pair) / paired (itself only): revoke one pairing.
+    REVOKE_PAIR: 'extAccess:revokePair',
+    // Renderer only: the global external-access kill switch.
+    SET_ENABLED: 'extAccess:setEnabled',
+    // Renderer only: answer ONE pending high-risk confirmation.
+    CONFIRM_RESPOND: 'extAccess:confirmRespond',
+    // Renderer only: the audit tail (≤200 lines) for the settings page.
+    AUDIT_TAIL: 'extAccess:auditTail',
+    // Pushes (Main → renderer). pairRequested/confirmRequested/changed → all;
+    // pairResolved/confirmResolved → all (裁决 5: every overlay self-closes
+    // on the corresponding resolved; first answer wins, idempotent).
+    PAIR_REQUESTED: 'extAccess:pairRequested',
+    PAIR_RESOLVED: 'extAccess:pairResolved',
+    CONFIRM_REQUESTED: 'extAccess:confirmRequested',
+    CONFIRM_RESOLVED: 'extAccess:confirmResolved',
+    /** No payload — any-pair-store mutation nudge (re-render the page). */
+    CHANGED: 'extAccess:changed',
   },
 } as const
 

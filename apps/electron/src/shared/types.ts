@@ -1841,6 +1841,41 @@ export interface ElectronAPI {
   // outcome (held / held-by-other / unavailable / forbidden / released) —
   // downgrades ride the return value, never a throw with details.
   pcEditLease(input: import('@polo-ai/shared/protocol').PcEditLeaseInput): Promise<import('@polo-ai/shared/protocol').PcEditLeaseResult>
+
+  // POO-260 U-C11: the personal-memory manage page family. Handlers answer
+  // STRUCTURED outcomes — {ok:true,data} | {ok:false,code,message} — so the
+  // renderer branches on the shape (pm_* codes ride the body; 失败三分由
+  // main handler 保：故障绝不折叠成空列表).
+  memoryVisibility(): Promise<{ visible: boolean }>
+  memoryCapabilities(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryCapabilities } | { ok: false; code: string; message: string }>
+  memoryGetSettings(): Promise<{ ok: true; data: { enabled: boolean } } | { ok: false; code: string; message: string }>
+  memoryUpdateSettings(input: { enabled: boolean }): Promise<{ ok: true; data: { enabled: boolean } } | { ok: false; code: string; message: string }>
+  memoryListEntries(input: {
+    q?: string
+    category?: 'preference' | 'ongoing' | 'lesson' | 'background'
+    layer?: 'global' | 'project'
+    status?: 'active' | 'archived' | 'trashed'
+    cursor?: string
+    limit?: number
+  }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryListResponse } | { ok: false; code: string; message: string }>
+  memoryEntryDetail(input: { entryId: string }): Promise<{
+    ok: true
+    data: {
+      entry: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto
+      versions: { contentVersion?: number; items: Array<Record<string, unknown>> }
+      related: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto[]
+    }
+  } | { ok: false; code: string; message: string }>
+  memoryUpdateEntry(input: { entryId: string; title?: string; body?: string; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
+  memoryTrashEntry(input: { entryId: string; expectedRevision: number }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryRestoreEntry(input: { entryId: string; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
+  memoryRestoreEntryVersion(input: { entryId: string; version: number; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
+  memoryListHistory(input: { q?: string; sinceDays?: number; cursor?: string; limit?: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryHistoryListResponse } | { ok: false; code: string; message: string }>
+  memoryTrashHistory(input: { digestId: string }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryRestoreHistory(input: { digestId: string }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryHistoryDigestDto } | { ok: false; code: string; message: string }>
+  memoryListSuppressions(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemorySuppressionDto[] } | { ok: false; code: string; message: string }>
+  memoryReleaseSuppression(input: { suppressionId: string }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryListOrganizeRuns(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryOrganizeRunDto[] } | { ok: false; code: string; message: string }>
   pcUploadFile(input: import('@polo-ai/shared/protocol').PcUploadFileInput): Promise<import('@polo-ai/shared/protocol').PcCompleteUploadResponse>
   // POO-385: the upload engine — ONE streamed size+sha256 pass in the MAIN
   // process (the renderer never whole-reads a file to hash it), a cancel for
@@ -1990,6 +2025,37 @@ export interface ElectronAPI {
 
   // Negotiated R3 space list (POO-196 D6, retained) — account-scoped.
   pmListProductSpacesR3(input: import('@polo-ai/shared/protocol').PmListProductSpacesR3Input): Promise<import('@polo-ai/shared/protocol').PmProductSpacesListR3Response>
+
+  // 能力直通 (POO-667 C0): the external-access (extAccess) renderer surface.
+  // Six methods + six listeners, all LOCAL_ONLY; the CLI-only channels
+  // (pairRequest/pairStatus/capabilities/invoke) deliberately have no
+  // renderer entry — they are addressed by the paired CLI. Payload types are
+  // the patch-36 contract in @polo-ai/shared/protocol; handlers arrive with
+  // C1 (the C0 card lands the contract rows only).
+  /** Approve/deny ONE pending pairing request (renderer authority). */
+  extAccessPairRespond(pairId: string, allow: boolean): Promise<{ ok: true }>
+  /** The pair store read: global enabled flag + records — never secrets. */
+  extAccessListPairs(): Promise<{ enabled: boolean; pairs: import('@polo-ai/shared/protocol').PairRecord[] }>
+  /** Revoke one pairing. Renderers may revoke ANY pair; a paired CLI only itself (handler-checked). */
+  extAccessRevokePair(pairId: string): Promise<{ ok: true }>
+  /** The global external-access kill switch (off = refuse new pairs, pause all pairs). */
+  extAccessSetEnabled(enabled: boolean): Promise<{ ok: true; enabled: boolean }>
+  /** Answer ONE pending high-risk confirmation. `accepted:false` = already settled or unknown id. */
+  extAccessConfirmRespond(requestId: string, allow: boolean): Promise<{ ok: true; accepted: boolean }>
+  /** The audit tail (≤200 lines) for the settings page; `filePath` is the server-resolved real audit path (review P2-4 — never guessed renderer-side). */
+  extAccessAuditTail(limit?: number): Promise<import('@polo-ai/shared/protocol').AuditTailResponse>
+  /** Push (all): a CLI asked to pair — everything but pairId/timestamps is caller self-reported. */
+  onExtAccessPairRequested(callback: (event: import('@polo-ai/shared/protocol').PairRequestedEvent) => void): () => void
+  /** Push (all; 裁决 5): one pairing request settled — every overlay self-closes on its id, first answer wins. */
+  onExtAccessPairResolved(callback: (event: import('@polo-ai/shared/protocol').PairResolvedEvent) => void): () => void
+  /** Push (all): ONE pending high-risk confirmation (titleKey + ≤200-char summary, no raw args). */
+  onExtAccessConfirmRequested(callback: (event: import('@polo-ai/shared/protocol').CapabilityConfirmRequest) => void): () => void
+  /** Push (all; 裁决 5): one confirmation settled — overlays self-close on the requestId. */
+  onExtAccessConfirmResolved(callback: (event: import('@polo-ai/shared/protocol').CapabilityConfirmResolvedEvent) => void): () => void
+  /** Push (all, no payload): any pair-store mutation — the page re-reads extAccessListPairs. */
+  onExtAccessChanged(callback: () => void): () => void
+  /** Push (all): the project directory changed (C4 change executors); the bridge filters on the payload scope. */
+  onProjectMembersChanged(callback: (event: import('@polo-ai/shared/protocol').ProjectMembersChangedEvent) => void): () => void
 
   // Member apps (POO-205, Q7/Q11): each space's "我的应用". The bundle bytes
   // never transit the renderer — create hands over a Main-packaged zip path;

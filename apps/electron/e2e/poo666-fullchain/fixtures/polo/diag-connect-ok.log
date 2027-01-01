@@ -1,0 +1,4 @@
+{"ts":"2026-12-31T14:30:05.000Z","event":"app_start","version":"0.131.0","packaged":false}
+{"ts":"2026-12-31T14:30:10.000Z","event":"connector_connect_started","connector":"feishu"}
+{"ts":"2026-12-31T14:30:31.000Z","event":"connector_connect_finished","connector":"feishu","ok":true,"durationMs":21000}
+{"ts":"2026-12-31T14:31:02.000Z","event":"reaction_added","connector":"feishu","note":"旁证样本（不作判据）"}

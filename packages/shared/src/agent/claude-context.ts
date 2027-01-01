@@ -109,6 +109,12 @@ export interface ClaudeContextOptions {
    */
   getProjectContext?: () => import('@polo-ai/session-tools-core').ProjectContextFacade | null;
   /**
+   * POO-260 U-C6: per-call re-authorized personal-memory channel facade
+   * factory (same discipline as getProjectContext). Null/absent = the memory
+   * channel is not effective; update_user_preferences keeps legacy behavior.
+   */
+  getPersonalMemoryChannel?: () => import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null;
+  /**
    * POO-450 (U6): per-call re-authorized file-edit facade factory. Read by
    * the edit_file_at / open_file_in_sidebar handlers AT TOOL-CALL TIME —
    * a null/absent factory fails the tools closed. Optional: hosts without
@@ -122,6 +128,14 @@ export interface ClaudeContextOptions {
    * it.
    */
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
+  /**
+   * POO-667 C0 (wired by POO-673 C1 / C7-D1): per-call re-authorized
+   * capability facade factory. Read by the 13 capability tool handlers AT
+   * TOOL-CALL TIME — a null/absent factory fails the tools closed with plain
+   * words (本回合没有开启 Polo 能力工具). Optional: hosts without the
+   * capability registry bridge omit it.
+   */
+  getCapabilityTools?: () => import('@polo-ai/session-tools-core').CapabilityToolsFacade | null;
   /**
    * POO-498 (PA-CHAT): per-call project automations facade factory. Read by
    * the automations_* handlers AT TOOL-CALL TIME — null/absent fails the
@@ -161,7 +175,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getProjectAutomations, onArgsRejected } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getCapabilityTools, getPersonalMemoryChannel, getProjectAutomations, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -295,8 +309,10 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     workspacePath,
     getTurnGeneration,
     getProjectContext,
+    ...(getPersonalMemoryChannel ? { getPersonalMemoryChannel } : {}),
     ...(getFileEditAt ? { getFileEditAt } : {}),
     ...(getConnectorTools ? { getConnectorTools } : {}),
+    ...(getCapabilityTools ? { getCapabilityTools } : {}),
     ...(getProjectAutomations ? { getProjectAutomations } : {}),
     onArgsRejected,
     get sourcesPath() { return join(workspacePath, 'sources'); },

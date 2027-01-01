@@ -368,6 +368,10 @@ const KNOWN_ON = new Set([
   'onMessagingPlatformStatus', 'onNotificationNavigate', 'onReconnected', 'onSessionEvent',
   'onSessionFilesChanged', 'onSkillsChanged', 'onSourcesChanged', 'onStatusesChanged',
   'onSystemThemeChange', 'onThemePreferencesChange', 'onTransferProgress',
+  // POO-670 C3: the external-access overlay host + directory bridge subscribe at
+  // AppShell mount — registered listeners so the fail-fast proxy passes them.
+  'onExtAccessPairRequested', 'onExtAccessPairResolved', 'onExtAccessConfirmRequested',
+  'onExtAccessConfirmResolved', 'onExtAccessChanged', 'onProjectMembersChanged',
   'onTransportConnectionStateChanged', 'onUiZoomChange', 'onUnreadSummaryChanged', 'onUpdateAvailable',
   'onUpdateDownloadProgress', 'onWhatsAppEvent', 'onWindowFocusChange', 'onWorkspaceThemeChange',
 ])
@@ -390,6 +394,7 @@ function failFastElectronApi(): unknown {
       if (prop in target) return target[prop]
       if (KNOWN_ON.has(prop)) return () => UNSUBSCRIBE
       if (prop === 'takeWorkspacesRecoveryNotice') return async () => null // POO-576 fixture debt: recovery-notice pull (deterministic null)
+      if (prop === 'memoryVisibility') return async () => ({ visible: false }) // POO-678 fixture debt: POO-260 U-C11 home memory-tile gate (deterministic hidden)
       throw new Error(`electronAPI fixture: unknown property "${prop}" — add it with a deterministic result or fix the production access`)
     },
     has(_target, prop: string | symbol) {

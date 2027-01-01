@@ -59,6 +59,20 @@ export function isEmbeddedServerEnabled(): boolean {
   return false;
 }
 
+/**
+ * POO-664: the chat-feedback surface (processing emoji, 还在办 nudge, plain-
+ * language failure lines + 回「重试」, disconnect recovery notice). An
+ * OPERATOR switch: defaults to ON; override with
+ * POLO_AI_FEATURE_CHAT_FEEDBACK=1|0. The reliability half of the card
+ * (row state 'reconnecting', the wechat worker respawn) deliberately does
+ * NOT consult this flag — a silent failure must still be an honest row.
+ */
+export function isChatFeedbackEnabled(): boolean {
+  const override = parseBooleanEnv(getEnv('POLO_AI_FEATURE_CHAT_FEEDBACK'));
+  if (override !== undefined) return override;
+  return true;
+}
+
 export const FEATURE_FLAGS = {
   /** Enable Opus 4.7 fast mode (speed:"fast" + beta header). 6x pricing. */
   fastMode: false,
@@ -86,5 +100,13 @@ export const FEATURE_FLAGS = {
    */
   get embeddedServer(): boolean {
     return isEmbeddedServerEnabled();
+  },
+  /**
+   * POO-664: chat processing feedback (emoji / nudge / failure lines /
+   * recovery notice). Defaults to enabled; override with
+   * POLO_AI_FEATURE_CHAT_FEEDBACK=1|0.
+   */
+  get chatFeedback(): boolean {
+    return isChatFeedbackEnabled();
   },
 } as const;

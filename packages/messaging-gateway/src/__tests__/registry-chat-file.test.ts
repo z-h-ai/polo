@@ -120,6 +120,9 @@ async function makeRegistry(
   for (const adapter of adapters) {
     gateway.registerAdapter(adapter)
   }
+  // POO-666 U8：投递路由表进程级全局化后，跨测试用例须清底（上一用例注册的路由
+  // 会经共享表泄漏进下一用例的 dedupe/差分断言）。
+  ;(gateway as unknown as { deliveryRoutes: Map<string, unknown> }).deliveryRoutes.clear()
   return { registry, gateway, store }
 }
 
@@ -262,5 +265,58 @@ describe('registry.sendChatFileToSession (POO-552 U6)', () => {
     const down = await makeRegistry([makeFakeAdapter({ platform: 'lark', connected: false, outboundFile: true })])
     bind(down, 'lark', 'lark-chat-2')
     expect(down.registry.hasMediaCapableBinding(WS, SESS)).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-665 U4 — the delivery-route candidates: a front-desk-landed session
+// (NO BindingStore row) sees and uses send_chat_file through the ephemeral
+// delivery routes; real bindings win the dedupe; the synthesized config's
+// accessMode is explicitly non-open (a defaulted 'open' would refuse every
+// send behind a visible tool).
+// ---------------------------------------------------------------------------
+
+describe('registry chat file × delivery routes (POO-665 U4)', () => {
+  function registerRoute(harness: Harness, platform: PlatformType, channelId: string): void {
+    ;(harness.gateway as unknown as {
+      registerDeliveryRoute: (sessionId: string, platform: PlatformType, channelId: string, threadId?: number) => void
+    }).registerDeliveryRoute(SESS, platform, channelId, undefined)
+  }
+
+  it('delivery-route-only session: visible AND sendable (no BindingStore row)', async () => {
+    const adapter = makeFakeAdapter({ platform: 'lark', outboundFile: true })
+    const harness = await makeRegistry([adapter])
+    registerRoute(harness, 'lark', 'lark-route-1')
+    expect(harness.registry.hasMediaCapableBinding(WS, SESS)).toBe(true)
+    // The synthesized config's accessMode is EXPLICITLY non-open.
+    const synthesized = harness.gateway.deliveryRouteBindings(SESS)
+    expect(synthesized).toHaveLength(1)
+    expect(synthesized[0]!.config.accessMode).not.toBe('open')
+    const result = await harness.registry.sendChatFileToSession(WS, SESS, payload())
+    expect(result).toMatchObject({ ok: true, platform: 'lark', messageId: 'sent-1' })
+    expect(adapter.sendCalls).toHaveLength(1)
+    expect(adapter.sendCalls[0]!.channelId).toBe('lark-route-1')
+  })
+
+  it('route + real binding on the SAME channel → deduped (one send, real binding wins)', async () => {
+    const adapter = makeFakeAdapter({ platform: 'lark', outboundFile: true })
+    const harness = await makeRegistry([adapter])
+    bind(harness, 'lark', 'lark-chat-1')
+    registerRoute(harness, 'lark', 'lark-chat-1')
+    expect(harness.registry.hasMediaCapableBinding(WS, SESS)).toBe(true)
+    const result = await harness.registry.sendChatFileToSession(WS, SESS, payload())
+    expect(result).toMatchObject({ ok: true, platform: 'lark' })
+    expect(adapter.sendCalls).toHaveLength(1)
+    expect(adapter.sendCalls[0]!.channelId).toBe('lark-chat-1')
+  })
+
+  it('an OPEN real binding refuses even when a delivery route exists for the channel', async () => {
+    const adapter = makeFakeAdapter({ platform: 'lark', outboundFile: true })
+    const harness = await makeRegistry([adapter])
+    bind(harness, 'lark', 'lark-chat-1', { accessMode: 'open' })
+    registerRoute(harness, 'lark', 'lark-chat-1')
+    // The real binding wins the dedupe → its 'open' accessMode governs.
+    expect(await harness.registry.sendChatFileToSession(WS, SESS, payload()))
+      .toMatchObject({ ok: false, code: 'chat_file_refused_open_channel' })
   })
 })

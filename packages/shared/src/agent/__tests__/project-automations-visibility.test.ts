@@ -59,6 +59,8 @@ function keyParts(overrides: Partial<Parameters<typeof sessionScopedToolsCacheKe
     allowDelegate: false,
     allowChatFileSend: false,
     allowPlanModeRequest: false,
+    allowPoloCapabilities: false,
+    allowMemoryTools: false,
     renderUiCatalogKey: 'stat-card',
     // POO-614: the roster key part (delegate unarmed in this fixture → '').
     officialSubAgentsKey: '',

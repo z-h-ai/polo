@@ -140,7 +140,7 @@ import {
   setLastPlanFilePath,
   getSessionScopedToolCallbacks,
 } from './session-scoped-tools.ts';
-import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
+import { sessionAllowsProjectAutomations, sessionMemoryChannelActive } from './session-scoped-tool-callback-registry.ts';
 import { attachSessionSelfManagementBindings } from './session-self-management-bindings.ts';
 
 // Session tool proxy definitions (for registering with subprocess)
@@ -157,6 +157,9 @@ import {
   GOAL_UPDATE_TOOL_NAME,
   PROJECT_CONTEXT_TOOL_NAME_SET,
   CONNECTOR_FEISHU_TOOL_NAME_SET,
+  // POO-667 C0: the 13 capability tools — dispatch-time guard below re-checks
+  // the per-turn gate for stale registrations / use_tool dispatches.
+  CAPABILITY_TOOL_NAME_SET,
   CONNECTOR_DINGTALK_TOOL_NAME_SET,
   CONNECTOR_WECOM_TOOL_NAME_SET,
   LOAD_TOOLS_TOOL_NAME,
@@ -1028,6 +1031,21 @@ export class PiAgent extends BaseAgent {
   // mid-process must re-register the toolset).
   private _lastRegisteredAllowPlanModeRequest: boolean = false;
 
+  // POO-667 C0: last allowPoloCapabilities value sent to the subprocess —
+  // drift detection for the 13 capability tools (a desktop↔headless or
+  // paired↔unpaired turn flip mid-process must re-register the toolset).
+  private _lastRegisteredAllowPoloCapabilities: boolean = false;
+  /**
+   * POO-260 批 3 真机修复（P1-①）：memory_search 的注册面快照——此前缺席，
+   * 漂移检测从不追踪该旗标：首轮构造时开关缓存尚未落地（登录竞态，读取
+   * fail-closed）→ register_tools 永不带 memory_search（REPLACE 语义移除），
+   * 且每轮 chat() 的引导段按**当轮事实**重建（缓存落地后转为提及）——
+   * 引导段宣称可用而子进程工具集永不跟随＝MEM-12 真机红（工具注册可见但
+   * 调度拒绝 "No matching loadable tool"）。漂移检测补上后，工具集在缓存
+   * 落地的下一轮自动重注册（与引导段同源同拍）。
+   */
+  private _lastRegisteredAllowMemoryTools: boolean = false;
+
   // POO-356 Plan A Step 3a: bare session tools whose schema has been delivered
   // INLINE (load_tools deliveryMode 'inline-schema'), canonical
   // `mcp__session__<name>` names, order-preserving. Inline schemas live in
@@ -1699,6 +1717,15 @@ export class PiAgent extends BaseAgent {
       // session layer arms it for desktop attended turns on a plan-capable
       // backend). Participates in the drift detection below.
       allowPlanModeRequest: this.allowPlanModeRequest,
+      // POO-667 C0: the 13 capability tools ride their own per-turn gate
+      // (the session layer arms it from the eligibility matrix — desktop
+      // main-session turns bound to the current space, or PAIRED headless
+      // turns). Participates in the drift detection below.
+      allowPoloCapabilities: this.allowPoloCapabilities,
+      // POO-260 U-C6: memory_search rides the personal-memory channel fact —
+      // the session layer stamps it per registration; no channel → the tool
+      // is absent (not visible-but-refusing).
+      allowMemoryTools: sessionMemoryChannelActive(this.config.session?.id || ''),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1818,7 +1845,9 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredSubAgentRosterKey = this.currentSubAgentRosterKey(officialSubAgents);
     this._lastRegisteredAllowChatFileSend = this.allowChatFileSend;
     this._lastRegisteredAllowPlanModeRequest = this.allowPlanModeRequest;
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend}, allowPlanModeRequest=${this.allowPlanModeRequest})`);
+    this._lastRegisteredAllowPoloCapabilities = this.allowPoloCapabilities;
+    this._lastRegisteredAllowMemoryTools = sessionMemoryChannelActive(this.config.session?.id || '');
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend}, allowPlanModeRequest=${this.allowPlanModeRequest}, allowPoloCapabilities=${this.allowPoloCapabilities})`);
   }
 
   /**
@@ -1872,7 +1901,14 @@ export class PiAgent extends BaseAgent {
     // desktop attended turn and an unattended entry — either direction
     // re-registers so the toolset follows.
     const planModeRequestDrifted = this._lastRegisteredAllowPlanModeRequest !== this.allowPlanModeRequest;
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !subAgentRosterDrifted && !chatFileDrifted && !planModeRequestDrifted) {
+    // POO-667 C0: the capability tools' armed flag drifts between an armed
+    // turn (desktop + current-space bound, or paired headless) and a bare
+    // turn — either direction re-registers so the toolset follows.
+    const poloCapabilitiesDrifted = this._lastRegisteredAllowPoloCapabilities !== this.allowPoloCapabilities;
+    // POO-260 批 3 真机修复（P1-①）：memory_search 的注册面旗标参与漂移——
+    // 个人记忆通道事实翻转（开关缓存落地/切换）必须在下一轮重注册工具集。
+    const memoryToolsDrifted = this._lastRegisteredAllowMemoryTools !== sessionMemoryChannelActive(this.config.session?.id || '');
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !subAgentRosterDrifted && !chatFileDrifted && !planModeRequestDrifted && !poloCapabilitiesDrifted && !memoryToolsDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}, subAgentRosterDrifted=${subAgentRosterDrifted}, chatFileDrifted=${chatFileDrifted}, planModeRequestDrifted=${planModeRequestDrifted}) — re-registering session tools`);
@@ -3421,9 +3457,15 @@ export class PiAgent extends BaseAgent {
       // POO-486 U2: same live factory forward for the connector facade —
       // resolved at tool-call time, never cached.
       getConnectorTools: () => this.getConnectorTools?.() ?? null,
+      // POO-667 C0 (C7-D1): same live factory forward for the capability
+      // facade — the 13 capability handlers read it AT TOOL-CALL TIME.
+      getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
       // POO-450 (U6): same live factory forward for the file-edit facade —
       // resolved at tool-call time, never cached.
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
+      // POO-260 U-C6: same live factory forward for the personal-memory
+      // channel facade — resolved at tool-call time, never cached.
+      getPersonalMemoryChannel: () => this.getPersonalMemoryChannel?.() ?? null,
       // POO-361 (rule 05): a rejected session-tool call lands in the
       // diagnostic log (and from there in the feedback diag-tail and the
       // polo-admin client-error mirror). `this._model` is the RUNTIME model —
@@ -3609,6 +3651,18 @@ export class PiAgent extends BaseAgent {
       if (CONNECTOR_WECOM_TOOL_NAME_SET.has(toolName) && !this.allowWecomConnectorTools) {
         return {
           content: '当前会话的空间还没有连接企业微信。你可以在连接器页面点击企业微信卡片完成连接，连接后再试一次。',
+          isError: true,
+        };
+      }
+      // POO-667 C0: the 13 capability tools exist ONLY on a turn the session
+      // layer armed (desktop main-session turns bound to the current space,
+      // or PAIRED headless turns) — a stale subprocess registration (or a
+      // use_tool dispatch) must never reach the facade on any other turn.
+      // The facade re-judges authorization per call regardless (plan mode,
+      // pair revoked mid-turn → fail closed there).
+      if (CAPABILITY_TOOL_NAME_SET.has(toolName) && !this.allowPoloCapabilities) {
+        return {
+          content: '这个回合没有开启 Polo 能力工具。能力工具只在绑定当前空间的主会话回合（或配对后的 headless 回合）可用；请回到主会话再试，或直接在 Polo 界面完成该操作。',
           isError: true,
         };
       }
@@ -4855,6 +4909,10 @@ export class PiAgent extends BaseAgent {
           getProjectContext: () => this.getProjectContext?.() ?? null,
           // POO-486 U2: same live factory forward for the connector facade.
           getConnectorTools: () => this.getConnectorTools?.() ?? null,
+          // POO-667 C0 (C7-D1): same live factory forward for the capability
+          // facade — the per-turn merge keeps the registry record current
+          // across generation refreshes.
+          getCapabilityTools: () => this.getCapabilityTools?.() ?? null,
           // POO-450 (U6): same live factory forward for the file-edit facade.
           getFileEditAt: () => this.getFileEditAt?.() ?? null,
           queryFn: (request) => this.queryLlm(request),
@@ -4962,6 +5020,9 @@ export class PiAgent extends BaseAgent {
         {
           compact: onDemandActive,
           projectAutomations: sessionAllowsProjectAutomations(this.config.session?.id || ''),
+          // POO-260 U-C6: the memory guide section — same session-scoped
+          // channel fact (未登录窗口/关闭态 keeps the legacy guide).
+          memoryGuide: sessionMemoryChannelActive(this.config.session?.id || ''),
         }
       );
       // POO-196 R3 P12-5: project context metadata rides EVERY turn of a
@@ -5728,7 +5789,13 @@ export class PiAgent extends BaseAgent {
    * Run a simple text completion via the subprocess.
    * Sends a mini_completion request and waits for the result.
    */
-  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
+  async runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null> {
     // If subprocess isn't running, spawn it
     await this.ensureSubprocess();
 
@@ -5766,6 +5833,13 @@ export class PiAgent extends BaseAgent {
 
     const text = await Promise.race([resultPromise, timeout]);
     this.debug(`[runMiniCompletion] Result: ${text ? `"${text.slice(0, 200)}"` : 'null'}`);
+    // P1-3（裁决④）：pi 子进程的 mini_completion 通道当前不回传用量——显式
+    // 回 null（D13：调用方落 costSource:'unavailable'，禁止字段缺失）。
+    try {
+      opts?.onUsage?.(null);
+    } catch {
+      // 用量回调失败不影响补全结果。
+    }
     return text;
   }
 

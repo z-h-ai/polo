@@ -17,7 +17,7 @@
  *  - ScopePort        — the runtime fence (非活动空间一律 unavailable)
  */
 
-import type { FrontDeskRouteContext } from '@polo-ai/messaging-gateway'
+import type { FrontDeskRouteContext, IncomingAttachment } from '@polo-ai/messaging-gateway'
 
 /** One routable project of the current scope (r3 list, member-visible). */
 export interface FrontDeskProjectCard {
@@ -152,7 +152,24 @@ export interface FrontDeskDecisionLog {
  * (the front desk never touches adapters itself).
  */
 export type FrontDeskDecision =
-  | { kind: 'session'; sessionId: string; pin?: boolean }
+  | {
+      kind: 'session'
+      sessionId: string
+      pin?: boolean
+      /**
+       * POO-665: the landing text the GATEWAY delivers through its
+       * attachment pipeline (ingest → archive → tmp cleanup) — a decision
+       * with `text` NEVER rides the front desk's sessionPort path (the port
+       * carries no attachments; media would drop). Always present on the
+       * front desk's 'session' verdicts.
+       */
+      text: string
+      /**
+       * POO-665: a user-visible line the CONTROLLER sends first (the
+       * correction's 「好，转到…」 ack) before the gateway delivers `text`.
+       */
+      reply?: string
+    }
   | {
       kind: 'replied'
       reply?: { text: string; response?: unknown }
@@ -165,6 +182,15 @@ export type FrontDeskDecision =
        * reviewer's P1-1 delivery gap).
        */
       landedSessionId?: string
+      /**
+       * POO-664 r2 (P1-1 dispatched): true ⇔ this decision REALLY dispatched
+       * the user's text into `landedSessionId` via sessionPort.sendMessage;
+       * false ⇔ landing/focus-move/pure-reply only (no session event can
+       * follow — the gateway settles the chat feedback immediately). The
+       * INVARIANT every replied decision satisfies:
+       * `dispatched === true || reply !== undefined`.
+       */
+      dispatched?: boolean
     }
   | { kind: 'unavailable'; reply?: { text: string } }
   | { kind: 'passthrough' }
@@ -174,7 +200,22 @@ export interface FrontDeskRouteInput {
   sourceTag: string
   channelKey: string
   text: string
+  /**
+   * POO-665: kept TYPED for wire compat but no longer read — the quote's
+   * original content arrives rendered as `quoteLine` (+ quote attachments
+   * in `attachments`), enriched by the gateway's inbound stage.
+   */
   quotedText?: string
+  /**
+   * POO-665: the merge batch's attachments. Non-empty ⇒ every landing
+   * returns the 'session' decision (the gateway pipeline carries the media);
+   * the port path would silently drop them.
+   */
+  attachments?: IncomingAttachment[]
+  /** POO-665: the rendered quote-forward line — FIRST line of every landing. */
+  quoteLine?: string
+  /** POO-665: model-face media notes — LAST lines of every landing. */
+  attachmentNotes?: string[]
   ctx: FrontDeskRouteContext
 }
 

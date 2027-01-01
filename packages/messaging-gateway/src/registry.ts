@@ -30,6 +30,7 @@ import type {
   ChatFileSendResult,
 } from '@polo-ai/session-tools-core'
 import { getPlatformAttachmentLimits } from '@polo-ai/shared/utils'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 
 import { MessagingGateway } from './gateway'
 import { ConfigStore } from './config-store'
@@ -95,6 +96,13 @@ export interface MessagingGatewayRegistryOptions {
     workerEntry: string
     /** Node binary override (defaults to process.execPath with ELECTRON_RUN_AS_NODE). */
     nodeBin?: string
+    /**
+     * POO-664 U6: the respawn-ladder delays (default 1s/5s/15s/30s/30s — the
+     * first respawn must land inside the 60-second honesty window). Injectable
+     * so the ladder verdicts are testable in milliseconds; not exposed
+     * through any UI.
+     */
+    respawnDelaysMs?: number[]
   }
   /**
    * POO-512/513 U4 (§1.3): the connector-channel seam. Applied to every
@@ -1258,11 +1266,18 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     const state = this.workspaces.get(workspaceId)
     if (!state) return
 
-    this.opts.publishEvent?.(
-      RPC_CHANNELS.messaging.WECHAT_UI_EVENT,
-      { to: 'workspace', workspaceId },
-      { workspaceId, event: toWechatUiEvent(event) },
-    )
+    // POO-664 U6: `worker_exited` is a respawn trigger, NOT a UI event —
+    // broadcasting it would pop the connect modal's network error during a
+    // background respawn. toWechatUiEvent's exhaustive switch never sees it;
+    // the SUBSCRIBERS (the connector handler's row reconciliation) still get
+    // it (the row must say 'reconnecting' honestly).
+    if (event.type !== 'worker_exited') {
+      this.opts.publishEvent?.(
+        RPC_CHANNELS.messaging.WECHAT_UI_EVENT,
+        { to: 'workspace', workspaceId },
+        { workspaceId, event: toWechatUiEvent(event) },
+      )
+    }
     for (const subscriber of this.wechatSubscribers) {
       try {
         subscriber(workspaceId, event)
@@ -1272,6 +1287,13 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     }
 
     switch (event.type) {
+      case 'worker_exited':
+        // POO-664 U6 (POO-644 WR-01/02/03): the auto-respawn ladder. Runs
+        // BEFORE the follow-up `{type:'error'}` (fixed adapter emit order) —
+        // the runtime lands 'disconnected' (an honest transient), not
+        // 'error'.
+        this.handleWechatWorkerExited(workspaceId, state, event)
+        return
       case 'qr':
         // First connect in flight — keep 'connecting' while the user scans.
         this.setPlatformRuntime(workspaceId, state, 'wechat', {
@@ -1284,6 +1306,9 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       case 'qr_status':
         return
       case 'connected':
+        // POO-664 U6: a live connection resets the crash-loop counter (the
+        // ladder counts CONSECUTIVE failed respawns).
+        this.clearWechatRespawn(workspaceId)
         // Persist the (possibly refreshed) pairing grant — idempotent on
         // resume. Best-effort: a failed write only loses the silent-resume
         // shortcut; the session itself keeps running.
@@ -1332,6 +1357,11 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         })
         return
       case 'error':
+        // POO-664 U6: a worker exit's trailing `{type:'error'}` must not
+        // flip the runtime to 'error' while a respawn is armed — the runtime
+        // stays 'disconnected' for the respawn window (the ladder's give-up
+        // writes 'error' itself).
+        if (this.wechatRespawn.get(workspaceId)?.timer) return
         if (!state.runtime.wechat.connected) {
           this.setPlatformRuntime(workspaceId, state, 'wechat', {
             configured: true,
@@ -1341,6 +1371,168 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
           })
         }
         return
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POO-664 U6 — the WeChat worker auto-respawn ladder (POO-644 WR-01/02/03)
+  // -------------------------------------------------------------------------
+
+  /** Respawn delays: first 1s (「≤60 秒」), then 5s/15s/30s/30s. */
+  static readonly WECHAT_RESPAWN_DELAYS_MS = [1_000, 5_000, 15_000, 30_000, 30_000] as const
+  /** 连续 5 次未收到 connected 即放弃 (crash loop). */
+  static readonly WECHAT_RESPAWN_MAX_ATTEMPTS = 5
+
+  private readonly wechatRespawn = new Map<string, { attempt: number; timer: ReturnType<typeof setTimeout> | null }>()
+
+  private clearWechatRespawn(workspaceId: string): void {
+    const entry = this.wechatRespawn.get(workspaceId)
+    if (entry?.timer) clearTimeout(entry.timer)
+    this.wechatRespawn.delete(workspaceId)
+  }
+
+  /**
+   * One worker death. Ladder semantics (定案): attempt N schedules a respawn
+   * after delays[N-1]; the respawn reuses the SAVED credentials (resume=true,
+   * 免扫码 — PAIR-09 semantics kept, 绝不触发扫码); a death with NO saved
+   * credentials never respawns (no QR popup). Before each execution the
+   * triggering adapter instance is RE-CHECKED against the live slot — a user
+   * disconnect / adapter replacement inside the window gives up quietly.
+   * After 5 consecutive failures: runtime 'error' + crash-loop diag + the
+   * subscribers told `respawnExhausted` so the handler flips the row's
+   * messaging.state to 'unavailable' (不置则卡片永远「正在重连」).
+   */
+  private handleWechatWorkerExited(
+    workspaceId: string,
+    state: WorkspaceState,
+    event: Extract<WeChatEvent, { type: 'worker_exited' }>,
+  ): void {
+    // The exhaustion marker is a SYNTHETIC event the ladder itself emitted —
+    // never re-enter the ladder for it.
+    if (event.respawnExhausted) return
+    // One ladder per workspace, PERSISTING across deaths — the counter walks
+    // up on every death that follows a respawn without an intervening
+    // `connected` (the reset lives on the connected case only).
+    let entry = this.wechatRespawn.get(workspaceId)
+    if (!entry) {
+      entry = { attempt: 0, timer: null as ReturnType<typeof setTimeout> | null }
+      this.wechatRespawn.set(workspaceId, entry)
+    }
+    if (entry.timer) {
+      // A death while a respawn was already pending — replace the schedule.
+      clearTimeout(entry.timer)
+      entry.timer = null
+    }
+    const triggeringAdapter = state.wechat
+
+    const giveUp = (): void => {
+      this.clearWechatRespawn(workspaceId)
+      this.setPlatformRuntime(workspaceId, state, 'wechat', {
+        configured: true,
+        connected: false,
+        state: 'error',
+        lastError: 'WeChat worker crash loop — respawn gave up',
+      })
+      try {
+        writeDiagEvent({ event: 'connector_worker_respawn', connector: 'wechat', ok: false, attempt: entry.attempt, reason: 'crash_loop' })
+      } catch {
+        // Diagnostics are best-effort.
+      }
+      this.log.error('WeChat worker respawn gave up (crash loop)', {
+        event: 'wechat_worker_respawn_exhausted',
+        workspaceId,
+      })
+      // Subscribers only (never the UI broadcast): the handler flips the
+      // row's messaging.state to 'unavailable' — the card stops pretending
+      // to reconnect.
+      for (const subscriber of this.wechatSubscribers) {
+        try {
+          subscriber(workspaceId, {
+            type: 'worker_exited',
+            code: event.code,
+            signal: event.signal,
+            respawnExhausted: true,
+          })
+        } catch {
+          // isolate subscriber errors
+        }
+      }
+    }
+
+    const schedule = (): void => {
+      if (entry.attempt >= MessagingGatewayRegistry.WECHAT_RESPAWN_MAX_ATTEMPTS) {
+        giveUp()
+        return
+      }
+      const attempt = entry.attempt + 1
+      entry.attempt = attempt
+      const delays = this.opts.wechat?.respawnDelaysMs?.length
+        ? this.opts.wechat.respawnDelaysMs
+        : MessagingGatewayRegistry.WECHAT_RESPAWN_DELAYS_MS
+      const delay = delays[attempt - 1] ?? delays[delays.length - 1] ?? 30_000
+      try {
+        writeDiagEvent({ event: 'connector_worker_respawn', connector: 'wechat', ok: true, attempt, reason: 'worker_exit' })
+      } catch {
+        // Diagnostics are best-effort.
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = null
+        void this.executeWechatRespawn(workspaceId, state, triggeringAdapter, attempt, giveUp, schedule)
+      }, delay)
+      entry.timer.unref?.()
+    }
+    schedule()
+  }
+
+  private async executeWechatRespawn(
+    workspaceId: string,
+    state: WorkspaceState,
+    triggeringAdapter: WeChatAdapter | null,
+    attempt: number,
+    giveUp: () => void,
+    scheduleNext: () => void,
+  ): Promise<void> {
+    // 复核: the user disconnected / replaced the adapter inside the window —
+    // the ladder must not fight the teardown (易错 ⑤).
+    if (this.workspaces.get(workspaceId) !== state || state.wechat !== triggeringAdapter) {
+      this.clearWechatRespawn(workspaceId)
+      this.log.info('WeChat worker respawn abandoned — the adapter slot moved on', {
+        event: 'wechat_worker_respawn_abandoned',
+        workspaceId,
+        attempt,
+      })
+      return
+    }
+    // 只用既有凭据，不进扫码 — no saved grant → the worker cannot resume
+    // silently; honest give-up instead of a QR popup (PAIR-09).
+    const cred = await this.loadWechatCredentials(workspaceId)
+    if (!cred) {
+      giveUp()
+      return
+    }
+    try {
+      this.setPlatformRuntime(workspaceId, state, 'wechat', {
+        configured: true,
+        connected: false,
+        state: 'disconnected',
+        lastError: undefined,
+      })
+      // persistConfig:false — the credentials are already saved; this is a
+      // RESPAWN, not a connect flow (the config row stays untouched).
+      await this.startWechatAdapter(workspaceId, state, { credentials: cred, persistConfig: false })
+      this.log.info('WeChat worker respawned', {
+        event: 'wechat_worker_respawned',
+        workspaceId,
+        attempt,
+      })
+    } catch (err) {
+      this.log.warn('WeChat worker respawn failed — ladder continues', {
+        event: 'wechat_worker_respawn_failed',
+        workspaceId,
+        attempt,
+        error: err,
+      })
+      scheduleNext()
     }
   }
 
@@ -1910,14 +2102,10 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
 
   /**
    * POO-552 (U6/D2): send ONE file to the session's own messaging binding
-   * (the send_chat_file tool's outbound leg). The caller validated the path
-   * and hands the verified realpath + size — every CHANNEL judgment lives
-   * here: target selection (单绑定直发 / 多绑定发最近入站 / 无从判断返回
-   * 列表), the refusals (open 绑定 / 群聊 / 未连接 / 无媒体能力), the
-   * platform outbound size pre-check (a chat_file_too_large answer means
-   * the bytes were never read and the SDK never called), then the adapter
-   * send with SDK error mapping onto the closed chat_file_* vocabulary.
-   * Never throws — every outcome is a ChatFileSendResult.
+   * (the send_chat_file tool's outbound leg). POO-665: the candidate set is
+   * the USER-DECLARED bindings PLUS the ephemeral delivery routes (see
+   * {@link deliverChatFileToSession} — a front-desk-landed session has no
+   * BindingStore row and would otherwise never see the tool). Never throws.
    */
   async sendChatFileToSession(
     workspaceId: string,
@@ -1928,161 +2116,23 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     if (!state) {
       return { ok: false, code: 'chat_file_unavailable', detail: 'messaging not initialised' }
     }
-    const gateway = state.gateway
-    const bindings = gateway.getBindingStore().findBySession(sessionId)
-    if (bindings.length === 0) {
-      return { ok: false, code: 'chat_file_unavailable', detail: 'no bound channel' }
-    }
-
-    const withAdapters = bindings.map((binding) => ({
-      binding,
-      adapter: gateway.getAdapter(binding.platform),
-    }))
-    const connected = withAdapters.filter(
-      (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
-        entry.adapter?.isConnected() === true,
-    )
-    if (connected.length === 0) {
-      return {
-        ok: false,
-        code: 'chat_file_adapter_offline',
-        detail: bindings.map((b) => b.platform).join(', '),
-      }
-    }
-    const media = connected.filter(
-      (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
-        entry.adapter.capabilities.media?.outboundFile === true,
-    )
-    if (media.length === 0) {
-      return { ok: false, code: 'chat_file_unavailable', detail: 'no outbound-file capability' }
-    }
-
-    // 公开频道拒发（裁决 3）: an open binding never carries outbound files.
-    const nonOpen = media.filter((entry) => entry.binding.config?.accessMode !== 'open')
-    if (nonOpen.length === 0) {
-      return { ok: false, code: 'chat_file_refused_open_channel' }
-    }
-    // 群聊拒发: read-tolerant chatType (absent → 'p2p' per Plan §6) — only
-    // an explicit 'group' refuses.
-    const dm = nonOpen.filter((entry) => (entry.binding.chatType ?? 'p2p') !== 'group')
-    if (dm.length === 0) {
-      return { ok: false, code: 'chat_file_refused_group' }
-    }
-
-    // Target selection: single candidate → it; several → the channel this
-    // session last received a message from; undecidable → the candidate
-    // list (the model relays it verbatim).
-    let target: { binding: ChannelBinding; adapter: PlatformAdapter }
-    if (dm.length === 1) {
-      target = dm[0]!
-    } else {
-      const last = gateway.lastInboundTargetFor(sessionId)
-      const matched = last
-        ? dm.find((entry) =>
-            entry.binding.platform === last.platform
-            && entry.binding.channelId === last.channelId
-            && (entry.binding.threadId ?? undefined) === (last.threadId ?? undefined))
-        : undefined
-      if (!matched) {
-        const list = dm
-          .map((entry) => {
-            const label = entry.binding.channelName || entry.binding.channelId
-            const channel = entry.binding.threadId !== undefined
-              ? `${label} › Topic #${entry.binding.threadId}`
-              : label
-            return `${entry.binding.platform}: ${channel}`
-          })
-          .join('; ')
-        return { ok: false, code: 'chat_file_ambiguous_channel', detail: list }
-      }
-      target = matched
-    }
-
-    // Outbound size pre-check (U0 table) — BEFORE reading any bytes.
-    const limits = getPlatformAttachmentLimits(target.binding.platform)
-    if (limits?.outboundFileBytes != null && input.size > limits.outboundFileBytes) {
-      return {
-        ok: false,
-        code: 'chat_file_too_large',
-        detail: `${target.binding.platform} limit ${limits.outboundFileBytes} bytes`,
-      }
-    }
-
-    // Read the VERIFIED realpath (the caller already ran the boundary +
-    // O_NOFOLLOW judgment) and send.
-    let bytes: Buffer
-    try {
-      bytes = await readFile(input.realPath)
-    } catch (err) {
-      this.log.warn('send_chat_file read failed after validation', {
-        event: 'chat_file_read_failed',
-        workspaceId,
-        sessionId,
-        error: err,
-      })
-      return { ok: false, code: 'chat_file_send_failed', detail: 'read failed' }
-    }
-
-    try {
-      const sent = await target.adapter.sendFile(
-        target.binding.channelId,
-        bytes,
-        input.name,
-        input.caption,
-        { ...(target.binding.threadId !== undefined ? { threadId: target.binding.threadId } : {}) },
-      )
-      this.log.info('chat file sent', {
-        event: 'chat_file_sent',
-        workspaceId,
-        sessionId,
-        platform: target.binding.platform,
-        channelId: target.binding.channelId,
-        name: input.name,
-        size: input.size,
-        messageId: sent.messageId,
-      })
-      return { ok: true, platform: target.binding.platform, name: input.name, messageId: sent.messageId }
-    } catch (err) {
-      const mapped = err instanceof PlatformAttachmentError
-        ? err
-        : mapOutboundSendError(err, target.binding.platform)
-      this.log.warn('chat file send rejected', {
-        event: 'chat_file_send_rejected',
-        workspaceId,
-        sessionId,
-        platform: target.binding.platform,
-        code: mapped.code,
-      })
-      const code: ChatFileSendErrorCode = mapped.code === 'too_large'
-        ? 'chat_file_too_large'
-        : mapped.code === 'unsupported_type'
-          ? 'chat_file_unsupported_type'
-          : mapped.code === 'not_connected'
-            ? 'chat_file_adapter_offline'
-            : 'chat_file_platform_rejected'
-      return { ok: false, code, detail: mapped.message }
-    }
+    return deliverChatFileToSession({
+      gateway: state.gateway,
+      workspaceId,
+      sessionId,
+      input,
+      log: this.log,
+    })
   }
 
   /**
-   * POO-552 (U6/D2): the send_chat_file VISIBILITY probe — the workspace's
-   * gateway runs and the session carries an enabled binding whose adapter
-   * is connected with an outbound-file media capability. Drives the
-   * per-turn allowChatFileSend verdict (断开下回合消失).
+   * POO-552 (U6/D2): the send_chat_file VISIBILITY probe. POO-665: delivery
+   * routes count too (see {@link sessionHasMediaCapableBinding}).
    */
   hasMediaCapableBinding(workspaceId: string, sessionId: string): boolean {
     const state = this.workspaces.get(workspaceId)
     if (!state) return false
-    const gateway = state.gateway
-    for (const binding of gateway.getBindingStore().findBySession(sessionId)) {
-      const adapter = gateway.getAdapter(binding.platform)
-      if (!adapter) continue
-      if (!binding.enabled) continue
-      if (!adapter.isConnected()) continue
-      if (adapter.capabilities.media?.outboundFile !== true) continue
-      return true
-    }
-    return false
+    return sessionHasMediaCapableBinding(state.gateway, sessionId)
   }
 
   private emitPlatformStatus(
@@ -2191,7 +2241,227 @@ function toWechatUiEvent(event: WeChatEvent): WechatUiBroadcastEvent {
       return { type: 'unavailable', reason: event.reason, message: event.message }
     case 'error':
       return { type: 'error', message: event.message }
+    // POO-664 U6: unreachable by contract — onWechatEvent filters
+    // `worker_exited` out BEFORE the broadcast (a background respawn must
+    // never pop the connect modal's network error). Kept exhaustive here so
+    // a future event type cannot silently leak to the UI.
+    case 'worker_exited':
+      throw new Error('worker_exited must never reach toWechatUiEvent (filtered in onWechatEvent)')
   }
+}
+
+/**
+ * POO-665 U4 — the send_chat_file candidate set for one session: the
+ * USER-DECLARED bindings (findBySession: pinned, legacy transitional) PLUS
+ * the gateway's EPHEMERAL delivery routes (the front desk lands messages
+ * without writing BindingStore rows — without the routes a whole
+ * front-desk conversation would never see the tool). Deduped by
+ * platform|channelId|threadId; the REAL binding wins (it carries the
+ * user's own config).
+ */
+function chatFileCandidates(gateway: MessagingGateway, sessionId: string): ChannelBinding[] {
+  const out: ChannelBinding[] = []
+  const seen = new Set<string>()
+  for (const binding of gateway.getBindingStore().findBySession(sessionId)) {
+    const key = `${binding.platform}|${binding.channelId}|${binding.threadId ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(binding)
+  }
+  for (const synthesized of gateway.deliveryRouteBindings(sessionId)) {
+    const key = `${synthesized.platform}|${synthesized.channelId}|${synthesized.threadId ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(synthesized)
+  }
+  return out
+}
+
+/**
+ * POO-552 (U6/D2, POO-665 U4): the send_chat_file DELIVERY. The caller
+ * validated the path and hands the verified realpath + size — every CHANNEL
+ * judgment lives here: target selection (单绑定直发 / 多绑定发最近入站 / 无从
+ * 判断返回列表), the refusals (open 绑定 / 群聊 / 未连接 / 无媒体能力), the
+ * platform outbound size pre-check (a chat_file_too_large answer means the
+ * bytes were never read and the SDK never called), then the adapter send
+ * with SDK error mapping onto the closed chat_file_* vocabulary.
+ * Never throws — every outcome is a ChatFileSendResult.
+ */
+export async function deliverChatFileToSession(args: {
+  gateway: MessagingGateway
+  workspaceId: string
+  sessionId: string
+  input: ChatFileSendRequest
+  log: MessagingLogger
+}): Promise<ChatFileSendResult> {
+  const { gateway, workspaceId, sessionId, input, log } = args
+  const bindings = chatFileCandidates(gateway, sessionId)
+  if (bindings.length === 0) {
+    return { ok: false, code: 'chat_file_unavailable', detail: 'no bound channel' }
+  }
+
+  const withAdapters = bindings.map((binding) => ({
+    binding,
+    adapter: gateway.getAdapter(binding.platform),
+  }))
+  const connected = withAdapters.filter(
+    (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
+      entry.adapter?.isConnected() === true,
+  )
+  if (connected.length === 0) {
+    return {
+      ok: false,
+      code: 'chat_file_adapter_offline',
+      detail: bindings.map((b) => b.platform).join(', '),
+    }
+  }
+  const media = connected.filter(
+    (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
+      entry.adapter.capabilities.media?.outboundFile === true,
+  )
+  if (media.length === 0) {
+    return { ok: false, code: 'chat_file_unavailable', detail: 'no outbound-file capability' }
+  }
+
+  // 公开频道拒发（裁决 3）: an open binding never carries outbound files.
+  // POO-665: the synthesized delivery-route configs declare accessMode
+  // 'inherit' EXPLICITLY (normalizeBindingConfig would fall back to 'open'
+  // for a partial config and every send would be refused — tool visible,
+  // send rejected; the delivery route exists only behind the owner gate,
+  // which is NOT the public-channel ruling's subject).
+  const nonOpen = media.filter((entry) => entry.binding.config?.accessMode !== 'open')
+  if (nonOpen.length === 0) {
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: media[0]!.binding.platform, ok: false, reason: 'refused_open' })
+    return { ok: false, code: 'chat_file_refused_open_channel' }
+  }
+  // 群聊拒发: read-tolerant chatType (absent → 'p2p' per Plan §6) — only
+  // an explicit 'group' refuses.
+  const dm = nonOpen.filter((entry) => (entry.binding.chatType ?? 'p2p') !== 'group')
+  if (dm.length === 0) {
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: nonOpen[0]!.binding.platform, ok: false, reason: 'refused_group' })
+    return { ok: false, code: 'chat_file_refused_group' }
+  }
+
+  // Target selection: single candidate → it; several → the channel this
+  // session last received a message from; undecidable → the candidate
+  // list (the model relays it verbatim).
+  let target: { binding: ChannelBinding; adapter: PlatformAdapter }
+  if (dm.length === 1) {
+    target = dm[0]!
+  } else {
+    const last = gateway.lastInboundTargetFor(sessionId)
+    const matched = last
+      ? dm.find((entry) =>
+          entry.binding.platform === last.platform
+          && entry.binding.channelId === last.channelId
+          && (entry.binding.threadId ?? undefined) === (last.threadId ?? undefined))
+      : undefined
+    if (!matched) {
+      const list = dm
+        .map((entry) => {
+          const label = entry.binding.channelName || entry.binding.channelId
+          const channel = entry.binding.threadId !== undefined
+            ? `${label} › Topic #${entry.binding.threadId}`
+            : label
+          return `${entry.binding.platform}: ${channel}`
+        })
+        .join('; ')
+      return { ok: false, code: 'chat_file_ambiguous_channel', detail: list }
+    }
+    target = matched
+  }
+
+  // Outbound size pre-check (U0 table) — BEFORE reading any bytes.
+  const limits = getPlatformAttachmentLimits(target.binding.platform)
+  if (limits?.outboundFileBytes != null && input.size > limits.outboundFileBytes) {
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: false, reason: 'too_large' })
+    return {
+      ok: false,
+      code: 'chat_file_too_large',
+      detail: `${target.binding.platform} limit ${limits.outboundFileBytes} bytes`,
+    }
+  }
+
+  // Read the VERIFIED realpath (the caller already ran the boundary +
+  // O_NOFOLLOW judgment) and send.
+  let bytes: Buffer
+  try {
+    bytes = await readFile(input.realPath)
+  } catch (err) {
+    log.warn('send_chat_file read failed after validation', {
+      event: 'chat_file_read_failed',
+      workspaceId,
+      sessionId,
+      error: err,
+    })
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: false, reason: 'stage_failed' })
+    return { ok: false, code: 'chat_file_send_failed', detail: 'read failed' }
+  }
+
+  try {
+    const sent = await target.adapter.sendFile(
+      target.binding.channelId,
+      bytes,
+      input.name,
+      input.caption,
+      { ...(target.binding.threadId !== undefined ? { threadId: target.binding.threadId } : {}) },
+    )
+    log.info('chat file sent', {
+      event: 'chat_file_sent',
+      workspaceId,
+      sessionId,
+      platform: target.binding.platform,
+      channelId: target.binding.channelId,
+      name: input.name,
+      size: input.size,
+      messageId: sent.messageId,
+    })
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: true, reason: 'sent' })
+    return { ok: true, platform: target.binding.platform, name: input.name, messageId: sent.messageId }
+  } catch (err) {
+    const mapped = err instanceof PlatformAttachmentError
+      ? err
+      : mapOutboundSendError(err, target.binding.platform)
+    log.warn('chat file send rejected', {
+      event: 'chat_file_send_rejected',
+      workspaceId,
+      sessionId,
+      platform: target.binding.platform,
+      code: mapped.code,
+    })
+    const code: ChatFileSendErrorCode = mapped.code === 'too_large'
+      ? 'chat_file_too_large'
+      : mapped.code === 'unsupported_type'
+        ? 'chat_file_unsupported_type'
+        : mapped.code === 'not_connected'
+          ? 'chat_file_adapter_offline'
+          : 'chat_file_platform_rejected'
+    const reason: string = mapped.code === 'too_large'
+      ? 'too_large'
+      : mapped.code === 'unsupported_type'
+        ? 'unsupported_type'
+        : 'platform_rejected'
+    writeDiagEvent({ event: 'connector_chat_file_send', connector: target.binding.platform, ok: false, reason })
+    return { ok: false, code, detail: mapped.message }
+  }
+}
+
+/**
+ * POO-552 (U6/D2) + POO-665 U4: the send_chat_file VISIBILITY probe — the
+ * session carries an enabled messaging candidate (real binding OR delivery
+ * route) whose adapter is connected with an outbound-file media capability.
+ * Drives the per-turn allowChatFileSend verdict (断开下回合消失).
+ */
+export function sessionHasMediaCapableBinding(gateway: MessagingGateway, sessionId: string): boolean {
+  for (const binding of chatFileCandidates(gateway, sessionId)) {
+    const adapter = gateway.getAdapter(binding.platform)
+    if (!adapter) continue
+    if (!binding.enabled) continue
+    if (!adapter.isConnected()) continue
+    if (adapter.capabilities.media?.outboundFile !== true) continue
+    return true
+  }
+  return false
 }
 
 /** POO-516 V11: exported — the wecom platform's knownness is pinned by tests

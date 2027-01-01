@@ -38,7 +38,8 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { ISessionManager } from '@polo-ai/server-core/handlers'
-import type { ConnectorChannelDeps, FrontDeskRouteContext, PlatformAdapter, PlatformType } from '@polo-ai/messaging-gateway'
+import type { ConnectorChannelDeps, ConnectorInboundMediaPort, FrontDeskRouteContext, PlatformAdapter, PlatformType } from '@polo-ai/messaging-gateway'
+import { isFrontDeskGesturePhrase } from '@polo-ai/server-core/messaging-front-desk'
 import { ownerClaimCodeStore, type ClaimCodeScope } from './owner-claim-codes'
 import { listVisibleProjectsForScope } from '@polo-ai/server-core/project-members/project-context-resolver'
 
@@ -74,6 +75,12 @@ export interface ConnectorChannelHost {
    * adapter (易错六处 #3: the front desk never touches adapters).
    */
   getAdapter(workspaceId: string, platform: PlatformType): PlatformAdapter | null
+  /**
+   * POO-665 U6: the platform's inbound media port (download + quote fetch).
+   * null/absent = no media surface — the gateway's enrichment stage passes
+   * messages through unchanged.
+   */
+  getInboundMediaPort?(workspaceId: string, platform: PlatformType): ConnectorInboundMediaPort | null
 }
 
 /** Read one scope's row for a gateway platform (null when unconnected). */
@@ -284,6 +291,10 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
     // 返回结构让网关发) and maps the FrontDeskDecision onto the gateway's
     // locked V1 Decision surface; 'passthrough' passes through unchanged so
     // the gateway falls back to its legacy chain.
+    // POO-665: the merge batch's media face (attachments/quoteLine/notes)
+    // passes through so the front desk can land it; a 'session' decision
+    // carries the composed landing TEXT (the gateway's pipeline delivers it
+    // together with the media) and may carry an ack `reply` (the correction).
     async routeWithFrontDesk(workspaceId, platform, msg, ctx: FrontDeskRouteContext) {
       const frontDesk = host.sessionManager.frontDesk
       if (!frontDesk) return { kind: 'passthrough' }
@@ -294,6 +305,9 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
         channelKey: `${platform}:${msg.channelId}`,
         text: msg.text,
         ...(msg.quotedText !== undefined ? { quotedText: msg.quotedText } : {}),
+        ...(msg.attachments !== undefined ? { attachments: msg.attachments } : {}),
+        ...(msg.quoteLine !== undefined ? { quoteLine: msg.quoteLine } : {}),
+        ...(msg.attachmentNotes !== undefined ? { attachmentNotes: msg.attachmentNotes } : {}),
         ctx,
       })
       if (decision.kind === 'replied') {
@@ -308,17 +322,32 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
         }
         // 修复轮（P1-1）: the landing rides the mapped decision — the gateway
         // keeps the reply-delivery binding (and releases a stale pin, ROUTE-14).
+        // POO-664 r2: `dispatched` passes through AS-IS (absent stays absent —
+        // the gateway reads the absent shape as an old front desk); `replySent`
+        // is true ONLY when a reply text actually went out on the platform.
         return {
           kind: 'replied',
           ...(decision.landedSessionId !== undefined ? { landedSessionId: decision.landedSessionId } : {}),
+          ...(decision.dispatched !== undefined ? { dispatched: decision.dispatched } : {}),
+          ...(decision.reply ? { replySent: true } : {}),
         }
       }
       if (decision.kind === 'passthrough') return { kind: 'passthrough' }
       if (decision.kind === 'unavailable') return { kind: 'unavailable' }
+      // POO-665: the attachment-bearing landing. The ack reply (纠正的「好，
+      // 转到…」) goes out FIRST (same controller-delivered discipline as
+      // 'replied'); the gateway then delivers text+media through sendToSession.
+      if (decision.reply !== undefined) {
+        const adapter = host.getAdapter(workspaceId, platform)
+        await adapter?.sendText(msg.channelId, decision.reply, {
+          ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
+        })
+      }
       return {
         kind: 'session',
         sessionId: decision.sessionId,
         ...(decision.pin !== undefined ? { pin: decision.pin } : {}),
+        ...(decision.text !== undefined ? { text: decision.text } : {}),
       }
     },
 
@@ -340,6 +369,23 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
         ? `poloai://workspace/${encodeURIComponent(workspaceId)}/project/${encodeURIComponent(projectId)}/session/${encodeURIComponent(sessionId)}`
         : undefined
       return { text: `${project.name} › ${session.name}`, ...(linkUrl !== undefined ? { linkUrl } : {}) }
+    },
+
+    // POO-665 U6 — the platform's inbound media port (delegated to the host;
+    // today only the feishu channel carries one).
+    getInboundMediaPort(workspaceId, platform) {
+      try {
+        return host.getInboundMediaPort?.(workspaceId, platform) ?? null
+      } catch {
+        return null
+      }
+    },
+
+    // POO-665 U1 — the host's merge-exempt predicate: a FRONT DESK GESTURE
+    // must never sit in a merge window (「新开一个」+「帮我写个周报」 in one
+    // batch would lose the gesture). OR-ed with the built-ins by the layer.
+    isMergeExempt(text) {
+      return isFrontDeskGesturePhrase(text)
     },
   }
 

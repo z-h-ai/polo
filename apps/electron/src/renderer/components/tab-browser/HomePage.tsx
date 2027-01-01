@@ -19,7 +19,9 @@ import { getCatalogAppIdentityKey } from '@polo-ai/shared/admin/catalog-view'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
-import { HomeAppMidCard, HomeAppIconTile, ConnectorAppIconTile, sortHomeAppCards, type HomeAppCardModel } from './HomeAppCards'
+import { HomeAppMidCard, HomeAppIconTile, ConnectorAppIconTile, MemoryAppIconTile, sortHomeAppCards, type HomeAppCardModel } from './HomeAppCards'
+import { openMemoryTabAtom } from '@/atoms/tab-browser'
+import { useMemoryManageVisibility } from '@/atoms/memory-manage'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -45,7 +47,7 @@ import {
 import type { MyAppSummary, PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { HomeSpaceContext, type HomeSpaceCategory } from '@/components/product-space/HomeSpaceContext'
 import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
-import { useAtomValue, useStore } from 'jotai'
+import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
 import { clearProjectPanelIntent, enqueueProjectPanelIntent, type ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
@@ -1848,7 +1850,13 @@ export function HomePage({ onEnterProject }: {
   // refreshes the mounted home grid — a rename follows without a remount.
   // That is an improvement, recorded in the card.
   useEffect(() => subscribeProjectDirectory(event => {
-    if (event.type !== 'updated') return
+    // POO-670 C3 (patch 34): a server-side directory mutation arrives as a
+    // `directory_changed` bus event (the ProjectMembersChangedBridge fans the
+    // projectMembers:changed push out) — same dual re-read as the settings
+    // save's `updated` event. The open-tab reconciliation still belongs to
+    // the directory reads themselves (reconcileOpenProjectTabs on reload);
+    // a projectIds filter is pointless here: the grid IS the directory.
+    if (event.type !== 'updated' && event.type !== 'directory_changed') return
     reloadProjects()
     reloadArchived()
   }), [reloadArchived, reloadProjects])
@@ -2016,6 +2024,7 @@ export function HomePage({ onEnterProject }: {
 
   type HomeAppListRow = HomeAppCardModel & (
     | { kind: 'connector' }
+    | { kind: 'memory' }
     | { kind: 'directory'; entry: HomeAppDirectoryEntry }
     | { kind: 'own'; app: MyAppSummary; localApp?: AppDefinition }
   )
@@ -2095,6 +2104,29 @@ export function HomePage({ onEnterProject }: {
     usageKey: 'connector',
   }), [t])
 
+  // POO-260 U-C11: the memory manage page's resident row (条带第二槽位).
+  // 显示门＝已登录 且 运营开（MEM-03：运营未配置/未登录 → 卡片不渲染）；
+  // 用户每空间开关不参与显示（冻结态管理面仍可进，MEM-29）。undefined＝
+  // 门还没取到 → 不渲染（fail closed）。
+  // 批 3 复查 P2-l：账号变化重取可见性（目录/空间上下文先取，缺省 null）。
+  const memoryManageVisible = useMemoryManageVisibility(
+    catalog?.productSpace?.accountId ?? spaceContext?.accountId ?? null,
+  )
+  // POO-260 U-C11: the singleton manage page tab opener (re-entering focuses
+  // the existing tab instead of stacking a duplicate).
+  const setMemoryTabOpen = useSetAtom(openMemoryTabAtom)
+  const memoryRow = useMemo<HomeAppListRow | null>(() => (
+    memoryManageVisible === true
+      ? {
+        kind: 'memory',
+        key: 'memory',
+        name: t('memory.app.cardName'),
+        description: t('memory.app.cardDescription'),
+        usageKey: 'memory',
+      }
+      : null
+  ), [memoryManageVisible, t])
+
   /** The directory row's underlying entry (null for connector/own rows) —
    * the safe accessor for the combined predicates below. */
   const directoryEntryOf = useCallback((row: HomeAppListRow): HomeAppDirectoryEntry | null => (
@@ -2109,6 +2141,9 @@ export function HomePage({ onEnterProject }: {
   const stripRows = useMemo(() => {
     const rows: HomeAppListRow[] = [
       connectorRow,
+      // POO-260 U-C11: the memory tile rides the strip's second slot (both
+      // keys are residents; the comparator keeps the caller's array order).
+      ...(memoryRow ? [memoryRow] : []),
       ...directoryRows.filter(row => {
         const entry = directoryEntryOf(row)
         return entry === null || phase !== 'ready' || !entry.launchBlocked
@@ -2117,7 +2152,7 @@ export function HomePage({ onEnterProject }: {
     ]
     const sorted = sortHomeAppCards(withCreatorLines(rows), 'recent', usage)
     return sorted.slice(0, HOME_APPS_STRIP_MAX)
-  }, [connectorRow, directoryEntryOf, directoryRows, ownPublishedRows, phase, usage, withCreatorLines])
+  }, [connectorRow, memoryRow, directoryEntryOf, directoryRows, ownPublishedRows, phase, usage, withCreatorLines])
 
   /** D4: the count behind 「N 个应用已不可用 ›」 — launchable-excluded rows of
    * the ready directory (per-row facts; a non-ready phase explains itself
@@ -2145,6 +2180,13 @@ export function HomePage({ onEnterProject }: {
         || (connectorRow.description ?? '').toLocaleLowerCase().includes(normalizedQuery)
         ? [connectorRow]
         : []),
+      // POO-260 U-C11: the memory card joins the expanded directory (the
+      // toolbar's name/description query matches it like the connector).
+      ...(memoryRow
+        && (memoryRow.name.toLocaleLowerCase().includes(normalizedQuery)
+          || (memoryRow.description ?? '').toLocaleLowerCase().includes(normalizedQuery))
+        ? [memoryRow]
+        : []),
       ...directoryRows.filter(row => {
         const entry = directoryEntryOf(row)
         return entry !== null
@@ -2157,7 +2199,7 @@ export function HomePage({ onEnterProject }: {
         || (row.description ?? '').toLocaleLowerCase().includes(normalizedQuery)),
     ]
     return sortHomeAppCards(withCreatorLines(rows), sortMode, usage)
-  }, [connectorRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, phase, sortMode, sourceFilter, usage, withCreatorLines])
+  }, [connectorRow, memoryRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, phase, sortMode, sourceFilter, usage, withCreatorLines])
 
   /** The unavailable rows of the FILTERED expanded list (search/source apply;
    * D5: the list's bottom single-column section) — per-row facts of a READY
@@ -3130,8 +3172,11 @@ export function HomePage({ onEnterProject }: {
       <FirstRunSetupDialog />
 
       {/* POO-516 V14 — the insight strip: 交底卡 → 建议卡 (条带顺序). */}
-      <FirstInsightPill />
-      <FirstInsightCard />
+      {/* POO-260 批 3 复查 P3/D9：已登录＋运营开（可见性门 true）→ 首识
+          产出已改道记忆沉淀链路，卡/药丸隐藏；未取到（undefined）与未冻结
+          状态保留现状（未登录窗口行为不变）。 */}
+      {memoryManageVisible !== true && <FirstInsightPill />}
+      {memoryManageVisible !== true && <FirstInsightCard />}
       <FirstSuggestionsCard onStart={handleSuggestionStart} />
       {/* POO-430 U5 (HOME2-07) — the three-step onboarding guide card.
       Position: after the continue card, BEFORE the 项目 section (when no
@@ -3431,17 +3476,22 @@ export function HomePage({ onEnterProject }: {
                     key={row.key}
                     testId={row.kind === 'connector'
                       ? 'home-apps-strip-item-connector'
-                      : row.kind === 'own'
-                        ? `home-apps-strip-item-${row.app.appId}`
-                        : `home-apps-strip-item-${row.entry.app.id}`}
+                      : row.kind === 'memory'
+                        ? 'home-apps-strip-item-memory'
+                        : row.kind === 'own'
+                          ? `home-apps-strip-item-${row.app.appId}`
+                          : `home-apps-strip-item-${row.entry.app.id}`}
                     name={row.name}
                     description={row.description}
                     tile={row.kind === 'connector'
                       ? <ConnectorAppIconTile />
-                      : <HomeAppIconTile name={row.name} iconUrl={row.iconUrl} iconSpec={row.iconSpec} />}
+                      : row.kind === 'memory'
+                        ? <MemoryAppIconTile />
+                        : <HomeAppIconTile name={row.name} iconUrl={row.iconUrl} iconSpec={row.iconSpec} />}
                     disabledTitle={stripItemDisabledTitleFor(row)}
                     onOpen={() => {
                       if (row.kind === 'connector') openApp(CONNECTOR_APP_DEFINITION)
+                      else if (row.kind === 'memory') setMemoryTabOpen()
                       else if (row.kind === 'own') void handleOpenMyApp(row.app, row.localApp)
                       else handleOpenApp(row.entry)
                     }}
@@ -3579,6 +3629,18 @@ export function HomePage({ onEnterProject }: {
                       model={row}
                       testId="home-directory-app-connector"
                       onOpen={() => openApp(CONNECTOR_APP_DEFINITION)}
+                    />
+                  )
+                }
+                if (row.kind === 'memory') {
+                  return (
+                    // POO-260 U-C11: the manage page's mid card (Q-A=B —
+                    // 首页应用区多一张「记忆」卡，形态同现有应用卡)。
+                    <HomeAppMidCard
+                      key={row.key}
+                      model={row}
+                      testId="home-directory-app-memory"
+                      onOpen={() => setMemoryTabOpen()}
                     />
                   )
                 }

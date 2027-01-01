@@ -146,7 +146,19 @@ async function makeGateway(
   gateway.registerAdapter(adapter)
   await gateway.start()
   expect(adapter.handlers).toHaveLength(1)
-  return { gateway, sessionManager, adapter, handle: adapter.handlers[0]! }
+  // POO-665: the inbound merge layer admits the message and dispatches it on
+  // a (real-timer) window — the test face drains the layer so `await
+  // handle()` keeps its "the route completed" semantics (生产路径不等待).
+  const rawHandle = adapter.handlers[0]!
+  return {
+    gateway,
+    sessionManager,
+    adapter,
+    handle: async (m: IncomingMessage) => {
+      await rawHandle(m)
+      await gateway.drainInboundMerge()
+    },
+  }
 }
 
 function makeMsg(overrides: Partial<IncomingMessage> = {}): IncomingMessage {
@@ -537,6 +549,9 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
 
   const UNBOUND_GUIDANCE = '这条回复还没落到具体会话。请先回复上面的数字选择放哪儿，再继续对话。'
   const settle = () => new Promise(resolve => setTimeout(resolve, 30))
+  // POO-666 U8: 零目标 complete 现在先走一次 UNBOUND_COMPLETE_RETRY_MS（1.5s）的
+  // 重派发，引导句在重派发仍未命中时才发——需要跨过重试窗口的 settle。
+  const settleAfterRetry = () => new Promise(resolve => setTimeout(resolve, 1800))
 
   test('①A 兜底: 落会话登记过标记的零目标 complete → 引导句恰一次（路由重新登记即重新武装）', async () => {
     const deps = makeManagedDeps({
@@ -551,14 +566,16 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
     // the ONE fixed guidance line goes to the chat origin instead.
     pokeDeliveryRoutesAway(gateway, 'sess-lost')
     gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-lost' } as never)
-    await settle()
+    // 首个零目标 complete 先重派发（1.5s）；重派发仍未命中 → 引导句恰一次。
+    await settleAfterRetry()
     const guidance = adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)
     expect(guidance).toHaveLength(1)
     expect(guidance[0]!.channelId).toBe('ENCRYPTED::owner')
 
-    // 每条丢失的回复提示一次 — a repeat stays silent (marker consumed).
+    // 每条丢失的回复提示一次 — a repeat stays silent (marker consumed；第二次
+    // complete 也先走一轮重派发，跨过窗口后仍静默).
     gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-lost' } as never)
-    await settle()
+    await settleAfterRetry()
     expect(adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)).toHaveLength(1)
   })
 
@@ -585,5 +602,92 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
     gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-unknown' } as never)
     await settle()
     expect(adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)).toHaveLength(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-665 U2 — the attachment-bearing front-desk landing ('session' + text
+// rides the gateway's sendToSession pipeline), the unsupported-kind
+// sentence (one per batch), and the legacy chain's quoteLine composition.
+// ---------------------------------------------------------------------------
+
+import { writeFileSync } from 'node:fs'
+
+describe('gateway front-desk POO-665 (media landing + unsupported + quote line)', () => {
+  test("'session' + text → sendToSession pipeline: override text + attachments reach sendMessage; delivery route; NO binding", async () => {
+    const media = join(dir, 'lark-img-test.png')
+    writeFileSync(media, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]))
+    const deps = makeManagedDeps({
+      frontDesk: async () => ({
+        kind: 'session',
+        sessionId: 'sess-media',
+        text: '引用了：一张图片\n帮我把这张表整理成文档',
+      }),
+    })
+    const { gateway, sessionManager, handle } = await makeGateway(deps)
+
+    await handle(makeMsg({
+      messageId: 'in-media',
+      text: '帮我把这张表整理成文档',
+      quoteLine: '引用了：一张图片',
+      attachmentNotes: ['（用户发了一张图片，但没能接收下来，你看不到——如实告诉用户）'],
+      attachments: [{ type: 'photo', fileId: 'img_1', fileName: 'lark-img-test.png', localPath: media }],
+    }))
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    const call = sessionManager.sendMessage.mock.calls[0] as unknown as Array<unknown>
+    expect(call[0]).toBe('sess-media')
+    // The decision's composed landing text is what the session receives.
+    expect(call[1]).toBe('引用了：一张图片\n帮我把这张表整理成文档')
+    // The attachment materialized into sendMessage args 3 (and the delivery
+    // route keeps the reply path alive; NO binding row was written).
+    expect(((call[2] ?? []) as Array<{ path?: string }>).some((a) => a.path === media)).toBe(true)
+    expect(gateway.deliveryRoutesFor('sess-media')).toHaveLength(1)
+    expect(gateway.getBindingStore().findByChannel('wecom', 'ENCRYPTED::owner')).toBeUndefined()
+  })
+
+  test('unsupported kind: ONE sentence per batch alongside routing; pure unsupported batch answers and stops', async () => {
+    const deps = makeManagedDeps({
+      frontDesk: async (_ws, _platform, msg) => ({ kind: 'session', sessionId: 'sess-u', text: msg.text }),
+    })
+    const { adapter, sessionManager, handle } = await makeGateway(deps)
+
+    // Voice WITH text → one sentence + the message still routes.
+    await handle(makeMsg({
+      messageId: 'in-voice',
+      text: '听完这段给我总结',
+      attachmentNotes: ['（用户发了一段语音）'],
+      attachments: [{ type: 'voice', fileId: 'v_1', error: 'unsupported' }],
+    }))
+    expect(adapter.sends).toEqual([{ channelId: 'ENCRYPTED::owner', text: '语音我还没法听，发文字、图片或文件给我吧。' }])
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+
+    // Sticker only, no text, nothing downloaded → the sentence, NO session.
+    adapter.sends.length = 0
+    sessionManager.sendMessage.mockClear()
+    await handle(makeMsg({
+      messageId: 'in-sticker',
+      text: '',
+      attachments: [{ type: 'sticker', fileId: 's_1', error: 'unsupported' }],
+    }))
+    expect(adapter.sends).toEqual([{ channelId: 'ENCRYPTED::owner', text: '表情包我还没法看，发文字、图片或文件给我吧。' }])
+    expect(sessionManager.sendMessage).not.toHaveBeenCalled()
+  })
+
+  test('legacy chain (no front desk): quoteLine composes BEFORE the text into sendMessage', async () => {
+    const deps: ConnectorChannelDeps = {
+      isManaged: (_ws, platform) => platform === 'wecom',
+      getOwnerIds: mock(async () => OWNERS),
+      redeemClaimCode: mock(async () => false),
+      resolveUnboundTarget: mock(async () => 'sess-transitional'),
+      onOwnerMessageAccepted: mock(() => {}),
+    }
+    const { sessionManager, handle } = await makeGateway(deps)
+    await handle(makeMsg({
+      messageId: 'in-quote-line',
+      text: '这个展开说说',
+      quoteLine: 'Quoting: the file "报告.pdf"',
+    }))
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    expect(sessionManager.sendMessage.mock.calls[0]?.[1]).toBe('Quoting: the file "报告.pdf"\n这个展开说说')
   })
 })

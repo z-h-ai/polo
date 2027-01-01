@@ -10,20 +10,10 @@ export function sourceLineText(projectName: string, sessionTitle: string): strin
   return `${projectName} › ${sessionTitle}`
 }
 
-/** 选项问句的首行. */
-export const ASK_HEADER = '这件事放到哪儿？回个数字就行：'
-
-/** 一个编号选项. */
-export function askOptionNew(projectName: string): string {
-  return `在「${projectName}」新开一个`
-}
-
+/** 一个编号选项（最近聊了什么 的列表仍用「接着…」行）. */
 export function askOptionContinue(projectName: string, sessionTitle: string): string {
   return `接着「${projectName} › ${sessionTitle}」`
 }
-
-/** 问句的末行. */
-export const ASK_FOOTER = '也可以直接说项目名。'
 
 /** 列表的首行（最近聊了什么）. */
 export const LIST_HEADER = '最近聊过这些，回数字就能接着聊：'
@@ -53,13 +43,26 @@ export function continuePickAck(sessionTitle: string): string {
   return sessionTitle ? `好，接着「${sessionTitle}」聊。` : '好，就聊这个。'
 }
 
-/** Assemble the numbered ask body: header + numbered options + footer. */
-export function buildAskBody(options: string[]): string {
-  return [ASK_HEADER, ...options.map((option, index) => `${index + 1}. ${option}`), ASK_FOOTER].join('\n')
-}
-
 /** Assemble the numbered recent list body (no footer). */
 export function buildListBody(options: string[]): string {
   if (options.length === 0) return LIST_EMPTY
   return [LIST_HEADER, ...options.map((option, index) => `${index + 1}. ${option}`)].join('\n')
+}
+
+/**
+ * POO-665 — the landing-text composer (the gateway's inbound-enrich holds a
+ * same-semantics twin; the dependency direction forbids a runtime import).
+ * `[quoteLine, text, ...attachmentNotes].filter(非空).join('\n')` — the
+ * quote-forward line first, the user's own words, the model notes last.
+ * Both implementations are pinned to the SAME samples (attachment-copy.test
+ * on the gateway side; prompts.test here).
+ */
+export function composeLandingText(input: {
+  text?: string
+  quoteLine?: string
+  attachmentNotes?: string[]
+}): string {
+  return [input.quoteLine, input.text, ...(input.attachmentNotes ?? [])]
+    .filter((part) => typeof part === 'string' && part.trim().length > 0)
+    .join('\n')
 }

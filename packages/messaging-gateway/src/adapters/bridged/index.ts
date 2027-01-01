@@ -29,6 +29,7 @@ import type {
   SendOptions,
   SentMessage,
 } from '../../types'
+import type { ProcessingFeedbackChannel } from '../../processing-feedback'
 
 const NOOP_LOGGER: MessagingLogger = {
   info: () => {},
@@ -55,6 +56,23 @@ export interface BridgedAdapterOptions {
    * existing hosts keep their old capability surface.
    */
   outboundLinks?: boolean
+  /**
+   * POO-664 U3: the OPTIONAL processing-feedback surface (飞书表情 today).
+   * The gateway's coordinator reads it off the adapter; a host that doesn't
+   * supply one leaves the field undefined — the coordinator then treats the
+   * platform as 无表现 (企微 today's 空实现位).
+   */
+  processingFeedback?: ProcessingFeedbackChannel
+  /**
+   * POO-665 U4: the OPTIONAL outbound file delegate (the send_chat_file
+   * tool's delivery leg). When present the adapter declares media
+   * capabilities ({@link BridgedAdapterOptions.inboundMedia} for the inbound
+   * list, outboundImage/outboundFile always true); WITHOUT it the capability
+   * surface stays exactly as before and `sendFile` keeps throwing.
+   */
+  sendFile?: (channelId: string, file: Buffer, filename: string, caption?: string) => Promise<{ messageId: string }>
+  /** POO-665 U4: the inbound attachment kinds this channel may emit. */
+  inboundMedia?: Array<'photo' | 'document'>
   /** Optional logger. */
   logger?: MessagingLogger
 }
@@ -62,8 +80,12 @@ export interface BridgedAdapterOptions {
 export class BridgedAdapter implements PlatformAdapter {
   readonly platform: PlatformType
   readonly capabilities: AdapterCapabilities
+  /** POO-664 U3: the optional processing-feedback surface (undefined = none). */
+  readonly processingFeedback: ProcessingFeedbackChannel | undefined
 
   private readonly deliver: (channelId: string, text: string) => Promise<{ messageId: string }>
+  /** POO-665 U4: the outbound file delegate (undefined = not supported). */
+  private readonly deliverFile: ((channelId: string, file: Buffer, filename: string, caption?: string) => Promise<{ messageId: string }>) | undefined
   private readonly log: MessagingLogger
   private connected = false
   private initialized = false
@@ -88,8 +110,16 @@ export class BridgedAdapter implements PlatformAdapter {
       markdown: 'whatsapp',
       webhookSupport: false,
       ...(options.outboundLinks === true ? { outboundLinks: true } : {}),
+      // POO-665 U4: media capability ONLY with a real file delegate — an
+      // adapter whose host cannot send files must keep the text-only surface
+      // (the visibility probe and the send gate both read this).
+      ...(options.sendFile
+        ? { media: { inbound: options.inboundMedia ?? [], outboundImage: true, outboundFile: true } }
+        : {}),
     }
     this.deliver = options.sendText
+    this.deliverFile = options.sendFile
+    this.processingFeedback = options.processingFeedback
     this.log = (options.logger ?? NOOP_LOGGER).child({
       component: 'bridged-adapter',
       platform: options.platform,
@@ -190,12 +220,23 @@ export class BridgedAdapter implements PlatformAdapter {
   }
 
   async sendFile(
-    _channelId: string,
-    _file: Buffer,
-    _filename: string,
-    _caption?: string,
+    channelId: string,
+    file: Buffer,
+    filename: string,
+    caption?: string,
     _opts?: SendOptions,
   ): Promise<SentMessage> {
-    throw new Error(`BridgedAdapter(${this.platform}): file send not supported`)
+    // POO-665 U4: a host WITHOUT the delegate still throws (reaching here is
+    // a bug — the capability gate should have refused); WITH one, the send
+    // delegates and rides the same SentMessage shape as sendText.
+    if (!this.deliverFile) {
+      throw new Error(`BridgedAdapter(${this.platform}): file send not supported`)
+    }
+    const result = await this.deliverFile(channelId, file, filename, caption)
+    return {
+      platform: this.platform,
+      channelId,
+      messageId: result.messageId,
+    }
   }
 }

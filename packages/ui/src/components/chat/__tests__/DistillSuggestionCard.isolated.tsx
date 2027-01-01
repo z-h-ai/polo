@@ -22,6 +22,7 @@ const { render, screen, fireEvent, cleanup, act } = await import('@testing-libra
 const {
   DistillSuggestionCard,
   parseDistillSuggestions,
+  isDistillCapableActivity,
   isDistillSuggestToolName,
 } = await import('../DistillSuggestionCard')
 
@@ -294,6 +295,50 @@ describe('parseDistillSuggestions + tool-name predicate', () => {
     expect(parseDistillSuggestions(legacy)).toEqual([
       { id: 's1', title: '部署 SOP', body: '# SOP' },
     ])
+  })
+
+  // POO-260 review 修-B：update_user_preferences 的信封带前缀文本——前缀里
+  // 有花括号（remember 指引 `remember:[{"text":"…"}]`）或记忆文本含花括号
+  // 时，解析必须从 "marker" 之前最近的 { 起，而不是全文第一个 {。
+  it('修-B：前缀含花括号（remember 指引）时仍解析出信封', () => {
+    const prefix = '已记住：全局偏好\n备注（notes）已由个人记忆通道接管：本次未写入 notes；请改用 remember 数组保存要记住的内容（例：remember:[{"text":"…"}]）。'
+    const envelope = JSON.stringify({
+      marker: 'PC_DISTILL_SUGGESTIONS_V1',
+      accepted: 1,
+      message: '用户要求把 1 条内容共享进团队项目事实：已展示确认清单。',
+      suggestions: [{ id: 's1', title: '团队约定', body: '周五发布' }],
+    })
+    const toolResult = `${prefix}\n${envelope}`
+    expect(parseDistillSuggestions(toolResult)).toEqual([
+      { id: 's1', title: '团队约定', body: '周五发布' },
+    ])
+  })
+
+  it('修-B：记忆文本自身含花括号时仍解析出信封', () => {
+    const prefix = '已转入项目共享事实的确认流程（等用户勾选确认，未直接写入）：{"not":"the envelope"}'
+    const envelope = JSON.stringify({
+      marker: 'PC_DISTILL_SUGGESTIONS_V1',
+      accepted: 1,
+      message: '已展示确认清单。',
+      suggestions: [{ id: 's1', title: 'JSON 约定', body: '响应体一律 {"ok":true} 形状' }],
+    })
+    const toolResult = `${prefix}\n${envelope}`
+    expect(parseDistillSuggestions(toolResult)).toEqual([
+      { id: 's1', title: 'JSON 约定', body: '响应体一律 {"ok":true} 形状' },
+    ])
+  })
+
+  it('POO-260 P0-6：update_user_preferences 携带信封 → isDistillCapableActivity 放行；无信封不放行', () => {
+    const envelope = JSON.stringify({
+      marker: 'PC_DISTILL_SUGGESTIONS_V1',
+      accepted: 1,
+      message: '已展示确认清单。',
+      suggestions: [{ id: 's1', title: 't', body: 'b' }],
+    })
+    expect(isDistillCapableActivity('update_user_preferences', `已记住：x\n${envelope}`)).toBe(true)
+    expect(isDistillCapableActivity('mcp__session__update_user_preferences', `x ${envelope}`)).toBe(true)
+    expect(isDistillCapableActivity('update_user_preferences', '没有信封的普通结果')).toBe(false)
+    expect(isDistillCapableActivity('memory_search', envelope)).toBe(false)
   })
 
   it('rejects anything that is not the envelope instead of rendering a broken card', () => {

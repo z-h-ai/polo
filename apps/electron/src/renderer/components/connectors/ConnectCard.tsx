@@ -86,6 +86,11 @@ export function ConnectCard({ pkg, instance, onConnect, onDisconnect, onDisconne
   const isSetup = variant === 'setup'
   const status = instance?.status === 'connecting' || instance?.status === 'connected' ? instance.status : 'idle'
   const brand = BRAND_TILES[pkg.id]
+  // POO-664 U5 (FEED-06): a connected row whose messaging channel is in a
+  // transient interruption shows the amber「连接中断，正在重连」pill instead
+  // of pretending online. Same reminder tokens as the pair-pending amber
+  // (bg-info/10 text-info-text) — 产品规定：新增态沿用现有提醒色令牌.
+  const reconnecting = status === 'connected' && instance?.messaging?.state === 'reconnecting'
   // POO-486 U3 审批卡住态: the DingTalk device-code flow is parked on the
   // admin's one-click CLI-access approval (the same copy + forward button as
   // production; it never stretches the card — the wait line rides the right
@@ -119,6 +124,7 @@ export function ConnectCard({ pkg, instance, onConnect, onDisconnect, onDisconne
       data-testid={`connector-card-${pkg.id}`}
       data-connector-id={pkg.id}
       data-status={status}
+      data-messaging-state={instance?.messaging?.state ?? 'unknown'}
       tabIndex={-1}
       className={status === 'connected' ? `group ${CARD_SHELL}` : CARD_SHELL}
     >
@@ -208,26 +214,46 @@ export function ConnectCard({ pkg, instance, onConnect, onDisconnect, onDisconne
         </span>
       )}
       {status === 'connected' && isSetup && (
-        <span
-          data-testid={`connector-status-badge-${pkg.id}`}
-          className="flex flex-none items-center gap-[4px] self-center rounded-full bg-success/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-success"
-        >
-          <Check className="size-[12px]" strokeWidth={2.5} />
-          {t('connector.status.connected')}
-        </span>
+        reconnecting ? (
+          <span
+            data-testid={`connector-status-badge-${pkg.id}`}
+            className="flex flex-none items-center gap-[4px] self-center rounded-full bg-info/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-info-text"
+          >
+            <Spinner className="text-[12px]" />
+            {t('connector.card.reconnecting')}
+          </span>
+        ) : (
+          <span
+            data-testid={`connector-status-badge-${pkg.id}`}
+            className="flex flex-none items-center gap-[4px] self-center rounded-full bg-success/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-success"
+          >
+            <Check className="size-[12px]" strokeWidth={2.5} />
+            {t('connector.status.connected')}
+          </span>
+        )
       )}
       {status === 'connected' && !isSetup && !showPairPending && (
         <span className="grid flex-none self-center place-items-center">
           {/* The pill is non-interactive backdrop: it fades out (and stops
               catching the pointer) as soon as the card is hovered or holds
               keyboard focus, revealing the stacked disconnect button. */}
-          <span
-            data-testid={`connector-status-badge-${pkg.id}`}
-            className="col-start-1 row-start-1 inline-flex items-center gap-[4px] rounded-full bg-success/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-success transition-opacity duration-[450ms] pointer-events-none group-hover:opacity-0 group-focus-within:opacity-0"
-          >
-            <Check className="size-[12px]" strokeWidth={2.5} />
-            {t('connector.status.connected')}
-          </span>
+          {reconnecting ? (
+            <span
+              data-testid={`connector-status-badge-${pkg.id}`}
+              className="col-start-1 row-start-1 inline-flex items-center gap-[4px] rounded-full bg-info/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-info-text transition-opacity duration-[450ms] pointer-events-none group-hover:opacity-0 group-focus-within:opacity-0"
+            >
+              <Spinner className="text-[12px]" />
+              {t('connector.card.reconnecting')}
+            </span>
+          ) : (
+            <span
+              data-testid={`connector-status-badge-${pkg.id}`}
+              className="col-start-1 row-start-1 inline-flex items-center gap-[4px] rounded-full bg-success/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-success transition-opacity duration-[450ms] pointer-events-none group-hover:opacity-0 group-focus-within:opacity-0"
+            >
+              <Check className="size-[12px]" strokeWidth={2.5} />
+              {t('connector.status.connected')}
+            </span>
+          )}
           <button
             type="button"
             data-testid={`connector-card-disconnect-${pkg.id}`}
