@@ -591,6 +591,11 @@ describe('U-C11 首页「记忆」卡显示门（运营未配置或未登录不�
       value: {
         memoryVisibility: async () => {
           memoryVisibilityCalls.count += 1
+          // 批 3 复查 m④：undefined 脚本＝桥/取数真失败路径——promise 拒绝，
+          // 门保持 undefined（此前折成 visible:false，从没走过 undefined 面）。
+          if (memoryVisibilityScript === undefined) {
+            return await Promise.reject(new Error('bridge not ready'))
+          }
           return { visible: memoryVisibilityScript === true }
         },
       },
@@ -618,13 +623,17 @@ describe('U-C11 首页「记忆」卡显示门（运营未配置或未登录不�
     expect(screen.queryByTestId('home-directory-app-memory')).toBeNull()
   })
 
-  it('visible 未取到（undefined）→ 门内入口不渲染（fail closed）', async () => {
+  it('visible 未取到（取数拒绝→atom 保持 undefined）→ 门内入口不渲染（fail closed）', async () => {
     memoryVisibilityScript = undefined
     const catalog = enterpriseCatalogWith([workApp('app-a', '工作台 A', 0)])
     appCatalogHook = hookWithCatalog(catalog)
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-connector')).toBeTruthy())
+    // 拒绝已被吞（桥失败不反噬页面），门保持 undefined → 记忆卡不渲染。
+    await new Promise(resolve => setTimeout(resolve, 30))
     expect(screen.queryByTestId('home-apps-strip-item-memory')).toBeNull()
+    // 且确实走了一次真取数（不是折成 false 的假路径）。
+    expect(memoryVisibilityCalls.count).toBeGreaterThan(0)
   })
 
   it('visible=true → 记忆 tile 落条带第二槽位（连接器之后）；网格中卡在连接器卡之后', async () => {

@@ -17,16 +17,14 @@ export function MemorySuppressionList() {
   const [releasingId, setReleasingId] = React.useState<string | null>(null)
 
   const load = React.useCallback(async (): Promise<void> => {
-    try {
-      const outcome = await window.electronAPI.memoryListSuppressions()
-      if (!outcome.ok) {
-        setError({ code: outcome.code, message: outcome.message })
-        return
-      }
-      setItems(outcome.data.filter(item => item.released !== true))
-    } finally {
-      // 状态已设置。
+    // 批 3 复查 P2-f：重试入口复用同一 load（先清错误面）。
+    setError(null)
+    const outcome = await window.electronAPI.memoryListSuppressions()
+    if (!outcome.ok) {
+      setError({ code: outcome.code, message: outcome.message })
+      return
     }
+    setItems(outcome.data.filter(item => item.released !== true))
   }, [])
 
   React.useEffect(() => { void load() }, [load])
@@ -54,7 +52,12 @@ export function MemorySuppressionList() {
       </h3>
       <p className="m-0 text-[12px] text-muted-foreground">{t('memory.manage.suppressions.hint')}</p>
       {error ? (
-        <p className="m-0 text-[12px] text-muted-foreground" data-testid="memory-suppressions-error">{t('memory.manage.error')}</p>
+        <div className="space-y-[6px]" data-testid="memory-suppressions-error">
+          <p className="m-0 text-[12px] text-muted-foreground">{t('memory.manage.error')}</p>
+          <button type="button" onClick={() => { void load() }} className="rounded-lg border border-border px-[10px] py-[4px] text-[12px] text-accent hover:bg-foreground-5" data-testid="memory-suppressions-retry">
+            {t('memory.manage.retry')}
+          </button>
+        </div>
       ) : items === null ? (
         <div className="py-[8px] text-muted-foreground"><Loader2 className="size-[14px] animate-spin" aria-hidden="true" /></div>
       ) : items.length === 0 ? (

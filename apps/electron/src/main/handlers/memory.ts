@@ -43,6 +43,7 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.memory.RESTORE_ENTRY_VERSION,
   RPC_CHANNELS.memory.LIST_HISTORY,
   RPC_CHANNELS.memory.TRASH_HISTORY,
+  RPC_CHANNELS.memory.RESTORE_HISTORY,
   RPC_CHANNELS.memory.LIST_SUPPRESSIONS,
   RPC_CHANNELS.memory.RELEASE_SUPPRESSION,
   RPC_CHANNELS.memory.LIST_ORGANIZE_RUNS,
@@ -212,6 +213,15 @@ export function registerMemoryHandlers(server: RpcServer, deps: MemoryHandlerDep
       return { ok: false as const, code: 'pm_validation_error', message: 'digestId is required' }
     }
     return await withClient(ctx.webContentsId, (client, scope) => client.trashHistoryItem(scope.productSpaceId, input.digestId as string))
+  })
+
+  server.handle(RPC_CHANNELS.memory.RESTORE_HISTORY, async (ctx, input: { digestId?: unknown }) => {
+    if (typeof input?.digestId !== 'string' || input.digestId.length === 0) {
+      return { ok: false as const, code: 'pm_validation_error', message: 'digestId is required' }
+    }
+    // 批 3 复查 P2-j：恢复历史提炼＝重新进入检索范围（客户端 restoreHistoryItem
+    // 批 3 已备；admin 路由上线即通——此前该动作根本没有 RPC 面）。
+    return await withClient(ctx.webContentsId, (client, scope) => client.restoreHistoryItem(scope.productSpaceId, input.digestId as string))
   })
 
   server.handle(RPC_CHANNELS.memory.LIST_SUPPRESSIONS, async (ctx) => {

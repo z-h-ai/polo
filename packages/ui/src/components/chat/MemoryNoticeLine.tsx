@@ -41,24 +41,27 @@ export function MemoryNoticeLine({ message, detail, onOpenManage }: MemoryNotice
   )
   return (
     <div className="mt-1" data-testid="memory-notice-line">
-      <button
-        type="button"
-        onClick={() => setExpanded(value => !value)}
-        aria-expanded={expanded}
-        className="flex items-start gap-1.5 rounded-md px-1.5 py-0.5 text-left text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        data-testid="memory-notice-toggle"
-      >
-        <Brain className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-        <span data-testid="memory-notice-text">{message}</span>
-        {expanded
-          ? <ChevronDown className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-          : <ChevronRight className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />}
-      </button>
-      {hasDetail && (
-        <span className="ml-1 shrink-0 text-[11px] opacity-80" data-testid="memory-notice-detail">
-          {t('memory.notice.digest')}
-        </span>
-      )}
+      <div className="flex items-start">
+        <button
+          type="button"
+          onClick={() => setExpanded(value => !value)}
+          aria-expanded={expanded}
+          className="flex items-start gap-1.5 rounded-md px-1.5 py-0.5 text-left text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          data-testid="memory-notice-toggle"
+        >
+          <Brain className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+          <span data-testid="memory-notice-text">{message}</span>
+          {expanded
+            ? <ChevronDown className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+            : <ChevronRight className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />}
+        </button>
+        {/* 批 3 复查 P3：digest 徽标与提示行同排（此前落到展开层下方独立行）。 */}
+        {hasDetail && (
+          <span className="shrink-0 self-center text-[11px] opacity-80" data-testid="memory-notice-detail">
+            {t('memory.notice.digest')}
+          </span>
+        )}
+      </div>
       {expanded && (
         <div className="ml-1 mt-0.5 space-y-1 border-l border-border/60 pl-2" data-testid="memory-notice-disclosure">
           {([

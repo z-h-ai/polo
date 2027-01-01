@@ -23,7 +23,7 @@ setupI18n()
 // strings under test — pin the locale (same discipline as ProjectReferencesRow).
 i18n.changeLanguage('zh-Hans')
 
-const { render, screen, fireEvent, cleanup } = await import('@testing-library/react')
+const { render, screen, fireEvent, cleanup, waitFor } = await import('@testing-library/react')
 const { MemoryNoticeLine } = await import('../MemoryNoticeLine')
 const { MemoryReferencesLine } = await import('../MemoryReferencesLine')
 const { parseMemoryRefs } = await import('../memory-refs')
@@ -90,7 +90,7 @@ describe('U-C12 MemoryReferencesLine（参考行回链）', () => {
     expect(opened).toEqual(['e-1'])
   })
 
-  it('历史项：handler 返回 false → 行内 notOnDevice 提示（本机无会话不静默）', () => {
+  it('历史项：handler 返回 false → 行内 notOnDevice 提示（本机无会话不静默）', async () => {
     render(tree(MemoryReferencesLine as unknown as React.ComponentType<Record<string, unknown>>, {
       items: [historyItem],
       onOpenHistorySession: () => false,
@@ -98,19 +98,22 @@ describe('U-C12 MemoryReferencesLine（参考行回链）', () => {
     fireEvent.click(screen.getByTestId('memory-refs-toggle'))
     expect(screen.queryByTestId('memory-refs-not-on-device')).toBeNull()
     fireEvent.click(screen.getByTestId('memory-refs-item-d-1'))
-    const hint = screen.getByTestId('memory-refs-not-on-device')
+    // P1-5：回链 handler 允许异步——notOnDevice 提示经微任务落定。
+    const hint = await waitFor(() => screen.getByTestId('memory-refs-not-on-device'))
     expect(hint.textContent).toContain('来自另一台设备上的会话')
     // 历史项带「历史」角标。
     expect(screen.getByTestId('memory-refs-item-d-1').textContent).toContain('历史')
   })
 
-  it('历史项：handler 返回 true（已回链）→ 不显示 notOnDevice', () => {
+  it('历史项：handler 返回 true（已回链）→ 不显示 notOnDevice', async () => {
     render(tree(MemoryReferencesLine as unknown as React.ComponentType<Record<string, unknown>>, {
       items: [historyItem],
       onOpenHistorySession: () => true,
     }))
     fireEvent.click(screen.getByTestId('memory-refs-toggle'))
     fireEvent.click(screen.getByTestId('memory-refs-item-d-1'))
+    // P1-5：微任务落定后仍无提示（已回链）。
+    await new Promise(resolve => setTimeout(resolve, 0))
     expect(screen.queryByTestId('memory-refs-not-on-device')).toBeNull()
   })
 })

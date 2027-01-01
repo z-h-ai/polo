@@ -541,7 +541,7 @@ export const RPC_CHANNELS = {
   // (never from renderer arguments) and the MemoryAdminClient rides it. Every
   // reply is a STRUCTURED outcome ({ok:true,data}|{ok:false,code,message}) —
   // pm_* codes ride the body so the renderer can map them to copy (失败三分
-  // 语义保持：故障绝不折叠成空列表，见 memory-handler.ts 头注)。
+  // 语义保持：故障绝不折叠成空列表，见 handlers/memory.ts 头注)。
   memory: {
     /** Cheap local-only gate: {visible:boolean}（已登录＋运营开；不发网络）。 */
     VISIBILITY: 'memory:visibility',
@@ -556,6 +556,7 @@ export const RPC_CHANNELS = {
     RESTORE_ENTRY_VERSION: 'memory:restoreEntryVersion',
     LIST_HISTORY: 'memory:listHistory',
     TRASH_HISTORY: 'memory:trashHistory',
+    RESTORE_HISTORY: 'memory:restoreHistory',
     LIST_SUPPRESSIONS: 'memory:listSuppressions',
     RELEASE_SUPPRESSION: 'memory:releaseSuppression',
     LIST_ORGANIZE_RUNS: 'memory:listOrganizeRuns',

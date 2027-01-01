@@ -30,6 +30,9 @@ export type MemoryLogKind =
   | 'extract'
   | 'extract_item_rejected'
   | 'suppressed'
+  // 批 3 复查 P3：首识产出改道的内部记录（MEM-44 追溯——首识入库可在内部
+  // 记录与内部记录读取面追到）。
+  | 'insight'
   | 'recall'
   | 'recall_timeout'
   | 'recall_suspended'

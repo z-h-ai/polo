@@ -12,6 +12,15 @@ import type { MemoryEntryDto } from '@polo-ai/shared/admin/memory-admin-client'
  * 在别处更新」如实呈现——绝不静默覆盖他人修改。
  */
 
+/** 版本行 kind → 本地化键（批 3 复查 P2-k；未知 kind 原样透传）。 */
+const KIND_KEYS: Record<string, string> = {
+  create: 'memory.manage.detail.kind.create',
+  edit: 'memory.manage.detail.kind.edit',
+  restore: 'memory.manage.detail.kind.restore',
+  organize_merge: 'memory.manage.detail.kind.organize_merge',
+  organize_archive: 'memory.manage.detail.kind.organize_archive',
+}
+
 interface DetailEntry {
   entry: MemoryEntryDto
   versions: { contentVersion?: number; items: Array<Record<string, unknown>> }
@@ -228,26 +237,42 @@ export function MemoryEntryDetail({ detail, localeTag, onChanged, onClose }: {
         ) : (
           <ul className="m-0 list-none space-y-[4px] p-0" data-testid="memory-entry-detail-versions">
             {detail.versions.items.map((version, index) => {
-              const versionNumber = typeof (version as { version?: unknown }).version === 'number'
-                ? (version as { version: number }).version
+              const row = version as { version?: unknown; title?: unknown; body?: unknown; kind?: unknown; createdAt?: unknown }
+              const versionNumber = typeof row.version === 'number'
+                ? row.version
                 : detail.versions.contentVersion !== undefined
                   ? detail.versions.contentVersion - index
                   : index + 1
-              const kind = (version as { kind?: unknown }).kind
+              const kindKey = typeof row.kind === 'string' && KIND_KEYS[row.kind]
+                ? KIND_KEYS[row.kind]
+                : null
               return (
-                <li key={versionNumber} className="flex items-center justify-between gap-[8px] rounded-lg border border-border/60 px-[10px] py-[6px]">
-                  <span className="min-w-0 flex-1 truncate text-[12px] text-foreground-70">
-                    {t('memory.manage.entry.version', { version: versionNumber })}
-                    {typeof kind === 'string' ? ` · ${kind}` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => { void restoreVersion(versionNumber) }}
-                    className="shrink-0 rounded-md px-[8px] py-[2px] text-[12px] text-accent hover:bg-foreground-5"
-                    data-testid={`memory-entry-detail-restore-version-${versionNumber}`}
-                  >
-                    {t('memory.manage.detail.restoreVersion')}
-                  </button>
+                <li key={versionNumber} className="rounded-lg border border-border/60 px-[10px] py-[6px]" data-testid={`memory-entry-detail-version-${versionNumber}`}>
+                  <div className="flex items-center justify-between gap-[8px]">
+                    <span className="min-w-0 flex-1 truncate text-[12px] text-foreground-70">
+                      {t('memory.manage.entry.version', { version: versionNumber })}
+                      {kindKey ? ` · ${t(kindKey)}` : typeof row.kind === 'string' ? ` · ${row.kind}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => { void restoreVersion(versionNumber) }}
+                      className="shrink-0 rounded-md px-[8px] py-[2px] text-[12px] text-accent hover:bg-foreground-5"
+                      data-testid={`memory-entry-detail-restore-version-${versionNumber}`}
+                    >
+                      {t('memory.manage.detail.restoreVersion')}
+                    </button>
+                  </div>
+                  {/* 批 3 复查 P2-k：旧值可回看（MEM-13）——版本行带标题＋正文预览 */}
+                  {(typeof row.title === 'string' && row.title.length > 0) || typeof row.body === 'string' ? (
+                    <div className="mt-[4px] min-w-0" data-testid={`memory-entry-detail-version-preview-${versionNumber}`}>
+                      {typeof row.title === 'string' && row.title.length > 0 && (
+                        <p className="m-0 truncate text-[12px] font-medium">{row.title}</p>
+                      )}
+                      {typeof row.body === 'string' && row.body.length > 0 && (
+                        <p className="m-0 line-clamp-2 text-[12px] text-muted-foreground">{row.body}</p>
+                      )}
+                    </div>
+                  ) : null}
                 </li>
               )
             })}

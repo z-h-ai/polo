@@ -17,7 +17,7 @@ import { isMemorySuppressed, type SuppressionLike } from '@polo-ai/shared/memory
 import { MEMORY_ENTRY_TITLE_MAX_CHARS } from '@polo-ai/shared/memory/limits';
 import type { MemoryAdminClient } from '@polo-ai/shared/admin/memory-admin-client';
 import { truncateAtSentence } from './extractor';
-import type { MemoryLogSpaceKey } from './internal-log';
+import { withMemoryLogCost, type MemoryLogEntry, type MemoryLogSpaceKey } from './internal-log';
 
 
 /** 引擎侧条目（UserNoteEntry 形状的最小面——避免跨包拖 first-run 配置）。 */
@@ -26,6 +26,9 @@ export interface InsightEntryCandidate {
   id: string
   text: string
 }
+
+/** 内部记录接缝（批 3 复查 P3：kind 'insight'——MEM-44 追溯）。 */
+export type InsightLogSink = (entry: MemoryLogEntry) => void
 
 export interface InsightMemoryWriteOutcome {
   /** 经批量应用入库的条数（含服务端 unchanged 幂等命中）。 */
@@ -55,8 +58,10 @@ export async function applyInsightEntriesToMemory(input: {
   client: MemoryAdminClient
   spaceKey: MemoryLogSpaceKey
   entries: InsightEntryCandidate[]
+  /** 内部记录（批 3 复查 P3：kind 'insight'）；缺省不记（调用方注入）。 */
+  appendLog?: InsightLogSink
 }): Promise<InsightMemoryWriteOutcome> {
-  const { client, spaceKey } = input;
+  const { client, spaceKey, appendLog } = input;
   if (input.entries.length === 0) return { applied: 0, suppressed: 0 };
   // 仍生效抑制清单（exact_fingerprint＋text/Jaccard 臂同查）。
   const suppressions: SuppressionLike[] = (await client.listSuppressions(spaceKey.productSpaceId, false))
@@ -68,6 +73,14 @@ export async function applyInsightEntriesToMemory(input: {
     }));
   const kept = input.entries.filter(entry => !isMemorySuppressed(entry.text, suppressions, entry.id));
   const suppressed = input.entries.length - kept.length;
+  appendLog?.({
+    v: 1,
+    ts: Date.now(),
+    kind: 'insight',
+    spaceKey,
+    outcome: suppressed > 0 ? 'suppressed' : 'ok',
+    ids: input.entries.map(entry => entry.id),
+  });
   if (kept.length === 0) return { applied: 0, suppressed };
   const applied = await client.batchApplyEntries(spaceKey.productSpaceId, {
     items: kept.map(entry => ({
@@ -84,5 +97,13 @@ export async function applyInsightEntriesToMemory(input: {
   });
   // unchanged（sourceKey 重放/归一化重复）视作已入库（幂等命中，不重复计数）。
   const appliedCount = applied.created.length + applied.updated.length + applied.unchanged.length;
+  appendLog?.(withMemoryLogCost({
+    v: 1,
+    ts: Date.now(),
+    kind: 'insight',
+    spaceKey,
+    outcome: 'ok',
+    ids: applied.created.map(created => created.id),
+  }));
   return { applied: appliedCount, suppressed };
 }

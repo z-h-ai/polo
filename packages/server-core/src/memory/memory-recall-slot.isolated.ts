@@ -1,16 +1,17 @@
 /**
  * POO-260 顺带①（第三轮 review P2）— 预召回结果槽位机制直接单元测试。
  *
- * `takeMemoryReferencesForTurn` 全仓零调用方是预期状态：「参考了」行的生产
- * 者接线属批 3（U-C12），本批不接线。本文件直接实例化 SessionManager（构造
- * 轻量），把两处 scope 解析（trusted scope／资格输入）换成受控桩——被测
- * 对象是 SessionManager 的槽位生命周期（memoryRecallResultBySession，
- * SessionManager.ts :24008/:24042/:24051/:24084-24085）：
+ * 批 3 更新：`takeMemoryReferencesForTurn` 的生产接线已落地（SessionManager
+ * text_complete 经 stampMemoryReferencesOnFinalMessage 调用——本文件含其
+ * 旁链/中间消息盖章门用例）。本文件直接实例化 SessionManager（构造轻量），
+ * 把两处 scope 解析（trusted scope／资格输入）换成受控桩——被测对象是
+ * SessionManager 的槽位生命周期（memoryRecallResultBySession）：
  * - begin：发起预召回 promise；结果落独立槽位（await 不消费它）；
  * - await：取回预召回块后清 memoryRecallBySession 装配条目（finally）——
  *   结果槽位独立仍在；
  * - take：从槽位读 injectedIds（读后清）；
- * - 下轮 begin：先清上一轮未消费残留（结果绝不串轮）。
+ * - 下轮 begin：先清上一轮未消费残留（结果绝不串轮）；
+ * - 批 3 复查 P1-1：盖章只认主链终稿（旁链/中间消息不读槽）。
  */
 import { describe, expect, it } from 'bun:test';
 import { SessionManager } from '../sessions/SessionManager.ts';

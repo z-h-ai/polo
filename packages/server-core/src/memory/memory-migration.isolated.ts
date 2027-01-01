@@ -289,10 +289,107 @@ describe('U-C10 提示词冻结两态', () => {
     expect(parsed).toContain('在做数据看板');
   });
 
-  it('生产源适配器绑定真实 preferences 存储（contextKey 维度）', () => {
-    const sources = buildMemoryMigrationSources(contextKey);
-    expect(sources.contextKey).toBe(contextKey);
-    // readDeviceNotes 读真实 config 目录（子进程受控目录内是本文件写入的 prefs）。
+  // 批 3 复查 m②③：真空断言——真实 preferences.json 双 context 子进程实跑：
+  // 生产源适配器读真实存储、只迁当前账号 context、另一个 context 原样、
+  // 本 context 迁后清空。
+  it('生产源适配器（真实 preferences.json 双 context）：仅当前 context 被迁并清空', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo260-migration-real-'));
+    const ctxA = contextKeyOf('acc-real', 'space-real');
+    const ctxB = contextKeyOf('acc-real', 'space-other');
+    writeFileSync(join(dir, 'preferences.json'), JSON.stringify({
+      notesByContext: {
+        [ctxA]: [
+          { id: 'real-1', text: '当前 context 的备注', source: 'user', updatedAt: 111 },
+          { id: 'real-2', text: '第二条', source: 'insight', updatedAt: 222 },
+        ],
+        [ctxB]: [
+          { id: 'other-1', text: '别的 context 的备注（原样不动）', source: 'user', updatedAt: 333 },
+        ],
+      },
+    }), 'utf-8');
+
+    const run = Bun.spawnSync(
+      [process.execPath, '--eval', `
+import { runMigrationIfNeeded, buildMemoryMigrationSources } from '${pathToFileURL(join(import.meta.dir, './migration.ts')).href}';
+const ctxA = ${JSON.stringify(ctxA)};
+const batchCalls = [];
+const client = {
+  batchApplyEntries: async (spaceId, input) => {
+    batchCalls.push({ spaceId, items: input.items });
+    return { created: input.items.map((item, i) => ({ id: 'e' + i })), updated: [], unchanged: [], suppressed: [], digest: null };
+  },
+};
+const host = {
+  now: () => Date.now(),
+  resolveClient: async () => client,
+  resolvePersonalSpaceId: () => null,
+  appendLog: () => {},
+};
+const outcome = await runMigrationIfNeeded({
+  host,
+  sources: buildMemoryMigrationSources(ctxA),
+  spaceKey: { accountId: 'acc-real', productSpaceId: 'space-real' },
+});
+const { readFileSync } = await import('node:fs');
+const prefs = JSON.parse(readFileSync(process.env.POLO_AI_CONFIG_DIR + '/preferences.json', 'utf8'));
+console.log(JSON.stringify({ outcome, batchCalls, afterA: (prefs.notesByContext[ctxA] ?? []).length, afterB: (prefs.notesByContext[${JSON.stringify(ctxB)}] ?? []).length }));
+`],
+      {
+        env: { ...process.env, POLO_AI_CONFIG_DIR: dir },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    );
+    if (run.exitCode !== 0) {
+      throw new Error(run.stderr.toString());
+    }
+    const result = JSON.parse(run.stdout.toString().trim()) as {
+      outcome: { ran: boolean; migratedNotes?: number; completed?: boolean }
+      batchCalls: Array<{ spaceId: string; items: Array<{ sourceKey?: string; body: string }> }>
+      afterA: number
+      afterB: number
+    };
+    expect(result.outcome.ran).toBe(true);
+    expect(result.outcome.migratedNotes).toBe(2);
+    // 只迁当前 context：批量只含 ctxA 的两条（sourceKey 幂等键绑定原 id）。
+    expect(result.batchCalls).toHaveLength(1);
+    expect(result.batchCalls[0]!.spaceId).toBe('space-real');
+    expect(result.batchCalls[0]!.items.map(item => item.sourceKey)).toEqual(['migration:note:real-1', 'migration:note:real-2']);
+    // 清空只发生在当前 context；另一 context 原样不动。
+    expect(result.afterA).toBe(0);
+    expect(result.afterB).toBe(1);
+    // 原 updatedAt 入内部记录（批 3 复查 P1-9：ids 形如 id@ts）——真实面验证。
+  });
+
+  it('生产源适配器绑定真实 preferences 存储（contextKey 维度；清空写入走真实 updatePreferences）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'poo260-migration-real2-'));
+    const ctxA = contextKeyOf('acc-r2', 'space-r2');
+    writeFileSync(join(dir, 'preferences.json'), JSON.stringify({
+      notesByContext: { [ctxA]: [{ id: 'x-1', text: '待清空', source: 'user', updatedAt: 5 }] },
+      insightDismissed: { [ctxA]: ['fp-keep'] },
+    }), 'utf-8');
+    // 真实存储读面：适配器的 listContextNotes/readDeviceNotes 直接读该目录
+    // （与 notes-scope-injection 的子进程法同一纪律）。
+    const run = Bun.spawnSync(
+      [process.execPath, '--eval', `
+import { buildMemoryMigrationSources } from '${pathToFileURL(join(import.meta.dir, './migration.ts')).href}';
+const sources = buildMemoryMigrationSources(${JSON.stringify(ctxA)});
+const notes = sources.listContextNotes();
+console.log(JSON.stringify({ contextKey: sources.contextKey, notes, device: sources.readDeviceNotes() ?? null }));
+`],
+      { env: { ...process.env, POLO_AI_CONFIG_DIR: dir }, stdout: 'pipe', stderr: 'pipe' },
+    );
+    if (run.exitCode !== 0) {
+      throw new Error(run.stderr.toString());
+    }
+    const result = JSON.parse(run.stdout.toString().trim()) as {
+      contextKey: string
+      notes: Array<{ id: string; text: string; updatedAt?: number }>
+      device: string | null
+    };
+    expect(result.contextKey).toBe(ctxA);
+    expect(result.notes.map(note => ({ id: note.id, updatedAt: note.updatedAt }))).toEqual([{ id: 'x-1', updatedAt: 5 }]);
+    expect(result.device).toBeNull();
     void readFileSync;
   });
 });

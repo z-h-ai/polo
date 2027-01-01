@@ -50,9 +50,13 @@ export function MemoryManagePage() {
   const [switchState, setSwitchState] = React.useState<boolean | null>(null)
   const [switchBusy, setSwitchBusy] = React.useState(false)
   const [headerError, setHeaderError] = React.useState<{ code: string; message: string } | null>(null)
+  // 批 3 复查 P2-h：settings 取数失败单独显错（此前 capabilities 成功时开关
+  // 不渲染、无错误面）。
+  const [settingsError, setSettingsError] = React.useState<{ code: string; message: string } | null>(null)
 
   const loadHeader = React.useCallback(async (): Promise<void> => {
     setHeaderError(null)
+    setSettingsError(null)
     const [capabilitiesOutcome, settingsOutcome] = await Promise.all([
       window.electronAPI.memoryCapabilities(),
       window.electronAPI.memoryGetSettings(),
@@ -63,6 +67,7 @@ export function MemoryManagePage() {
     }
     setCapabilities(capabilitiesOutcome.data)
     if (settingsOutcome.ok) setSwitchState(settingsOutcome.data.enabled)
+    else setSettingsError({ code: settingsOutcome.code, message: settingsOutcome.message })
   }, [])
 
   React.useEffect(() => { void loadHeader() }, [loadHeader])
@@ -94,6 +99,12 @@ export function MemoryManagePage() {
   const [detail, setDetail] = React.useState<Awaited<ReturnType<typeof loadDetail>> | null>(null)
   const [showTrash, setShowTrash] = React.useState(false)
   const [showTools, setShowTools] = React.useState(false)
+  // 批 3 复查 P2-i：归档条目可达（M4 可恢复落点）——进行中/已归档两态筛选。
+  const [statusFilter, setStatusFilter] = React.useState<'active' | 'archived'>('active')
+  const [entriesTotal, setEntriesTotal] = React.useState<number | undefined>(undefined)
+  // 批 3 复查 P2-g：竞态守卫（沿 memory-manage.ts refreshSeq 先例）——迟到的
+  // 旧响应不再覆盖新结果。
+  const entriesFetchSeqRef = React.useRef(0)
 
   const loadDetail = React.useCallback(async (entryId: string) => {
     const outcome = await window.electronAPI.memoryEntryDetail({ entryId })
@@ -102,6 +113,8 @@ export function MemoryManagePage() {
   }, [])
 
   const loadEntries = React.useCallback(async (): Promise<void> => {
+    // P2-g：竞态守卫序号在 try 外声明（finally 里也要读）。
+    const fetchSeq = ++entriesFetchSeqRef.current
     setEntriesLoading(true)
     setEntriesError(null)
     try {
@@ -111,20 +124,23 @@ export function MemoryManagePage() {
         ? 'ongoing'
         : (typeFilter === 'all' ? undefined : typeFilter)
       const outcome = await window.electronAPI.memoryListEntries({
-        status: 'active',
-        ...(category ? { category } : {}),
+        status: statusFilter,
+        ...(category && statusFilter === 'active' ? { category } : {}),
         ...(query.trim().length > 0 ? { q: query.trim() } : {}),
         limit: 100,
       })
+      // P2-g：只有最新一次请求才落结果。
+      if (fetchSeq !== entriesFetchSeqRef.current) return
       if (!outcome.ok) {
         setEntriesError({ code: outcome.code, message: outcome.message })
         return
       }
       setEntries(outcome.data.items)
+      setEntriesTotal(outcome.data.total)
     } finally {
-      setEntriesLoading(false)
+      if (fetchSeq === entriesFetchSeqRef.current) setEntriesLoading(false)
     }
-  }, [section, typeFilter, query])
+  }, [section, typeFilter, query, statusFilter])
 
   React.useEffect(() => {
     if (showTrash || section === 'history') return
@@ -133,12 +149,28 @@ export function MemoryManagePage() {
     return () => clearTimeout(timer)
   }, [loadEntries, section, showTrash])
 
+  // P2-i：已归档条目恢复（expectedRevision 乐观锁；回列表）。
+  const restoreArchived = async (entry: MemoryEntryDto): Promise<void> => {
+    const outcome = await window.electronAPI.memoryRestoreEntry({ entryId: entry.id, expectedRevision: entry.revision })
+    if (!outcome.ok) {
+      toast.error(t('memory.manage.unavailable'), { description: outcome.message })
+      return
+    }
+    toast.success(t('memory.manage.trash.restoreDone'))
+    void loadHeader()
+    void loadEntries()
+  }
+
   // ── 历史会话检索（只读；删除＝移出检索范围）────────────────────────────
   const [history, setHistory] = React.useState<MemoryHistoryDigestDto[] | null>(null)
   const [historyError, setHistoryError] = React.useState<{ code: string; message: string } | null>(null)
   const [historyLoading, setHistoryLoading] = React.useState(false)
+  const [historyTotal, setHistoryTotal] = React.useState<number | undefined>(undefined)
+  // P2-g：历史检索同一竞态守卫。
+  const historyFetchSeqRef = React.useRef(0)
 
   const loadHistory = React.useCallback(async (): Promise<void> => {
+    const fetchSeq = ++historyFetchSeqRef.current
     setHistoryLoading(true)
     setHistoryError(null)
     try {
@@ -146,13 +178,15 @@ export function MemoryManagePage() {
         ...(query.trim().length > 0 ? { q: query.trim() } : {}),
         limit: 100,
       })
+      if (fetchSeq !== historyFetchSeqRef.current) return
       if (!outcome.ok) {
         setHistoryError({ code: outcome.code, message: outcome.message })
         return
       }
       setHistory(outcome.data.digests)
+      setHistoryTotal(outcome.data.total)
     } finally {
-      setHistoryLoading(false)
+      if (fetchSeq === historyFetchSeqRef.current) setHistoryLoading(false)
     }
   }, [query])
 
@@ -230,6 +264,14 @@ export function MemoryManagePage() {
           )}
         </div>
         <MemoryDisclosureLayer testIdPrefix="memory-manage-disclosure" />
+        {settingsError && (
+          <div className="flex items-center justify-between gap-[8px] rounded-xl bg-warning-10 px-[12px] py-[8px]" data-testid="memory-manage-settings-error">
+            <p className="m-0 text-[12px] text-foreground-70">{t('memory.manage.unavailable')}</p>
+            <button type="button" onClick={() => { void loadHeader() }} className="text-[12px] text-accent hover:underline">
+              {t('memory.manage.retry')}
+            </button>
+          </div>
+        )}
         {headerError && (
           <div className="flex items-center justify-between gap-[8px] rounded-xl bg-warning-10 px-[12px] py-[8px]" data-testid="memory-manage-header-error">
             <p className="m-0 text-[12px] text-foreground-70">
@@ -290,6 +332,22 @@ export function MemoryManagePage() {
           <div className="flex flex-none flex-wrap items-center gap-[8px] px-[24px] py-[10px]">
             {section !== 'history' && (
               <div className="flex items-center gap-[6px]">
+                {(['active', 'archived'] as const).map(status => (
+                  <button
+                    key={status}
+                    type="button"
+                    onClick={() => setStatusFilter(status)}
+                    aria-pressed={statusFilter === status}
+                    className={'rounded-full border px-[10px] py-[3px] text-[12px] transition-colors ' + (statusFilter === status ? 'border-accent bg-accent-soft text-accent' : 'border-border text-muted-foreground hover:bg-foreground-5')}
+                    data-testid={`memory-manage-status-${status}`}
+                  >
+                    {status === 'active' ? t('memory.manage.statusFilter.active') : t('memory.manage.statusFilter.archived')}
+                  </button>
+                ))}
+              </div>
+            )}
+            {section !== 'history' && statusFilter === 'active' && (
+              <div className="flex items-center gap-[6px]">
                 {TYPE_FILTERS.map(filter => (
                   <button
                     key={filter}
@@ -341,6 +399,12 @@ export function MemoryManagePage() {
                     {t('memory.manage.history.empty')}
                   </p>
                 ) : (
+                  <>
+                  {(historyTotal !== undefined && historyTotal > history!.length) && (
+                    <p className="m-0 text-[12px] text-muted-foreground" data-testid="memory-history-truncated">
+                      {t('memory.manage.truncated', { shown: history!.length, total: historyTotal })}
+                    </p>
+                  )}
                   <ul className="m-0 list-none space-y-[8px] p-0">
                     {history!.map(digest => (
                       <li key={digest.id} className="rounded-2xl border border-border bg-surface px-[16px] py-[12px]" data-testid="memory-history-item">
@@ -365,6 +429,7 @@ export function MemoryManagePage() {
                       </li>
                     ))}
                   </ul>
+                  </>
                 )
               ) : entriesError ? (
                 <div className="rounded-2xl border border-dashed border-border px-[20px] py-[24px] text-center" data-testid="memory-entries-error">
@@ -380,7 +445,14 @@ export function MemoryManagePage() {
                   {query.trim().length > 0 ? t('memory.manage.emptySearch') : t('memory.manage.empty')}
                 </p>
               ) : (
-                <ul className="m-0 grid list-none gap-[8px] p-0" data-testid="memory-entry-list">
+                <>
+                  {/* 批 3 复查 P2-e：截断提示（列表上限 100；total 更大即如实说明） */}
+                  {(entriesTotal !== undefined && entriesTotal > entries!.length) && (
+                    <p className="m-0 text-[12px] text-muted-foreground" data-testid="memory-entries-truncated">
+                      {t('memory.manage.truncated', { shown: entries!.length, total: entriesTotal })}
+                    </p>
+                  )}
+                  <ul className="m-0 grid list-none gap-[8px] p-0" data-testid="memory-entry-list">
                   {entries!.map(entry => (
                     <li key={entry.id}>
                       <button
@@ -406,9 +478,20 @@ export function MemoryManagePage() {
                           )}
                         </p>
                       </button>
+                      {statusFilter === 'archived' && (
+                        <button
+                          type="button"
+                          onClick={() => { void restoreArchived(entry) }}
+                          className="mt-[6px] rounded-lg border border-border px-[10px] py-[4px] text-[12px] text-accent hover:bg-foreground-5"
+                          data-testid={`memory-archived-restore-${entry.id}`}
+                        >
+                          {t('memory.manage.trash.restore')}
+                        </button>
+                      )}
                     </li>
                   ))}
-                </ul>
+                  </ul>
+                </>
               )}
             </div>
             {detail && (

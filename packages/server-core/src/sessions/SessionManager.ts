@@ -23994,7 +23994,12 @@ export class SessionManager implements ISessionManager {
     }
   }
 
-  /** memory_notice info 行（「已记住：……」；不进模型上下文，纯用户面提示）。 */
+  /**
+   * memory_notice info 行（「已记住：……」；不进模型上下文，纯用户面提示）。
+   * 批 3 复查 P3：真 ride info 消息入 managed.messages（pushTurnStopNote
+   * 同款）＋显式 persistSession——此前只 sendEvent，重载即消失，与「已记住」
+   * 行的持久化语义不符。
+   */
   private emitMemoryNoticeLine(sessionId: string, appliedTitles: string[], unchangedCount: number, digestWritten: boolean): void {
     try {
       const managed = this.sessions.get(sessionId)
@@ -24005,13 +24010,24 @@ export class SessionManager implements ISessionManager {
       if (digestWritten) parts.push(i18n.t('memory.notice.digest'))
       const message = parts.filter(part => part.length > 0).join(' ')
       if (!message) return
+      const note: Message = {
+        id: generateMessageId(),
+        role: 'info',
+        content: message,
+        timestamp: this.monotonic(),
+        statusType: 'memory_notice',
+        infoLevel: 'info',
+      }
+      managed.messages.push(note)
       this.sendEvent({
         type: 'info',
         sessionId,
         message,
         statusType: 'memory_notice',
         level: 'info',
+        timestamp: note.timestamp,
       }, managed.workspace.id)
+      this.persistSession(managed)
     } catch (error) {
       sessionLog.warn(`[memory] notice emit failed for session ${sessionId}:`, error)
     }

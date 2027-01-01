@@ -15,16 +15,14 @@ export function MemoryOrganizeRecords() {
   const [error, setError] = React.useState<{ code: string; message: string } | null>(null)
 
   const load = React.useCallback(async (): Promise<void> => {
-    try {
-      const outcome = await window.electronAPI.memoryListOrganizeRuns()
-      if (!outcome.ok) {
-        setError({ code: outcome.code, message: outcome.message })
-        return
-      }
-      setRuns(outcome.data)
-    } finally {
-      // 状态已设置。
+    // 批 3 复查 P2-f：重试入口复用同一 load（先清错误面）。
+    setError(null)
+    const outcome = await window.electronAPI.memoryListOrganizeRuns()
+    if (!outcome.ok) {
+      setError({ code: outcome.code, message: outcome.message })
+      return
     }
+    setRuns(outcome.data)
   }, [])
 
   React.useEffect(() => { void load() }, [load])
@@ -36,7 +34,12 @@ export function MemoryOrganizeRecords() {
         {t('memory.manage.organize.title')}
       </h3>
       {error ? (
-        <p className="m-0 text-[12px] text-muted-foreground" data-testid="memory-organize-error">{t('memory.manage.error')}</p>
+        <div className="space-y-[6px]" data-testid="memory-organize-error">
+          <p className="m-0 text-[12px] text-muted-foreground">{t('memory.manage.error')}</p>
+          <button type="button" onClick={() => { void load() }} className="rounded-lg border border-border px-[10px] py-[4px] text-[12px] text-accent hover:bg-foreground-5" data-testid="memory-organize-retry">
+            {t('memory.manage.retry')}
+          </button>
+        </div>
       ) : runs === null ? (
         <div className="py-[8px] text-muted-foreground"><Loader2 className="size-[14px] animate-spin" aria-hidden="true" /></div>
       ) : runs.length === 0 ? (

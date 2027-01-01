@@ -74,8 +74,11 @@ Object.defineProperty(window, 'electronAPI', {
     memoryGetSettings: async () => ({ ok: true, data: { enabled: script.settings ?? true } }),
     memoryUpdateSettings: async (input: { enabled: boolean }) => {
       calls.updateSettings.push(input.enabled)
-      // 服务端裁决：脚本里给什么回什么（测试页头开关不乐观翻面）。
-      return { ok: true, data: { enabled: script.updateSettingsResponse ?? input.enabled } }
+      // 服务端裁决：脚本里给什么回什么（测试页头开关不乐观翻面）；裁决值同
+      // 步进 script.settings——PATCH 之后的 GET 与真实服务端一致（页面
+      // toggleSwitch 成功后还会 loadHeader 重取）。
+      script.settings = script.updateSettingsResponse ?? input.enabled
+      return { ok: true, data: { enabled: script.settings } }
     },
     memoryListEntries: async (input: { status?: string; category?: string }) => {
       if (script.entriesFail) return { ok: false, code: script.entriesFail.code, message: script.entriesFail.message }
@@ -242,6 +245,20 @@ describe('U-C11 管理页分区/筛选/详情/回收站/整理记录/抑制清�
 })
 
 describe('U-C11 页头开关（服务端为准）与说明文案', () => {
+  it('开关切换（确认路径）：初值 true→用户点关→服务端裁决 false→界面翻面', async () => {
+    script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
+    script.settings = true
+    script.entries = []
+    // 用户点关 → 服务端裁决 false（确认）→ 界面随响应翻面。
+    script.updateSettingsResponse = false
+    render(tree())
+    const sw = await waitFor(() => screen.getByTestId('memory-manage-switch') as HTMLInputElement)
+    expect(sw.checked).toBe(true)
+    fireEvent.click(sw)
+    await waitFor(() => expect(calls.updateSettings).toEqual([false]))
+    await waitFor(() => expect((screen.getByTestId('memory-manage-switch') as HTMLInputElement).checked).toBe(false))
+  })
+
   it('开关切换：响应值回写界面（服务端裁决否决时界面不翻面）', async () => {
     script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
     script.settings = false
@@ -274,6 +291,37 @@ describe('U-C11 页头开关（服务端为准）与说明文案', () => {
     expect(text).toContain('会话原文不离开本机')
     // 关闭开关不清数据（MEM-29）。
     expect(text).toContain('关闭开关不清数据')
+  })
+
+  it('已归档视图可达＋恢复（批 3 复查 P2-i）', async () => {
+    script.capabilities = { featureEnabled: true, enabled: true, counts: { entries: 1, trashed: 0, history: 0 } }
+    script.entries = [baseEntry({ id: 'a-1', status: 'archived', title: '被归档的条目' })]
+    render(tree())
+    fireEvent.click(await waitFor(() => screen.getByTestId('memory-manage-status-archived')))
+    fireEvent.click(await waitFor(() => screen.getByTestId('memory-archived-restore-a-1')))
+    await waitFor(() => expect(calls.restored).toEqual(['a-1']))
+  })
+
+  it('整理记录/抑制清单故障面带重试按钮（批 3 复查 P2-f）', async () => {
+    script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
+    script.entries = []
+    // 让工具层取数失败：suppressions/runs 走失败脚本。
+    script.runs = undefined
+    window.electronAPI.memoryListOrganizeRuns = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
+    window.electronAPI.memoryListSuppressions = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
+    render(tree())
+    fireEvent.click(await waitFor(() => screen.getByTestId('memory-manage-tools-toggle')))
+    await waitFor(() => expect(screen.getByTestId('memory-organize-retry')).toBeTruthy())
+    expect(screen.getByTestId('memory-suppressions-retry')).toBeTruthy()
+  })
+
+  it('settings 取数失败 → 显式错误面（批 3 复查 P2-h）', async () => {
+    script.capabilities = { featureEnabled: true, enabled: true, counts: {} }
+    script.entries = []
+    window.electronAPI.memoryGetSettings = async () => ({ ok: false as const, code: 'pm_unavailable', message: 'down' })
+    render(tree())
+    await waitFor(() => expect(screen.getByTestId('memory-manage-settings-error')).toBeTruthy())
+    expect(screen.getByTestId('memory-manage-settings-error').textContent).toContain('重试')
   })
 
   it('列表故障 → 显式错误面＋重试（绝不折叠成空列表）', async () => {

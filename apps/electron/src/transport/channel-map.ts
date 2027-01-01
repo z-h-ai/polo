@@ -561,6 +561,7 @@ export const CHANNEL_MAP = {
   memoryRestoreEntryVersion: invoke(RPC_CHANNELS.memory.RESTORE_ENTRY_VERSION),
   memoryListHistory: invoke(RPC_CHANNELS.memory.LIST_HISTORY),
   memoryTrashHistory: invoke(RPC_CHANNELS.memory.TRASH_HISTORY),
+  memoryRestoreHistory: invoke(RPC_CHANNELS.memory.RESTORE_HISTORY),
   memoryListSuppressions: invoke(RPC_CHANNELS.memory.LIST_SUPPRESSIONS),
   memoryReleaseSuppression: invoke(RPC_CHANNELS.memory.RELEASE_SUPPRESSION),
   memoryListOrganizeRuns: invoke(RPC_CHANNELS.memory.LIST_ORGANIZE_RUNS),

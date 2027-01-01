@@ -296,6 +296,7 @@ const EXPECTED_CHANNELS: string[] = [
   "memory:releaseSuppression",
   "memory:restoreEntry",
   "memory:restoreEntryVersion",
+  "memory:restoreHistory",
   "memory:trashEntry",
   "memory:trashHistory",
   "memory:updateEntry",

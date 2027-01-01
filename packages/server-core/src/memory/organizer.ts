@@ -214,7 +214,9 @@ function organizeStatePath(dir?: string): string {
 }
 
 function stateKeyOf(spaceKey: MemoryLogSpaceKey): string {
-  return [spaceKey.accountId, spaceKey.productSpaceId, spaceKey.projectId ?? ''].join(':');
+  // 批 3 复查 P2-d：节流键＝每用户×空间（样本全空间；带 projectId 会让
+  // N 个项目会话每 24h 各跑一次）。
+  return [spaceKey.accountId, spaceKey.productSpaceId].join(':');
 }
 
 function readOrganizeState(dir?: string): OrganizeStateMap {
@@ -324,11 +326,17 @@ export class MemoryOrganizer {
     client: MemoryAdminClient,
     startedAt: number,
   ): Promise<void> {
+    // 批 3 复查 P2-c：先读状态文件做时间判定——冷却窗内（<24h）直接返回，
+    // 零 admin 请求（此前每回合先拉 1-2 页×100 列表才判定）。无状态记录
+    // （首次）才需要取数。
+    const state = readOrganizeState(this.host.stateDir);
+    const previous = state[key];
+    if (previous && this.host.now() - previous.lastAttemptAtMs < MEMORY_ORGANIZE_MIN_INTERVAL_MS) {
+      return;
+    }
     // 计数：system 活动条目数（分页取到 ≥下限即停）＋全量 id 集（样本与判定共用）。
     const systemEntries = await this.collectEntries(client, spaceKey, 'system', MEMORY_ORGANIZE_SAMPLE_SYSTEM_MAX + MEMORY_ORGANIZE_MIN_SYSTEM_ENTRIES);
     const systemCount = systemEntries.length;
-    const state = readOrganizeState(this.host.stateDir);
-    const previous = state[key];
     const msSinceLastAttempt = previous ? Math.max(0, this.host.now() - previous.lastAttemptAtMs) : Number.POSITIVE_INFINITY;
     const newEntries = previous ? Math.max(0, systemCount - previous.lastAttemptSystemCount) : Number.POSITIVE_INFINITY;
     if (!shouldRunOrganize({

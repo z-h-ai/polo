@@ -1858,6 +1858,7 @@ export interface ElectronAPI {
   memoryRestoreEntryVersion(input: { entryId: string; version: number; expectedRevision: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryEntryDto } | { ok: false; code: string; message: string }>
   memoryListHistory(input: { q?: string; sinceDays?: number; cursor?: string; limit?: number }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryHistoryListResponse } | { ok: false; code: string; message: string }>
   memoryTrashHistory(input: { digestId: string }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
+  memoryRestoreHistory(input: { digestId: string }): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryHistoryDigestDto } | { ok: false; code: string; message: string }>
   memoryListSuppressions(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemorySuppressionDto[] } | { ok: false; code: string; message: string }>
   memoryReleaseSuppression(input: { suppressionId: string }): Promise<{ ok: true; data: null } | { ok: false; code: string; message: string }>
   memoryListOrganizeRuns(): Promise<{ ok: true; data: import('@polo-ai/shared/admin/memory-admin-client').MemoryOrganizeRunDto[] } | { ok: false; code: string; message: string }>

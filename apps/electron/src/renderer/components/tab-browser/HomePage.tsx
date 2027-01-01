@@ -20,7 +20,6 @@ import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu
 import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
 import { HomeAppMidCard, HomeAppIconTile, ConnectorAppIconTile, MemoryAppIconTile, sortHomeAppCards, type HomeAppCardModel } from './HomeAppCards'
-import { MEMORY_APP_DEFINITION } from '../../../shared/tab-browser-types'
 import { openMemoryTabAtom } from '@/atoms/tab-browser'
 import { useMemoryManageVisibility } from '@/atoms/memory-manage'
 import { Button } from '@/components/ui/button'
@@ -2103,7 +2102,10 @@ export function HomePage({ onEnterProject }: {
   // 显示门＝已登录 且 运营开（MEM-03：运营未配置/未登录 → 卡片不渲染）；
   // 用户每空间开关不参与显示（冻结态管理面仍可进，MEM-29）。undefined＝
   // 门还没取到 → 不渲染（fail closed）。
-  const memoryManageVisible = useMemoryManageVisibility()
+  // 批 3 复查 P2-l：账号变化重取可见性（目录/空间上下文先取，缺省 null）。
+  const memoryManageVisible = useMemoryManageVisibility(
+    catalog?.productSpace?.accountId ?? spaceContext?.accountId ?? null,
+  )
   // POO-260 U-C11: the singleton manage page tab opener (re-entering focuses
   // the existing tab instead of stacking a duplicate).
   const setMemoryTabOpen = useSetAtom(openMemoryTabAtom)
@@ -3164,8 +3166,11 @@ export function HomePage({ onEnterProject }: {
       <FirstRunSetupDialog />
 
       {/* POO-516 V14 — the insight strip: 交底卡 → 建议卡 (条带顺序). */}
-      <FirstInsightPill />
-      <FirstInsightCard />
+      {/* POO-260 批 3 复查 P3/D9：已登录＋运营开（可见性门 true）→ 首识
+          产出已改道记忆沉淀链路，卡/药丸隐藏；未取到（undefined）与未冻结
+          状态保留现状（未登录窗口行为不变）。 */}
+      {memoryManageVisible !== true && <FirstInsightPill />}
+      {memoryManageVisible !== true && <FirstInsightCard />}
       <FirstSuggestionsCard onStart={handleSuggestionStart} />
       {/* POO-430 U5 (HOME2-07) — the three-step onboarding guide card.
       Position: after the continue card, BEFORE the 项目 section (when no

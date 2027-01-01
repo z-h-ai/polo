@@ -42,6 +42,7 @@ import {
 } from "@polo-ai/ui"
 import { clearGenUiToolInputDeltasForSession } from "@polo-ai/ui/chat/genuiToolInputDeltas"
 import { MemoryNoticeLine } from "@polo-ai/ui"
+import { buildStampedMemoryReferenceMap } from "@/lib/memory-reference-map"
 import type { MemoryReferenceItem } from "@polo-ai/ui"
 // POO-332 T5 (D7 #5): the live transfer progress snapshots (transient atom
 // store) + the row actions type the TurnCard mounts pass through.
@@ -2231,22 +2232,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // POO-260 U-C12: the injected-set map for the 「参考了 N 条记忆」 row —
   // read from the server-stamped final assistant messages
   // (takeMemoryReferencesForTurn 生产调用). 批 3 复查 P1-3：键＝message.id
-  // （查＝turn.response.messageId）——turn.turnId 取轮内首条消息 id（Claude
-  // 每 API 消息一个新 id），含工具调用轮重载后按 turnId 查不到。
-  const stampedMemoryReferencesByMessageId = React.useMemo(() => {
-    const map: Record<string, MemoryReferenceItem[]> = {}
-    for (const message of session?.messages ?? []) {
-      if (message.role !== 'assistant') continue
-      const refs = message.memoryReferences
-      if (!Array.isArray(refs) || refs.length === 0 || !message.id) continue
-      const list = map[message.id] ?? (map[message.id] = [])
-      for (const ref of refs) {
-        if (list.some(existing => existing.id === ref.id)) continue
-        list.push({ id: ref.id, ...(ref.title ? { title: ref.title } : {}), via: 'injected' })
-      }
-    }
-    return map
-  }, [session?.messages])
+  // （查＝turn.response.messageId）——纯实现抽在 lib/memory-reference-map
+  // （P1-3 读面契约有直测）。
+  const stampedMemoryReferencesByMessageId = React.useMemo(
+    () => buildStampedMemoryReferenceMap(session?.messages),
+    [session?.messages],
+  )
 
   const allTurns = React.useMemo(() => {
     const nextTurns = session

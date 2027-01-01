@@ -23,22 +23,41 @@ export const refreshMemoryManageVisibilityAtom = atom(null, (get, set) => {
 
 let refreshSeq = 0
 
-/** 卡片显示门的取数钩子（挂载即取；取不到保持 undefined＝不渲染）。 */
-export function useMemoryManageVisibility(): MemoryManageVisibility {
+/**
+ * 卡片显示门的取数钩子（挂载即取；取不到保持 undefined＝不渲染）。
+ * 批 3 复查 P2-l：两个运行时重取源——
+ * ① SYNC_CONNECTIONS 完成广播（LLM_Connection:changed，运营开关在运行时翻转
+ *   即随之生效——D7「提交即生效，下一次 SYNC_CONNECTIONS 后入口出现」）；
+ * ② 账号/空间上下文变化（accountId 参数进 effect deps——登录态切换重取）。
+ */
+export function useMemoryManageVisibility(accountId?: string | null): MemoryManageVisibility {
   const visibility = useAtomValue(memoryManageVisibilityAtom)
   const refreshCounter = useAtomValue(refreshCounterAtom)
   const setVisibility = useSetAtom(memoryManageVisibilityAtom)
   useEffect(() => {
-    const seq = ++refreshSeq
     let cancelled = false
-    void window.electronAPI.memoryVisibility()
-      .then(outcome => {
-        if (!cancelled && seq === refreshSeq) setVisibility(outcome.visible === true)
-      })
-      .catch(() => {
-        // 取不到（桥未就绪等）＝保持 undefined → 门内入口不渲染（fail closed）。
-      })
-    return () => { cancelled = true }
-  }, [refreshCounter, setVisibility])
+    const fetchVisibility = (): void => {
+      const seq = ++refreshSeq
+      void window.electronAPI.memoryVisibility()
+        .then(outcome => {
+          if (!cancelled && seq === refreshSeq) setVisibility(outcome.visible === true)
+        })
+        .catch(() => {
+          // 取不到（桥未就绪等）＝保持 undefined → 门内入口不渲染（fail closed）。
+        })
+    }
+    fetchVisibility()
+    // ① SYNC_CONNECTIONS 完成广播（监听器本身永不重取失败反噬页面）。
+    let unsubscribe: (() => void) | undefined
+    try {
+      unsubscribe = window.electronAPI.onLlmConnectionsChanged?.(() => fetchVisibility()) ?? undefined
+    } catch {
+      // 桥未就绪（隔离测试等）——挂载取数仍在。
+    }
+    return () => {
+      cancelled = true
+      unsubscribe?.()
+    }
+  }, [refreshCounter, accountId, setVisibility])
   return visibility
 }
