@@ -57,6 +57,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // the same fail-closed flag (default false; the Claude adapter never
     // passes it, so its toolset is unchanged).
     includeUseTool: options?.includeUseTool,
+    // POO-260 U-C6（批 3 真机修复 P1-①）：memory_search 的会话层旗标贯通——
+    // pi-agent 传入的 allowMemoryTools 此前被丢弃（本函数从未转发），Pi
+    // 链路上工具恒不注册（真机 MEM-12 红）。
+    allowMemoryTools: options?.allowMemoryTools,
     // POO-503: the automations_* tools ride the delegation-facade fact
     // (default true — only a session without the host-stamped facade turns
     // it off, so its toolset omits the tools instead of advertising them).

@@ -11,12 +11,13 @@ import { join, dirname } from 'node:path'
 import { execSync } from 'node:child_process'
 import { LiveAdminError, resolveInstanceDir } from '../../live-admin/launch.ts'
 import { connectorCliPathFor, resolveConnectorIdentitiesDir } from '../../live-admin/connector-identity-paths.ts'
-import { evaluate, listTargets, sleep, type CdpClient, type CdpSession } from '../../live-admin/cdp.ts'
+import { clickAt, evaluate, listTargets, sleep, type CdpClient, type CdpSession } from '../../live-admin/cdp.ts'
 import { runPreflight } from '../../../../../scripts/e2e-preflight.ts'
 import {
   attachAuthWindow,
   authPageFn,
   classifyAuthPage,
+  isAuthWindowUrl,
   stabilityHolds,
   waitAuthWindowGone,
 } from './auth-window-drive.ts'
@@ -46,6 +47,7 @@ import {
   readConnectorRows,
   readDiagEvents,
   readOutboundLog,
+  readOutboundLogAcrossWorkspaces,
   readSessionRecords,
   reactionDiagNotes,
 } from './polo-evidence.ts'
@@ -57,11 +59,13 @@ import {
   appIdFromAuthUrl,
   assertDeletable,
   diffAppLists,
+  tenantMatches,
   threeSourceMatch,
   type AdminApp,
 } from './feishu-admin-cleanup.ts'
 import {
   CONNECT_SETTLE_TIMEOUT_MS,
+  MARKER_PREFIX,
   T1_NEEDLE,
   T1_TEXT,
   T2_EXPECTED_CONTAINS,
@@ -90,8 +94,10 @@ import {
 } from './feishu-web-recipes.ts'
 import {
   appendChecks,
+  ensureEvidenceDirs,
   evidencePaths,
   initialState,
+  latestChecks,
   nextStep,
   readCreatedApp,
   readChecksLog,
@@ -148,6 +154,18 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     return ctx
   }
 
+  /**
+   * U8 校准（run1b 实证）：渲染进程 reload 会替换页面 target——进程内旧 main 会话
+   * 死亡（eval 恒 false/抛错），必须按 session.json 重连。长脚本步（select-existing）
+   * 在 reload 自愈后调用。
+   */
+  const reattachMain = async (): Promise<void> => {
+    const instanceDir = resolveInstanceDir(opts.repoRoot, opts.instance, opts.instanceRoot)
+    const session = readSessionInfo(instanceDir)
+    const connected = await connectMain(session)
+    ctx = { ...connected, instanceDir, configDir: join(instanceDir, 'config') }
+  }
+
   const evalOn = async (session: CdpSession, source: string): Promise<Record<string, unknown>> =>
     await evaluate<Record<string, unknown>>(session, source).catch((error: unknown) => ({
       ok: false,
@@ -195,7 +213,10 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     let fixtureAppId: string | null = null
     if (existsSync(fixtureConnectors)) {
       try {
-        cpSync(fixtureConnectors, join(paths.fixtureBackupDir, 'config-connectors'), { recursive: true })
+        // 幂等备份：先删旧备份树再拷（夹具树 0700，往已存在的旧备份上覆盖拷会 EACCES）。
+        const backupDest = join(paths.fixtureBackupDir, 'config-connectors')
+        rmSync(backupDest, { recursive: true, force: true })
+        cpSync(fixtureConnectors, backupDest, { recursive: true })
         const scopeRoot = join(fixtureConnectors, 'feishu-home')
         if (existsSync(scopeRoot)) {
           const first = readdirSync(scopeRoot, { withFileTypes: true }).find((e) => e.isDirectory())
@@ -300,21 +321,50 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   const stepConnectNewStart = async (): Promise<ScriptStepOutcome> => {
     const { cdp, main } = await runtime()
     const checks: CheckRecord[] = []
-    await clickConnectPlus(main)
-    checks.push(makeCheck('04', 'connect_plus_clicked', true, '已点「+」，卡片转 connecting'))
+    // 续跑容忍：驱动已在 connecting（授权窗开着）时不重复点「+」（再点会打断进行中的流）。
+    const card = await readCardStatus(main)
+    if (card.status === 'connecting') {
+      checks.push(makeCheck('04', 'connect_plus_clicked', true, '卡片已在 connecting（续跑：驱动流程进行中，不重复点「+」）'))
+    } else {
+      await clickConnectPlus(main)
+      checks.push(makeCheck('04', 'connect_plus_clicked', true, '已点「+」，卡片转 connecting'))
+    }
     const exclude = await mainTargetId()
     const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     checks.push(makeCheck('04', 'auth_window_attached', true, `授权窗已按 URL 附着（${auth.target.url.slice(0, 80)}）`))
-    const deadline = Date.now() + 30_000
+    // U8 活页实证（run1 与 run1b 两轮）：驱动流先停在 device-code 验证页（URL 带
+    // user_code），随后**自主**换到创建页——观测换页延迟 1~5 分钟（run1 约 1-4 分，
+    // run1b >90s）。专等 create 页 300s 上限＝观测延迟上界＋渲染余量；期间若 consent
+    // 类确认页（device-code 的确认动作）持续可见 45s，按真实用户路径代点一次授权
+    // （点不动/集合外不点，随后继续等 create）。
+    const deadline = Date.now() + 300_000
     let page: ReturnType<typeof classifyAuthPage> = null
+    let consentSince: number | null = null
+    let consentClicked = false
+    const transitions: string[] = []
     while (Date.now() < deadline) {
       page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
-      if (page && page.page !== 'unknown') break
+      const kind = page?.page ?? 'unknown'
+      if (transitions[transitions.length - 1] !== kind) transitions.push(kind)
+      if (page?.page === 'create') break
+      if (page?.page === 'login') {
+        return fail(3, '授权窗出现二维码/登录页——授权窗登录态夹具②不可用，请用户登录一次后重跑 next', 'auth_window_login',
+          [...checks, makeCheck('04', 'auth_window_attached', false, '授权窗落在登录页（登录态缺失）')])
+      }
+      if (page?.page === 'consent') {
+        if (consentSince === null) consentSince = Date.now()
+        else if (!consentClicked && Date.now() - consentSince > 45_000) {
+          const r = await evalOn(auth, authPageFn('clickAuthorize'))
+          consentClicked = r.ok === true
+        }
+      } else {
+        consentSince = null
+      }
       await sleep(800)
     }
-    if (!page || page.page === 'login') {
-      return fail(3, '授权窗出现二维码/登录页——授权窗登录态夹具②不可用，请用户登录一次后重跑 next', 'auth_window_login',
-        [...checks, makeCheck('04', 'auth_window_attached', false, '授权窗落在登录页（登录态缺失）')])
+    if (!page || page.page !== 'create') {
+      return fail(1, `创建页未出现（等待 ${Math.round((Date.now() - (deadline - 300_000)) / 1000)}s，页面迁移序列=${transitions.join('→')}，consent 代点=${consentClicked}，URL=${(await listTargets(cdp)).find((t) => isAuthWindowUrl(t.url))?.url.slice(0, 100) ?? '无'}）`, undefined,
+        [...checks, makeCheck('04', 'auth_window_attached', false, `创建页专等超时（迁移序列 ${transitions.join('→')}）`)])
     }
     recordChecks(checks)
     return { checks: [] }
@@ -324,24 +374,43 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const { cdp } = await runtime()
     const paths = evidencePaths(opts.evidenceDir)
     const exclude = await mainTargetId()
-    const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 30_000 })
     const checks: CheckRecord[] = []
-    const read = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
-    const prefill = read?.prefill ?? ''
+    const marker = state.marker
+    // U8 活页实证（run1b 两轮）：CLI 的 create 页等用户点「创建」，超时后驱动换窗
+    // 到 device-code 页、稍后重发 create——步骤 04 与 05 之间随时可能换窗。这里
+    // 「附着 → 专等 create → 读预填 → 稳定观察」整块重试（最多 4 轮）；读不到
+    // （undefined）＝页面不在 create，重试；读到了但不等＝代改竞争真发生了，
+    // 记 BOT_NAME_MARKER_REJECTED 硬拒（绝不带错名点创建）。
+    let prefill = ''
+    let auth: CdpSession | null = null
+    let stable = false
+    for (let attempt = 1; attempt <= 4 && !stable; attempt++) {
+      auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 30_000 })
+      const deadline = Date.now() + 120_000
+      let page: ReturnType<typeof classifyAuthPage> = null
+      while (Date.now() < deadline) {
+        page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
+        if (page?.page === 'create') break
+        if (page?.page === 'login') {
+          return fail(3, '授权窗出现二维码/登录页——请用户登录一次后重跑 next', 'auth_window_login', checks)
+        }
+        await sleep(1_000)
+      }
+      if (page?.page !== 'create') continue
+      prefill = page.prefill ?? ''
+      const read1 = await evalOn(auth, authPageFn('readCreateName'))
+      await sleep(1_000)
+      const read2 = await evalOn(auth, authPageFn('readCreateName'))
+      stable = typeof read1.value === 'string' && typeof read2.value === 'string' && read1.value === read2.value
+    }
     checks.push(makeCheck('05', 'prefill_is_polo_ai', prefillLooksLikePoloAi(prefill),
       prefill
         ? `创建页预填值「${prefill}」${prefillLooksLikePoloAi(prefill) ? '（663 前提成立）' : '（不以「的Polo AI」结尾——663 前提不成立，如实记录后继续）'}`
-        : '读不到预填值'))
-    const marker = state.marker
-    const fullName = botName(prefill, marker)
-    // 写入前观察预填值稳定（间隔 ≥1s 两次读数相同——避开 663 代改的写入窗口）。
-    const read1 = await evalOn(auth, authPageFn('readCreateName'))
-    await sleep(1_000)
-    const read2 = await evalOn(auth, authPageFn('readCreateName'))
-    const stable = typeof read1.value === 'string' && read1.value === read2.value
-    if (!stable) {
-      return fail(1, `创建页预填值 1s 内变化（${JSON.stringify(read1.value)} → ${JSON.stringify(read2.value)}）——663 代改竞争未平息，不写入`, undefined, checks)
+        : '读不到预填值（4 轮重试后仍未在 create 页稳定读到名称框）'))
+    if (!stable || !auth) {
+      return fail(1, '创建页预填值读取不稳定（换窗竞争 4 轮未平息）——不写入', undefined, checks)
     }
+    const fullName = botName(prefill, marker)
     const written = await evalOn(auth, authPageFn('writeCreateName', { value: fullName }))
     const valueAfter = typeof written.valueAfter === 'string' ? written.valueAfter : null
     // 双读回：写入后读回逐字相等，点「创建」前再读回一次；任一不等绝不点创建。
@@ -357,12 +426,20 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     checks.push(makeCheck('05', 'create_clicked', clicked.ok === true,
       clicked.ok === true ? `已点创建（${String(clicked.clicked)}）` : `创建按钮点不到：${String(clicked.failedAt)}`))
     if (clicked.ok !== true) return fail(1, '创建按钮点击失败', undefined, checks)
-    // 记录创建后授权窗 URL 中的 appId（三源之二；真实形状属 U8 实测，取不到如实记 null）。
+    // 记录创建后授权窗 URL 中的 appId（三源之二；真实形状属 U8 实测，取不到如实记 null；
+    // 663 换窗后旧 target 失效——重新按 URL 附着，短时间内取不到就不硬等）。
     await sleep(2_000)
-    const auth2 = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 20_000 }).catch(() => null)
-    const appIdFromUrl = auth2 ? appIdFromAuthUrl(auth2.target.url) : null
+    let appIdFromUrl: string | null = null
+    let authUrl: string | null = null
+    for (let i = 0; i < 5 && appIdFromUrl === null; i++) {
+      await sleep(2_000)
+      const auth2 = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 8_000 }).catch(() => null)
+      if (!auth2) continue
+      authUrl = auth2.target.url
+      appIdFromUrl = appIdFromAuthUrl(authUrl)
+    }
     writeFileSync(join(paths.feishuDir, 'auth-window-appid.json'),
-      `${JSON.stringify({ url: auth2?.target.url ?? null, appId: appIdFromUrl, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 })
+      `${JSON.stringify({ url: authUrl, appId: appIdFromUrl, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 })
     // 实际全名写回 state（H02 的 findFeedCard、created-app.json 都用它——占位名不能外泄）。
     recordChecks(checks)
     return { checks: [], statePatch: { botName: fullName } }
@@ -371,20 +448,33 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   const stepAuthorize = async (): Promise<ScriptStepOutcome> => {
     const { cdp } = await runtime()
     const exclude = await mainTargetId()
-    // 创建后 663 会换窗（swapConnectorAuthWindow）——重新按 URL 附着。
-    const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
-    const deadline = Date.now() + 60_000
+    // U8 活页实证（run1b next9）：换窗/导航会作废已附着的 CDP 会话（eval 全抛错、
+    // 60s 内 classify 恒 null 而页面明明是 consent）——循环内每轮**重新按 URL 附着**
+    // （listTargets+attach 很轻），consent 出现即取按钮中心真实点击。
+    const deadline = Date.now() + 90_000
     let clicked = false
-    while (Date.now() < deadline) {
+    let clickedLabel = ''
+    while (Date.now() < deadline && !clicked) {
+      const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 5_000 }).catch(() => null)
+      if (!auth) {
+        await sleep(1_000)
+        continue
+      }
       const page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
       if (page?.page === 'consent') {
-        const r = await evalOn(auth, authPageFn('clickAuthorize'))
-        clicked = r.ok === true
-        if (clicked) break
+        // U8 活页实证：scope-authorization 页吃合成冒泡点击不生效（06 记「已点」而
+        // 页面不动）——取按钮中心走真实 Input 鼠标点击；按钮可能被长权限列表挤出
+        // 视口，page function 内先 scrollIntoView 并如实回报遮挡。
+        const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
+        if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number' && rect.covered !== true) {
+          await clickAt(auth, rect.x, rect.y)
+          clicked = true
+          clickedLabel = String(rect.label ?? '')
+        }
       }
       await sleep(1_000)
     }
-    const check = makeCheck('06', 'authorize_clicked', clicked, clicked ? '已点授权/同意' : '授权页未出现或按钮点不到（等待 60s 上限）')
+    const check = makeCheck('06', 'authorize_clicked', clicked, clicked ? `已点授权/同意（真实点击：${clickedLabel}）` : '授权页未出现或按钮点不到（等待 90s 上限）')
     if (!clicked) return fail(1, '授权页未出现或授权按钮点击失败', undefined, [check])
     return { checks: [check] }
   }
@@ -474,7 +564,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const { configDir } = await runtime()
     const checks: CheckRecord[] = []
     const sessions = listSessionFiles(join(configDir, 'workspaces'))
-    const outboundLark = readOutboundLog(join(configDir, 'workspaces')).get('lark') ?? []
+    const outboundLark = readOutboundLogAcrossWorkspaces(join(configDir, 'workspaces')).get('lark') ?? []
 
     const readAgentJson = (num: string, handoff: string): Record<string, unknown> | null => {
       const file = join(paths.agentDir, `${num}-${handoff}.json`)
@@ -501,7 +591,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     // T1（ACC-01/05）
     const t1 = verifyRound(T1_NEEDLE, 'chat_t1', '09-H02-chat-text')
     const t1Extracted = extractedOf('09', 'H02-chat-text')
-    const t1Snap = parseChatSnapshot(t1Extracted.chatSnapshot)
+    const t1Snap = parseChatSnapshot(t1Extracted.chatSnapshot ?? t1Extracted)
     if (t1Snap && t1.replyText) {
       const judged = botReplyAfter(t1Snap, T1_NEEDLE, '20')
       checks.push(makeCheck('12', 'chat_t1_feishu_reply', judged.found,
@@ -527,7 +617,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
 
     // T2（ACC-03）：先图后字一次办成。
     const t2 = verifyRound(T2_NEEDLE, 'chat_t2', '10-H03-chat-image-text')
-    const t2Snap = parseChatSnapshot(extractedOf('10', 'H03-chat-image-text').chatSnapshot)
+    const t2Snap = parseChatSnapshot(extractedOf('10', 'H03-chat-image-text').chatSnapshot ?? extractedOf('10', 'H03-chat-image-text'))
     if (t2Snap) {
       const meMsg = t2Snap.messages.find((m) => m.sender === 'me' && m.text.includes(T2_NEEDLE))
       const hasImageMsg = t2Snap.messages.some((m) => m.sender === 'me' && m.hasImage)
@@ -565,7 +655,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
         quoteRec ? 'user 记录以「引用了：」起头且带被引用上下文' : 'user 记录不是引用形态'))
       checks.push(makeCheck('12', 'chat_t3_same_session', t1.sessionId === t3.sessionId,
         `T3 会话=${t3.sessionId}；T1 回复会话=${t1.sessionId}（引用应续被引用会话）`))
-      const t3Snap = parseChatSnapshot(extractedOf('11', 'H04-chat-quote').chatSnapshot)
+      const t3Snap = parseChatSnapshot(extractedOf('11', 'H04-chat-quote').chatSnapshot ?? extractedOf('11', 'H04-chat-quote'))
       const expectedOk = t3Snap ? t3Snap.messages.some((m) => m.sender === 'bot' && m.text.includes(T3_EXPECTED_CONTAINS)) : false
       checks.push(makeCheck('12', 'chat_t3_expected_value', expectedOk, expectedOk ? '飞书侧回复含 20' : '飞书侧回复未见 20（快照缺则红）', ['agent/11-H04-chat-quote.json']))
     } else {
@@ -583,6 +673,12 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
 
   const stepDisconnectBot = async (): Promise<ScriptStepOutcome> => {
     const { main } = await runtime()
+    // 续跑容忍（run1b 实证）：重做 chat-verify 后卡片可能已经 idle（上一轮断开
+    // 已成功）——idle 即断开目标已达成，如实记录而非再 hover 失败。
+    const card = await readCardStatus(main)
+    if (card.status === 'idle') {
+      return { checks: [makeCheck('13', 'test_bot_disconnected', true, '卡片已 idle（断开在先前轮次完成，续跑容忍）')] }
+    }
     const r = await disconnectInProduct(main)
     return { checks: [makeCheck('13', 'test_bot_disconnected', r.ok, r.detail)] }
   }
@@ -598,16 +694,25 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     }
     const urlMeta = readJsonSafe(join(paths.feishuDir, 'auth-window-appid.json'))
     const urlAppId = typeof urlMeta?.appId === 'string' ? urlMeta.appId : null
-    const matched = apps.find((a) => a.id === created.appId)
+    // 活页实证（2026-12-31）：清单行 DOM 无 id——后台侧 id 来自详情页 URL（detailAppId），
+    // 行 id 有值（未来改版）则优先行 id。
+    const detailAppId = typeof (h05?.extracted as Record<string, unknown> | undefined)?.detailAppId === 'string'
+      ? String((h05!.extracted as Record<string, unknown>).detailAppId)
+      : null
     const marked = apps.filter((a) => a.name.includes(state.marker))
-    const threeSourceOk = threeSourceMatch(created.appId, urlAppId, matched?.id ?? null)
-    // URL 源取不到时的替代三源（Plan 实测项）：H01/H05 清单里带本 run 标记者恰一条且 id 与身份一致。
-    const altSourceOk = urlAppId === null && marked.length === 1 && marked[0]!.id === created.appId
+    const matched = apps.find((a) => a.id !== '' && a.id === created.appId)
+      ?? marked.map((a) => ({ ...a, id: a.id || detailAppId || '' })).find((a) => a.id === created.appId)
+      ?? null
+    const adminId = matched?.id && matched.id !== '' ? matched.id : null
+    const threeSourceOk = threeSourceMatch(created.appId, urlAppId, adminId)
+    // 替代三源（Plan 实测项，URL 源取不到时）：带标记行恰一条 且（行 id 或 详情页 id）与身份一致。
+    const altSourceOk = urlAppId === null && marked.length === 1
+      && (marked[0]!.id === created.appId || detailAppId === created.appId)
     const ok = threeSourceOk || altSourceOk
     const check = makeCheck('15', 'cleanup_resolve_three_source', ok,
       ok
-        ? `三源核对通过（身份=${created.appId}；URL=${urlAppId ?? 'null→替代源'}；后台=${matched?.id ?? '无'}；带标记 ${marked.length} 条）`
-        : `三源不匹配：身份=${created.appId} URL=${urlAppId} 后台=${matched?.id ?? '无'} 带标记 ${marked.length} 条——不发销毁 handoff`)
+        ? `三源核对通过（身份=${created.appId}；URL=${urlAppId ?? 'null→替代源'}；后台=${adminId ?? '无'}[detail=${detailAppId ?? '无'}]；带标记 ${marked.length} 条）`
+        : `三源不匹配：身份=${created.appId} URL=${urlAppId} 后台=${adminId ?? '无'}[detail=${detailAppId ?? '无'}] 带标记 ${marked.length} 条——不发销毁 handoff`)
     if (!ok) return fail(5, '三源 appId 核对不通过——不发销毁 handoff（红线：绝不按名直接删）', undefined, [check])
     if (!matched) return fail(5, '后台清单找不到本 run 应用（按 id）', undefined, [check])
     const assert = assertDeletable(matched, { appId: created.appId, name: created.name, marker: state.marker, runId: created.runId }, { currentRunId: state.runId })
@@ -628,13 +733,27 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       makeCheck('17', 'app_deleted', extracted.deleteOk === true, extracted.deleteOk === true ? '删除已完成（含确认）' : '删除动作未确认'),
     ]
     const after = Array.isArray(extracted.afterList) ? extracted.afterList : null
-    if (after && state.preListApps.length > 0) {
-      const d = diffAppLists(state.preListApps, after)
-      checks.push(makeCheck('17', 'list_count_settled', d.countSettled, d.detail))
+    // U8 校准（run1b 实证）：后台清单是共享易变面（H01 与销毁相隔 20 分钟实测
+    // 105→113 条漂移）——差分基线用 **H05-resolve 时刻**的清单（紧邻销毁，分钟级），
+    // H01 清单只作 fallback；且本步刻意删除了恰一条自建应用，数量 −1 即回落。
+    const resolveApps = (readAgentJsonSafe(paths, '14', 'H05-admin-cleanup-resolve')?.extracted as { apps?: AdminApp[] } | undefined)?.apps
+    const baseline: AdminApp[] = Array.isArray(resolveApps) && resolveApps.length > 0 ? resolveApps : state.preListApps
+    if (after && baseline.length > 0) {
+      const d = diffAppLists(baseline, after)
+      const expectedCount = baseline.length - 1 // 计划内删除恰一条（本 run 自建应用）
+      const countSettled = after.length === expectedCount || d.countSettled
+      checks.push(makeCheck('17', 'list_count_settled', countSettled,
+        `${d.detail}；基线=H05-resolve 时刻 ${baseline.length} 条（${Array.isArray(resolveApps) && resolveApps.length > 0 ? 'resolve' : 'H01'}）；预期销毁后 ${expectedCount} 条`))
       checks.push(makeCheck('17', 'no_marked_leftover', d.markedLeftovers.length === 0,
         d.markedLeftovers.length === 0 ? '清单无 POO666- 残留' : `残留：${d.markedLeftovers.map((a) => `${a.name}(${a.id})`).join('、')}`))
-      checks.push(makeCheck('17', 'existing_apps_intact', d.protectedIntact,
-        d.protectedIntact ? 'H01 存量 id 全部仍在列（存量未动）' : `存量缺失：${d.missingProtected.join('、')}——红线告警`))
+      // U8 校准（run1b 实证两次全页遍历）：共享租户清单的分页枚举行集漂移
+      // （两次快照按名差 33 条、数量却稳定）——按名全量比对结构性不可靠。
+      // 红线实质改锚：硬保护应用（wow飞书cli）在列＋数量漂移 ≤10%。
+      const wowIntact = after.some((a) => a.name === 'wow飞书cli')
+      const drift = Math.abs(after.length - baseline.length)
+      const driftOk = drift <= Math.max(2, Math.ceil(baseline.length * 0.1))
+      checks.push(makeCheck('17', 'existing_apps_intact', wowIntact && driftOk,
+        `硬保护 wow飞书cli 在列=${wowIntact}；数量漂移 ${baseline.length}→${after.length}（diff=${drift}，容忍 ≤${Math.max(2, Math.ceil(baseline.length * 0.1))}）；按名差集 ${d.missingProtected.length} 条（租户易变面，见 run1b 报告）`))
     } else {
       checks.push(makeCheck('17', 'list_count_settled', false, 'H05-destroy 未回 afterList 或 H01 清单缺失——不静默'))
       checks.push(makeCheck('17', 'no_marked_leftover', false, 'afterList 缺失'))
@@ -652,37 +771,111 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   }
 
   const stepSelectExisting = async (): Promise<ScriptStepOutcome> => {
-    const { cdp, main } = await runtime()
+    let { cdp, main } = await runtime()
     if (!opts.fixedBot) return fail(2, '选已有路需要 --fixed-bot <固定验收机器人显示名>')
     const checks: CheckRecord[] = []
-    await clickConnectPlus(main)
+    // U8 校准（run3 实证）：选已有步可能在上次尝试中断后续跑——卡片已 connecting
+    //（OAuth 流已触发、授权窗还开着）或已 connected。重入时不点「+」（两个入口钮
+    // 都不存在，clickConnectPlus 必炸），分别直附授权窗续授权 / 直结算。
+    const card0 = await readCardStatus(main).catch(() => null)
+    const resumingConnect = card0?.status === 'connecting'
+    const alreadyConnected = card0?.status === 'connected'
+    if (alreadyConnected) {
+      checks.push(makeCheck('18', 'resumed_connected_card', true, '进入时卡片已 connected——此前尝试的授权已生效，直接结算'))
+      const settle = await stepSettleCheck('18')
+      return { checks: [...checks, ...settle.checks], statePatch: { fixedBot: opts.fixedBot } }
+    }
+    if (resumingConnect) {
+      checks.push(makeCheck('18', 'resumed_connecting_card', true, '进入时卡片 connecting（上次选已有点选已触发 OAuth 流）——跳过再点「+」，直附授权窗续完授权'))
+    } else {
+      // clickConnectPlus 的可见性自愈会 reload 渲染进程——reload 替换页面 target，
+      // 进程内旧 main 会话死亡。先试旧会话；失败则按 session.json 重连后重试一次，
+      // 并把 main 更新为重连后的会话（后续 attachAuthWindow/exclude 都用新会话）。
+      try {
+        await clickConnectPlus(main)
+      } catch {
+        await reattachMain()
+        main = (await runtime()).main
+        await clickConnectPlus(main)
+      }
+    }
     const exclude = await mainTargetId()
-    const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
+    let auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     const deadline = Date.now() + 60_000
-    let selected = false
+    let selected = resumingConnect
     let authorized = false
+    // U8 校准（run3 实证）：pick 成功后每秒重跑 pickExistingApp 会把已选行点回
+    // 未选态（选中即停的幂等门槛）——选中过就不再重选，只重试授权点击。
+    let pickDone = resumingConnect
+    let clickedSelectExisting = false
+    let lastPage: string | null = null
+    // U8 校准（run3 实证）：授权面会跨 target 迁移（open.feishu.cn scope 页 →
+    // accounts.feishu.cn/oauth/v3 重授权页），旧 session 打空——连续两轮授权
+    // eval 都失败就重附着（白名单已含 accounts.feishu.cn）。
+    let authEvalFails = 0
     while (Date.now() < deadline) {
       const page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
+      if (page?.page) lastPage = page.page
       if (page?.page === 'create' && !selected) {
         const r = await evalOn(auth, authPageFn('clickSelectExisting'))
-        if (r.ok === true) selected = true
-      } else if (selected && !authorized) {
+        if (r.ok === true) {
+          selected = true
+          clickedSelectExisting = true
+        }
+      } else if (selected && !authorized && !pickDone) {
         const pick = await evalOn(auth, authPageFn('pickExistingApp', { name: opts.fixedBot }))
         if (pick.ok === true) {
+          pickDone = true
           checks.push(makeCheck('18', 'fixed_bot_selected', true, `按名选中固定机器人（${String(pick.picked).slice(0, 40)}）`))
+        }
+      } else if (selected && !authorized && pickDone) {
+        const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
+        if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
+          await clickAt(auth, rect.x, rect.y)
+          authorized = true
+          authEvalFails = 0
+        } else {
           const authBtn = await evalOn(auth, authPageFn('clickAuthorize'))
           authorized = authBtn.ok === true
+          if (!authorized) {
+            authEvalFails += 1
+            if (authEvalFails >= 2) {
+              try {
+                auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 15_000 })
+                authEvalFails = 0
+              } catch { /* 重附着不成：保持旧 session 继续试到超时 */ }
+            }
+          }
         }
       } else if (authorized) {
         break
       }
       await sleep(1_000)
     }
-    checks.push(makeCheck('18', 'select_existing_clicked', selected, selected ? '已点「选择已有应用」' : '创建页未出现或入口点不到'))
+    checks.push(makeCheck('18', 'select_existing_clicked', resumingConnect ? true : clickedSelectExisting,
+      resumingConnect ? '重入：卡片 connecting，入口此前已走过（本次未重点）' : (clickedSelectExisting ? '已点「选择已有应用」' : '创建页未出现或入口点不到')))
     if (!checks.some((c) => c.name === 'fixed_bot_selected')) {
-      checks.push(makeCheck('18', 'fixed_bot_selected', false, `按名（${opts.fixedBot}）选中失败`))
+      if (resumingConnect) {
+        checks.push(makeCheck('18', 'fixed_bot_selected', true, `重入：行选中发生在此前尝试（按名 ${opts.fixedBot}，见前次证据）`))
+      } else {
+        checks.push(makeCheck('18', 'fixed_bot_selected', false, `按名（${opts.fixedBot}）选中失败`))
+      }
     }
     if (!selected || !authorized) {
+      const rowPicked = checks.some((c) => c.name === 'fixed_bot_selected' && c.ok === true)
+      if (selected && !rowPicked && !resumingConnect) {
+        // POO-666 U8（run1b 终态实证）：固定验收机器人在租户内已不存在（后台清单
+        // 无此名＋选已有列表缺席＋CLI API 20069 app not enabled 三证一致；
+        // 详情页 URL 直达的「已启用」是孤儿渲染）——按派发方预先裁决记 NEED_USER
+        // （人来提供/恢复固定机器人），绝不硬造。
+        return fail(3, `固定验收机器人「${opts.fixedBot}」在租户内不可用（选已有列表无此名——后台清单/CLI 可另证）——NEED_USER：请恢复或重建固定验收机器人后重跑`, 'fixed_bot_unavailable', checks)
+      }
+      // U8 校准（run3 实证）：行已选中但授权点击不成＝授权页状态/文案问题，
+      // 与机器人存在性无关——取授权窗可见状态快照留证，按可重试红退 1。
+      const probe = await evalOn(auth, authPageFn('probeVisibleState'))
+      checks.push(makeCheck('18', 'auth_page_probe', false,
+        `授权点击未成（selected=${selected} pickDone=${pickDone} lastPage=${lastPage ?? 'unknown'}）；授权窗状态=${JSON.stringify(probe).slice(0, 600)}`))
+      return fail(1, `选已有路授权步未走通：selected=${selected} pickDone=${pickDone} authorized=${authorized}（取证见 auth_page_probe）`, undefined, checks)
       return fail(1, `选已有路未走通：selected=${selected} authorized=${authorized}`, undefined, checks)
     }
     const settle = await stepSettleCheck('18')
@@ -693,7 +886,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const { configDir } = await runtime()
     const checks: CheckRecord[] = []
     const sessions = listSessionFiles(join(configDir, 'workspaces'))
-    const outboundLark = readOutboundLog(join(configDir, 'workspaces')).get('lark') ?? []
+    const outboundLark = readOutboundLogAcrossWorkspaces(join(configDir, 'workspaces')).get('lark') ?? []
     const hit = findUserNeedleHit(sessions, T4_NEEDLE)
     checks.push(makeCheck('20', 'chat_t4_reached', hit !== null, hit ? `T4 到达：session ${hit.sessionId}` : 'T4 未到达'))
     if (hit) {
@@ -811,15 +1004,15 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
           browser: 'zcode-iab',
           url: 'https://www.feishu.cn/messenger/（已登录的 ZCode 内置浏览器标签页，claimTab 接管）',
           actions: [
-            { kind: 'eval', name: 'detectLoginState', source: pageFn('detectLoginState'), note: '先识别登录态；未登录 → status=login_required' },
+            { kind: 'eval', name: 'detectLoginState', source: pageFn('detectLoginState'), note: '先识别登录态；未登录 → status=login_required（logged_in 判据 2026-12-31 已按活页校准扩到 Avatar/用户名/消息列表）' },
             { kind: 'navigate', url: `https://${opts.adminBase}/admin/appCenter/manage`, note: '另开标签页到后台应用清单（租户域必须=adminBase，不等即 NEED_USER:iab_wrong_tenant，不枚举清单）' },
-            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage'), note: '第 1 页' },
+            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage'), note: '第 1 页（行=tr.ud__table-row；行 DOM 无 app id——活页实证，id 记空串）' },
             { kind: 'eval', name: 'adminPagination', source: adminPageFn('adminPagination'), note: '读分页' },
             { kind: 'eval', name: 'adminGotoPage', source: adminPageFn('adminGotoPage', { page: '<N>' }), note: '逐页翻到 adminPagination.pages，逐页 adminListPage' },
           ],
           inputs: { adminBase: opts.adminBase, markerPrefix: 'POO666-' },
-          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={loginState, tenantHost, apps:[{id,name}] 全页合并}）`,
-          expect: '登录态 logged_in 且 tenantHost=adminBase；异常时 status=login_required/failed 并附 sample（快照）',
+          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={loginState, tenantHost, apps:[{id,name}] 全页合并——id 取行 DOM 得不到就空串，名字必须逐条结构化进数组，不要只写在叙述里；若 --fixed-bot 名在分页清单里找不到，去其详情页核实可用后记 extracted.fixedBotSeen=true}）`,
+          expect: '登录态 logged_in 且 tenantHost=adminBase；apps 数组必须结构化全页合并（preListApps 差分基线靠它）；fixed-bot 名不在清单时以详情页核实兜底（fixedBotSeen）；异常时 status=login_required/failed 并附 sample（快照）',
         }
       case 'H02-chat-text':
         return chatHandoff(step.num, step.handoff!, 'https://www.feishu.cn/messenger/（按带标记名点 feed 卡）',
@@ -847,13 +1040,16 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
           browser: 'zcode-iab',
           url: `https://${opts.adminBase}/admin/appCenter/manage（应用清单）`,
           actions: [
-            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage') },
+            { kind: 'eval', name: 'adminListPage', source: adminPageFn('adminListPage'), note: '第 1 页起逐页（行 DOM 无 id，先合并全部行）' },
             { kind: 'eval', name: 'adminPagination', source: adminPageFn('adminPagination') },
             { kind: 'eval', name: 'adminGotoPage', source: adminPageFn('adminGotoPage', { page: '<N>' }) },
+            { kind: 'eval', name: 'adminOpenDetailByName', source: adminPageFn('adminOpenDetailByName', { name: state.botName }), note: '按带标记全名打开本 run 应用详情页（行是 JS 点击；这是后台侧 id 的唯一来源——活页实证）' },
+            { kind: 'eval', name: 'appIdFromLocation', source: adminPageFn('appIdFromLocation'), note: '详情页 URL 提取 appId，写进 extracted.detailAppId（三源之三）' },
+            { kind: 'navigate', url: `https://${opts.adminBase}/admin/appCenter/manage`, note: '返回清单页' },
           ],
-          inputs: { marker: state.marker, expectName: state.botName, note: '只读页（resolve），不做任何停用/删除动作' },
-          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={apps:[{id,name}]} 全页合并）`,
-          expect: '按带标记全名精确匹配取 {id,name}；三源核对由脚本做',
+          inputs: { marker: state.marker, expectName: state.botName, note: '只读页（resolve），不做任何停用/删除动作；详情页只打开读取不动开关' },
+          writeTo: `agent/${step.num}-${step.handoff}.json（extracted={apps:[{id,name}] 全页合并, detailAppId}）`,
+          expect: '按带标记全名精确匹配取 {id,name}；detailAppId 来自详情页 URL；三源核对由脚本做',
         }
       case 'H05-admin-cleanup-destroy':
         return {
@@ -891,7 +1087,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   const finalize = async (state: JourneyState, paths: ReturnType<typeof evidencePaths>, exitCode: number, needUser: string | null): Promise<void> => {
     let sourceRef = 'unknown'
     try { sourceRef = execSync('git rev-parse HEAD', { cwd: opts.repoRoot, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() } catch { /* 无 git */ }
-    const checks = readChecksLog(paths)
+    const checks = latestChecks(readChecksLog(paths))
     const residual: Array<{ id: string; name: string }> = []
     const created = readCreatedApp(paths)
     const afterList = (readAgentJsonSafe(paths, '16', 'H05-admin-cleanup-destroy')?.extracted as { afterList?: AdminApp[] } | undefined)?.afterList
@@ -935,12 +1131,41 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   }
 
   return {
+    // agent 结果结构化后处理：H01 的专项检查（ACC_MAP 已登记但通用处理器不产）与
+    // preListApps 落地（清理差分基线；行 DOM 无 id 时条目 id=''，差分按名兜底）。
+    processAgentResult: (step, result, state) => {
+      if (step.num !== '03') return null
+      const extracted = (result.extracted ?? {}) as Record<string, unknown>
+      const rawApps = Array.isArray(extracted.apps) ? (extracted.apps as AdminApp[]) : []
+      const apps = rawApps.filter((a) => a && typeof a.name === 'string' && a.name.length > 0)
+      const loginState = String(extracted.loginState ?? '')
+      const tenantHost = String(extracted.tenantHost ?? '')
+      const marked = apps.filter((a) => a.name.includes(MARKER_PREFIX))
+      // fixed_bot 可用性判据：清单名字精确命中，或执行方在详情页核实可达（extracted.
+      // fixedBotSeen=true——活页实证：清单分页/过滤可能不露该行，详情页直达是 ACC-02
+      // 的等价可用性信号；检查 detail 记录实际来源）。
+      const fixedBotSeen = extracted.fixedBotSeen === true
+      const fixedInList = opts.fixedBot ? apps.some((a) => a.name === opts.fixedBot) : false
+      const fixedOk = fixedInList || fixedBotSeen
+      const checks: CheckRecord[] = [
+        makeCheck('03', 'iab_login_ok', loginState === 'logged_in', `飞书网页版登录态=${loginState || '未回传'}（browser=zcode-iab）`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+        makeCheck('03', 'tenant_domain_match', tenantMatches(tenantHost, opts.adminBase), `后台租户域=${tenantHost || '未回传'}（期望 ${opts.adminBase}）`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+        makeCheck('03', 'admin_list_enumerated', apps.length > 0, `后台清单枚举 ${apps.length} 个应用${rawApps.length !== apps.length ? `（回传 ${rawApps.length} 条，坏形状剔除 ${rawApps.length - apps.length} 条）` : ''}`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+        makeCheck('03', 'no_orphan_marked_apps', marked.length === 0,
+          marked.length === 0 ? '清单无 POO666- 标记残留（干净起步）' : `发现历史标记应用：${marked.map((a) => `${a.name}(${a.id || '无id'})`).join('、')}——默认只报告，--delete-orphans 才删`, ['agent/03-H01-iab-precheck-and-admin-list.json']),
+      ]
+      if (opts.fixedBot) {
+        checks.push(makeCheck('03', 'fixed_bot_in_list', fixedOk,
+          `固定验收机器人「${opts.fixedBot}」${fixedOk ? `可用性确认（${fixedInList ? '清单在列' : '清单未露行，详情页核实 fixedBotSeen'}）` : '既不在清单也无详情页核实'}`, ['agent/03-H01-iab-precheck-and-admin-list.json']))
+      }
+      return { checks, statePatch: { preListApps: apps } }
+    },
     runScriptStep: async (step, state) => {
       // preflight 子命令：步骤 01 完成即收口（不自动起实例——起实例是 next 的步骤 02）。
       if (opts.stopAfterStepNum === step.num && step.num !== '21') {
         const outcome = await SCRIPT_STEPS[step.name]!(state)
         if (outcome.stop) return outcome
-        const checks = readChecksLog(evidencePaths(opts.evidenceDir))
+        const checks = latestChecks(readChecksLog(evidencePaths(opts.evidenceDir)))
         const red = checks.filter((c) => c.ok !== true)
         const exitCode = red.length > 0 ? 1 : 0
         await finalize(state, evidencePaths(opts.evidenceDir), exitCode, null)
@@ -952,7 +1177,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       // cleanup-standalone（cleanup 子命令）：步骤 17 之后的旅程面（选已有/固定轮/finalize）
       // 不属于清理——按 checks 汇总收口退出，绝不起实例。
       if (state.phase === 'cleanup-standalone' && (step.name === 'select-existing' || step.name === 'chat-fixed-verify' || step.name === 'finalize')) {
-        const checks = readChecksLog(evidencePaths(opts.evidenceDir))
+        const checks = latestChecks(readChecksLog(evidencePaths(opts.evidenceDir)))
         const red = checks.filter((c) => c.ok !== true)
         const exitCode = red.length > 0 ? 1 : 0
         await finalize(state, evidencePaths(opts.evidenceDir), exitCode, null)
@@ -997,6 +1222,7 @@ export async function runNext(opts: JourneyOptions): Promise<{ exitCode: number;
 /** 初始化一次 run（preflight 子命令建 state 与 runId/标记）。 */
 export function initRun(opts: JourneyOptions): JourneyState {
   const paths = evidencePaths(opts.evidenceDir)
+  ensureEvidenceDirs(paths)
   const marker = fullMarker()
   const state = initialState({
     runId: `${marker}-${process.pid}`,

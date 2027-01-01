@@ -206,6 +206,16 @@ const OUTBOUND_TEXT_PREFIX_CHARS = 16
  */
 const DELIVERY_ROUTE_TTL_MS = 24 * 60 * 60 * 1000
 
+/**
+ * POO-666 U8 立证修复（2027-01-01 真机实证）：新会话首条消息的 complete 扇出与
+ * front-desk landing 的路由注册存在竞态——landing 判定（judge 回调可秒级超时后
+ * 回落）慢于回合完成时，complete 以零投递目标扇出、回复静默蒸发，而 ①A 引导句
+ * 因 lastChatOrigins 由同一次迟到注册写入也静默不发。真机观测路由在 complete
+ * 之后 ~9ms 注册。本值是重派发前的等待：覆盖观测延迟，又不拖慢真正无目标的
+ * 引导路径多少。
+ */
+const UNBOUND_COMPLETE_RETRY_MS = 1_500
+
 /** One in-flight reply-delivery route (R2 B2). */
 interface DeliveryRoute {
   sessionId: string
@@ -213,7 +223,23 @@ interface DeliveryRoute {
   channelId: string
   threadId?: number
   at: number
+  /**
+   * POO-666 U8：投递能力随路由走——路由由通道网关注册，绑定该通道的适配器；
+   * 跨网关扇出（会话工作区网关处理会话事件时）凭此交付，无需本网关持有适配器。
+   * 生命周期与路由同生死（TTL/complete 清理），无独立悬挂面。缺省时扇出回落
+   * 本网关适配器表（兼容既有同网关路径）。
+   */
+  adapter?: PlatformAdapter
 }
+
+/**
+ * POO-666 U8：投递路由注册表**进程级全局化**——同住一个 Electron 主进程的多个
+ * 工作区网关共享一张路由表（与 capability-registry 的 globalThis 模式同款先例）。
+ * 真机实证（run1b/run2）：路由注册在通道工作区网关、会话事件扇出到会话工作区
+ * 网关——实例级路由表使跨网关扇出恒零目标，新会话首条回复静默蒸发。键已含
+ * 通道维度（sessionId|platform|channelId|thread），共享无碰撞。
+ */
+const globalDeliveryRoutes = new Map<string, DeliveryRoute>()
 
 export class MessagingGateway {
   private readonly sessionManager: ISessionManager
@@ -228,8 +254,10 @@ export class MessagingGateway {
   /** Live permission prompts, keyed by `requestId`. See PermissionMessageRecord. */
   private readonly permissionMessages = new Map<string, PermissionMessageRecord>()
   private readonly pendingCompactAccepts = new Map<string, PendingCompactAccept>()
-  /** R2 B2 (ROUTE-16): the in-flight reply-delivery routes (see fanOutTargets). */
-  private readonly deliveryRoutes = new Map<string, DeliveryRoute>()
+  /** R2 B2 (ROUTE-16): the in-flight reply-delivery routes (see fanOutTargets)。
+   * POO-666 U8：路由表进程级全局化——此字段是全局表的**同表引用**（读写字段降级为
+   * 全局表操作，跨网关扇出查的就是这张表）。 */
+  private readonly deliveryRoutes: Map<string, DeliveryRoute> = globalDeliveryRoutes
   /**
    * POO-578 ①A: where each session's chat lives (recorded at delivery-route
    * registration, TTL'd like the routes) — the unbound-reply guidance needs
@@ -238,6 +266,11 @@ export class MessagingGateway {
   private readonly lastChatOrigins = new Map<string, { platform: PlatformType; channelId: string; threadId?: number; at: number }>()
   /** Sessions already told how placement works — once each, never a nag. */
   private readonly guidedUnboundSessions = new Set<string>()
+  /**
+   * POO-666 U8 立证修复：complete 以零目标扇出且聊天标记在手时，等待 landing
+   * 路由注册的**在途重派发**（每会话至多一次；防 landing 永不注册时无限重试）。
+   */
+  private readonly unboundCompleteRetries = new Set<string>()
   /**
    * R3 P1: sessions whose last settlement was a PAUSE (计划送审/授权请求/
    * 结构化提问 — SessionManager emits `complete` for these too). The next
@@ -1244,6 +1277,9 @@ export class MessagingGateway {
       channelId,
       ...(threadId !== undefined ? { threadId } : {}),
       at: Date.now(),
+      // POO-666 U8：投递能力随路由走（通道网关在本网关注册时绑定自己的适配器；
+      // 跨网关扇出凭 route.adapter 交付——通道工作区与会话工作区解耦后仍可达）。
+      ...(this.adapters.has(platform) ? { adapter: this.adapters.get(platform)! } : {}),
     })
     // POO-578 ①A: remember where this session's chat lives — when a later
     // turn's output finds zero targets (route expired/cleared mid-conversation)
@@ -1342,15 +1378,34 @@ export class MessagingGateway {
       targets.push({ binding, adapter })
     }
     this.sweepDeliveryRoutes()
-    for (const binding of this.deliveryRouteBindings(event.sessionId)) {
+    // POO-666 U8：路由直读全局表并携带 route.adapter（投递能力随路由走——
+    // 跨网关扇出时本网关适配器表里没有该通道的适配器）。
+    for (const route of this.deliveryRoutes.values()) {
+      if (route.sessionId !== event.sessionId) continue
+      const binding = this.deliveryRouteBindingOf(route)
       const channelKey = `${binding.platform}|${binding.channelId}|${binding.threadId ?? ''}`
       if (seenChannels.has(channelKey)) continue
-      const adapter = this.adapters.get(binding.platform)
+      const adapter = route.adapter ?? this.adapters.get(binding.platform)
       if (!adapter) continue
       seenChannels.add(channelKey)
       targets.push({ binding, adapter })
     }
     return targets
+  }
+
+  /** POO-666 U8：单条路由 → 合成 binding（deliveryRouteBindings 的逐条形状）。 */
+  private deliveryRouteBindingOf(route: DeliveryRoute): ChannelBinding {
+    return {
+      id: `route:${route.sessionId}:${route.channelId}`,
+      workspaceId: this.workspaceId,
+      platform: route.platform,
+      channelId: route.channelId,
+      sessionId: route.sessionId,
+      pinned: false,
+      enabled: true,
+      createdAt: route.at,
+      config: normalizeBindingConfig(route.platform, { responseMode: 'final_only', accessMode: 'inherit' }),
+    }
   }
 
   /**
@@ -1681,6 +1736,27 @@ export class MessagingGateway {
     // R2 B2: user bindings + ephemeral delivery routes (parallel tasks).
     const targets = this.fanOutTargets(event)
     if (targets.length === 0) {
+      // POO-666 U8 立证修复：complete 以零目标扇出且该会话尚未重派发过 → 延迟
+      // UNBOUND_COMPLETE_RETRY_MS 原样重派发。真机实证（run1b）：front-desk
+      // landing 的路由注册与回合完成竞态（landing 判定秒级超时回落时晚 ~9ms），
+      // 回复静默蒸发且 ①A 引导句因 lastChatOrigins 同样未注册而静默——注意
+      // 不能拿 sessionsInChatTurn 当门槛：它与路由**同时**注册，竞态窗口里恰恰
+      // 是未武装的。桌面会话的零目标 complete 也会多走一次 1.5s 后的空扇出，
+      // 终态与原路径一致（无害）；真竞态则路由已就位、回复正常投递。
+      if (event.type === 'complete' && !this.unboundCompleteRetries.has(event.sessionId)) {
+        this.unboundCompleteRetries.add(event.sessionId)
+        this.log.info('zero-target complete — deferring re-dispatch for landing route', {
+          event: 'unbound_complete_retry',
+          sessionId: event.sessionId,
+        })
+        setTimeout(() => {
+          // 旗标在重派发**之后**才清：派发体里零目标分支要看到它已用过，
+          // 才会走引导/清理而不是再次推迟（否则无限循环）。
+          this.onSessionEvent(RPC_CHANNELS.sessions.EVENT, {} as Parameters<MessagingGateway['onSessionEvent']>[1], event)
+          this.unboundCompleteRetries.delete(event.sessionId)
+        }, UNBOUND_COMPLETE_RETRY_MS)
+        return
+      }
       this.maybeSendUnboundGuidance(event)
       // P3-d (复审修复): the early return below SKIPS the complete-branch
       // cleanup — the in-chat-turn marker must still die WITH the turn's own

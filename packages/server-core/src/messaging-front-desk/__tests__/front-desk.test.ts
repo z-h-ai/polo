@@ -146,7 +146,7 @@ function makeHarness(input: {
 
   return {
     coordinator, sessions, calls, judgeCalls, decisions, state,
-    route: (text: string, ctx: { pinnedSessionId?: string; quotedSessionId?: string } = {}, channelKey = 'ch-1', sourceTag = 'feishu') =>
+    route: (text: string, ctx: { pinnedSessionId?: string; quotedSessionId?: string; onLanded?: (sessionId: string) => void } = {}, channelKey = 'ch-1', sourceTag = 'feishu') =>
       coordinator.routeMessage({ sourceTag, channelKey, text, ctx }),
     /** POO-665: the full route input (attachments / quoteLine / notes). */
     routeFull: (overrides: Partial<FrontDeskRouteInput>) =>
@@ -283,6 +283,22 @@ describe('front desk orchestration (POO-514 V6, 假会话管理器+假 admin)', 
     expect(h.calls.sent).toEqual([{ sessionId: 'new-1', message: '帮我开个头' }])
     expect(h.decisions.some(d => d.tier === 'fallback' && d.decision === 'default')).toBe(true)
     if (decision.kind === 'replied') expect(decision.dispatched).toBe(true)
+  })
+
+  test('POO-666 U8 立证修复：新会话文本首条 onLanded（路由注册）先于 sendMessage 派发', async () => {
+    // run1b 真机实证（2027-01-01）：文本分支在 sendMessage 派发回合、决策返回后才
+    // 注册路由——快速回合的 text_complete/complete 以零投递目标扇出，新聊天首条回复
+    // 静默蒸发（①A 引导句因 lastChatOrigins 同样未注册而二次静默）。此处钉死顺序：
+    // onLanded 回调触发时 sendMessage 必须尚未发生。
+    const projects: FrontDeskProjectCard[] = [{ projectId: 'proj-default', name: '默认项目' }]
+    let landedBeforeDispatch = false
+    const h = makeHarness({ projects, sessions: [], judgeAnswers: [judgeJson(), judgeJson()] })
+    const decision = await h.route('帮我开个头', {
+      onLanded: () => { landedBeforeDispatch = h.calls.sent.length === 0 },
+    })
+    expect(decision.kind).toBe('replied')
+    expect(h.calls.sent).toEqual([{ sessionId: 'new-1', message: '帮我开个头' }])
+    expect(landedBeforeDispatch).toBe(true)
   })
 
   test('POO-665: 排除项目不经兜底回流；列表手势也不列出（ROUTE-15）', async () => {

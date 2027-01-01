@@ -15,6 +15,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 - 起停隔离验收客户端、CDP 驱动、截图与证据采集、清场（只清自己起的实例与进程）；验收实例永不向系统浏览器 openExternal（wrapper 录制不真开，记录在实例 run/open-external.jsonl）。打包形态例外：没有 wrapper，打包登录会把授权页真开进默认浏览器一次（系统侧记录、`guard='none'`，见 client-driving.md §8）。
 - **验收账号登录**：staging 验收账号登录由工具全自动完成（§3），不请用户登录、不改用手填网页表单、不另建账号绕过；连接器授权页上的创建/选应用/同意/授权由 Agent 用 CDP 代点，登录态还在就不扫码（§3「连接器夹具」）。
+- **飞书全链旅程的飞书侧页面代点与代发（POO-666）**：授权窗/飞书管理后台页的创建、选已有、同意、授权、停用、删除由 Agent 代点——删除对象限本轮自建、名字带本 run 完整标记（`POO666-<YYMMDD>-<HHMM>`）的应用，allow-list 与三源 appId 核对由旅程脚本把守（§18）；飞书网页版发消息/发图/引用由 Agent 驱动（配方 client-driving.md §9）。
 - staging polo-admin 数据库只读查询（计费/账本/收据/在途数核查）。
 - staging AI 服务配置点亮与调整：算力控制平面草稿→check→重认证激活、开放模型增补、空间投递、礼品额度批条——用本机存档运营凭据走正规流程（配方 `references/staging-admin-verification.md`）。
 - staging 计费核验与对账（billing runs、收据↔账本分录、积分流水）；staging 测试用兑换码创建/停用。
@@ -25,6 +26,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 - 真机专属项：系统通知真弹、⌘Q 退出、电源/睡眠、整机重启、专注模式开关（本机行为验证）。
 - 扫码类（需要用户本人的手机与身份）：微信、企业微信、钉钉的连接授权，以及飞书在授权页没有可用登录态时的登录。请人之前先把其余步骤全部准备到「只差扫码」（实例起好、授权页打开并置前、后续脚本待命），一次说清要扫哪个码；用户不在场不反复弹窗，改约时间窗。
+- 飞书全链旅程（POO-666）三态找人：飞书网页版登录态过期、授权窗登录态过期且夹具②不可用、验收账号无测试租户管理员权限（或固定验收机器人不可用）——请人前把其余步骤准备到「只差登录」，一次说清只差什么（旅程以 `NEED_USER:*` 退 3 并在 stdout 给明）。
 - 生产发布放行：须用户明示批准（发版线的自动放行开关开通后按其机器闸执行；获用户明示批准后代理可代为执行并留痕，口径见发版技能）。
 - 删除共享或生产数据：生产库写入、updates 盘卷清理中「非已被线上版本取代」的部分、镜像删除。
 - 花钱或注册外部账号（第三方充值、新账号实名/短信）。
@@ -41,7 +43,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 4. staging 账号与配置：**验收账号能否登录恒验**——账号档案里的 enterprise、personal 档各登录一次 staging，登不上 → blocked 并指名档案与归因（401/403 账号或密码、429 限流、5xx 服务端），在起跑前就红，不等实例起来点登录才发现；传了 `--require-model` 才追加模型点亮检测（开放模型、空间 AI 服务、额度）。缺配置项按绿单自主点亮后重检；点亮失败或缺存档凭据→停、一句话报告缺什么。假服务验收（`launch --fake-admin`）预检加 `--fake-admin` 跳过本项。
 5. 端口与隔离无冲突：实例号、调试端口空闲；发现被占，报告占用者等人裁决，不 kill 他方进程。
 6. open-external 拦截接线（POO-544）：候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 内嵌 `shell.openExternal` 录制不真开拦截，且 wrapper config 接好 `open_external_log`。任一缺失 → blocked（旧候选树不起跑：会把登录确认页真开进用户日常浏览器）。
-7. 连接器身份夹具保活（POO-546）：夹具在时预检自动刷新（autofixed），失效或没有 `lark-cli` 只提示不阻塞；本项永远 PASS/AUTO-FIXED，只影响需要连接器「已连接」状态的旅程。同一项一并验活授权窗登录态夹具（POO-588，只读、永不阻塞），明细见 §3「连接器夹具」。
+7. 连接器身份夹具保活（POO-546）：夹具在时预检自动刷新（autofixed），失效或没有 `lark-cli` 只提示不阻塞；本项永远 PASS/AUTO-FIXED，只影响需要连接器「已连接」状态的旅程。同一项一并验活授权窗登录态夹具（POO-588，只读、永不阻塞），明细见 §3「连接器夹具」。POO-666 例外：显式 `--require-feishu-fullchain` 时第 7 项追加两条可阻塞判定（随包 lark-cli 缺失或版本≠锁定版本、授权窗登录态夹具②缺失或过期），可为 blocked——仅飞书全链旅程使用，其余调用方行为逐字不变（§18）。
 8. 验收浏览器入口（POO-547）：`scripts/e2e-preflight.ts` 第 8 项解析 Chrome for Testing（缺则自动装进 `~/Library/Caches/polo-acceptance/chrome-for-testing/`；失败且无缓存 → blocked 并给手动安装命令）、跑一次 sweep 清会话掐断遗留（清掉几条写进报告）、list-unmanaged 以非阻断提醒列出非入口启动的正式版 Chrome（带调试端口，只提醒不关）。浏览器腿一律走入口 `apps/electron/e2e/live-admin/acceptance-browser.ts` 起停，任何情况下不用 `/Applications/Google Chrome.app`。
 
 另（建议项、不阻断起跑）：staging 验收账号先查在途 run 与结算状态，防间歇 409 假打断验收——查法与解锁见 §3 与 `references/staging-admin-verification.md` §3。
@@ -63,7 +65,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - **登录卡住先按错误码自救**（对照表见 `references/client-driving.md` §4）。三件事不要做：自己写驱动去填网页登录表单（那个页面短信、密码两个表单并存，默认露出的是短信表单——2026-12-28 飞书线因此误判「验收账号登不上」并另建了账号，原账号其实完好）、为绕过登录临时建号、拿运营超管账号顶替。账号真的失效（预检第 4 项 401/403）属环境事故：取证后修档案或重建验收账号并写回档案（staging 写入属绿单），全程不需要用户登录。
 - 生产账号档案走同一条浏览器授权链；但生产地址不作为验收目标（第 2 节），碰生产属红单，非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
-- staging 验收账号的在途名额可能被未结算 run 占用，表现为间歇 409（POLO_IN_FLIGHT_LIMIT）或 Service Error 假打断验收（POO-526/501 两次实证）；起跑前先查该账号的在途 run 与结算状态（配方见 `references/staging-admin-verification.md` §3）。
+- staging 验收账号的在途名额可能被未结算 run 占用，表现为间歇 409（POLO_IN_FLIGHT_LIMIT）或 Service Error 假打断验收（POO-526/501 两次实证）；起跑前先查该账号的在途 run 与结算状态（配方见 `references/staging-admin-verification.md` §3）。占用者不止未结算 run：同账号并发跑真回合的其他验收实例一样顶满名额（POO-666 U8 实证：三个 poo674-reverify pi-server 同账号在线时，纯文本回合连吃两次 409，pi 记录 `409 POLO_IN_FLIGHT_LIMIT`，pi 错误占位 assistant content:[] 勿误读成会话丢失）——多卡并发验收窗口内先错峰或先查他卡实例是否在打模型。
 - **起实例只走 `launch.ts`**（第 4 节的三项隔离、协议注册拦截、openExternal 录制都在它的 wrapper 里）。手写一行 `require(dist/main.cjs)` 的 wrapper 起实例，三道护栏全没有：Chromium 档案落到开发态共用的默认目录、协议处理器可能被改、登录确认页会真开进用户日常浏览器（2026-12-28 飞书线实证）。需要保留登录态重启实例：`launch.ts stop`（不带 `--purge`）保留实例目录，再用实例目录里现成的 `run/launch-wrapper.cjs` 原样重拉（`launch.ts launch` 会重建整个实例目录，不能当重启用）；不要自己另起。仓内四个正当启动点（`launch.ts` 与三个 apps-refactor 旅程的重启/升级路径）都会向实例目录写 `run/instance.json` 台账（POO-596），`launch.ts stop` 凭它把扫到的进程归对主；不确定本机还有哪些验收实例时，用 `launch.ts stop --all --dry-run` 只读列出全机发现清单（含无台账的疑似实例，逐项点名类别与归属），再按归属收尾。
 - **起实例只走 `launch.ts`**（第 4 节的三项隔离、协议注册拦截、openExternal 录制都在它的 wrapper 里）。手写一行 `require(dist/main.cjs)` 的 wrapper 起实例，三道护栏全没有：Chromium 档案落到开发态共用的默认目录、协议处理器可能被改、登录确认页会真开进用户日常浏览器（2026-12-28 飞书线实证）。需要保留登录态重启实例：`launch.ts stop`（不带 `--purge`）保留实例目录，再用实例目录里现成的 `run/launch-wrapper.cjs` 原样重拉（`launch.ts launch` 会重建整个实例目录，不能当重启用）；不要自己另起。打包形态不走这条链：dist 副本 / 隔离安装目录副本用 `packaged-login.ts`（上一条）——它自带同款隔离 env、实例归属核对与收尾，但同样没有 wrapper，授权页真开一次。
 
@@ -78,6 +80,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - **怎么保活与验活**：E2E 预检第 7 项自动刷新，只认随包 `lark-cli`（PATH 上的版本可能读不懂凭据：1.0.98 读 1.0.101 建的身份会报用户身份缺失）。访问令牌 2 小时过期、刷新凭据 7 天且滚动，靠预检续期；超过 7 天没跑预检就失效。**刷新凭据「用新废旧」**（2026-12-26 实测）：实例里播种进去的是副本，副本一旦自己刷新（实例连续运行超过 2 小时就会），夹具原件随即作废；同一时间只让一份活着。
 - **怎么采集与回采**：采集=把实例 `config/connectors/` 下的 `<账号id>.json` 与 `<平台>-home/<作用域>` 拷进夹具。回采已自动化——每次 `stop` 先用随包 `lark-cli auth status` 验活实例里的身份，valid/needs_refresh 才整体替换夹具的该作用域目录（原子换名），并顺带把账号记录拷回；stale/读不出不动夹具并在结果 JSON 写明原因（`recaptured_connectors`）。
 - **过期怎么办**：预检第 7 项提示「身份夹具已失效」时不阻塞起跑（只影响需要已连接状态的旅程）：先看有没有还活着的实例可回采；没有才重新真实授权一次，再回采。
+- **与 POO-666 全链旅程的关系（2026-12-31）**：「选已有」路连上固定验收机器人后的 stop 回采是夹具①的刷新来源；「新建」路建出的测试机器人身份**必须在 stop 前在产品内断开**（身份目录随之烧掉），防止 stop 回采把测试机器人身份盖进夹具①；旅程收尾另做「preflight 先备份整树 → stop 后对夹具作用域目录实跑 auth status 比对 appId → 不一致从备份复原」三步核对。
 
 **② 授权窗登录态夹具（飞书授权窗免扫码，POO-588）**
 
@@ -111,6 +114,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 2. 浏览器腿一律走验收浏览器入口启动 Chrome for Testing（`apps/electron/e2e/live-admin/acceptance-browser.ts`：一次性 user-data-dir，用完由入口正常关闭并删目录，回执 browser.json 记录浏览器与版本）；不借用用户的 Chrome 程序（/Applications/Google Chrome.app），不把验收页开进用户日常浏览器。
 3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：匹配器只认 staging.admin.z-h-ai.com 的确认页（只关 staging 验收遗留页，不动其他页），默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
 4. Chrome for Testing 实机三坑（POO-547 实证）：持久身份目录导航会挂起——入口已默认 `--incognito`；读用户钥匙串会弹系统密码框——入口已改假钥匙串；旅程收尾关闭浏览器时，地址以 `/json/version` 返回的端点为准，不硬编码端口。
+5. 例外（POO-666 定案，2026-12-31）：**飞书平台侧页面**（飞书网页版聊天、飞书管理后台）不走验收浏览器入口，由执行 Agent 在 ZCode 内置浏览器代为驱动（定案「人只在 ZCode 浏览器登录飞书一次」的直接后果）；这些页在任何情况下不得开进用户日常 Chrome。Polo 登录腿仍走入口（browser.json 照常产出）；飞书腿不伪造 browser.json，结果文件记 `browser:'zcode-iab'`（§18）。
 
 ## 5. 配置目录怎么解析（POO-551 后）
 
@@ -148,6 +152,7 @@ sandbox-exec -p '(version 1)(allow default)(deny file-read* file-write* (subpath
 ## 7. 用例与台账放哪
 
 - 可执行用例目录：`apps/electron/e2e/live-admin/journeys/`（已有 26 个文件：既有旅程与探针，含重型先例；新旅程卡在此建用例）。
+- 飞书全链旅程（POO-666）例外落点：`apps/electron/e2e/poo666-fullchain/`（自带 harness 的独立目录，不入 journeys/；单测/typecheck 单独跑法见其 README）；旅程说明、两路与红线见第 18 节。
 - 用例元数据七个字段（同上游 Spec 第 7 节）：id、name、journeys、entrypoints、dimensions、evidence、owner。
 - 已发布内容用例册（48 条，2026-12-24）：`~/reports/2026-12-24-polo-summary-group-review/验收用例-已发布内容.md`，将按验收基线线并入仓内跨卡台账（落点由该线定）。
 - 证据位置：`--evidence-dir` 指定的目录（验收时是 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内；回执格式见 `references/evidence-and-report.md`。
@@ -242,3 +247,14 @@ CDP 连接方式、webview guest target、手写驱动的用法坑、登录选�
 - 修复轮以同等强度复验（重跑全部变异＋真实路径复测），修复常引入新回归。
 - 实现方「已按通则核对达标」的自查声明不作验收回执判据，须独立真实路径走查复核；全称交互规则 grep 全部宿主/入口逐一接线并配真实用户路径用例。
 - 工人/子代理回报的「全绿/完成」只作线索：主控亲核关键产物（对比稿逐张核图、抽查要害 diff 与真实链路截图）；工人上报的偏离/假设由主控对照定案台账与授权范围裁决并留卡；主会话报「全绿」须验证集等于受影响面全量并显式列覆盖面清单。
+
+## 18. 飞书全链旅程（POO-666，2026-12-31）
+
+由 Agent 全程自助走通飞书两条连接路＋聊天闭环＋自动清理的旅程：隔离实例里真新建带标记机器人→授权→连接，再用飞书网页版发文字/图/引用验双向证据，最后自动停用并删除本轮自建机器人。Plan：`~/reports/2026-12-31-connector-phase2/plan-666.md`（r1 锁定）。
+
+- **入口**：`apps/electron/e2e/poo666-fullchain/run.mjs`，子命令 `preflight｜next｜cleanup --app <id> --marker <标记>｜abort｜compare <dirA> <dirB>｜report`。起跑前置＝八项预检带 `--require-feishu-fullchain`（第 7 项追加门只在此旗标下生效）。浏览器腿（飞书网页版/管理后台）按 `AGENT-STEPS.md` 的 handoff 协议执行：旅程脚本写出 `E/handoff/<NN>-<名>.json`（page function 源码内联，执行方只复制执行、不自拟选择器），执行方写回 `E/agent/<NN>-<名>.json` 后再跑 `next`；飞书平台侧页面走 ZCode 内置浏览器（§4 第 5 条例外），绝不进用户日常 Chrome。
+- **两路顺序**：一轮先走「新建路」——点 + → 附着授权窗（按 URL 白名单域，不按标题）→ 创建页读预填值、写入带标记全名（双读回逐字相等才点创建，防 663 代改覆盖；读回不等绝不点）→ 授权 → 结算五项（连接记录 connected、diag finished ok 且无 reason、owner=connect_identity、卡片 connected 且无配对按钮、授权窗目标消失）→ 身份落点核对＋`created-app.json` 立即落盘 → 飞书网页版 T1 文字/T2 先图后字/T3 引用三轮（双向证据以 needle 锚定）→ 产品内断开烧身份 → 后台两段式清理（resolve 只读读回、三源 appId 全等＋allow-list 通过才发销毁 handoff：停用→删除→清单差分核对）→ 再走「选已有路」（固定验收机器人按名选中→授权→结算→T4 一轮）。两轮 run 的 `compare` 检查名集合相同且全绿才算可复现。
+- **人的参与点**：正常全程无人在场。三个 NEED_USER 红态（退 3）：飞书网页版登录态过期（请用户在 ZCode 内置浏览器登录一次）、授权窗登录态过期且夹具②不可用、验收账号无测试租户管理员权限或固定机器人不可用。
+- **退出码**（所有子命令一致）：0 全绿；1 有检查未过（`ok:null`=not_run 不算绿）；2 前置不满足且未起任何东西（预检 blocked、SPACE_MISMATCH、用法错）；3 NEED_USER 红单；4 handoff 已写出等浏览器腿结果（仅 next）；5 仍有带 `POO666-` 标记的测试应用残留（stdout 给应用 id、名字与两个直达 URL 的人工兜底步骤；`cleanup` 子命令可择日重跑）。
+- **清理红线**：只删本轮自建、名字带本 run 完整标记（`POO666-<YYMMDD>-<HHMM>`）的应用；存量机器人一个不碰——`cli_aa66d25dcef81c10`（wow飞书cli）硬编码保护，且 H01 清单里的全部 id 并入运行时保护名单；「新建」路必须在 stop 前产品内断开（防测试机器人身份回采盖夹具①，§3）；stop 后按「备份→夹具 appId 实跑比对→不一致复原」三步核对。
+- **证据位置**：`--evidence-dir`（缺省 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-666/<运行编号>`，必须在工作树外）：`results.json`/`REPORT.md`/`checks-log.jsonl`/`state.json`（断点续跑）/`created-app.json`（崩溃清理凭据）/`handoff·agent`（浏览器腿协议文件）/`fixture-backup`（夹具①防覆盖基准）/`polo·feishu·admin`（两侧证据）。

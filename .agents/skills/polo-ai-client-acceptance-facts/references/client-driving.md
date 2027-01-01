@@ -10,7 +10,7 @@
 4. **staging 账号与配置**：脚本第 4 项恒验验收账号——档案里的 enterprise、personal 档各登录一次 staging，登不上 → blocked 并指名档案与归因（401/403 账号或密码、429 限流、5xx 服务端）；传了 `--require-model` 才追加模型点亮检测（开放模型、空间 AI 服务、额度三项齐备才算点亮，配方见 `staging-admin-verification.md` 第 2 节）。点亮失败→停+一句话报告缺什么。假服务验收（`launch --fake-admin`）预检加 `--fake-admin` 跳过本项。
 5. **端口与隔离**：实例号（`POLO_AI_INSTANCE`）与 CDP 端口要空闲；`lsof -iTCP:<port> -sTCP:LISTEN` 查占用。被占时报告占用者（进程名+启动时间），等人裁决，不 kill 他方进程（本机多次发现并行会话的验收实例挂着）。
 6. **open-external 拦截接线（POO-544）**：`scripts/e2e-preflight.ts` 第 6 项静态断言候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 含 `shell.openExternal` 拦截与 wrapper config 的 `open_external_log` 接线；任一缺失 → blocked（旧候选树不起跑）。手工复核：`grep -n "shell.openExternal" apps/electron/e2e/live-admin/launch.ts`。
-7. **连接器夹具验活与保活（POO-546/POO-588）**：`scripts/e2e-preflight.ts` 第 7 项自动保活连接器身份夹具（无夹具/无 `lark-cli`/已失效都只提示不阻塞），并一并验活授权窗登录态夹具 `<夹具根>/feishu/auth-partition/`（只读 Cookies 有效期，缺失/有效/过期/读不出都 pass）；用法与采集见 SKILL.md 第 3 节「连接器夹具」。
+7. **连接器夹具验活与保活（POO-546/POO-588）**：`scripts/e2e-preflight.ts` 第 7 项自动保活连接器身份夹具（无夹具/无 `lark-cli`/已失效都只提示不阻塞），并一并验活授权窗登录态夹具 `<夹具根>/feishu/auth-partition/`（只读 Cookies 有效期，缺失/有效/过期/读不出都 pass）；用法与采集见 SKILL.md 第 3 节「连接器夹具」。POO-666 旗标：显式 `--require-feishu-fullchain` 时本项追加两条可阻塞判定（随包 lark-cli 缺失/版本≠锁定版本、授权窗登录态夹具②缺失或过期→blocked），仅飞书全链旅程使用（SKILL.md §18）。
 8. **验收浏览器入口（POO-547）**：`scripts/e2e-preflight.ts` 第 8 项自动跑（解析 Chrome for Testing、sweep 清遗留、list-unmanaged 提醒）；手工复核 `bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve`（打印二进制与版本，缺则安装）。
 
 ## 2. CDP 连接方式
@@ -129,3 +129,27 @@ ST-04/ST-05 证据清单：`E/stop-discovery-before.json`（收尾前 dry-run）
 - **证据**：`<evidence-dir>/packaged-login-result.json`（0600）：`ok`、`code`（成功 `'OK'`，失败是核对码或 journey 码）、`message`/`hint`、`screen`、`account_profile`、`already_logged_in`、`guard`、`open_external_recorded`/`open_external_real_opened`、`auto_update`（`auto_update_enabled` 读隔离 config、`downloaded` 看更新缓存 pending 目录、`check_observed` 来自更新检查的独立观测通道——对客户端进程树直接采样到更新服务 IP 的已建立 TCP 连接，不经真开差分（差分排除本实例进程树，永远看不见它自己），admin 主机与更新服务的 IP 也按主机分开记；`available` 恒 null——打包构建关闭 electron-log 落盘，检查结果拿不到，如实置 null 不编值）、`candidate`（`app_path`、`app_version`（Info.plist CFBundleShortVersionString，读不到为空串）、`build_exit_code` 恒 null（本工具不构建产物，构建退出码由构建步骤另记）、`resolved_from`）、`instance_dir`、`debug_port`、`reused`、`client_pid`、`screenshots`、`teardown`、`stderr_tail`。走登录链时证据目录另有 journey 截图与 `browser.json`（验收浏览器与版本、关闭方式与耗时）。**起进程之后的失败**先把会随收尾消失的东西抢救进证据目录（`open-external-system.jsonl` 副本 + 脱敏后的 `client-stderr-tail.log`，hint 同步补上副本落点），再做停进程与清理——顺序反了 `stderr_tail` 恒空、hint 指向已删日志。密码与账号标识不进命令行、不进日志、不进证据（`registerSecret` 登记后所有出口遮蔽）。起进程之前的核对失败只往 stdout 打一份最小失败 JSON（`guard: 'unknown'`，盘上没有结果文件）。
 - **收尾（默认路径）**：证据先落盘并校验可解析（读不回报 `EVIDENCE_UNREADABLE`）→ SIGTERM 等 5 秒 → 仍不退才 SIGKILL → 核验调试端口真关了（无监听且 /json/version 不可达）→ 只清本实例 `instance-<N>` 下的 home/runtime/run 与同级 `sentry/instance-<N>`（归属记录随 run/ 一起清掉，下次是全新启动）。端口没关就不清目录，`teardown.ok: false`（退出码 3）。`--keep-running` 不停进程不清目录：teardown detail 给出仍在跑的 pid、调试端口与归属记录路径，归属记录保留着，下次同一命令直接复用。失败路径走同一条收尾（不复述弱化版本）：证据落盘后才停进程；`--keep-running` 且客户端还活着时失败也不停进程、不清目录（run/ 归属记录留给下次复用，detail 报 pid/端口/记录路径）；起进程就失败（没有 pid）则走同一端口闸再清。
 - **起跑预检**：本入口起进程之前逐项核对并各给错误码——候选包存在（`APP_NOT_FOUND`）、DMG 挂载卷（`DMG_HANDOFF_RISK`，按 realpath 归一后判，软链或小写 `/volumes/` 拼写同样拒）、调试端口空闲（`DEBUG_PORT_IN_USE`，报占用者进程名+启动时间，不代杀）、实例号活性（他方实例 `INSTANCE_ALREADY_RUNNING`）、账号档案（`ACCOUNT_FILE_MISSING` / `ACCOUNT_FILE_NOT_PRIVATE` / `ACCOUNT_FILE_INVALID` / `ACCOUNT_PROFILE_MISSING`，语义见 §4 表）、生产地址硬检查（`ADMIN_URL_IS_PRODUCTION`）与证据目录出工作树（`PATH_INSIDE_WORKTREE`），自救动作都看 §4 表同码行。staging 账号可用性与模型点亮仍属 e2e-preflight 第 4 项，打包形态同样先跑预检再打包登录；预检第 6 项的 wrapper 拦截接线断言对打包入口没有约束力（不走 wrapper，真开是既定降级口径）。
+
+## 9. 驱动飞书网页版（POO-666，2026-12-31 实证配方沉淀）
+
+飞书网页版（`www.feishu.cn/messenger/`）在 ZCode 内置浏览器里由执行 Agent 驱动（SKILL.md §4 第 5 条例外：不走验收浏览器入口、绝不进用户日常 Chrome）。page function 源码由旅程 handoff 内联给出（`apps/electron/e2e/poo666-fullchain/lib/feishu-web-recipes.ts`，选择器集中带 `SELECTOR_VERSION` 版本号），执行方只复制执行、不自拟选择器。已实证的页面行为与手法：
+
+- **内测 tooltip**：页面会弹「新版本邀您参与内测」的 `[role="tooltip"]` 遮挡交互——每次交互前先跑 `removeBetaTooltip` 移除（按文案匹配才删）；**禁 reload**（登录态与聊天窗状态都会丢）。
+- **feed 卡点击**：左侧消息列表项不吃合成 click 的默认分支——对命中项页内派发冒泡鼠标序列 `mouseover→mousemove→mousedown→mouseup→click`（`clickFeedCard`）；按带标记的机器人名找「最浅命中」（嵌套节点取最外层）。
+- **输入**：输入框是 contenteditable——**必须走 cua**：`composerRect` 取中心 → `cua.click(x,y)` 聚焦 → `cua.type(全文)` → `composerText` 逐字相等才允许 Enter；禁 `setViewportSize`＋reload；禁直接 set 值。
+- **截图**：截图接口对该页会超时——截图尝试限时 10 秒，超时一律以 DOM 快照（`chatSnapshot`：`{url, header, messages:[{idx, sender, text, hasImage, quoteText, reactions}]}`）为证，**不把截图当判据**。
+- **回复/引用**：对消息 hover 显形动作区后按「回复」文案点（`openReplyFor`，先认真 `button/[role=button]` 再退 `[class*="action"]` 容器）；引用预览文本发送前必须采回（`composerQuoteText` → `extracted.quotePreview`，ACC 判据）。
+- **表情时间线**：进聊天窗即装页内记录器（`installRecorder`：MutationObserver＋300ms 间隔，帧记 `{t, msgs:[{idx, sender, needle, reactions, textLen}]}`）；回复采到后 ≥3 秒再 `collectRecording`——「表情出现→回复出现→表情消失」的判定在脚本侧解析时间线。
+- **选择器改版处置**：page function 失败返回结构化 `{ok:false, failedAt, selectorVersion, sample(outerHTML 截段≤20KB)}` 而非抛错——执行方把整包结果放进 snapshots、`status:'selector_failed'`，不静默、重试不超过 2 次；改版走维护流程：更新 `SELECTOR_VERSION` 与 `fixtures/dom-samples` 样本 → 单测先红后绿 → 再对活页校准。
+- **账号错配识别**：消息到达但无会话、且飞书侧是固定说明文案 → 网页版登录账号≠授权账号（`FEISHU_WEB_LOGIN_ACCOUNT_MISMATCH`），不要反复重发。
+
+## 10. 飞书测试机器人清理配方（POO-666）
+
+后台（`<租户域>/admin/appCenter/manage`）停用并删除本轮自建测试机器人的固定手法；**安全模型是 allow-list**（`lib/feishu-admin-cleanup.ts`），任何不匹配零页面动作。
+
+- **红线**：只删「本轮自建、名字含本 run 完整标记（`POO666-<YYMMDD>-<HHMM>`）」的应用；存量机器人一个不碰——`cli_aa66d25dcef81c10`（wow飞书cli）硬编码保护，且 H01 清单里全部 id 并入运行时保护名单；销毁 handoff 只在「三源 appId 全等（身份目录 auth status＝创建后授权窗 URL＝后台清单 id）＋`assertDeletable` 五项通过」后由脚本发出，绝不按名字直接删。
+- **两段式**：第一段 resolve 只读（逐页枚举清单 `adminListPage`/`adminGotoPage`/`adminPagination`，分页项 `.ud__pagination-item-N`，按带标记全名精确匹配取 `{id,name}` 写回）→ 脚本核对 → 才发第二段 destroy。
+- **停用**：进 `…/admin/appCenter/manage/<appId>` → 点 `.active-switch .ud__switch`（后台页开关不吃合成 click 时配页内冒泡序列）→ 确认框按文案「停用」点（`adminConfirm`）。
+- **删除**：开 `https://open.feishu.cn/app/<appId>/baseinfo` → 点「删除」主按钮（`adminDeleteClick`）→ 确认框按文案「删除/确认删除」点。
+- **核对**：删除后逐页枚举清单——数量回到 H01 基线、无名字含 `POO666-` 的残留、H01 全部存量 id 仍在列；三者任一不满足退 5 并打印人工兜底（应用 id＋停用/删除两个直达 URL）。
+- **重试纪律**：每个后台动作失败重导航重试 ≤2 次；仍失败 `status:'failed'` 如实记录（脚本判残留退 5），不硬造成功。

@@ -117,13 +117,45 @@ describe('后台 page functions（admin-app-list.html）', () => {
     expect(() => adminPageFn('nope')).toThrow('未知后台 page function')
   })
 
-  it('adminListPage：逐页枚举出 {id,name}（脱敏样本 3 行）', () => {
+  it('adminListPage：逐页枚举出 {id,name}（活页实证形状：行无 id、名字在内层元素）', () => {
     document.documentElement.innerHTML = readFileSync(join(samplesDir, 'admin-app-list.html'), 'utf8')
     const raw = evalAdmin('adminListPage')
     const parsed = parseAdminListPage(raw)
     expect(parsed).not.toBeNull()
     expect(parsed!.apps).toHaveLength(3)
-    expect(parsed!.apps[0]).toEqual({ id: 'cli_aaa1111111111111', name: 'wow飞书cli' })
+    // 行 DOM 不带 id（活页实证）——id 空串；名字取内层 .appcenter-app-cell-name，不带描述。
+    expect(parsed!.apps[0]).toEqual({ id: '', name: 'wow飞书cli' })
+    expect(parsed!.apps[1]!.name).toBe('固定验收机器人（占位名）')
+    expect(parsed!.apps[1]!.name).not.toContain('验收固定机器人')
+  })
+
+  it('adminOpenDetailByName：按名字精确匹配行并点击（行是 JS 点击）；未命中结构化失败', () => {
+    document.documentElement.innerHTML = readFileSync(join(samplesDir, 'admin-app-list.html'), 'utf8')
+    let clicked: EventTarget | null = null
+    const listener = (e: Event): void => { clicked = e.target }
+    document.addEventListener('click', listener)
+    try {
+      const ok = evalAdmin('adminOpenDetailByName', { name: '周报助手' })
+      expect(ok).toMatchObject({ ok: true, name: '周报助手' })
+      expect((clicked as unknown as HTMLElement).className).toContain('ud__table-row')
+      const bad = evalAdmin('adminOpenDetailByName', { name: '不存在的应用' })
+      expect(bad.ok).toBe(false)
+      expect((bad as { failedAt: string }).failedAt).toContain('row_not_found')
+      // 描述含名字但首行不等 → 不误命中（子串误命中防线）。
+      const partial = evalAdmin('adminOpenDetailByName', { name: 'wow飞书' })
+      expect(partial.ok).toBe(false)
+    } finally {
+      document.removeEventListener('click', listener)
+    }
+  })
+
+  it('appIdFromLocation：详情页 URL 提取与无 appId 容错（正则与 auth 版同构）', () => {
+    document.documentElement.innerHTML = '<div></div>'
+    const r = evalAdmin('appIdFromLocation')
+    expect(r.ok).toBe(true)
+    // happy-dom location 不可改 host——真实 /appCenter/manage/cli_x 提取路径由 H05 现场验证；
+    // 此处钉容错面（无 appId → null）。
+    expect(r.appId).toBeNull()
   })
 
   it('adminPagination：解析 .ud__pagination-item-N 与 active 当前页', () => {
@@ -242,10 +274,11 @@ describe('清单差分（验收条件 3 / ACC-06）', () => {
     expect(d.markedLeftovers[0]!.name).toContain('POO666-')
   })
 
-  it('存量缺失识别（H01 的 id 不在删除后清单 → 红线告警）', () => {
+  it('存量缺失识别（H01 的 id 不在删除后清单 → 红线告警；按名缺失并列告警）', () => {
     const d = diffAppLists(pre, pre.slice(1))
     expect(d.protectedIntact).toBe(false)
-    expect(d.missingProtected).toEqual(['cli_aaa1111111111111'])
+    // U8 活页校准：id 有值按 id 核对，名字缺失并列进告警（防同名换血）。
+    expect(d.missingProtected).toEqual(['cli_aaa1111111111111', 'wow飞书cli'])
     // 数量恰好相等但内容不同——数量回落不掩盖存量缺失。
     const d2 = diffAppLists(pre, [
       { id: 'cli_bbb2222222222222', name: '固定验收机器人' },
@@ -254,5 +287,19 @@ describe('清单差分（验收条件 3 / ACC-06）', () => {
     ])
     expect(d2.countSettled).toBe(true)
     expect(d2.protectedIntact).toBe(false)
+  })
+
+  it('存量缺失识别（活页现状：行无 id → 按名核对）', () => {
+    const before: AdminApp[] = [
+      { id: '', name: 'wow飞书cli' },
+      { id: '', name: '固定验收机器人（占位名）' },
+      { id: '', name: '周报助手' },
+    ]
+    const intact = diffAppLists(before, [...before])
+    expect(intact.protectedIntact).toBe(true)
+    const lostOne = diffAppLists(before, before.slice(1))
+    expect(lostOne.protectedIntact).toBe(false)
+    expect(lostOne.missingProtected).toEqual(['wow飞书cli'])
+    expect(lostOne.countSettled).toBe(false)
   })
 })

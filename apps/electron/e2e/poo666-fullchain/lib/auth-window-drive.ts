@@ -17,7 +17,11 @@ import {
 } from '../../live-admin/cdp.ts'
 
 /** 授权窗页面的 URL 白名单域（host 全等或子域）。 */
-export const AUTH_WINDOW_URL_HOSTS = ['open.feishu.cn', 'larksuite.com'] as const
+export const AUTH_WINDOW_URL_HOSTS = ['open.feishu.cn', 'accounts.feishu.cn', 'larksuite.com'] as const
+// U8 校准（run3 选已有实证 2027-01-01）：固定机器人走选已有时，重授权面落
+// accounts.feishu.cn/oauth/v3/authorize?flow_id=…（「此前已授予，重新授权后可继续
+// 使用」+拒绝/授权两钮）——白名单不含它则 attach/eval 永远够不着该面，pick 后循环
+// 在旧 target 上打空直至超时（产品侧停在 connecting 等授权完成）。
 
 /** 纯函数：URL 是否落在授权窗白名单域（单测钉）。 */
 export function isAuthWindowUrl(url: string): boolean {
@@ -71,7 +75,7 @@ export async function waitAuthWindowGone(cdp: CdpClient, opts: { timeoutMs?: num
 // 授权窗 page functions（自包含源码串；失败返回结构化 {ok:false, failedAt, sample}）
 // ---------------------------------------------------------------------------
 
-export const AUTH_SELECTOR_VERSION = '2026-12-29'
+export const AUTH_SELECTOR_VERSION = '2027-01-01'
 
 const AUTH_HELPERS_SRC = [
   'var __VER=' + JSON.stringify(AUTH_SELECTOR_VERSION) + ';',
@@ -119,8 +123,16 @@ const AUTH_HELPERS_SRC = [
 export const AUTH_CONSENT_WORDS = ['授权', '同意', '开通并授权', '确认授权'] as const
 export const AUTH_CREATE_WORDS = ['创建', '创建应用'] as const
 
-/** 创建页名称输入框候选（版本化；活页校准 U8 钉死第一候选）。 */
+/**
+ * 创建页名称输入框候选（版本化）。U8 活页校准（2026-12-31，instance-66 实探）钉死：
+ * 真实输入框 = `input.ud__native-input[type="text"]`，占位符是应用类型名
+ * （如「悟知的飞书 CLI」，不含「名称」字样——旧候选 placeholder*=名称 全不中）；
+ * 预填值由 663 代改写为「<用户名>的Polo AI」。
+ */
 export const AUTH_NAME_INPUT_SELECTORS = [
+  // 活页再校准（run1b next5 实证）：真实输入框无 type 属性（IDL 默认才是 text），
+  // CSS 属性选择器 [type="text"] 不中——去掉属性限定，类名已足够特异。
+  'input.ud__native-input',
   '.app-create-input',
   'input[placeholder*="应用名称"]',
   'input[placeholder*="名称"]',
@@ -189,6 +201,41 @@ ${AUTH_HELPERS_SRC}
   return { ok:true, selectorVersion:__VER, clicked:__text(btn).trim().slice(0,24) };
 })`
 
+/**
+ * 授权按钮矩形中心（U8 活页实证：scope-authorization 页吃合成冒泡点击不生效——
+ * run1b 06 记「已点」而页面纹丝不动）。真实点击走 cdp.clickAt 的 Input 事件，
+ * 本函数只负责找按钮交中心点。
+ */
+const AUTHORIZE_BUTTON_RECT_SRC = `(function(args){
+${AUTH_HELPERS_SRC}
+  // U8 活页实证第三轮：scope 页有两个同文案「开通并授权」（滚动列表内一个、常驻底栏
+  // 一个），列表内那个的中心点被 simplebar 包裹层盖住——扫描全部同文案按钮，返回
+  // **第一个落点不被遮挡**者；全被遮挡才回最后一个候选并如实带 covered=true。
+  var words = ${JSON.stringify([...AUTH_CONSENT_WORDS])};
+  var nodes = document.querySelectorAll('button, [role="button"], .ud__button, a');
+  var best = null;
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    if (!__visible(el)) continue;
+    var label = (el.getAttribute('title') || el.getAttribute('aria-label') || __text(el)).trim();
+    if (!label) continue;
+    var hitWord = null;
+    for (var k = 0; k < words.length; k++) { if (label === words[k] || label.indexOf(words[k]) >= 0) { hitWord = words[k]; break; } }
+    if (!hitWord) continue;
+    try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    var r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    var x = r.x + r.width / 2, y = r.y + r.height / 2;
+    var hit = null;
+    try { hit = document.elementFromPoint(x, y); } catch (e) {}
+    var covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el)));
+    if (!covered) return { ok: true, selectorVersion: __VER, x: x, y: y, covered: false, label: label.slice(0, 24) };
+    best = { ok: true, selectorVersion: __VER, x: x, y: y, covered: true, label: label.slice(0, 24) };
+  }
+  if (best) return best;
+  return __fail('authorize_button_not_found', document.body);
+})`
+
 /** 创建页上的「选择已有应用」入口（ACC-02 固定验收机器人路）。 */
 export const AUTH_SELECT_EXISTING_WORDS = ['选择已有应用', '选择已有'] as const
 
@@ -205,15 +252,30 @@ const PICK_EXISTING_APP_SRC = `(function(args){
 ${AUTH_HELPERS_SRC}
   var want = String(args && args.name || '');
   if (!want) return __fail('missing_name', document.body);
-  var nodes = document.querySelectorAll('[class*="app-item"], li, [role="option"], [role="listitem"], tr');
-  for (var i = 0; i < nodes.length; i++) {
-    var el = nodes[i];
-    if (!__visible(el)) continue;
-    var label = __text(el).trim();
-    // 逐字相等或整行以名字开头（行内可能带 appId 副文本），子串误命中不要。
-    if (label === want || label.indexOf(want + ' ') === 0 || label.indexOf(want + '\\n') === 0) {
-      __clickSeq(el);
-      return { ok:true, selectorVersion:__VER, picked:label.slice(0,60) };
+  // U8 活页校准（run2 实证）：选择应用列表的行是 DIV（cursor-pointer 68px 行，
+  // 无 li/option/tr 形状）——叶子文本逐字定位后向上找 cursor:pointer 祖先点击。
+  function ownText(el) {
+    var parts = [];
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3) { var t = String(n.textContent||'').trim(); if (t) parts.push(t); }
+    }
+    return parts.join('');
+  }
+  var leaves = document.querySelectorAll('div, span, p');
+  for (var i = 0; i < leaves.length; i++) {
+    var leaf = leaves[i];
+    if (!__visible(leaf)) continue;
+    if (ownText(leaf) !== want) continue;
+    var e = leaf;
+    for (var d = 0; d < 8 && e; d++) {
+      var cur = 'normal';
+      try { cur = getComputedStyle(e).cursor; } catch (err) {}
+      if (cur === 'pointer') {
+        var r = e.getBoundingClientRect();
+        __clickSeq(e);
+        return { ok:true, selectorVersion:__VER, picked:want, rowW:Math.round(r.width) };
+      }
+      e = e.parentElement;
     }
   }
   return __fail('existing_app_not_found:' + want, document.body);
@@ -226,15 +288,33 @@ const APP_ID_FROM_LOCATION_SRC = `(function(args){
   return { ok:true, url:url, appId: m ? m[2] : null };
 })`
 
+/** 诊断探针（POO-666 U8 校准，run3 选已有实证）：授权窗当前可见状态快照——
+ * URL＋可见按钮文案清单＋窗文本截段。只读不点；用于「行已选中但授权点击不成」
+ * 的取证（页转场/按钮文案漂移定位），不作为任何判据。 */
+const PROBE_VISIBLE_STATE_SRC = `(function(args){
+  var buttons = [];
+  var nodes = document.querySelectorAll('button, [role="button"], .ud__btn');
+  for (var i = 0; i < nodes.length && buttons.length < 12; i++) {
+    var n = nodes[i];
+    var r = n.getBoundingClientRect();
+    var t = (n.textContent || '').trim();
+    if (r.width > 0 && r.height > 0 && t) buttons.push(t.slice(0, 24));
+  }
+  return { ok:true, url:String(location.href).slice(0,160), buttons:buttons,
+    bodyText:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,400) };
+})`
+
 const AUTH_PAGE_FNS: Record<string, string> = {
   detectAuthPage: DETECT_AUTH_PAGE_SRC,
   readCreateName: READ_CREATE_NAME_SRC,
   writeCreateName: WRITE_CREATE_NAME_SRC,
   clickCreate: CLICK_CREATE_SRC,
   clickAuthorize: CLICK_AUTHORIZE_SRC,
+  authorizeButtonRect: AUTHORIZE_BUTTON_RECT_SRC,
   clickSelectExisting: CLICK_SELECT_EXISTING_SRC,
   pickExistingApp: PICK_EXISTING_APP_SRC,
   appIdFromLocation: APP_ID_FROM_LOCATION_SRC,
+  probeVisibleState: PROBE_VISIBLE_STATE_SRC,
 }
 
 export const AUTH_PAGE_FN_NAMES = Object.keys(AUTH_PAGE_FNS).sort()

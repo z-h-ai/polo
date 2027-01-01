@@ -108,7 +108,7 @@ export function tenantMatches(host: string, adminBase: string): boolean {
 // 后台 page functions（自包含源码串；失败返回结构化 {ok:false, failedAt, sample}）
 // ---------------------------------------------------------------------------
 
-export const ADMIN_SELECTOR_VERSION = '2026-12-29'
+export const ADMIN_SELECTOR_VERSION = '2026-12-31'
 
 const ADMIN_HELPERS_SRC = [
   'var __VER=' + JSON.stringify(ADMIN_SELECTOR_VERSION) + ';',
@@ -116,6 +116,13 @@ const ADMIN_HELPERS_SRC = [
   '  var s="";',
   '  try { s = el && el.outerHTML ? el.outerHTML : (document.body ? document.body.outerHTML : ""); } catch (e) { s=""; }',
   '  return { ok:false, failedAt:stage, selectorVersion:__VER, sample:String(s).slice(0,20000) };',
+  '}',
+  'function __visible(el){',
+  '  if(!el||!el.isConnected) return false;',
+  '  var st=null;',
+  '  try{ st=window.getComputedStyle?window.getComputedStyle(el):null; }catch(e){}',
+  '  if(st&&(st.visibility==="hidden"||st.display==="none")) return false;',
+  '  return true;',
   '}',
   'function __text(el){ return el ? String(el.innerText!==undefined?el.innerText:el.textContent||"") : ""; }',
   'function __clickSeq(el){',
@@ -129,18 +136,58 @@ const ADMIN_HELPERS_SRC = [
   '}',
 ].join('\n')
 
-/** 枚举当前页应用行：{ok, apps:[{id,name}], url}。行=.app-item[data-app-id] + .app-item-name。 */
+/**
+ * 枚举当前页应用行：{ok, apps:[{id,name}], url}。
+ * U8 活页校准（2026-12-31 实探）：行 = `tr.ud__table-row`（每页 15）；名字在
+ * `.appcenter-app-cell-content`（名字与描述拼接，名字元素为其内层，取不到内层时取
+ * 首行文本）；**行 DOM 不带 app id**（data-app-id/data-row-key 均空，行是 JS 点击非
+ * 链接）——id 一律 ''，需要 id 时走详情页（adminOpenDetailByName + appIdFromLocation）。
+ */
 const ADMIN_LIST_PAGE_SRC = `(function(args){
 ${ADMIN_HELPERS_SRC}
-  var rows=document.querySelectorAll('.app-item[data-app-id]');
+  var rows=document.querySelectorAll('tr.ud__table-row');
   var apps=[];
   for(var i=0;i<rows.length;i++){
     var el=rows[i];
-    var nameEl=el.querySelector('.app-item-name') || el;
-    apps.push({ id:el.getAttribute('data-app-id')||'', name:__text(nameEl).trim() });
+    var cell=el.querySelector('.appcenter-app-cell-content');
+    var name='';
+    if(cell){
+      var nameEl=cell.querySelector('[class*="name"]');
+      name = nameEl ? __text(nameEl).trim() : String(__text(cell).trim().split('\\n')[0]||'').trim();
+    } else {
+      name = __text(el).trim().split('\\n')[0];
+    }
+    if(!name) continue;
+    var id = el.getAttribute('data-app-id') || el.getAttribute('data-row-key') || '';
+    apps.push({ id:id, name:name });
   }
   if(apps.length===0) return __fail('no_app_rows', document.body);
   return { ok:true, selectorVersion:__VER, url:location.href, apps:apps };
+})`
+
+/**
+ * 按名字打开应用详情页（行是 JS 点击）：找名字精确匹配（首行相等）的行并派发冒泡
+ * 点击，页面跳转 `/admin/appCenter/manage/<appId>`；随后用 appIdFromLocation 读 id。
+ */
+const ADMIN_OPEN_DETAIL_BY_NAME_SRC = `(function(args){
+${ADMIN_HELPERS_SRC}
+  var want=String(args&&args.name||'');
+  if(!want) return __fail('missing_name', document.body);
+  var rows=document.querySelectorAll('tr.ud__table-row');
+  for(var i=0;i<rows.length;i++){
+    var el=rows[i];
+    var cell=el.querySelector('.appcenter-app-cell-content');
+    var first = cell ? String(__text(cell).trim().split('\\n')[0]||'').trim() : __text(el).trim().split('\\n')[0];
+    if(first===want){ __clickSeq(el); return { ok:true, selectorVersion:__VER, name:want }; }
+  }
+  return __fail('row_not_found:'+want, document.body);
+})`
+
+/** 从 location 提取 appId（详情页 URL `/admin/appCenter/manage/<appId>`；三源之三）。 */
+const ADMIN_APP_ID_FROM_LOCATION_SRC = `(function(args){
+  var url=String(location.href);
+  var m=/\\/appCenter\\/manage\\/(cli_[A-Za-z0-9]+)/.exec(url);
+  return { ok:true, url:url.slice(0,200), appId: m ? m[1] : null };
 })`
 
 /** 分页信息：{ok, pages, current}（.ud__pagination-item-N，active 类标当前页）。 */
@@ -175,12 +222,16 @@ ${ADMIN_HELPERS_SRC}
 })`
 
 /**
- * 停用开关（管理后台 `…/admin/appCenter/manage/<id>`）：点 `.active-switch .ud__switch`
- * → 确认「停用」。返回开关点击后的状态文本，确认框由本函数同页查找点掉。
+ * 停用开关（管理后台 `…/admin/appCenter/manage/<id>`）。U8 活页校准（2026-12-31）：
+ * 详情页开关 = 第一个 `.ud__switch`；**启用点击无确认弹窗，停用才弹确认**（确认由
+ * adminConfirm 按「停用」文案点掉）。候选先试 `.active-switch .ud__switch`（12-29
+ * 配方），退到第一个可见 `.ud__switch`（活页实证形状）。
  */
 const ADMIN_DISABLE_SWITCH_SRC = `(function(args){
 ${ADMIN_HELPERS_SRC}
-  var sw=document.querySelector('.active-switch .ud__switch') || document.querySelector('.ud__switch.active-switch') || document.querySelector('.active-switch');
+  var sw=document.querySelector('.active-switch .ud__switch')
+     || document.querySelector('.ud__switch.active-switch')
+     || (function(){ var list=document.querySelectorAll('.ud__switch'); for(var i=0;i<list.length;i++){ if(__visible(list[i])) return list[i]; } return null; })();
   if(!sw) return __fail('switch_not_found', document.body);
   var before=__text(sw.closest('.active-switch')||sw).trim();
   __clickSeq(sw);
@@ -225,6 +276,8 @@ const ADMIN_PAGE_FNS: Record<string, string> = {
   adminListPage: ADMIN_LIST_PAGE_SRC,
   adminPagination: ADMIN_PAGINATION_SRC,
   adminGotoPage: ADMIN_GOTO_PAGE_SRC,
+  adminOpenDetailByName: ADMIN_OPEN_DETAIL_BY_NAME_SRC,
+  appIdFromLocation: ADMIN_APP_ID_FROM_LOCATION_SRC,
   adminDisableSwitch: ADMIN_DISABLE_SWITCH_SRC,
   adminConfirm: ADMIN_CONFIRM_SRC,
   adminDeleteClick: ADMIN_DELETE_CLICK_SRC,
@@ -274,30 +327,41 @@ export interface ListDiff {
   markedLeftovers: AdminApp[]
   /** H01 的 id 在 after 里缺席的（存量缺失 → 红线告警）。 */
   missingProtected: string[]
-  /** H01 的每个 id 仍在列。 */
+  /** H01 的每个 id（id 缺失时按名）仍在列。 */
   protectedIntact: boolean
   detail: string
 }
 
-/** 删除后清单核对（Plan）：数量回落 + 无标记残留 + 存量全部仍在。 */
+/**
+ * 删除后清单核对（Plan）：数量回落 + 无标记残留 + 存量全部仍在。
+ * U8 活页校准（2026-12-31）：清单行 DOM 不带 id（id=''）——before 的行无 id 时
+ * 「存量未动」按名字集合核对（id 有值仍按 id，名字核对兜底并列）。
+ */
 export function diffAppLists(
   before: readonly AdminApp[],
   after: readonly AdminApp[],
   opts: { markerPrefix?: string } = {},
 ): ListDiff {
   const markerPrefix = opts.markerPrefix ?? 'POO666-'
-  const beforeIds = new Set(before.map((a) => a.id))
-  const afterIds = new Set(after.map((a) => a.id))
+  const beforeWithIds = before.filter((a) => a.id !== '')
+  const afterIds = new Set(after.map((a) => a.id).filter((id) => id !== ''))
+  const afterNames = new Set(after.map((a) => a.name))
   const markedLeftovers = after.filter((a) => a.name.includes(markerPrefix))
-  const missingProtected = [...beforeIds].filter((id) => !afterIds.has(id))
+  const missingProtected = [...beforeWithIds].filter((a) => !afterIds.has(a.id)).map((a) => a.id)
+  const missingByName = before.filter((a) => !afterNames.has(a.name)).map((a) => a.name)
   const countSettled = after.length === before.length
-  const protectedIntact = missingProtected.length === 0
+  // id 全缺（活页现状）：按名核对；id 有值：按 id 核对，且名字缺失也要告警（防同名换血）。
+  const protectedIntact = beforeWithIds.length === 0
+    ? missingByName.length === 0
+    : missingProtected.length === 0 && missingByName.length === 0
   const parts: string[] = [
     `数量 ${before.length}→${after.length}${countSettled ? '（回落）' : '（未回落）'}`,
     `标记残留 ${markedLeftovers.length} 个`,
-    `存量缺失 ${missingProtected.length} 个`,
+    beforeWithIds.length === 0
+      ? `存量缺失（按名） ${missingByName.length} 个`
+      : `存量缺失（按id） ${missingProtected.length} 个、（按名） ${missingByName.length} 个`,
   ]
-  return { countSettled, markedLeftovers, missingProtected, protectedIntact, detail: parts.join('；') }
+  return { countSettled, markedLeftovers, missingProtected: [...missingProtected, ...missingByName], protectedIntact, detail: parts.join('；') }
 }
 
 /** 停用/删除两段式的确认文案集合（页内只点集合内文案，集合外不点）。 */

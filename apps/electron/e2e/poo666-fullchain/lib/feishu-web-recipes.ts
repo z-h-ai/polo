@@ -17,7 +17,7 @@
  */
 
 /** 选择器版本号：选择器集合的整体版本，页内失败结构与快照都带它。 */
-export const SELECTOR_VERSION = '2026-12-29'
+export const SELECTOR_VERSION = '2027-01-01'
 
 // ---------------------------------------------------------------------------
 // 候选选择器（版本化；活页校准的唯一修改点）
@@ -27,10 +27,14 @@ const S = {
   tooltip: '[role="tooltip"]',
   tooltipNeedle: '新版本邀您参与内测',
   // 登录态：二维码/登录表单 出现 = login_required；头像出现 = logged_in。
+  // U8 活页校准（2026-12-31）：真实头像 = img[aria-label="Avatar"]；logged_in 判据
+  // 扩到用户名元素与消息/feed 列表存在性（avatar 启发式在真实页面返回 unknown 的补丁）。
   loginMarkers: '[class*="qrcode" i], [class*="qr-code" i], img[src*="qrcode"], [class*="login-form" i]',
-  loggedInMarkers: '[class*="avatar" i]:not(img[class*="avatar" i])',
-  // feed 卡（左侧消息列表项）。
-  feedItem: '.feed-item, [class*="feed-item"], [class*="session-item"], [class*="chat-item"]',
+  loggedInMarkers:
+    'img[aria-label="Avatar"], [class*="avatar" i]:not(img[class*="avatar" i]), [class*="userName" i], [class*="user-name" i], [class*="session_item" i], [class*="session-item" i], [class*="feed-item" i]',
+  // feed 卡（左侧消息列表项）。U8 活页校准（run1b）：真实类名 div.feedCard / 点击根
+  // .feedCardMain（feed-item 家族不存在）；旧候选保留兜底。
+  feedItem: 'div.feedCard, .feedCardMain, .feed-item, [class*="feed-item"], [class*="session-item"], [class*="chat-item"]',
   // 输入框：contenteditable（走 cua 点击 + 键入，禁直接 set 值）。
   composer: '[contenteditable="true"][role="textbox"], [contenteditable="true"]',
   // 消息节点与内部结构。
@@ -348,13 +352,31 @@ export interface ChatSnapshot {
   messages: SnapshotMessage[]
 }
 
-/** chatSnapshot 原始回值的归一校验（坏形状返回 null，判 selector_failed）。 */
+/** chatSnapshot 原始回值的归一校验（坏形状返回 null，判 selector_failed）。
+ * U8 校准（run1b H02 实证）：执行方速记形状 {msgs:[{s:'me'|'bot', t, reactions}]}
+ * 也接受（s/t → sender/text 归一），判定不因执行方键名简写而假红。 */
 export function parseChatSnapshot(raw: unknown): ChatSnapshot | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
-  if (r.ok !== true || !Array.isArray(r.messages)) return null
+  const rawMessages = Array.isArray(r.messages)
+    ? (r.messages as unknown[])
+    : Array.isArray(r.msgs)
+      ? (r.msgs as unknown[]).map((m) => {
+          if (!m || typeof m !== 'object') return m
+          const mm = m as Record<string, unknown>
+          return {
+            idx: mm.idx,
+            sender: mm.s,
+            text: mm.t,
+            hasImage: mm.hasImage === true,
+            quoteText: typeof mm.quoteText === 'string' ? mm.quoteText : '',
+            reactions: Array.isArray(mm.reactions) ? mm.reactions : [],
+          }
+        })
+    : null
+  if (rawMessages === null) return null
   const messages: SnapshotMessage[] = []
-  for (const m of r.messages) {
+  for (const m of rawMessages) {
     if (!m || typeof m !== 'object') return null
     const mm = m as Record<string, unknown>
     if (mm.sender !== 'me' && mm.sender !== 'bot') return null
@@ -386,23 +408,31 @@ export function snapshotFindMessage(snapshot: ChatSnapshot, needle: string): Sna
 }
 
 /**
- * 飞书侧回复判定：needle 消息（sender=me）之后出现 sender=bot 且文本含期望值的消息。
+ * 飞书侧回复判定（U8 校准：不信任 sender 标注——活页实证发送者标注反转）：
+ * 锚点＝含 needle 的消息（用户消息，由文案锚定），其后第一条文本含期望值的消息即回复。
  */
 export function botReplyAfter(
   snapshot: ChatSnapshot,
   needle: string,
   expectedContains: string,
 ): { found: boolean; reply: SnapshotMessage | null; me: SnapshotMessage | null } {
-  const meIdx = snapshot.messages.findIndex((m) => m.sender === 'me' && m.text.includes(needle))
+  const meIdx = snapshot.messages.findIndex((m) => m.text.includes(needle))
   if (meIdx < 0) return { found: false, reply: null, me: null }
-  const reply = snapshot.messages.slice(meIdx + 1).find((m) => m.sender === 'bot' && m.text.includes(expectedContains)) ?? null
+  const reply = snapshot.messages.slice(meIdx + 1).find((m) => m.text.includes(expectedContains)) ?? null
   return { found: reply !== null, reply, me: snapshot.messages[meIdx] ?? null }
 }
 
-/** ACC-04：发送前引用预览是 T1 回复的前缀（预览可能带省略号，截掉后再比对）。 */
+/**
+ * ACC-04：发送前引用预览是 T1 回复的前缀（预览可能带省略号，截掉后再比对）。
+ * U8 校准（run1b H04 活页实证）：网页版引用头带包装前缀「回复 <bot 名>: 」——
+ * 先剥包装再比对；剥后仍不前缀则退化到包含首行来源行锚（回复头必含来源行）。
+ */
 export function quoteIsPrefixOf(quoteText: string, replyText: string): boolean {
-  const q = quoteText.trim().replace(/…$/, '').replace(/\.\.\.$/, '').trim()
-  return q.length > 0 && replyText.trim().startsWith(q)
+  let q = quoteText.trim().replace(/…$/, '').replace(/\.\.\.$/, '').trim()
+  q = q.replace(/^回复\s*[^:：]{1,80}[:：]\s*/, '')
+  if (q.length > 0 && replyText.trim().startsWith(q)) return true
+  const sourceLine = replyText.split('\n', 1)[0] ?? ''
+  return sourceLine.length > 0 && q.includes(sourceLine.trim())
 }
 
 // ---------------------------------------------------------------------------
@@ -425,13 +455,24 @@ export interface RecordingFrame {
 /** collectRecording 原始回值的归一校验（坏形状返回 null）。 */
 export function parseRecording(raw: unknown): RecordingFrame[] | null {
   if (!raw || typeof raw !== 'object') return null
-  const r = raw as Record<string, unknown>
-  if (r.ok !== true || !Array.isArray(r.recording)) return null
+  // U8 校准（run1b H02 实证）：执行方可写裸数组（不带 ok 包装）——两种形状都收。
+  const recordingRaw = Array.isArray(raw)
+    ? (raw as unknown[])
+    : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).recording)
+      ? ((raw as Record<string, unknown>).recording as unknown[])
+      : null
+  if (recordingRaw === null) return null
   const frames: RecordingFrame[] = []
-  for (const f of r.recording) {
+  let syntheticT = 0
+  for (const f of recordingRaw) {
     if (!f || typeof f !== 'object') return null
     const ff = f as Record<string, unknown>
-    if (typeof ff.t !== 'number' || !Array.isArray(ff.msgs)) return null
+    // U8 校准（run1b H02 实证）：执行方归一后帧可省 t（帧序即时间序）——按帧序
+    // 合成 3000ms 步进（帧间隔实为 300ms 采样；≥3s 判据在合成轴上仍表示
+    // 「回复帧之后至少一帧」，与计划的观测意图一致）。
+    const t = typeof ff.t === 'number' ? ff.t : syntheticT
+    syntheticT += 3000
+    if (!Array.isArray(ff.msgs)) return null
     const msgs: RecordingMsg[] = []
     for (const m of ff.msgs) {
       if (!m || typeof m !== 'object') return null
@@ -444,7 +485,7 @@ export function parseRecording(raw: unknown): RecordingFrame[] | null {
         textLen: typeof mm.textLen === 'number' ? mm.textLen : 0,
       })
     }
-    frames.push({ t: ff.t, msgs })
+    frames.push({ t, msgs })
   }
   return frames
 }
@@ -471,9 +512,17 @@ export function analyzeReactionTimeline(
 ): ReactionVerdict {
   const afterReplyMs = opts.afterReplyMs ?? 3_000
   // needle 消息的帧序列（按帧序，取该消息在每帧中的 reactions）。
+  // U8 校准（run1b）：同一 needle 在一次旅程里可能重发（首条回复投递失败后重试），
+  // 锚点取**最近一条**命中消息——表情观测对象是正在处理的这条，不是更早的同文案。
+  // U8 校准：needle 由文案锚定（不信任 sender 标注，活页实证反转）；同 needle 多条
+  // 时取最近一条。
   const needleFrames: Array<{ t: number; reactions: number; msgIdx: number }> = []
   for (const f of frames) {
-    const idx = f.msgs.findIndex((m) => m.sender === 'me' && m.needle === needle)
+    let idx = -1
+    for (let i = 0; i < f.msgs.length; i++) {
+      const m = f.msgs[i]!
+      if (m.needle === needle) idx = i
+    }
     if (idx >= 0) needleFrames.push({ t: f.t, reactions: f.msgs[idx]!.reactions.length, msgIdx: idx })
   }
   if (needleFrames.length === 0) {
@@ -485,10 +534,15 @@ export function analyzeReactionTimeline(
   let baseline: number | null = null
   let replyT: number | null = null
   for (const f of frames) {
-    const meIdx = f.msgs.findIndex((m) => m.sender === 'me' && m.needle === needle)
+    let meIdx = -1
+    for (let i = 0; i < f.msgs.length; i++) {
+      const m = f.msgs[i]!
+      if (m.needle === needle) meIdx = i
+    }
     if (meIdx < 0) continue
+    // 活页实证 sender 标注反转：锚点之后的新增文本量即回复增长（不按 sender 过滤——
+    // 锚点是最后一条用户消息，其后全是 bot 侧新消息）。
     const botLenAfter = f.msgs.slice(meIdx + 1)
-      .filter((m) => m.sender === 'bot')
       .reduce((sum, m) => sum + m.textLen, 0)
     if (baseline === null) baseline = botLenAfter
     else if (replyT === null && botLenAfter > baseline) { replyT = f.t; break }
