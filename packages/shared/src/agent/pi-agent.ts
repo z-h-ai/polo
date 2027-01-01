@@ -1035,6 +1035,16 @@ export class PiAgent extends BaseAgent {
   // drift detection for the 13 capability tools (a desktop↔headless or
   // paired↔unpaired turn flip mid-process must re-register the toolset).
   private _lastRegisteredAllowPoloCapabilities: boolean = false;
+  /**
+   * POO-260 批 3 真机修复（P1-①）：memory_search 的注册面快照——此前缺席，
+   * 漂移检测从不追踪该旗标：首轮构造时开关缓存尚未落地（登录竞态，读取
+   * fail-closed）→ register_tools 永不带 memory_search（REPLACE 语义移除），
+   * 且每轮 chat() 的引导段按**当轮事实**重建（缓存落地后转为提及）——
+   * 引导段宣称可用而子进程工具集永不跟随＝MEM-12 真机红（工具注册可见但
+   * 调度拒绝 "No matching loadable tool"）。漂移检测补上后，工具集在缓存
+   * 落地的下一轮自动重注册（与引导段同源同拍）。
+   */
+  private _lastRegisteredAllowMemoryTools: boolean = false;
 
   // POO-356 Plan A Step 3a: bare session tools whose schema has been delivered
   // INLINE (load_tools deliveryMode 'inline-schema'), canonical
@@ -1836,6 +1846,7 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowChatFileSend = this.allowChatFileSend;
     this._lastRegisteredAllowPlanModeRequest = this.allowPlanModeRequest;
     this._lastRegisteredAllowPoloCapabilities = this.allowPoloCapabilities;
+    this._lastRegisteredAllowMemoryTools = sessionMemoryChannelActive(this.config.session?.id || '');
     this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend}, allowPlanModeRequest=${this.allowPlanModeRequest}, allowPoloCapabilities=${this.allowPoloCapabilities})`);
   }
 
@@ -1894,7 +1905,10 @@ export class PiAgent extends BaseAgent {
     // turn (desktop + current-space bound, or paired headless) and a bare
     // turn — either direction re-registers so the toolset follows.
     const poloCapabilitiesDrifted = this._lastRegisteredAllowPoloCapabilities !== this.allowPoloCapabilities;
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !subAgentRosterDrifted && !chatFileDrifted && !planModeRequestDrifted && !poloCapabilitiesDrifted) {
+    // POO-260 批 3 真机修复（P1-①）：memory_search 的注册面旗标参与漂移——
+    // 个人记忆通道事实翻转（开关缓存落地/切换）必须在下一轮重注册工具集。
+    const memoryToolsDrifted = this._lastRegisteredAllowMemoryTools !== sessionMemoryChannelActive(this.config.session?.id || '');
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !subAgentRosterDrifted && !chatFileDrifted && !planModeRequestDrifted && !poloCapabilitiesDrifted && !memoryToolsDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}, subAgentRosterDrifted=${subAgentRosterDrifted}, chatFileDrifted=${chatFileDrifted}, planModeRequestDrifted=${planModeRequestDrifted}) — re-registering session tools`);
