@@ -383,7 +383,7 @@ describe('POO-430 U2 — 问候语 hero', () => {
 })
 
 describe('POO-430 U2 — 继续上次横卡', () => {
-  it('有真实会话：kicker + 项目名 + 「上次 … · 相对时间」行，主按钮为「继续」，右上显示成员数兜底', async () => {
+  it('有真实会话：kicker + 项目名 + 「上次 … · 相对时间」行，主按钮为「继续对话」，右上显示成员数兜底', async () => {
     const twoHoursAgo = Date.now() - 2 * HOUR_MS
     installProjectDirectory([projectSummary('pj-continue', '连续项目', { memberCount: 5 })])
     installSessions([
@@ -408,7 +408,7 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(screen.getByTestId('home-continue-last').textContent).toContain('上次')
     expect(screen.getByTestId('home-continue-last').textContent).toContain('最近的会话')
     expect(screen.getByTestId('home-continue-last').textContent).toContain('2 小时前')
-    expect(screen.getByTestId('home-continue-action').textContent).toBe('继续')
+    expect(screen.getByTestId('home-continue-action').textContent).toBe('继续对话')
     // The enterprise member fallback (>1) rides the right side.
     expect(screen.getByTestId('home-continue-card').textContent).toContain('5 位成员')
   })
@@ -533,13 +533,13 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     expect(dot!.compareDocumentPosition(actionButton!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
-  it('无真实会话（atom 未加载/项目为空）：最后一行为空态文案，主按钮为「开始」，无成员兜底（memberCount=1）', async () => {
+  it('无真实会话（atom 未加载/项目为空）：最后一行为空态文案，主按钮为「开始对话」，无成员兜底（memberCount=1）', async () => {
     installProjectDirectory([projectSummary('pj-lonely', '孤项目', { memberCount: 1 })])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getByTestId('home-continue-card')).toBeTruthy())
 
     expect(screen.getByTestId('home-continue-last').textContent).toBe('还没有对话，进去说第一句就开始了')
-    expect(screen.getByTestId('home-continue-action').textContent).toBe('开始')
+    expect(screen.getByTestId('home-continue-action').textContent).toBe('开始对话')
     expect(screen.getByTestId('home-continue-card').textContent).not.toContain('位成员')
   })
 
@@ -624,7 +624,7 @@ describe('POO-430 U2 — 继续上次横卡', () => {
 
     // Cold facts while the atom has not been fed: honest empty faces.
     expect(screen.getByTestId('home-continue-last').textContent).toBe('还没有对话，进去说第一句就开始了')
-    expect(screen.getByTestId('home-continue-action').textContent).toBe('开始')
+    expect(screen.getByTestId('home-continue-action').textContent).toBe('开始对话')
     const lateCard = screen.getAllByTestId('home-project-card')
       .find(candidate => candidate.getAttribute('data-product-space-id') === 'pj-late')!
     expect(lateCard.querySelector('[data-testid="home-project-chats"]')?.textContent).toBe('0 个对话')
@@ -647,7 +647,7 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     // The continue card flipped to the real conversation...
     expect(screen.getByTestId('home-continue-last').textContent).toContain('上次')
     expect(screen.getByTestId('home-continue-last').textContent).toContain('迟到的会话')
-    expect(screen.getByTestId('home-continue-action').textContent).toBe('继续')
+    expect(screen.getByTestId('home-continue-action').textContent).toBe('继续对话')
     // ...and the work card's count and 上次 row updated too.
     expect(lateCard.querySelector('[data-testid="home-project-chats"]')?.textContent).toBe('1 个对话')
     expect(lateCard.querySelector('[data-testid="home-project-last"]')?.textContent).toContain('迟到的会话')

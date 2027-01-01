@@ -147,7 +147,7 @@ function installProjectDirectory(projects: Array<Record<string, unknown>>, contr
 
 /** POO-679 review-fix r2: seed the jotai session-meta map (the sync snapshot
  * the home reads) — the SAME seam the continue-card suite drives. Only the
- * resume-label cases need it: facts.lastSession flips the button to「继续」. */
+ * resume-label cases need it: facts.lastSession flips the button to「继续对话」. */
 const HOUR_MS = 3_600_000
 function installSessions(metas: Array<Record<string, unknown>>): void {
   jotaiStore.set(sessionMetaMapAtom, new Map(metas.map(meta => [meta.id as string, meta as never])))
@@ -567,8 +567,9 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // aria-hidden in-flow span between the left cluster and the button,
     // mirroring the button's exact label and shape: hidden at rest
     // (max-w-0 overflow-hidden, text-transparent), grown on hover /
-    // keyboard focus to max-w-[120px] — i.e. THAT locale's real button
-    // width (≤81px), not r3's fixed 92px pad. Pre-r4 code (the pr case)
+    // keyboard focus to max-w-[180px] — above THAT locale's real button
+    // width (the cap covers the longest original-value label), not r3's
+    // fixed 92px pad. Pre-r4 code (the pr case)
     // mounts no such span, so these pins fail on it.
     const yieldSpan = resume.previousElementSibling
     // DOM order: cluster → placeholder → button (the strip must sit where
@@ -579,8 +580,8 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(yieldSpan?.getAttribute('tabindex')).toBe('-1')
     expect(yieldSpan?.className).toContain('max-w-0')
     expect(yieldSpan?.className).toContain('overflow-hidden')
-    expect(yieldSpan?.className).toContain('group-hover:max-w-[120px]')
-    expect(yieldSpan?.className).toContain('group-focus-within:max-w-[120px]')
+    expect(yieldSpan?.className).toContain('group-hover:max-w-[180px]')
+    expect(yieldSpan?.className).toContain('group-focus-within:max-w-[180px]')
     expect(yieldSpan?.className).toContain('text-transparent')
     // Same label as the button (same t() expression + ternary) — the
     // placeholder's grown width must equal the button's real width.
@@ -602,10 +603,10 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(resume.className).toContain('group-hover:opacity-100')
     expect(resume.className).toContain('group-focus-within:opacity-100')
     expect(resume.className).toContain('min-h-[24px]')
-    // review-fix r2: pin the SHORTENED label too (POO-679 — the hover
-    // footprint analysis leans on it). No real session in this fixture →
-    // the「开始」label.
-    expect(resume.textContent).toBe('开始')
+    // review-fix r6: pin the label too (POO-679 — reverted to the baseline
+    // original, the shortened labels were rejected by the user). No real
+    // session in this fixture → the「开始对话」label.
+    expect(resume.textContent).toBe('开始对话')
 
     // mouseEnter / mouseLeave round-trip: nothing is stateful across the
     // round trip (the stack is resident, the button's fade is pure CSS) —
@@ -618,7 +619,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(screen.getByTestId('home-project-resume')).toBe(resume)
   })
 
-  it('POO-679 review-fix r2) 个人空间卡（无堆叠无文字门）：footer 仍在、高度下限由左簇 min-h-[22px] 撑住，有真实会话时 resume 文案为缩短后的「继续」', async () => {
+  it('POO-679 review-fix r2) 个人空间卡（无堆叠无文字门）：footer 仍在、高度下限由左簇 min-h-[22px] 撑住，有真实会话时 resume 文案为回退后的「继续对话」', async () => {
     // Personal directory scope: entries carry NO organizationEnterpriseId
     // (POO-269 U7a shape) and the card renders neither the stack nor the
     // 文字门 — exactly the shape whose footer would collapse to the bare
@@ -650,14 +651,14 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(footer).toBeTruthy()
     expect(footer.firstElementChild).toBe(chats.parentElement)
     expect(chats.parentElement?.className).toContain('min-h-[22px]')
-    // Real session present → the SHORTENED resume label (POO-679 r2).
-    expect(resume.textContent).toBe('继续')
+    // Real session present → the REVERTED resume label (POO-679 r6).
+    expect(resume.textContent).toBe('继续对话')
     // review-fix r5: the placeholder mirrors the button's t() ternary —
-    // this fixture's REAL session pins the resume branch («继续»). The
+    // this fixture's REAL session pins the resume branch («继续对话»). The
     // structural case above covers only the start branch, so a placeholder
     // stuck on the start label would still pass it (mutation m13 blind
     // spot).
-    expect(resume.previousElementSibling?.textContent).toBe('继续')
+    expect(resume.previousElementSibling?.textContent).toBe('继续对话')
   })
 
   it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {
