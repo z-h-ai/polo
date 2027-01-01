@@ -127,6 +127,9 @@ const { HomePage, __setProjectEnterRefreshWaitMsForTests } = await import('../Ho
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 const { useDefaultProjectEntry } = await import('@/hooks/useDefaultProjectEntry')
 const { defaultProjectEntryStateAtom } = await import('@/atoms/default-project-entry')
+// POO-679 review-fix r2: the resume-label assertions need a real session in
+// the map — the same seam the continue-card suite drives.
+const { sessionMetaMapAtom } = await import('@/atoms/sessions')
 const jotaiStore = getDefaultStore()
 
 const R3_VERSION = 'poo196-client-enterprise-r3'
@@ -142,6 +145,14 @@ function installProjectDirectory(projects: Array<Record<string, unknown>>, contr
   }))
 }
 
+/** POO-679 review-fix r2: seed the jotai session-meta map (the sync snapshot
+ * the home reads) — the SAME seam the continue-card suite drives. Only the
+ * resume-label cases need it: facts.lastSession flips the button to「继续」. */
+const HOUR_MS = 3_600_000
+function installSessions(metas: Array<Record<string, unknown>>): void {
+  jotaiStore.set(sessionMetaMapAtom, new Map(metas.map(meta => [meta.id as string, meta as never])))
+}
+
 beforeEach(async () => {
   localStorage.clear()
   toastErrorSpy.mockClear()
@@ -153,6 +164,7 @@ beforeEach(async () => {
   setActiveProject(null)
   enterKnownProjectEmptyState.mockClear()
   jotaiStore.set(defaultProjectEntryStateAtom, {})
+  jotaiStore.set(sessionMetaMapAtom, new Map())
   pmListProjects = jest.fn(async () => ({
     contractVersion: 'poo205-contract-r1',
     organizationEnterpriseId: ORG_ENTERPRISE_ID,
@@ -525,6 +537,11 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // The chats span carries truncate — the long-line safety net that keeps
     // the count from wrapping or squeezing the faces.
     expect(chats.className).toContain('truncate')
+    // review-fix r2: the left cluster carries the 22px floor — with the
+    // button absolute (zero footprint) it is the only in-flow child, so
+    // this floor is what keeps the footer from collapsing (the pre-card
+    // right container carried the same floor).
+    expect(chats.parentElement?.className).toContain('min-h-[22px]')
     // RESIDENT: the stack never hides on card hover or keyboard focus —
     // both swap classes are gone from the stack root. The avatar context
     // must survive the very hover that decides whether to enter.
@@ -557,6 +574,10 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(resume.className).toContain('group-hover:opacity-100')
     expect(resume.className).toContain('group-focus-within:opacity-100')
     expect(resume.className).toContain('min-h-[24px]')
+    // review-fix r2: pin the SHORTENED label too (POO-679 — the hover
+    // footprint analysis leans on it). No real session in this fixture →
+    // the「开始」label.
+    expect(resume.textContent).toBe('开始')
 
     // mouseEnter / mouseLeave round-trip: nothing is stateful across the
     // round trip (the stack is resident, the button's fade is pure CSS) —
@@ -567,6 +588,42 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     fireEvent.mouseLeave(cardEl)
     expect(screen.getByTestId('home-project-members')).toBe(stack)
     expect(screen.getByTestId('home-project-resume')).toBe(resume)
+  })
+
+  it('POO-679 review-fix r2) 个人空间卡（无堆叠无文字门）：footer 仍在、高度下限由左簇 min-h-[22px] 撑住，有真实会话时 resume 文案为缩短后的「继续」', async () => {
+    // Personal directory scope: entries carry NO organizationEnterpriseId
+    // (POO-269 U7a shape) and the card renders neither the stack nor the
+    // 文字门 — exactly the shape whose footer would collapse to the bare
+    // chats line-height without a floor.
+    pmListProjects.mockImplementation(async () => ({
+      contractVersion: 'poo205-contract-r1',
+      projects: [
+        { id: 'pj-personal-floor', organizationProductSpaceId: PERSONAL_ID, name: '个人下限项目', myRole: 'owner', memberCount: 1, purpose: '', createdAt: '2026-11-08T00:00:00.000Z', updatedAt: '2026-11-08T00:00:00.000Z' },
+      ],
+    }))
+    installSessions([
+      { workspaceId: 'ws-projects', id: 's-personal-floor', projectId: 'pj-personal-floor', name: '个人会话', preview: '个人会话', lastFinalMessageId: 'm1', lastMessageAt: Date.now() - HOUR_MS, createdAt: Date.now() - 2 * HOUR_MS },
+    ])
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+    await waitFor(() => expect(card('pj-personal-floor')).toBeTruthy())
+
+    // Neither faces NOR the 文字门 render in a personal space — the left
+    // cluster's only in-flow content is the chats count.
+    expect(screen.queryByTestId('home-project-members')).toBeNull()
+    expect(card('pj-personal-floor').textContent).not.toContain('位成员')
+    const chats = screen.getByTestId('home-project-chats')
+    const resume = screen.getByTestId('home-project-resume')
+    // The footer still mounts, the left cluster is its first child, and the
+    // cluster carries min-h-[22px] — the floor that keeps the footer from
+    // collapsing now the button is absolute (same floor the pre-card right
+    // container carried). happy-dom does no layout, so the class pin IS the
+    // discriminable height assertion here.
+    const footer = resume.parentElement!
+    expect(footer).toBeTruthy()
+    expect(footer.firstElementChild).toBe(chats.parentElement)
+    expect(chats.parentElement?.className).toContain('min-h-[22px]')
+    // Real session present → the SHORTENED resume label (POO-679 r2).
+    expect(resume.textContent).toBe('继续')
   })
 
   it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {

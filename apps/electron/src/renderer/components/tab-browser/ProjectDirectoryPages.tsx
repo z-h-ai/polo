@@ -273,13 +273,17 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
         keyboard focus (the avatar context must survive the hover that
         decides entry). The 文字门 fallback (old backends, no preview)
         follows the stack to the same left spot. chats span and the 文字门
-        span carry truncate as a safety net so a very long count line can
-        never wrap or push the faces out of the row. zh fits at every grid
-        breakpoint unobstructed; en/de at the narrowest 3-col breakpoint may
-        have the hover-revealed button brush the +N badge edge (residual is
-        smaller than pre-card behaviour, which covered the chats text there)
-        — verify on real device at 1280×800 during acceptance. */}
-        <div className="flex min-w-0 items-center gap-[6px]">
+        span carry truncate as an AT-REST safety net only: at rest the row is
+        chats + 6px + stack, which fits every locale at every grid
+        breakpoint, so truncate never fires there — it just keeps an
+        extremely wide sidebar layout from wrapping the count line or
+        pushing the faces out of the row (hover overlap is decided by the
+        button label width, not by truncate). The left cluster carries
+        min-h-[22px]: with the button absolute (zero footprint) it is the
+        only in-flow child, so this floor is what keeps the footer from
+        collapsing on personal-space / 文字门 cards — same floor the
+        pre-card right container carried (baseline 50fc1b3b6). */}
+        <div className="flex min-h-[22px] min-w-0 items-center gap-[6px]">
           <span data-testid="home-project-chats" className="min-w-0 truncate">
             {t('home.card.chatsCount', { count: facts.chatsCount })}
           </span>
@@ -302,7 +306,13 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
         the left cluster in any locale), fading in only on card hover /
         keyboard focus (opacity-0 → group-hover:opacity-100). The
         pointer-events gate keeps the hidden button from intercepting clicks
-        meant for the faces/count until hover or focus makes it interactive. */}
+        meant for the faces/count until hover or focus makes it interactive.
+        The label is shortened in all 7 locales (POO-679 review-fix r2,
+        ≤~75px), so the hover-revealed button clears the avatar stack at
+        every locale × breakpoint — worst case de at the narrowest 3-col
+        viewport (~1081–1085px) has a theoretical ≤3px brush on the +N
+        badge edge; the 1100×800 real-device spot check should come out
+        clean (pending E2E confirmation). */}
         <button
           type="button"
           data-testid="home-project-resume"

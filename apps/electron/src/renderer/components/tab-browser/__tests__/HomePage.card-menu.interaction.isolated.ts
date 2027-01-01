@@ -373,7 +373,7 @@ describe('POO-430 U3 — 悬停显隐（⋯ 与 继续/开始 按钮）', () => 
     expect(continueCard.className).toContain('group')
   })
 
-  it('工作卡右下角继续/开始文字按钮同款显隐：有真实会话=继续对话，没有=开始对话', async () => {
+  it('工作卡右下角继续/开始文字按钮同款显隐：有真实会话=继续，没有=开始', async () => {
     installProjectDirectory([
       projectSummary('pj-talked', '聊过项目'),
       projectSummary('pj-fresh', '全新项目'),
@@ -393,8 +393,8 @@ describe('POO-430 U3 — 悬停显隐（⋯ 与 继续/开始 按钮）', () => 
 
     const talked = workCard('pj-talked').querySelector('[data-testid="home-project-resume"]') as HTMLButtonElement
     const fresh = workCard('pj-fresh').querySelector('[data-testid="home-project-resume"]') as HTMLButtonElement
-    expect(talked.textContent).toBe('继续对话')
-    expect(fresh.textContent).toBe('开始对话')
+    expect(talked.textContent).toBe('继续')
+    expect(fresh.textContent).toBe('开始')
     for (const button of [talked, fresh]) {
       expect(button.className).toContain('opacity-0')
       expect(button.className).toContain('group-hover:opacity-100')
