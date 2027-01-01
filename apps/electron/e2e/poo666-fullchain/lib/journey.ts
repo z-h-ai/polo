@@ -789,23 +789,30 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     const deadline = Date.now() + 60_000
     let selected = false
     let authorized = false
+    // U8 校准（run3 实证）：pick 成功后每秒重跑 pickExistingApp 会把已选行点回
+    // 未选态（选中即停的幂等门槛）——选中过就不再重选，只重试授权点击。
+    let pickDone = false
+    let lastPage: string | null = null
     while (Date.now() < deadline) {
       const page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
+      if (page?.page) lastPage = page.page
       if (page?.page === 'create' && !selected) {
         const r = await evalOn(auth, authPageFn('clickSelectExisting'))
         if (r.ok === true) selected = true
-      } else if (selected && !authorized) {
+      } else if (selected && !authorized && !pickDone) {
         const pick = await evalOn(auth, authPageFn('pickExistingApp', { name: opts.fixedBot }))
         if (pick.ok === true) {
+          pickDone = true
           checks.push(makeCheck('18', 'fixed_bot_selected', true, `按名选中固定机器人（${String(pick.picked).slice(0, 40)}）`))
-          const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
-          if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
-            await clickAt(auth, rect.x, rect.y)
-            authorized = true
-          } else {
-            const authBtn = await evalOn(auth, authPageFn('clickAuthorize'))
-            authorized = authBtn.ok === true
-          }
+        }
+      } else if (selected && !authorized && pickDone) {
+        const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
+        if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
+          await clickAt(auth, rect.x, rect.y)
+          authorized = true
+        } else {
+          const authBtn = await evalOn(auth, authPageFn('clickAuthorize'))
+          authorized = authBtn.ok === true
         }
       } else if (authorized) {
         break
@@ -817,14 +824,20 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       checks.push(makeCheck('18', 'fixed_bot_selected', false, `按名（${opts.fixedBot}）选中失败`))
     }
     if (!selected || !authorized) {
-      // POO-666 U8（run1b 终态实证）：固定验收机器人在租户内已不存在（后台清单
-      // 112 条无此名＋选已有列表缺席＋CLI API 20069 app not enabled 三证一致；
-      // 详情页 URL 直达的「已启用」是孤儿渲染）——按派发方预先裁决记 NEED_USER
-      // （人来提供/恢复固定机器人），绝不硬造。
-      const fixedBotGone = selected && !authorized
-      if (fixedBotGone) {
-        return fail(3, `固定验收机器人「${opts.fixedBot}」在租户内不可用（后台清单/选已有列表/CLI API 三证一致缺席）——NEED_USER：请恢复或重建固定验收机器人后重跑`, 'fixed_bot_unavailable', checks)
+      const rowPicked = checks.some((c) => c.name === 'fixed_bot_selected' && c.ok === true)
+      if (selected && !rowPicked) {
+        // POO-666 U8（run1b 终态实证）：固定验收机器人在租户内已不存在（后台清单
+        // 无此名＋选已有列表缺席＋CLI API 20069 app not enabled 三证一致；
+        // 详情页 URL 直达的「已启用」是孤儿渲染）——按派发方预先裁决记 NEED_USER
+        // （人来提供/恢复固定机器人），绝不硬造。
+        return fail(3, `固定验收机器人「${opts.fixedBot}」在租户内不可用（选已有列表无此名——后台清单/CLI 可另证）——NEED_USER：请恢复或重建固定验收机器人后重跑`, 'fixed_bot_unavailable', checks)
       }
+      // U8 校准（run3 实证）：行已选中但授权点击不成＝授权页状态/文案问题，
+      // 与机器人存在性无关——取授权窗可见状态快照留证，按可重试红退 1。
+      const probe = await evalOn(auth, authPageFn('probeVisibleState'))
+      checks.push(makeCheck('18', 'auth_page_probe', false,
+        `授权点击未成（selected=${selected} pickDone=${pickDone} lastPage=${lastPage ?? 'unknown'}）；授权窗状态=${JSON.stringify(probe).slice(0, 600)}`))
+      return fail(1, `选已有路授权步未走通：selected=${selected} pickDone=${pickDone} authorized=${authorized}（取证见 auth_page_probe）`, undefined, checks)
       return fail(1, `选已有路未走通：selected=${selected} authorized=${authorized}`, undefined, checks)
     }
     const settle = await stepSettleCheck('18')

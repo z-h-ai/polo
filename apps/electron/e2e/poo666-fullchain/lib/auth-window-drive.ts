@@ -284,6 +284,22 @@ const APP_ID_FROM_LOCATION_SRC = `(function(args){
   return { ok:true, url:url, appId: m ? m[2] : null };
 })`
 
+/** 诊断探针（POO-666 U8 校准，run3 选已有实证）：授权窗当前可见状态快照——
+ * URL＋可见按钮文案清单＋窗文本截段。只读不点；用于「行已选中但授权点击不成」
+ * 的取证（页转场/按钮文案漂移定位），不作为任何判据。 */
+const PROBE_VISIBLE_STATE_SRC = `(function(args){
+  var buttons = [];
+  var nodes = document.querySelectorAll('button, [role="button"], .ud__btn');
+  for (var i = 0; i < nodes.length && buttons.length < 12; i++) {
+    var n = nodes[i];
+    var r = n.getBoundingClientRect();
+    var t = (n.textContent || '').trim();
+    if (r.width > 0 && r.height > 0 && t) buttons.push(t.slice(0, 24));
+  }
+  return { ok:true, url:String(location.href).slice(0,160), buttons:buttons,
+    bodyText:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,400) };
+})`
+
 const AUTH_PAGE_FNS: Record<string, string> = {
   detectAuthPage: DETECT_AUTH_PAGE_SRC,
   readCreateName: READ_CREATE_NAME_SRC,
@@ -294,6 +310,7 @@ const AUTH_PAGE_FNS: Record<string, string> = {
   clickSelectExisting: CLICK_SELECT_EXISTING_SRC,
   pickExistingApp: PICK_EXISTING_APP_SRC,
   appIdFromLocation: APP_ID_FROM_LOCATION_SRC,
+  probeVisibleState: PROBE_VISIBLE_STATE_SRC,
 }
 
 export const AUTH_PAGE_FN_NAMES = Object.keys(AUTH_PAGE_FNS).sort()
