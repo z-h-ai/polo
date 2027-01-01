@@ -114,6 +114,8 @@ const fileClassification = await import('../../../../../../../packages/ui/src/li
 
 // User bubbles carry a marker so DOM order can be asserted.
 mock.module('@polo-ai/ui', () => ({
+  // POO-678 fixture addendum: POO-260 U-C6 mounts MemoryNoticeLine (named barrel import) in ChatDisplay — inert here, not this suite's subject.
+  MemoryNoticeLine: () => null,
   ...turnUtils,
   ...layout,
   TurnCard: RealTurnCard,

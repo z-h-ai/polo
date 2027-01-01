@@ -187,7 +187,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
 }
 
 async function getExpectedGuiChannels(): Promise<Set<string>> {
-  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter, connectors, subAgents, firstRun, frontDesk] = await Promise.all([
+  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter, connectors, subAgents, firstRun, frontDesk, memory] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
@@ -201,6 +201,7 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     import('../sub-agents'),
     import('../first-run'),
     import('../front-desk'),
+    import('../memory'),
   ])
 
   return new Set([
@@ -228,6 +229,10 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     // snapshot did, and the profile test could only keep passing because it
     // compared against the stale pin itself.
     ...frontDesk.HANDLED_CHANNELS,
+    // POO-260 U-C11 — personal-memory manage page family registers in the
+    // GUI group too (the dev-merge into this line brought it in; this
+    // expected set never listed the module — same gap shape as POO-259).
+    ...memory.HANDLED_CHANNELS,
   ])
 }
 

@@ -394,6 +394,8 @@ function failFastElectronApi(): unknown {
       if (prop in target) return target[prop]
       if (KNOWN_ON.has(prop)) return () => UNSUBSCRIBE
       if (prop === 'takeWorkspacesRecoveryNotice') return async () => null // POO-576 fixture debt: recovery-notice pull (deterministic null)
+      // POO-678 夹具补账（POO-260 U-C11 首页记忆卡显示门生产访问 memoryVisibility）：确定性 false＝tile 不渲染，套件中性。
+      if (prop === 'memoryVisibility') return async () => ({ visible: false })
       throw new Error(`electronAPI fixture: unknown property "${prop}" — add it with a deterministic result or fix the production access`)
     },
     has(_target, prop: string | symbol) {
