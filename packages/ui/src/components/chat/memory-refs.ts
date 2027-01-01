@@ -137,6 +137,11 @@ export function parseMemoryRefs(
         ...(typeof hit.title === 'string' && hit.title.length > 0 ? { title: hit.title } : {}),
         ...(typeof hit.category === 'string' ? { category: hit.category } : {}),
         ...(sourceSessionId ? { sourceSessionId } : {}),
+        // 批 3 复查 P1-4：occurredAt 透传（工具结果里有——memory-search
+        // envelope 的 digest 命中项），回链定位「该用户消息」靠它。
+        ...(typeof hit.occurredAt === 'string' || typeof hit.occurredAt === 'number'
+          ? { occurredAt: (typeof hit.occurredAt === 'number' ? hit.occurredAt : Date.parse(hit.occurredAt)) || undefined }
+          : {}),
       }
       byId.set(id, item)
       items.push(item)

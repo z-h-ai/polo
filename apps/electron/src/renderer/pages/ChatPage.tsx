@@ -1215,26 +1215,39 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   const openMemoryEntry = useCallback((_entryId: string, _item: MemoryReferenceItem) => {
     setMemoryTabOpen()
   }, [setMemoryTabOpen])
-  const openHistorySession = useCallback((item: MemoryReferenceItem): boolean => {
+  const openHistorySession = useCallback(async (item: MemoryReferenceItem): Promise<boolean> => {
     const sessionId = item.sourceSessionId
     if (!sessionId) return false
-    let sessionRecord: { messages?: Array<{ id: string; role: string; timestamp: number }> } | null = null
-    try {
-      const raw = getStore.get(sessionAtomFamily(sessionId))
-      sessionRecord = (raw as { messages?: Array<{ id: string; role: string; timestamp: number }> } | null) ?? null
-    } catch {
-      sessionRecord = null
-    }
-    const messages = sessionRecord?.messages ?? []
-    if (messages.length === 0) {
-      // 内存态没有（未打开/另一设备）→ notOnDevice（不静默）。
-      return false
-    }
-    const occurredAt = typeof (item as { occurredAt?: unknown }).occurredAt === 'number'
-      ? (item as unknown as { occurredAt: number }).occurredAt
+    // P1-4：定位锚＝occurredAt（历史提炼的发生时刻）之前最近的一条用户消息
+    // （原则 22：视口顶对齐该用户消息）；无 occurredAt 退化到会话尾。
+    const occurredAt = typeof item.occurredAt === 'number' && Number.isFinite(item.occurredAt)
+      ? item.occurredAt
       : Number.MAX_SAFE_INTEGER
-    const candidates = messages.filter(message => message.role === 'user' && message.timestamp <= occurredAt)
-    const target = candidates.length > 0 ? candidates[candidates.length - 1]! : undefined
+    const locateTarget = (messages: ReadonlyArray<{ id: string; role: string; timestamp: number }>): { id: string } | undefined => {
+      const candidates = messages.filter(message => message.role === 'user' && message.timestamp <= occurredAt)
+      return candidates.length > 0 ? candidates[candidates.length - 1]! : undefined
+    }
+    // P1-5：先读渲染层内存 atom（已打开的会话）——读不到再走主进程存储
+    // （本机存在但未加载的会话不再被误报 notOnDevice）；都读不到＝另一台
+    // 设备/已删 → false（引用行如实 notOnDevice，不静默）。
+    type MessageLite = { id: string; role: string; timestamp: number }
+    let messages: ReadonlyArray<MessageLite> = []
+    try {
+      const raw = getStore.get(sessionAtomFamily(sessionId)) as { messages?: MessageLite[] } | null
+      messages = raw?.messages ?? []
+    } catch {
+      messages = []
+    }
+    if (messages.length === 0) {
+      try {
+        const fetched = await window.electronAPI.getSessionMessages(sessionId)
+        messages = (fetched as { messages?: MessageLite[] } | null)?.messages ?? []
+      } catch {
+        messages = []
+      }
+    }
+    if (messages.length === 0) return false
+    const target = locateTarget(messages)
     if (!target) return false
     navigate(routes.view.allSessions(sessionId, { focusMessage: target.id }))
     return true

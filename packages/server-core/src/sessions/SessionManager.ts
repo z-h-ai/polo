@@ -24,6 +24,7 @@ import { appendPendingRecord, type MemoryTurnExit } from '../memory/pending-queu
 import { MemoryExtractor, type MemoryExtractionClient, type MemoryExtractorHost } from '../memory/extractor'
 import { MemoryOrganizer, type MemoryOrganizerHost } from '../memory/organizer'
 import { runMigrationIfNeeded, buildMemoryMigrationSources, type MemoryMigrationHost } from '../memory/migration'
+import { isFinalMainlineMessage } from '../memory/references'
 import { PreRecallEngine, type PreRecallResult } from '../memory/recall'
 import type { MemoryCaptureState, MemoryRound, NoteTurnBoundaryInput } from '../memory/turn-boundary'
 import { noteTurnBoundary, nextBoundarySeq, excludeInterruptionProducts } from '../memory/turn-boundary'
@@ -23981,6 +23982,18 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  /**
+   * U-C12 生产盖章（批 3 复查 P1-1 抽出可测）：仅主链终稿（isIntermediate≠true
+   * 且无 parentToolUseId——isFinalMainlineMessage 单一来源）读走注入槽。
+   */
+  private stampMemoryReferencesOnFinalMessage(managed: ManagedSession, assistantMessage: Message): void {
+    if (!isFinalMainlineMessage(assistantMessage)) return
+    const memoryReferences = this.takeMemoryReferencesForTurn(managed)
+    if (memoryReferences.length > 0) {
+      assistantMessage.memoryReferences = memoryReferences
+    }
+  }
+
   /** memory_notice info 行（「已记住：……」；不进模型上下文，纯用户面提示）。 */
   private emitMemoryNoticeLine(sessionId: string, appliedTitles: string[], unchangedCount: number, digestWritten: boolean): void {
     try {
@@ -24903,13 +24916,10 @@ export class SessionManager implements ISessionManager {
         }
         // POO-260 U-C12：takeMemoryReferencesForTurn 的生产调用——最终答复
         // 消息盖上本轮预召回注入集（读后清；工具命中由渲染层从 memory_search
-        // 工具消息并集）。空集不盖（fail closed，行不渲染）。
-        if (!event.isIntermediate) {
-          const memoryReferences = this.takeMemoryReferencesForTurn(managed)
-          if (memoryReferences.length > 0) {
-            assistantMessage.memoryReferences = memoryReferences
-          }
-        }
+        // 工具消息并集）。空集不盖（fail closed，行不渲染）。批 3 复查 P1-1：
+        // 盖章条件加 !parentToolUseId——子智能体旁链终稿（isIntermediate:false
+        // ＋parentToolUseId）不读槽，否则旁链先到会把注入集清空、主终稿拿不到。
+        this.stampMemoryReferencesOnFinalMessage(managed, assistantMessage)
         managed.messages.push(assistantMessage)
         managed.streamingText = ''
 
@@ -24975,7 +24985,9 @@ export class SessionManager implements ISessionManager {
           }
         }
 
-        emit({ type: 'text_complete', sessionId, text: event.text, isIntermediate: event.isIntermediate, turnId: event.turnId, parentToolUseId: event.parentToolUseId, timestamp: assistantMessage.timestamp, messageId: assistantMessage.id }, workspaceId)
+        // 批 3 复查 P1-2：事件透传注入集（先例 message_annotations_updated 载荷随事件走）——
+        // 实时会话的注入行不再等重载。
+        emit({ type: 'text_complete', sessionId, text: event.text, isIntermediate: event.isIntermediate, turnId: event.turnId, parentToolUseId: event.parentToolUseId, timestamp: assistantMessage.timestamp, messageId: assistantMessage.id, ...(assistantMessage.memoryReferences ? { memoryReferences: assistantMessage.memoryReferences } : {}) }, workspaceId)
 
         // Persist session after complete message to prevent data loss on quit
         this.persistSession(managed)

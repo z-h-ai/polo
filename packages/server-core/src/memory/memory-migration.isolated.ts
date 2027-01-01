@@ -130,12 +130,13 @@ describe('U-C10 迁移三步幂等', () => {
     // 步 3 exact_fingerprint 抑制。
     expect(suppressionCalls.map(call => call.fingerprint)).toEqual(['fp-insight-1', 'fp-insight-2']);
 
-    // 第二轮：状态命中 → 整体跳过（条数不变——没有任何新写入）。
+    // 第二轮（批 3 复查 P1-9：步 1 每次重扫本地 notesByContext——空才跳过；
+    // 步 2/3 仍被各自 done 门挡住）→ ran:true 但零写入（条数不变）。
     const sourcesAfterClear: FakeSourcesState = { ...sourcesState, contextNotes: [], clearedContexts: [] };
     const second = await runMigrationIfNeeded({ host, sources: makeSources(sourcesAfterClear, contextKeyOf('acc', 'space-1')), spaceKey: SPACE });
-    expect(second.ran).toBe(false);
+    expect(second.ran).toBe(true);
     expect(second.completed).toBe(true);
-    expect(batchCalls.length).toBe(2); // 只有第一轮的两步批量
+    expect(batchCalls.length).toBe(2); // 只有第一轮的两步批量（重扫为空零写入）
     expect(suppressionCalls.length).toBe(2);
   });
 
@@ -193,15 +194,17 @@ describe('U-C10 迁移三步幂等', () => {
       deviceNotes: '设备备注',
       dismissedIds: ['fp-1'],
     };
-    const { client, batchCalls, failBatch } = makeClient();
+    const { client, batchCalls, suppressionCalls, failBatch } = makeClient();
     const host = makeHost(client, stateDir);
     const sources = makeSources(sourcesState, contextKeyOf('acc', 'space-1'));
     failBatch();
     const failed = await runMigrationIfNeeded({ host, sources, spaceKey: SPACE });
     expect(failed.completed).toBe(false);
     expect(sourcesState.clearedContexts).toEqual([]); // 批量失败不清空
-    expect(batchCalls.filter(Boolean).length).toBe(0); // 步 2/3 被短路
-    // 重试（failBatch 只发一次）→ 全部完成＋清空。
+    // 批 3 复查 P2-b：步 1 失败不再饿死步 2/3——设备备注批量照发、抑制照登。
+    expect(batchCalls.length).toBe(1); // 步 2 的批量
+    expect(suppressionCalls.length).toBe(1);
+    // 重试（failBatch 只发一次）→ 步 1 补上，全部完成＋清空。
     const retried = await runMigrationIfNeeded({ host, sources, spaceKey: SPACE });
     expect(retried.completed).toBe(true);
     expect(sourcesState.clearedContexts).toEqual([contextKeyOf('acc', 'space-1')]);

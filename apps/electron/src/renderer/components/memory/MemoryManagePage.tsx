@@ -180,7 +180,14 @@ export function MemoryManagePage() {
   const refreshAll = React.useCallback((): void => {
     if (section !== 'history') void loadEntries()
     void loadHeader()
-  }, [loadEntries, loadHeader, section])
+    // 批 3 复查 P1-6：抽屉开着时重取 detail——保存/回滚后以服务端现值续看
+    // （旧 revision 必 409，「请重试」曾是死路；保存后正文曾是旧值）。
+    if (detail) {
+      void loadDetail(detail.entry.id).then(fresh => {
+        if (fresh) setDetail(fresh)
+      })
+    }
+  }, [loadEntries, loadHeader, loadDetail, detail])
 
   const healthCount = entries ? healthIssueCount(entries) : 0
 

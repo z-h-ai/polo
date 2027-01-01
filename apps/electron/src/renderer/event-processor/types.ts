@@ -63,6 +63,8 @@ export interface TextCompleteEvent {
   timestamp?: number
   /** Authoritative message ID from main process for persistence/branching parity */
   messageId?: string
+  /** POO-260 U-C12（批 3 复查 P1-2）：注入集随事件走（server 盖在最终答复消息上）。 */
+  memoryReferences?: Array<{ id: string; title?: string }>
 }
 
 /**

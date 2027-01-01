@@ -141,10 +141,12 @@ export function registerMemoryHandlers(server: RpcServer, deps: MemoryHandlerDep
     }
     return await withClient(ctx.webContentsId, async (client, scope) => {
       // 三个读合一次往返（详情抽屉：条目＋历史版本＋相关的 N 条默认展开）。
+      // 批 3 复查 P1-7：不折叠故障——503/网络故障走 ok:false 错误面（同文件
+      // 头注铁律：任何 catch 不得把故障折叠成空列表），绝不伪装成空版本/空相关。
       const [entry, versions, related] = await Promise.all([
         client.getEntry(scope.productSpaceId, input.entryId as string),
-        client.listEntryVersions(scope.productSpaceId, input.entryId as string).catch(() => ({ contentVersion: undefined, items: [] })),
-        client.listRelatedEntries(scope.productSpaceId, input.entryId as string).catch(() => []),
+        client.listEntryVersions(scope.productSpaceId, input.entryId as string),
+        client.listRelatedEntries(scope.productSpaceId, input.entryId as string),
       ])
       return { entry, versions, related }
     })

@@ -47,6 +47,7 @@ interface Internals {
   memorySpaceKeyFor: () => { accountId: string; productSpaceId: string } | null
   beginMemoryPreRecall: (managed: ManagedLike, message: string, source: string) => void
   awaitMemoryPreRecall: (managed: ManagedLike) => Promise<string | null>
+  stampMemoryReferencesOnFinalMessage: (managed: ManagedLike, message: { isIntermediate?: boolean; parentToolUseId?: string; memoryReferences?: Array<{ id: string }> }) => void
 }
 
 function makeHarness(): {
@@ -118,6 +119,45 @@ describe('顺带①：预召回结果槽位机制（takeMemoryReferencesForTurn�
   // 批 3 复查 A1：上轮注入未消费＋下轮不合格（spaceKey null）→ begin 语义
   // ＝每轮开始即清上一轮结果；不合格提前返回分支同样清槽位，take 返回空。
   // （修前实跑复现：残留 [old] 后下一轮 spaceKey=null，take 仍返回 [old]。）
+  // 批 3 复查 P1-1：盖章只认主链终稿——旁链终稿（isIntermediate:false＋
+  // parentToolUseId）不读槽。修前真实 processEvent 复现：旁链先到盖走
+  // [e1,e2] 并清槽、主终稿 undefined。
+  it('旁链先到：不读槽不清槽；随后主链终稿拿到完整注入集', async () => {
+    const { sm, internals, managed, nextResult } = makeHarness();
+    nextResult(injected(['e1', 'e2']));
+    internals.beginMemoryPreRecall(managed, '用户第一问', 'desktop');
+    // 预召回 promise 已结（结果落独立槽位——await 清的是装配条目，槽位仍在）。
+    await internals.awaitMemoryPreRecall(managed);
+    // 旁链终稿先到（claude event-adapter 形状）。
+    const sidechain: { isIntermediate: boolean; parentToolUseId: string; memoryReferences?: Array<{ id: string }> } = { isIntermediate: false, parentToolUseId: 'side-1' };
+    internals.stampMemoryReferencesOnFinalMessage(managed, sidechain);
+    expect(sidechain.memoryReferences).toBeUndefined();
+    // 槽位未被旁链读走。
+    expect(internals.memoryRecallResultBySession.get('S')?.injectedIds).toEqual(['e1', 'e2']);
+    // 主链终稿随后到——拿到完整注入集（读后清）。
+    const mainline: { isIntermediate: boolean; memoryReferences?: Array<{ id: string }> } = { isIntermediate: false };
+    internals.stampMemoryReferencesOnFinalMessage(managed, mainline);
+    expect(mainline.memoryReferences).toEqual([{ id: 'e1' }, { id: 'e2' }]);
+    expect(internals.memoryRecallResultBySession.has('S')).toBe(false);
+  });
+
+  it('中间分段与旁链一律不盖章；主链终稿盖（isFinalMainlineMessage 门）', async () => {
+    const { sm, internals, managed, nextResult } = makeHarness();
+    nextResult(injected(['e1']));
+    internals.beginMemoryPreRecall(managed, '用户第一问', 'desktop');
+    await internals.awaitMemoryPreRecall(managed);
+    const intermediate: { isIntermediate: boolean; memoryReferences?: Array<{ id: string }> } = { isIntermediate: true };
+    internals.stampMemoryReferencesOnFinalMessage(managed, intermediate);
+    expect(intermediate.memoryReferences).toBeUndefined();
+    expect(internals.memoryRecallResultBySession.get('S')?.injectedIds).toEqual(['e1']);
+    const sidechainIntermediate: { isIntermediate: boolean; parentToolUseId: string; memoryReferences?: Array<{ id: string }> } = { isIntermediate: true, parentToolUseId: 'side-1' };
+    internals.stampMemoryReferencesOnFinalMessage(managed, sidechainIntermediate);
+    expect(sidechainIntermediate.memoryReferences).toBeUndefined();
+    const mainline: { isIntermediate: boolean; parentToolUseId: undefined; memoryReferences?: Array<{ id: string }> } = { isIntermediate: false, parentToolUseId: undefined };
+    internals.stampMemoryReferencesOnFinalMessage(managed, mainline);
+    expect(mainline.memoryReferences).toEqual([{ id: 'e1' }]);
+  });
+
   it('上轮注入未消费＋下轮不合格（spaceKey null）→ take 返回空（残留不跨轮泄漏）', async () => {
     const { sm, internals, managed, nextResult } = makeHarness();
     nextResult(injected(['old']));

@@ -39,6 +39,13 @@ export function MemoryEntryDetail({ detail, localeTag, onChanged, onClose }: {
   const [bodyDraft, setBodyDraft] = React.useState(entry.body)
   const [saving, setSaving] = React.useState(false)
   const [conflict, setConflict] = React.useState(false)
+  // 批 3 复查 P1-6：detail 被页面重取（fresh revision）后同步草稿与冲突态——
+  // 否则保存后抽屉仍显旧正文、409 后没有可重试的现值。
+  React.useEffect(() => {
+    setTitleDraft(entry.title ?? '')
+    setBodyDraft(entry.body)
+    setConflict(false)
+  }, [entry.id, entry.revision, entry.title, entry.body])
 
   const currentRevision = entry.revision
   const fail = (code: string, message: string): void => {
@@ -61,6 +68,9 @@ export function MemoryEntryDetail({ detail, localeTag, onChanged, onClose }: {
       })
       if (!outcome.ok) {
         fail(outcome.code, outcome.message)
+        // 批 3 复查 P1-6：冲突时也刷新——409 响应后的抽屉拿服务端当前值
+        // （新 revision＋现正文），「请重试」成为活路。
+        if (outcome.code === 'pm_revision_conflict') onChanged()
         return
       }
       toast.success(t('memory.manage.detail.saved'))

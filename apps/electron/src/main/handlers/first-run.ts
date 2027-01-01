@@ -321,6 +321,11 @@ export function maybeStartFirstInsightRun(input: {
     return [triple.productSpaceId]
   }
 
+  // 批 3 复查 P1-9：冻结事实（legacyNotesFrozen＝已登录＋运营开，与
+  // resolveLegacyNotesFrozen 同一裁决）与「冻结且通道未接通」组合。
+  const frozen = legacyNotesFrozen(key)
+  const frozenAndInactive = frozen && !memoryChannelActiveFor(key, triple.productSpaceId)
+
   const handle: FirstInsightRunHandle = startFirstInsightRun({
     contextKey: key,
     sources,
@@ -348,29 +353,42 @@ export function maybeStartFirstInsightRun(input: {
     getDismissedIds: () => getDismissedInsightIds(key),
     // POO-260 U-C9：记忆通道接通（已登录＋运营开＋该空间开关缓存为开）→
     // 产出改道记忆沉淀链路（批量应用、sourceKind='insight'、指纹抑制命中
-    // 不入库）。开关缓存未知/为关 → 不提供接缝，走原 notesByContext 路径
-    // （缓存未知是瞬态——开关刷新挂在 SYNC_CONNECTIONS/提交空间/前台，下
-    // 次运行按事实走；旧数据由迁移并入云端，不丢）。
-    writeToMemory: memoryChannelActiveFor(key, triple.productSpaceId)
-      ? async insightEntries => {
-        const client = await resolveMemoryAdminClient(triple.accountId, triple.productSpaceId)
-        if (!client) throw new Error('memory admin client unavailable')
-        return await applyInsightEntriesToMemory({
-          client,
-          spaceKey: { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
-          entries: insightEntries.map(entry => ({ id: entry.id, text: entry.text })),
-        })
-      }
-      : undefined,
+    // 不入库）。
+    // 批 3 复查 P1-9：legacyNotesFrozen（已登录＋运营开）为真时**禁止写
+    // notesByContext**——此态下 GET 冻结返回 []、迁移步 1 已按 context 收尾，
+    // 引擎写回的条目本机不可见、永不上云＝迁移后孤儿。通道未接通（开关缓存
+    // 未知/为关）→ 不写也不 markInsightDone（本轮产出不落任何存储，如实）。
+    // 未冻结（未登录/运营未配）→ 原 notesByContext 路径逐字保留（MEM-41）。
+    writeToMemory: frozenAndInactive
+      ? undefined
+      : memoryChannelActiveFor(key, triple.productSpaceId)
+        ? async insightEntries => {
+          const client = await resolveMemoryAdminClient(triple.accountId, triple.productSpaceId)
+          if (!client) throw new Error('memory admin client unavailable')
+          return await applyInsightEntriesToMemory({
+            client,
+            spaceKey: { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
+            entries: insightEntries.map(entry => ({ id: entry.id, text: entry.text })),
+          })
+        }
+        : undefined,
     getRunCount: () => getSetupEntry(key).insightRunCount ?? 0,
     reserveRun: () => {
       updateSetupEntry(key, { insightRunCount: (getSetupEntry(key).insightRunCount ?? 0) + 1 })
     },
-    markInsightDone: () => {
-      updateSetupEntry(key, { insightDoneAt: Date.now() })
-    },
+    // 批 3 复查 P1-9：冻结且通道未接通 → 不 markInsightDone（本轮产出未落
+    // 任何存储；insightDoneAt 的卡片语义在该态本就隐藏，不虚报完成）。
+    markInsightDone: frozenAndInactive
+      ? () => {}
+      : () => {
+        updateSetupEntry(key, { insightDoneAt: Date.now() })
+      },
     readNotes: () => getUserNoteEntries(key),
-    writeInsightNotes: (insightEntries) => {
+    // 批 3 复查 P1-9：冻结态（已登录＋运营开）禁止写 notesByContext——
+    // no-op（引擎产出不落本机冻结存储）。
+    writeInsightNotes: frozenAndInactive || frozen
+      ? () => {}
+      : (insightEntries) => {
       // 修复轮（P2 replace 语义 + R2 repro c）: REPLACE the insight-sourced
       // set — stale entries from an earlier run that this run did not
       // re-produce are REMOVED via the LEDGER-FREE removal: an entry the

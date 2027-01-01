@@ -402,22 +402,17 @@ interface ChatDisplayProps {
   /** POO-261 C7/D12: host open for a referenced fact ENTRY — POO-304 U3
    * (D12): the read-only sidebar entry tab (same loose ride). */
   onOpenProjectEntry?: (entryId: string, item?: { version?: number | null; name?: string }) => void
-  /**
-   * POO-260 U-C6/U-C12 先位: per-turn used-memory items（注入 ∪ 工具命中）
-   * for the 「参考了 N 条记忆」 row, keyed by turn id. Batch 3 (U-C12) wires
-   * the data chain; empty/absent → the row renders nothing.
-   */
-  memoryReferencesByTurnId?: Record<string, MemoryReferenceItem[]>
   /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
   onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
   /**
    * POO-260 U-C12: host open for ONE history digest's source session — the
-   * host resolves the LOCAL session (reads it via getSessionMessages), finds
-   * the user message nearest the digest's occurredAt (原则 22 顶对齐) and
+   * host resolves the LOCAL session (memory atom first, then getSessionMessages),
+   * finds the user message nearest the digest's occurredAt (原则 22 顶对齐) and
    * navigates with the existing focusMessage deep link. Return false (or
-   * absent) → the references row shows the notOnDevice hint instead.
+   * absent) → the references row shows the notOnDevice hint instead. May be
+   * async (批 3 复查 P1-5).
    */
-  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean | Promise<boolean>
   /**
    * POO-260 U-C12: host open for the manage page (the 「已记住」 notice
    * line's disclosure-layer entry → the memory manage tab).
@@ -768,7 +763,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectAsset,
   onOpenProjectEntry,
   onOpenProjectFile,
-  memoryReferencesByTurnId,
   onOpenMemoryEntry,
   onOpenHistorySession,
   onOpenMemoryManage,
@@ -2236,14 +2230,16 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   const previousTurnsRef = React.useRef<Turn[]>([])
   // POO-260 U-C12: the injected-set map for the 「参考了 N 条记忆」 row —
   // read from the server-stamped final assistant messages
-  // (takeMemoryReferencesForTurn 生产调用); keyed by backend turnId.
-  const stampedMemoryReferencesByTurnId = React.useMemo(() => {
+  // (takeMemoryReferencesForTurn 生产调用). 批 3 复查 P1-3：键＝message.id
+  // （查＝turn.response.messageId）——turn.turnId 取轮内首条消息 id（Claude
+  // 每 API 消息一个新 id），含工具调用轮重载后按 turnId 查不到。
+  const stampedMemoryReferencesByMessageId = React.useMemo(() => {
     const map: Record<string, MemoryReferenceItem[]> = {}
     for (const message of session?.messages ?? []) {
-      if (message.role !== 'assistant' || !message.turnId) continue
+      if (message.role !== 'assistant') continue
       const refs = message.memoryReferences
-      if (!Array.isArray(refs) || refs.length === 0) continue
-      const list = map[message.turnId] ?? (map[message.turnId] = [])
+      if (!Array.isArray(refs) || refs.length === 0 || !message.id) continue
+      const list = map[message.id] ?? (map[message.id] = [])
       for (const ref of refs) {
         if (list.some(existing => existing.id === ref.id)) continue
         list.push({ id: ref.id, ...(ref.title ? { title: ref.title } : {}), via: 'injected' })
@@ -3230,7 +3226,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onOpenProjectEntry={handleOpenProjectEntryForTurn}
                         // POO-260 U-C6/U-C12 先位: the memory reference row
                         // （注入 ∪ 工具命中；批 3 接数据链与点击回链）。
-                        memoryReferences={memoryReferencesByTurnId?.[turn.turnId] ?? stampedMemoryReferencesByTurnId[turn.turnId]}
+                        memoryReferences={turn.response?.messageId ? stampedMemoryReferencesByMessageId[turn.response.messageId] : undefined}
                         onOpenMemoryEntry={onOpenMemoryEntry}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.

@@ -119,6 +119,25 @@ describe('U-C8 严格解析 parseOrganizeOutput', () => {
     expect(parsed.rejected).toBe(6);
   });
 
+  it('批 3 复查 P1-8：reminders 指向亲述（user）条目合法入产出；merges/archives 仍限 system', () => {
+    const raw = JSON.stringify({
+      merges: [{ keepId: uuid(1), mergeIds: [uuid(2)], mergedTitle: 'x', mergedBody: 'y' }],
+      reminders: [
+        { entryIds: [uuid(1001)], kind: 'possible_duplicate', note: '亲述条目疑似重复' },
+        { entryIds: [uuid(3)], kind: 'possibly_stale', note: 'system 条目' },
+      ],
+    })
+    const userSampled = new Set([uuid(1001)])
+    const parsed = parseOrganizeOutput(raw, sampled, userSampled)
+    expect(parsed.parseOk).toBe(true)
+    expect(parsed.output.reminders.map(reminder => reminder.entryIds)).toEqual([[uuid(1001)], [uuid(3)]])
+    // archives 引用 user id 仍被剔（来源守卫边界不动）。
+    const raw2 = JSON.stringify({ archives: [{ id: uuid(1001) }] })
+    const parsed2 = parseOrganizeOutput(raw2, sampled, userSampled)
+    expect(parsed2.output.archives).toEqual([])
+    expect(parsed2.rejected).toBe(1)
+  })
+
   it('非法 JSON／非对象 → parseOk:false', () => {
     expect(parseOrganizeOutput('nope', sampled).parseOk).toBe(false);
     expect(parseOrganizeOutput('[]', sampled).parseOk).toBe(false);

@@ -49,8 +49,9 @@ export interface MemoryMigrationHost {
 export interface MemoryMigrationSources {
   /** 当前账号的 contextKey（createProductSpaceContextKey 产物）。 */
   contextKey: string
-  /** 该 context 的按空间备注（仅当前账号 context 由装配处保证）。 */
-  listContextNotes(): Array<{ id: string; text: string }>
+  /** 该 context 的按空间备注（仅当前账号 context 由装配处保证；updatedAt＝
+   * 原时间戳——batch wire 契约不带时间戳，入内部记录供追溯）。 */
+  listContextNotes(): Array<{ id: string; text: string; updatedAt?: number }>
   /** 清空该 context 的 notesByContext（MEM-38：管理面成为唯一查看处）。 */
   clearContextNotes(): void
   /** 设备级自由文本备注（prefs.notes）。 */
@@ -66,7 +67,7 @@ export interface MemoryMigrationSources {
 export function buildMemoryMigrationSources(contextKey: string): MemoryMigrationSources {
   return {
     contextKey,
-    listContextNotes: () => getUserNoteEntries(contextKey).map(note => ({ id: note.id, text: note.text })),
+    listContextNotes: () => getUserNoteEntries(contextKey).map(note => ({ id: note.id, text: note.text, updatedAt: note.updatedAt })),
     clearContextNotes: () => {
       updatePreferences({ notesByContext: { [contextKey]: [] } });
     },
@@ -210,19 +211,18 @@ export async function runMigrationIfNeeded(input: {
   const accountId = spaceKey.accountId;
   const state = readMigrationState(host.stateDir);
   const record = state[sources.contextKey] ?? { contextNotesDone: false, deviceNotesDone: false, dismissedDone: false };
-  if (record.contextNotesDone && record.deviceNotesDone && record.dismissedDone) {
-    return { ran: false, completed: true };
-  }
   const client = await host.resolveClient({ accountId, productSpaceId: spaceKey.productSpaceId });
   if (!client) {
     return { ran: false };
   }
 
   const outcome: MemoryMigrationOutcome = { ran: true };
-  let failed = false;
 
   // ── 步 1：按空间备注 → 本空间全局层 ────────────────────────────────────
-  if (!record.contextNotesDone) {
+  // 批 3 复查 P1-9：每次重扫本地 notesByContext（空才跳过）——不再被
+  // contextNotesDone 关闭。冻结期引擎若漏写了 notesByContext（旧版本孤儿），
+  // 下次触发照样收走；幂等键 migration:note:<id> 保证重放不重复。
+  {
     try {
       const notes = sources.listContextNotes().filter(note => note.text.trim().length > 0);
       if (notes.length > 0) {
@@ -236,16 +236,17 @@ export async function runMigrationIfNeeded(input: {
           sourceKey: `migration:note:${note.id}`,
         }));
         outcome.migratedNotes = await batchApplyMigrationItems(client, spaceKey.productSpaceId, items);
+        // 清空前把原 updatedAt 记入内部记录（wire 契约不带时间戳——ids 形如
+        // `<id>@<原 updatedAt 毫秒>`，追溯可回）。
+        host.appendLog({
+          v: 1, ts: host.now(), kind: 'migration', spaceKey,
+          outcome: 'ok', ids: notes.map(note => `${note.id}@${note.updatedAt ?? 0}`),
+        });
       }
       // 写入成功（含空清单）→ 清空本 context（MEM-38）；其他账号 context 原样。
       sources.clearContextNotes();
       record.contextNotesDone = true;
-      host.appendLog({
-        v: 1, ts: host.now(), kind: 'migration', spaceKey,
-        outcome: 'ok', ids: notes.map(note => note.id),
-      });
     } catch (error) {
-      failed = true;
       host.appendLog({
         v: 1, ts: host.now(), kind: 'migration', spaceKey,
         outcome: 'error', error: error instanceof Error ? error.message : String(error),
@@ -254,31 +255,44 @@ export async function runMigrationIfNeeded(input: {
   }
 
   // ── 步 2：设备级自由文本备注 → 个人空间全局层 ──────────────────────────
-  if (!record.deviceNotesDone && !failed) {
+  // 批 3 复查 P2-b：步 1 失败不再饿死本步（三步互不依赖，各自独立判定）。
+  // 批 3 复查 P2-a：个人空间**独立 resolve 客户端**——开关缓存键绑定在客户端
+  // 构造空间上，复用当前空间客户端打个人空间会互写污染（个人空间关把当前
+  // 空间写成关／成功时伪写成开）。
+  if (!record.deviceNotesDone) {
     const personalSpaceId = host.resolvePersonalSpaceId(accountId);
     const deviceNotes = sources.readDeviceNotes();
     if (personalSpaceId && typeof deviceNotes === 'string' && deviceNotes.trim().length > 0) {
       try {
-        const segments = splitDeviceNotesForMigration(deviceNotes);
-        const items = segments.map((segment, index) => ({
-          layer: 'global',
-          category: 'preference',
-          title: truncateAtSentence(segment.split('\n')[0] ?? segment, 200).text,
-          body: segment,
-          origin: 'migration',
-          sourceKind: 'migration',
-          sourceKey: `migration:notes:${index}`,
-        }));
-        outcome.migratedDeviceNoteSegments = await batchApplyMigrationItems(client, personalSpaceId, items);
-        // 本机字段保留冻结（不清空——未登录窗口照旧；冻结在注入/写面）。
-        record.deviceNotesDone = true;
-        host.appendLog({
-          v: 1, ts: host.now(), kind: 'migration',
-          spaceKey: { accountId, productSpaceId: personalSpaceId },
-          outcome: 'ok',
-        });
+        const personalClient = await host.resolveClient({ accountId, productSpaceId: personalSpaceId });
+        if (!personalClient) {
+          // 个人空间客户端不可得（登录态收窄等）→ 本步等待，不阻塞步 3。
+          host.appendLog({
+            v: 1, ts: host.now(), kind: 'migration', spaceKey,
+            outcome: 'error', error: 'personal space client unavailable',
+          });
+        } else {
+          const segments = splitDeviceNotesForMigration(deviceNotes);
+          const items = segments.map((segment, index) => ({
+            layer: 'global',
+            category: 'preference',
+            title: truncateAtSentence(segment.split('\n')[0] ?? segment, 200).text,
+            body: segment,
+            origin: 'migration',
+            sourceKind: 'migration',
+            sourceKey: `migration:notes:${index}`,
+          }));
+          outcome.migratedDeviceNoteSegments = await batchApplyMigrationItems(personalClient, personalSpaceId, items);
+          // 本机字段保留冻结（不清空——未登录窗口照旧；冻结在注入/写面）。
+          record.deviceNotesDone = true;
+          host.appendLog({
+            v: 1, ts: host.now(), kind: 'migration',
+            spaceKey: { accountId, productSpaceId: personalSpaceId },
+            outcome: 'ok',
+          });
+        }
       } catch (error) {
-        failed = true;
+        // 步 2 失败标 failed 记录，但不阻塞步 3（P2-b）。
         host.appendLog({
           v: 1, ts: host.now(), kind: 'migration', spaceKey,
           outcome: 'error', error: error instanceof Error ? error.message : String(error),
@@ -292,7 +306,8 @@ export async function runMigrationIfNeeded(input: {
   }
 
   // ── 步 3：首识删账本 → 抑制账本（exact_fingerprint）───────────────────
-  if (!record.dismissedDone && !failed) {
+  // 批 3 复查 P2-b：步 1/2 持续失败不得饿死本步（抑制账本独立推进）。
+  if (!record.dismissedDone) {
     try {
       const dismissedIds = sources.listDismissedIds();
       for (const fingerprint of dismissedIds) {
@@ -310,7 +325,6 @@ export async function runMigrationIfNeeded(input: {
         outcome: 'ok', ids: dismissedIds,
       });
     } catch (error) {
-      failed = true;
       host.appendLog({
         v: 1, ts: host.now(), kind: 'migration', spaceKey,
         outcome: 'error', error: error instanceof Error ? error.message : String(error),
@@ -318,10 +332,10 @@ export async function runMigrationIfNeeded(input: {
     }
   }
 
-  if (!failed) {
-    state[sources.contextKey] = record;
-    writeMigrationState(state, host.stateDir);
-  }
+  // 批 3 复查 P2-b：状态恒写——每步的 done 标志各自如实（失败的步保持未
+  // done，下次触发只重试未完成步）。
+  state[sources.contextKey] = record;
+  writeMigrationState(state, host.stateDir);
   outcome.completed = record.contextNotesDone && record.deviceNotesDone && record.dismissedDone;
   return outcome;
 }

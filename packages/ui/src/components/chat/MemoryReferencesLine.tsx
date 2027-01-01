@@ -27,6 +27,9 @@ export interface MemoryReferenceItem {
   category?: string
   /** 历史提炼的来源会话（本机 id）；有值＝可尝试回链。 */
   sourceSessionId?: string
+  /** 批 3 复查 P1-4：历史提炼的发生时刻（ms）——回链定位「该用户消息」用
+   * （原则 22：视口顶对齐 occurredAt 前最近的一条用户消息）。 */
+  occurredAt?: number
 }
 
 export interface MemoryReferencesLineProps {
@@ -34,10 +37,11 @@ export interface MemoryReferencesLineProps {
   /** 点击条目 → 跳管理页对应条目（无 handler 时为纯文本）。 */
   onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
   /**
-   * 点击历史提炼 → 回链来源会话。返回 true＝已打开（导航完成）；false／
-   * 缺省 handler＝本机无该会话 → 行内 notOnDevice 提示。
+   * 点击历史提炼 → 回链来源会话。返回 true（或 resolve true）＝已打开
+   * （导航完成）；false／缺省 handler＝本机无该会话 → 行内 notOnDevice
+   * 提示。批 3 复查 P1-5：host 允许异步（内存 atom 没有时读存储再定位）。
    */
-  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean | Promise<boolean>
 }
 
 export function MemoryReferencesLine({ items, onOpenMemoryEntry, onOpenHistorySession }: MemoryReferencesLineProps) {
@@ -49,8 +53,10 @@ export function MemoryReferencesLine({ items, onOpenMemoryEntry, onOpenHistorySe
   const openItem = (item: MemoryReferenceItem): void => {
     if (item.sourceSessionId) {
       // 历史提炼：本机有该会话 → 回链；没有 → 行内如实提示（不静默）。
-      const opened = onOpenHistorySession?.(item) === true
-      setNotOnDeviceId(opened ? null : item.id)
+      // P1-5：host 可异步（先内存后存储）。
+      void Promise.resolve(onOpenHistorySession?.(item))
+        .then(opened => { setNotOnDeviceId(opened === true ? null : item.id) })
+        .catch(() => { setNotOnDeviceId(item.id) })
       return
     }
     setNotOnDeviceId(null)

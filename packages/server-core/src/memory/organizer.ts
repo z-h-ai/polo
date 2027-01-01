@@ -92,8 +92,15 @@ function isSampledUuid(id: unknown, sampled: ReadonlySet<string>): id is string 
  * 严格解析整理产出（U-C8 Proof）：形状不对＝parseOk:false（本轮放弃）；
  * 产出里引用不在样本集内的 id、非 UUID、merges 缺标题/正文、reminders 空
  * 备注的条目剔除（备注缺省按 kind 合成，不丢「只提醒」通道）。
+ * 批 3 复查 P1-8：reminders 的合法 id 集＝system ∪ user 样本——「亲述只
+ * 提醒不改」的提醒正是指向亲述条目的通道（此前只认 system 样本，指向亲述
+ * 条目的提醒全被剔除，M4/MEM-15 不可达）；merges/archives 仍限 system。
  */
-export function parseOrganizeOutput(raw: string, sampledSystemIds: ReadonlySet<string>): StrictOrganizeParseResult {
+export function parseOrganizeOutput(
+  raw: string,
+  sampledSystemIds: ReadonlySet<string>,
+  sampledUserIds: ReadonlySet<string> = new Set(),
+): StrictOrganizeParseResult {
   const empty: StrictOrganizeParseResult = {
     output: { merges: [], archives: [], reminders: [] },
     rejected: 0,
@@ -134,7 +141,9 @@ export function parseOrganizeOutput(raw: string, sampledSystemIds: ReadonlySet<s
   }
   for (const reminder of Array.isArray(record.reminders) ? record.reminders : []) {
     const item = reminder as { entryIds?: unknown; kind?: unknown; note?: unknown };
-    const entryIds = Array.isArray(item.entryIds) ? item.entryIds.filter(id => isSampledUuid(id, sampledSystemIds)) : [];
+    const entryIds = Array.isArray(item.entryIds)
+      ? item.entryIds.filter(id => isSampledUuid(id, sampledSystemIds) || isSampledUuid(id, sampledUserIds))
+      : [];
     if (entryIds.length === 0 || typeof item.kind !== 'string' || !REMINDER_KINDS.has(item.kind)) {
       rejected++;
       continue;
@@ -354,7 +363,9 @@ export class MemoryOrganizer {
       billingScope: { accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId },
     });
     const sampledIds = new Set(system.map(entry => entry.id));
-    const parsed = parseOrganizeOutput(completion.text, sampledIds);
+    // P1-8：user 样本 id 集单独传（reminders 合法集＝system ∪ user）。
+    const sampledUserIds = new Set(user.map(entry => entry.id));
+    const parsed = parseOrganizeOutput(completion.text, sampledIds, sampledUserIds);
     for (let i = 0; i < parsed.rejected; i++) {
       this.host.appendLog({
         v: 1,
