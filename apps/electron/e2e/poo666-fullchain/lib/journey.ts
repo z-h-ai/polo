@@ -435,27 +435,33 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   const stepAuthorize = async (): Promise<ScriptStepOutcome> => {
     const { cdp } = await runtime()
     const exclude = await mainTargetId()
-    // 创建后 663 会换窗（swapConnectorAuthWindow）——重新按 URL 附着。
-    const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
-    const deadline = Date.now() + 60_000
+    // U8 活页实证（run1b next9）：换窗/导航会作废已附着的 CDP 会话（eval 全抛错、
+    // 60s 内 classify 恒 null 而页面明明是 consent）——循环内每轮**重新按 URL 附着**
+    // （listTargets+attach 很轻），consent 出现即取按钮中心真实点击。
+    const deadline = Date.now() + 90_000
     let clicked = false
     let clickedLabel = ''
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !clicked) {
+      const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 5_000 }).catch(() => null)
+      if (!auth) {
+        await sleep(1_000)
+        continue
+      }
       const page = classifyAuthPage(await evalOn(auth, authPageFn('detectAuthPage')))
       if (page?.page === 'consent') {
         // U8 活页实证：scope-authorization 页吃合成冒泡点击不生效（06 记「已点」而
-        // 页面不动）——取按钮中心走真实 Input 鼠标点击。
+        // 页面不动）——取按钮中心走真实 Input 鼠标点击；按钮可能被长权限列表挤出
+        // 视口，page function 内先 scrollIntoView 并如实回报遮挡。
         const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
         if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number' && rect.covered !== true) {
           await clickAt(auth, rect.x, rect.y)
           clicked = true
           clickedLabel = String(rect.label ?? '')
-          break
         }
       }
       await sleep(1_000)
     }
-    const check = makeCheck('06', 'authorize_clicked', clicked, clicked ? `已点授权/同意（真实点击：${clickedLabel}）` : '授权页未出现或按钮点不到（等待 60s 上限）')
+    const check = makeCheck('06', 'authorize_clicked', clicked, clicked ? `已点授权/同意（真实点击：${clickedLabel}）` : '授权页未出现或按钮点不到（等待 90s 上限）')
     if (!clicked) return fail(1, '授权页未出现或授权按钮点击失败', undefined, [check])
     return { checks: [check] }
   }
