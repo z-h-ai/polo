@@ -13,9 +13,11 @@
  */
 
 // ---- Environment pin: MUST run before any repo import (CONFIG_DIR const). ----
+// (`import type` is erased at runtime — it never loads repo code.)
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { FeishuChannelContext } from '../connectors/feishu-message-channel'
 
 const TEMP_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'poo664-reactions-'))
 process.env.POLO_AI_CONFIG_DIR = TEMP_CONFIG_DIR
@@ -27,9 +29,29 @@ const { resetFeishuChannelOrchestratorForTests } = await import('../connectors/f
 
 const BIN_DIR = join(TEMP_CONFIG_DIR, 'bin')
 const CLI = join(BIN_DIR, 'lark-cli')
-const LOG = join(TEMP_CONFIG_DIR, 'calls.log')
 const FAIL_CREATE = join(TEMP_CONFIG_DIR, 'fail-create')
 const FAIL_ALL = join(TEMP_CONFIG_DIR, 'fail-all')
+
+// Per-test LOG (and cnt) paths — the cross-test leak fix (CNB flake, POO-678
+// follow-up). A test's FIFO queue may still hold trailing lark-cli children
+// when its test function returns; each child appends to whatever path its
+// env carries (`>>` recreates the file), and the product calls ctx() lazily
+// per op — so a SHARED path let the previous test's trailing lines land
+// inside the next test's assertion window (实证：前一用例的
+// `--reaction-type CrossMark` list 行把本用例的 CrossMark 计数顶到 2；同一
+// 机制还能让前一用例按文件态切换的 create 在 beforeEach 删掉 fail 标记之后
+// 才做检查而意外成功). Each beforeEach freezes its OWN ctx closure over a
+// private env snapshot (log/cnt paths included): an instance created in test
+// N keeps calling test N's closure forever, so its late ops write into test
+// N's dead file instead of the current window.
+let testSeq = 0
+let activeLogPath = ''
+let activeCntPath = ''
+let ctx: () => FeishuChannelContext = () => ({
+  cliPath: CLI,
+  home: TEMP_CONFIG_DIR,
+  env: {} as NodeJS.ProcessEnv,
+})
 
 const CLI_SCRIPT = `#!/bin/sh
 echo "args: $*" >> "$U7_LOG"
@@ -52,15 +74,11 @@ exit 0
 
 function writeCli(): void {
   mkdirSync(BIN_DIR, { recursive: true })
-  process.env.U7_LOG = LOG
-  process.env.U7_FAIL_CREATE = FAIL_CREATE
-  process.env.U7_FAIL_ALL = FAIL_ALL
-  process.env.U7_CNT = join(TEMP_CONFIG_DIR, 'cnt')
   writeFileSync(CLI, CLI_SCRIPT, { mode: 0o755 })
 }
 
-const readLog = (): string => existsSync(LOG) ? readFileSync(LOG, 'utf-8') : ''
-const resetLog = (): void => { try { rmSync(LOG) } catch { /* absent */ } }
+const readLog = (): string => activeLogPath && existsSync(activeLogPath) ? readFileSync(activeLogPath, 'utf-8') : ''
+const resetLog = (): void => { try { rmSync(activeLogPath) } catch { /* absent */ } }
 const argsLines = (): string[] => readLog().split('\n').filter(l => l.startsWith('args:'))
 
 /** Poll until the FIFO queue drained the expected ops into the log. */
@@ -72,15 +90,22 @@ async function eventually(check: () => boolean, timeoutMs = 5_000): Promise<void
   }
 }
 
-const ctx = () => ({
-  cliPath: CLI,
-  home: TEMP_CONFIG_DIR,
-  env: { ...process.env, HOME: TEMP_CONFIG_DIR } as NodeJS.ProcessEnv,
-})
-
 beforeEach(() => {
+  testSeq += 1
+  activeLogPath = join(TEMP_CONFIG_DIR, `calls-${testSeq}.log`)
+  activeCntPath = join(TEMP_CONFIG_DIR, `cnt-${testSeq}`)
+  const env = { ...process.env, HOME: TEMP_CONFIG_DIR } as NodeJS.ProcessEnv
+  env.U7_LOG = activeLogPath
+  env.U7_FAIL_CREATE = FAIL_CREATE
+  env.U7_FAIL_ALL = FAIL_ALL
+  env.U7_CNT = activeCntPath
+  // FROZEN per-test closure: instances created in THIS test keep writing into
+  // THIS test's files even when their trailing ops run late (inside the next
+  // test's window). Rebinding the shared `ctx` binding per beforeEach is what
+  // makes the per-instance pinning work — do not hoist it back to one shared
+  // factory reading module state at call time.
+  ctx = () => ({ cliPath: CLI, home: TEMP_CONFIG_DIR, env })
   writeCli()
-  resetLog()
   try { rmSync(FAIL_CREATE) } catch { /* absent */ }
   try { rmSync(FAIL_ALL) } catch { /* absent */ }
 })
@@ -162,7 +187,7 @@ describe('feishu reaction feedback (POO-664 U3)', () => {
 
   test('the cache is a bounded LRU (maxEntries honored)', async () => {
     const feedback = createFeishuReactionFeedback(ctx, { maxEntries: 2 })
-    const cntFile = process.env.U7_CNT!
+    const cntFile = activeCntPath
     const cnt = (): number => existsSync(cntFile) ? Number(readFileSync(cntFile, 'utf-8').trim()) : 0
     for (const mid of ['om-a', 'om-b', 'om-c']) {
       await feedback.start([{ channelId: 'ou_x', messageId: mid }])
@@ -178,14 +203,20 @@ describe('feishu reaction feedback (POO-664 U3)', () => {
     await Bun.sleep(120) // the fallback delete drains before the next phase
     // om-c (still cached) deletes through its cached id — the Typing sweep
     // never needed the list (only the CrossMark sweep's cache miss may list).
+    // The om-c SCOPING is load-bearing: the om-a phase's trailing children
+    // (its fallback delete/list) may still be draining when resetLog() wipes
+    // the file — unscoped, that noise would satisfy eventually() early or
+    // shift the first delete/list indices (same leak class as the cross-test
+    // one; observed red under amplified spawn latency).
     resetLog()
     await feedback.finish([{ channelId: 'ou_x', messageId: 'om-c' }], { kind: 'succeeded' })
-    await eventually(() => argsLines().some(l => l.includes('reactions delete')))
-    const typedDelete = argsLines().find(l => l.includes('reactions delete'))
+    await eventually(() => argsLines().some(l => l.includes('reactions delete') && l.includes('om-c')))
+    const typedDelete = argsLines().find(l => l.includes('reactions delete') && l.includes('om-c'))!
     expect(typedDelete).toContain('--message-id om-c')
     expect(typedDelete).toMatch(/--reaction-id rid-\d+/)
-    const firstDeleteIdx2 = argsLines().findIndex(l => l.includes('reactions delete'))
-    const firstListIdx2 = argsLines().findIndex(l => l.includes('reactions list'))
+    const omCLines = argsLines().filter(l => l.includes('om-c'))
+    const firstDeleteIdx2 = omCLines.findIndex(l => l.includes('reactions delete'))
+    const firstListIdx2 = omCLines.findIndex(l => l.includes('reactions list'))
     expect(firstListIdx2 === -1 || firstListIdx2 > firstDeleteIdx2).toBe(true)
   })
 
