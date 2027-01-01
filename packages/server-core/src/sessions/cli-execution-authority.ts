@@ -54,7 +54,15 @@ const LOCAL_CALLBACKS = new Set([
   // registry fact (fail-closed read, no cross-session/business surface) that
   // every CLI turn evaluates via the memory funnel eligibility — same class
   // as backend.canonicalSkills.allowLocalSkills.
-  'memoryChannelActive',
+  // POO-679 hotfix: the probe surfaces under TWO guard names — the SessionManager
+  // callback inventory layer asserts its literal `self.memoryChannelActive` and
+  // the registry wrapper asserts `${sessionId}.memoryChannelActive` (normalized
+  // to the bare name). Whitelisting only the bare name still let the packaged
+  // POO-14 headless run die at startup with CLI_CALLBACK_UNSUPPORTED
+  // (self.memoryChannelActive). The body itself stays fail-closed: a CLI session
+  // has no trusted scope, so isMemoryChannelEffective answers false and the
+  // memory tools simply stay unrendered.
+  'memoryChannelActive', 'self.memoryChannelActive',
 ])
 
 function freezeTree<T>(value: T): T {
