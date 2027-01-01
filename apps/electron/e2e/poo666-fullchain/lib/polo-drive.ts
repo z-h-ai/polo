@@ -135,7 +135,7 @@ export async function ensureConnectorPageVisible(main: CdpSession, timeoutMs = 3
   await evaluate(main, 'location.reload()').catch(() => {})
   // reload 后恢复的标签可能就是连接器页（窗口恢复含标签集）——等卡片可见或主页
   // 出现，二者任一即继续；卡片可见时无需再走连接器行。
-  await waitFor(main, 'reload 后主页或连接器卡可见', 40_000,
+  await waitFor(main, 'reload 后主页或连接器卡可见', 75_000,
     `(() => {
       const card = document.querySelector('[data-testid="connector-card-feishu"]');
       if (card) { const r = card.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return true; }
@@ -151,9 +151,21 @@ export async function ensureConnectorPageVisible(main: CdpSession, timeoutMs = 3
   await openConnectorsPage(main, timeoutMs)
 }
 
+/** ensureConnectorPageVisible 两轮（reload 完整恢复实测 >40s，单轮 30-40s 会误判）。 */
+export async function ensureConnectorPageVisibleRetry(main: CdpSession, attempts = 2): Promise<void> {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await ensureConnectorPageVisible(main)
+      return
+    } catch (err) {
+      if (i === attempts - 1) throw err
+    }
+  }
+}
+
 /** 点「+」（结构选择器；setup 形态回落专用按钮）。 */
 export async function clickConnectPlus(main: CdpSession): Promise<{ via: 'idle-plus' | 'setup-connect' }> {
-  await ensureConnectorPageVisible(main)
+  await ensureConnectorPageVisibleRetry(main)
   const hasPlus = await evaluate<boolean>(main,
     `Boolean(document.querySelector(${JSON.stringify(POLO_SELECTORS.cardIdlePlus)}))`).catch(() => false)
   if (hasPlus) {
