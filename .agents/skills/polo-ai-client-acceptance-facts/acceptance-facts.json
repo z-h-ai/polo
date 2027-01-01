@@ -37,6 +37,7 @@
     "skill-import": { "tier": "core", "entrypoints": ["pskill:importFromLocal"] },
     "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] },
     "apps-refactor": { "tier": "core", "entrypoints": ["genui:generate_app", "genui:render_ui"] },
+    "feishu-fullchain": { "tier": "core", "entrypoints": ["connectors.CONNECT", "connectors.DISCONNECT", "connectors.CLAIM_CODE"], "note": "POO-666 飞书全链旅程（2026-12-31）：新建机器人/选已有两路＋网页版聊天闭环＋自动清理；入口 apps/electron/e2e/poo666-fullchain/run.mjs，说明与红线见 SKILL.md §18、配方 client-driving.md §9/§10" },
     "note": "可执行用例在 apps/electron/e2e/live-admin/journeys/（2026-12-24 已有 26 个文件）；已发布内容 48 条用例册见 SKILL.md 第 7 节，跨卡台账落点由验收基线线定"
   },
   "change_kinds": [

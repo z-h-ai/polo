@@ -1,23 +1,49 @@
 <!doctype html>
-<!-- POO-666 DOM 样本（脱敏合成）：飞书管理后台应用清单页（一页 3 行 + 分页 2 页）。
-     行名/应用 id 全部为合成占位。选择器版本 2026-12-29（.ud__pagination-item-N 出自 12-29 清理配方）。 -->
+<!-- POO-666 DOM 样本（U8 活页校准 2026-12-31，按真实后台清单页形状合成）：
+     行 = tr.ud__table-row（每页 15 行，这里合成 3 行）；应用名与描述拼接在
+     .appcenter-app-cell-content（名字元素为其内层 .appcenter-app-cell-name）；
+     行 DOM 不带 app id（data-app-id/data-row-key 均空、行是 JS 点击非链接）——
+     id 一律空串，真实 id 走详情页 URL /admin/appCenter/manage/<appId>。
+     分页 .ud__pagination-item-N 与 12-29 配方一致。行名/id 全部脱敏合成占位。 -->
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>应用管理 - 飞书管理后台</title></head>
 <body>
   <div class="app-manage-page">
-    <table class="app-list-table">
-      <tbody class="app-list-body">
-        <tr class="app-item" data-app-id="cli_aaa1111111111111">
-          <td class="app-item-name">wow飞书cli</td>
-          <td class="app-item-status">启用</td>
+    <table class="ud__table">
+      <tbody>
+        <tr class="ud__table-row" data-row-key="">
+          <td class="ud__table-cell">
+            <div class="appcenter-app-cell-content">
+              <img class="appcenter-app-cell-logo" src="">
+              <div>
+                <div class="appcenter-app-cell-name">wow飞书cli</div>
+                <div class="appcenter-app-cell-desc">wow 的飞书 CLI 应用</div>
+              </div>
+            </div>
+          </td>
+          <td class="ud__table-cell">启用</td>
         </tr>
-        <tr class="app-item" data-app-id="cli_bbb2222222222222">
-          <td class="app-item-name">固定验收机器人（占位名）</td>
-          <td class="app-item-status">启用</td>
+        <tr class="ud__table-row" data-row-key="">
+          <td class="ud__table-cell">
+            <div class="appcenter-app-cell-content">
+              <div>
+                <div class="appcenter-app-cell-name">固定验收机器人（占位名）</div>
+                <div class="appcenter-app-cell-desc">验收固定机器人</div>
+              </div>
+            </div>
+          </td>
+          <td class="ud__table-cell">启用</td>
         </tr>
-        <tr class="app-item" data-app-id="cli_ccc3333333333333">
-          <td class="app-item-name">周报助手</td>
-          <td class="app-item-status">停用</td>
+        <tr class="ud__table-row" data-row-key="">
+          <td class="ud__table-cell">
+            <div class="appcenter-app-cell-content">
+              <div>
+                <div class="appcenter-app-cell-name">周报助手</div>
+                <div class="appcenter-app-cell-desc">每周自动汇总</div>
+              </div>
+            </div>
+          </td>
+          <td class="ud__table-cell">停用</td>
         </tr>
       </tbody>
     </table>

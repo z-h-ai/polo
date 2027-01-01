@@ -1105,7 +1105,11 @@ export class FeishuChannelOrchestrator {
         // refreshing env) — not the driver's real-home ctx.
         const rich = /\[(?:[^\]\\]|\\.)+\]\([^)\\]+\)/.test(text)
         const sent = await sendBotText(channelCtx, channelId, text, { rich })
-        return { messageId: sent.messageId ?? `local-${Date.now()}` }
+        // POO-666 U8 立证修复（run1b 实证）：OutboundLog.record 按 platform 分桶，
+        // 缺 platform 的返回值被整条无声丢弃——outbound-messages.json 恒空，
+        // 引用按 messageId 反查与验收的「送达」判据全部断链（wecom 形状对齐：
+        // platform + messageId 两个都带）。
+        return { platform: 'lark' as const, messageId: sent.messageId ?? `local-${Date.now()}` }
       },
       // POO-516 修复轮（P1-9）: the feishu bot text renders the poloai://
       // deep link as a clickable URL — declare the capability so the 来源行
@@ -1443,7 +1447,7 @@ export class FeishuChannelOrchestrator {
           return { ...attachment, error: 'too_large' }
         }
         try {
-          writeDiagEvent({ event: 'connector_inbound_media_failed', connector: 'feishu', ok: false, reason: 'download_failed' })
+          writeDiagEvent({ event: 'connector_inbound_media_failed', connector: 'feishu', ok: false, reason: 'download_failed', ...(result.cliDetail ? { cliDetail: result.cliDetail } : {}) })
         } catch {
           // Diagnostics are best-effort.
         }

@@ -67,6 +67,11 @@ NEED_USER 红单找人）｜`failed`。任何 eval 的回值 `ok:false` 时：�
 
 - **顺序**：`removeBetaTooltip` → `openReplyFor{needle:'POO666-T1'}` →
   `composerQuoteText`（**必须**把引用预览文本放进 `extracted.quotePreview`）→ 输入计划发 T3。
+- **U8 操作校准（run1b 实证）**：窗内多条同 needle 消息时，开引用前先核对目标——
+  **T1 的 bot 回复是多行数字列表（1 到 20 逐行）**，不是短数字回复（T2 的回复只有
+  「7341」）。引用错目标会让模型对错原文作答（预期「20」变「1」）；引用头预览以
+  「验收项目 › POO666-T1」开头才对。`openReplyFor` 默认命中第一条同 needle 消息，
+  多条并存时以 `extracted.openedFor` 如实记录实际命中。
 - **写**：`extracted={chatSnapshot, quotePreview}`。
 
 ## H05-resolve `14-H05-admin-cleanup-resolve` — 后台清单读回（只读，两段式第一段）

@@ -71,7 +71,7 @@ export async function waitAuthWindowGone(cdp: CdpClient, opts: { timeoutMs?: num
 // 授权窗 page functions（自包含源码串；失败返回结构化 {ok:false, failedAt, sample}）
 // ---------------------------------------------------------------------------
 
-export const AUTH_SELECTOR_VERSION = '2026-12-29'
+export const AUTH_SELECTOR_VERSION = '2026-12-31'
 
 const AUTH_HELPERS_SRC = [
   'var __VER=' + JSON.stringify(AUTH_SELECTOR_VERSION) + ';',
@@ -119,8 +119,16 @@ const AUTH_HELPERS_SRC = [
 export const AUTH_CONSENT_WORDS = ['授权', '同意', '开通并授权', '确认授权'] as const
 export const AUTH_CREATE_WORDS = ['创建', '创建应用'] as const
 
-/** 创建页名称输入框候选（版本化；活页校准 U8 钉死第一候选）。 */
+/**
+ * 创建页名称输入框候选（版本化）。U8 活页校准（2026-12-31，instance-66 实探）钉死：
+ * 真实输入框 = `input.ud__native-input[type="text"]`，占位符是应用类型名
+ * （如「悟知的飞书 CLI」，不含「名称」字样——旧候选 placeholder*=名称 全不中）；
+ * 预填值由 663 代改写为「<用户名>的Polo AI」。
+ */
 export const AUTH_NAME_INPUT_SELECTORS = [
+  // 活页再校准（run1b next5 实证）：真实输入框无 type 属性（IDL 默认才是 text），
+  // CSS 属性选择器 [type="text"] 不中——去掉属性限定，类名已足够特异。
+  'input.ud__native-input',
   '.app-create-input',
   'input[placeholder*="应用名称"]',
   'input[placeholder*="名称"]',
@@ -189,6 +197,41 @@ ${AUTH_HELPERS_SRC}
   return { ok:true, selectorVersion:__VER, clicked:__text(btn).trim().slice(0,24) };
 })`
 
+/**
+ * 授权按钮矩形中心（U8 活页实证：scope-authorization 页吃合成冒泡点击不生效——
+ * run1b 06 记「已点」而页面纹丝不动）。真实点击走 cdp.clickAt 的 Input 事件，
+ * 本函数只负责找按钮交中心点。
+ */
+const AUTHORIZE_BUTTON_RECT_SRC = `(function(args){
+${AUTH_HELPERS_SRC}
+  // U8 活页实证第三轮：scope 页有两个同文案「开通并授权」（滚动列表内一个、常驻底栏
+  // 一个），列表内那个的中心点被 simplebar 包裹层盖住——扫描全部同文案按钮，返回
+  // **第一个落点不被遮挡**者；全被遮挡才回最后一个候选并如实带 covered=true。
+  var words = ${JSON.stringify([...AUTH_CONSENT_WORDS])};
+  var nodes = document.querySelectorAll('button, [role="button"], .ud__button, a');
+  var best = null;
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    if (!__visible(el)) continue;
+    var label = (el.getAttribute('title') || el.getAttribute('aria-label') || __text(el)).trim();
+    if (!label) continue;
+    var hitWord = null;
+    for (var k = 0; k < words.length; k++) { if (label === words[k] || label.indexOf(words[k]) >= 0) { hitWord = words[k]; break; } }
+    if (!hitWord) continue;
+    try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    var r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    var x = r.x + r.width / 2, y = r.y + r.height / 2;
+    var hit = null;
+    try { hit = document.elementFromPoint(x, y); } catch (e) {}
+    var covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el)));
+    if (!covered) return { ok: true, selectorVersion: __VER, x: x, y: y, covered: false, label: label.slice(0, 24) };
+    best = { ok: true, selectorVersion: __VER, x: x, y: y, covered: true, label: label.slice(0, 24) };
+  }
+  if (best) return best;
+  return __fail('authorize_button_not_found', document.body);
+})`
+
 /** 创建页上的「选择已有应用」入口（ACC-02 固定验收机器人路）。 */
 export const AUTH_SELECT_EXISTING_WORDS = ['选择已有应用', '选择已有'] as const
 
@@ -232,6 +275,7 @@ const AUTH_PAGE_FNS: Record<string, string> = {
   writeCreateName: WRITE_CREATE_NAME_SRC,
   clickCreate: CLICK_CREATE_SRC,
   clickAuthorize: CLICK_AUTHORIZE_SRC,
+  authorizeButtonRect: AUTHORIZE_BUTTON_RECT_SRC,
   clickSelectExisting: CLICK_SELECT_EXISTING_SRC,
   pickExistingApp: PICK_EXISTING_APP_SRC,
   appIdFromLocation: APP_ID_FROM_LOCATION_SRC,

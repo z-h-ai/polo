@@ -242,10 +242,19 @@ export function createFrontDeskCoordinator(deps: FrontDeskCoordinatorDeps): Fron
       async function deliverNew(projectId: string, text: string, reply?: string): Promise<FrontDeskDecision> {
         const created = await deps.sessionPort.createSession({ projectId })
         const landing = landingOf(text)
+        // POO-666 U8 立证修复（2027-01-01 run1b 真机实证）: the TEXT path had the
+        // same POO-578 缺口③ race the attachments path already fixed — the route
+        // registered only when this decision RETURNED (gateway post-decision),
+        // while sendMessage dispatches the turn IMMEDIATELY; a fast turn's
+        // text_complete/complete fanned out with ZERO delivery targets and the
+        // first reply of a brand-new chat vanished silently (①A guidance no-oped
+        // too: lastChatOrigins is written by the same late registration).
+        // onLanded BEFORE the dispatch mirrors deliverContinue/attachments.
+        input.ctx.onLanded?.(created.sessionId)
         if (hasAttachments) {
           // POO-578 真机缺口③: the route exists BEFORE the delivery — the
           // gateway's sendToSession runs after this decision returns.
-          input.ctx.onLanded?.(created.sessionId)
+          // （onLanded 已在上方统一先于派发调用；此处不再重复。）
           await settleLanded(created.sessionId, projectId, input.sourceTag, input.channelKey)
           return { kind: 'session', sessionId: created.sessionId, text: landing, ...(reply ? { reply } : {}) }
         }

@@ -201,10 +201,15 @@ export function extractResourceKeys(content: string): FeishuResourceKey[] {
     push('document', match[1]!, match[2] || undefined)
   }
   if (out.length === 0) {
-    const img = content.match(/img_[A-Za-z0-9_]+/)
-    if (img) push('photo', img[0])
-    const file = content.match(/file_[A-Za-z0-9_]+/)
-    if (file) push('document', file[0])
+    // POO-666 U8 立证修复（run1b H03 四次真机失败）：Feishu v3 图片键含连字符
+    // （img_v3_0218u_<uuid 带连字符>），裸键扫描的字符类不带 `-` 时在第一个
+    // 连字符处截断——产品拿半截键调 resources-download，CLI 恒 exit 4
+    // （234003 File not in msg），四次 download_failed 全是这一刀。
+    // 事件内容为格式化串（[Image: …]）时 JSON 分支不命中，走的就是这里。
+    const img = content.match(/img_[A-Za-z0-9_-]+/)
+    if (img) push('photo', img[0].replace(/-+$/, ''))
+    const file = content.match(/file_[A-Za-z0-9_-]+/)
+    if (file) push('document', file[0].replace(/-+$/, ''))
   }
   return out
 }
@@ -737,6 +742,10 @@ export class FeishuMessageConsumer {
       event: 'feishu_inbound',
       channelId: event.channelId,
       messageId: event.messageId,
+      // POO-666 U8 引用链观测：reply_to 映射与原始消费行尾部落盘——网页版回复
+      // 的 reply 字段形状两次实测不一致（第一次带、重做不带），留痕定位映射缺口。
+      replyToMessageId: event.replyToMessageId ?? null,
+      rawLineTail: line.slice(-400),
     })
     // POO-664 U5: a delivered event proves the channel is serving even when
     // the stderr readiness line was missed (restart edge) — same once-per-

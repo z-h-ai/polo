@@ -57,14 +57,23 @@ export interface ConnectDiagVerdict {
 }
 
 /**
- * diag 成功判定（排 user_cancelled）：started(connector) 之后的首个
+ * diag 成功判定（排 user_cancelled）：**最新一次** started(connector) 之后的首个
  * finished(connector)：ok:true 且无 reason → 成功；ok:true 带 reason → 守卫取消
  * （不是连接成功）；ok:false → 失败（reason 进 detail）；没有 finished → 未结算。
+ * U8 活页校准（run1b 实证）：守卫超时取消写 ok:true+user_cancelled 后驱动会重发
+ * 连接（新 started）——判据必须跟最新 attempt，否则旧取消永久盖住新连接。
  */
 export function connectDiagVerdict(events: readonly DiagEvent[], connector = 'feishu'): ConnectDiagVerdict {
-  const started = events.find((e) => e.event === 'connector_connect_started' && e.connector === connector)
+  let started: DiagEvent | undefined
+  let startIdx = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]!.event === 'connector_connect_started' && events[i]!.connector === connector) {
+      started = events[i]
+      startIdx = i
+      break
+    }
+  }
   if (!started) return { ok: false, detail: `diag 无 ${connector} 的 connector_connect_started`, startedTs: null, finishedTs: null, reason: null }
-  const startIdx = events.indexOf(started)
   const finished = events.slice(startIdx + 1).find((e) => e.event === 'connector_connect_finished' && e.connector === connector)
   if (!finished) {
     return { ok: false, detail: 'diag 有 started 但无 finished（未结算）', startedTs: started.ts, finishedTs: null, reason: null }
@@ -158,7 +167,12 @@ export interface SessionRecord {
   [key: string]: unknown
 }
 
-/** 读一个 session.jsonl（坏行跳过）。 */
+/**
+ * 读一个 session.jsonl（坏行跳过）。
+ * U8 校准（run1b 实证）：真实 pi 会话记录的形状是 `type`（user/assistant/tool）
+ * ＋ `timestamp`（epoch ms），不是合成样本的 role/at——读取时归一到 role/at，
+ * 判定函数保持单一形状。
+ */
 export function readSessionRecords(sessionFile: string): SessionRecord[] {
   if (!existsSync(sessionFile)) return []
   let raw = ''
@@ -167,7 +181,12 @@ export function readSessionRecords(sessionFile: string): SessionRecord[] {
   for (const line of raw.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed) continue
-    try { records.push(JSON.parse(trimmed) as SessionRecord) } catch { /* 坏行跳过 */ }
+    try {
+      const parsed = JSON.parse(trimmed) as SessionRecord
+      const role = typeof parsed.role === 'string' ? parsed.role : typeof parsed.type === 'string' ? parsed.type : undefined
+      const at = typeof parsed.at === 'number' ? parsed.at : typeof parsed.timestamp === 'number' ? parsed.timestamp : undefined
+      records.push({ ...parsed, ...(role !== undefined ? { role } : {}), ...(at !== undefined ? { at } : {}) })
+    } catch { /* 坏行跳过 */ }
   }
   return records
 }
