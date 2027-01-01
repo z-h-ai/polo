@@ -38,6 +38,27 @@ import { formatRemaining, remainingMs, useNowTick } from '@/hooks/useExternalAcc
 import { sourceLabelKey } from '@/components/external-access/labels'
 
 // ============================================
+// C7-D2: defensive queue-head watchdog
+// ============================================
+
+/**
+ * Grace past a card's expiresAt before a STALLED queue head is evicted
+ * locally. The normal exits are the user's answer and the server's
+ * confirmResolved/pairResolved push (also fired on the 120s timeout
+ * settlement). If that push is lost or minutes late (transport stall — the
+ * C7 acceptance D2 window), the expired head used to sit in slot 0 until a
+ * human clicked 关闭, and the FIFO queue head-blocked every later card
+ * (minute-scale delayed renders / non-renders that only recovered when
+ * pushes resumed). The watchdog is the local self-heal: one card kind at a
+ * time, the head whose deadline passed + this grace is dropped the same way
+ * the expired face's close button does (local drop, no respond write — the
+ * server settles on its own and a late resolved push is a no-op by id).
+ * The grace covers main↔renderer clock skew and push transit time; on the
+ * healthy path the resolved push always wins.
+ */
+const HEAD_STALL_GRACE_MS = 10_000
+
+// ============================================
 // Pairing-request overlay
 // ============================================
 
@@ -265,6 +286,47 @@ export function ExternalAccessOverlays() {
     respondedConfirmsRef.current.add(requestId)
     setConfirms(previous => previous.filter(entry => entry.requestId !== requestId))
   }, [setConfirms])
+
+  // C7-D2 watchdog (confirms): the queue head must never block past its own
+  // deadline. Schedules one timer for the CURRENT head; re-runs when the
+  // queue changes (new head → new timer). Fires only if the same entry is
+  // STILL the head past expiresAt + grace — a healthy resolved push (or the
+  // user's answer) removes it first and the timer is torn down by cleanup.
+  useEffect(() => {
+    const head = pendingConfirms[0]
+    if (!head) return
+    const deadline = Date.parse(head.expiresAt)
+    if (Number.isNaN(deadline)) return
+    const timer = setTimeout(() => {
+      console.warn('[ext-access] confirm queue head stalled past expiresAt+grace — evicting locally', {
+        requestId: head.requestId,
+        capabilityId: head.capabilityId,
+        expiresAt: head.expiresAt,
+      })
+      setConfirms(previous => previous.some(entry => entry.requestId === head.requestId)
+        ? previous.filter(entry => entry.requestId !== head.requestId)
+        : previous)
+    }, Math.max(deadline + HEAD_STALL_GRACE_MS - Date.now(), 0))
+    return () => clearTimeout(timer)
+  }, [pendingConfirms, setConfirms])
+
+  // C7-D2 watchdog (pairs): same head-blocking shape on the pairing queue.
+  useEffect(() => {
+    const head = pendingPairs[0]
+    if (!head) return
+    const deadline = Date.parse(head.expiresAt)
+    if (Number.isNaN(deadline)) return
+    const timer = setTimeout(() => {
+      console.warn('[ext-access] pair queue head stalled past expiresAt+grace — evicting locally', {
+        pairId: head.pairId,
+        expiresAt: head.expiresAt,
+      })
+      setPairs(previous => previous.some(entry => entry.pairId === head.pairId)
+        ? previous.filter(entry => entry.pairId !== head.pairId)
+        : previous)
+    }, Math.max(deadline + HEAD_STALL_GRACE_MS - Date.now(), 0))
+    return () => clearTimeout(timer)
+  }, [pendingPairs, setPairs])
 
   // One card at a time per kind — FIFO by push arrival.
   const pair = pendingPairs[0]
