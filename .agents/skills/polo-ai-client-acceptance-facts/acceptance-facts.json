@@ -156,6 +156,13 @@
       "kind": "fixture-rotation",
       "date": "2027-01-01",
       "entry": "固定验收机器人换任：旧 cli_abbe6d2b02235cea（悟知的飞书 CLI）已在租户删除（详情页孤儿渲染/CLI 20069/清单缺席三证一致），由新固定机器人 cli_abbd993edf385be5（Polo 验收专用机器人，POO-666 U8 经新建路重建＋夹具①回采接任，bot/user 双 ready，凭据滚动至 2027-01-08）接任；--fixed-bot 参数值同步改为「Polo 验收专用机器人」"
+    },
+    {
+      "item": "验收空间模型端点 glm-5.3-flash 的图像请求不可用：openai-completions 回合路径带图恒 400 no body（POO-666 run3 三连实证，pi 会话记录 2027-01-01T06:5x-07:0xZ），admin config customEndpoint.supportsImages:true 与端点实况不符——图像回合（ACC-03 类）在此空间无法走通，与模型档位切换无关（切档成本 30-45 分钟影响全租户，裁决不值当）",
+      "blocks": [
+        "feishu-fullchain ACC-03"
+      ],
+      "until": "端点图像支持修复，或验收空间默认模型切到经视觉探针验证可靠的档位后重测"
     }
   ]
 }

@@ -223,7 +223,23 @@ interface DeliveryRoute {
   channelId: string
   threadId?: number
   at: number
+  /**
+   * POO-666 U8：投递能力随路由走——路由由通道网关注册，绑定该通道的适配器；
+   * 跨网关扇出（会话工作区网关处理会话事件时）凭此交付，无需本网关持有适配器。
+   * 生命周期与路由同生死（TTL/complete 清理），无独立悬挂面。缺省时扇出回落
+   * 本网关适配器表（兼容既有同网关路径）。
+   */
+  adapter?: PlatformAdapter
 }
+
+/**
+ * POO-666 U8：投递路由注册表**进程级全局化**——同住一个 Electron 主进程的多个
+ * 工作区网关共享一张路由表（与 capability-registry 的 globalThis 模式同款先例）。
+ * 真机实证（run1b/run2）：路由注册在通道工作区网关、会话事件扇出到会话工作区
+ * 网关——实例级路由表使跨网关扇出恒零目标，新会话首条回复静默蒸发。键已含
+ * 通道维度（sessionId|platform|channelId|thread），共享无碰撞。
+ */
+const globalDeliveryRoutes = new Map<string, DeliveryRoute>()
 
 export class MessagingGateway {
   private readonly sessionManager: ISessionManager
@@ -238,8 +254,10 @@ export class MessagingGateway {
   /** Live permission prompts, keyed by `requestId`. See PermissionMessageRecord. */
   private readonly permissionMessages = new Map<string, PermissionMessageRecord>()
   private readonly pendingCompactAccepts = new Map<string, PendingCompactAccept>()
-  /** R2 B2 (ROUTE-16): the in-flight reply-delivery routes (see fanOutTargets). */
-  private readonly deliveryRoutes = new Map<string, DeliveryRoute>()
+  /** R2 B2 (ROUTE-16): the in-flight reply-delivery routes (see fanOutTargets)。
+   * POO-666 U8：路由表进程级全局化——此字段是全局表的**同表引用**（读写字段降级为
+   * 全局表操作，跨网关扇出查的就是这张表）。 */
+  private readonly deliveryRoutes: Map<string, DeliveryRoute> = globalDeliveryRoutes
   /**
    * POO-578 ①A: where each session's chat lives (recorded at delivery-route
    * registration, TTL'd like the routes) — the unbound-reply guidance needs
@@ -1259,6 +1277,9 @@ export class MessagingGateway {
       channelId,
       ...(threadId !== undefined ? { threadId } : {}),
       at: Date.now(),
+      // POO-666 U8：投递能力随路由走（通道网关在本网关注册时绑定自己的适配器；
+      // 跨网关扇出凭 route.adapter 交付——通道工作区与会话工作区解耦后仍可达）。
+      ...(this.adapters.has(platform) ? { adapter: this.adapters.get(platform)! } : {}),
     })
     // POO-578 ①A: remember where this session's chat lives — when a later
     // turn's output finds zero targets (route expired/cleared mid-conversation)
@@ -1357,15 +1378,34 @@ export class MessagingGateway {
       targets.push({ binding, adapter })
     }
     this.sweepDeliveryRoutes()
-    for (const binding of this.deliveryRouteBindings(event.sessionId)) {
+    // POO-666 U8：路由直读全局表并携带 route.adapter（投递能力随路由走——
+    // 跨网关扇出时本网关适配器表里没有该通道的适配器）。
+    for (const route of this.deliveryRoutes.values()) {
+      if (route.sessionId !== event.sessionId) continue
+      const binding = this.deliveryRouteBindingOf(route)
       const channelKey = `${binding.platform}|${binding.channelId}|${binding.threadId ?? ''}`
       if (seenChannels.has(channelKey)) continue
-      const adapter = this.adapters.get(binding.platform)
+      const adapter = route.adapter ?? this.adapters.get(binding.platform)
       if (!adapter) continue
       seenChannels.add(channelKey)
       targets.push({ binding, adapter })
     }
     return targets
+  }
+
+  /** POO-666 U8：单条路由 → 合成 binding（deliveryRouteBindings 的逐条形状）。 */
+  private deliveryRouteBindingOf(route: DeliveryRoute): ChannelBinding {
+    return {
+      id: `route:${route.sessionId}:${route.channelId}`,
+      workspaceId: this.workspaceId,
+      platform: route.platform,
+      channelId: route.channelId,
+      sessionId: route.sessionId,
+      pinned: false,
+      enabled: true,
+      createdAt: route.at,
+      config: normalizeBindingConfig(route.platform, { responseMode: 'final_only', accessMode: 'inherit' }),
+    }
   }
 
   /**

@@ -218,6 +218,33 @@ export function listSessionFiles(workspacesDir: string): SessionFileRef[] {
   return out
 }
 
+/**
+ * U8 校准（run3 实证）：出站档案按工作区分文件（workspaces/<ws>/messaging/…），
+ * 通道网关与会话工作区网关可分属不同工作区——聚合全部工作区的 lark 条目
+ * （按 at 去重合并，供送达判据跨网关匹配）。
+ */
+export function readOutboundLogAcrossWorkspaces(workspacesDir: string): Map<string, OutboundEntry[]> {
+  const merged = new Map<string, OutboundEntry[]>()
+  if (!existsSync(workspacesDir)) return merged
+  for (const ws of readdirSync(workspacesDir, { withFileTypes: true })) {
+    if (!ws.isDirectory()) continue
+    const messagingDir = join(workspacesDir, ws.name, 'messaging')
+    for (const [platform, list] of readOutboundLog(messagingDir)) {
+      const bucket = merged.get(platform) ?? []
+      const seen = new Set(bucket.map(e => `${e.messageId}@${e.at}`))
+      for (const entry of list) {
+        const k = `${entry.messageId}@${entry.at}`
+        if (seen.has(k)) continue
+        seen.add(k)
+        bucket.push(entry)
+      }
+      merged.set(platform, bucket)
+    }
+  }
+  for (const list of merged.values()) list.sort((a, b) => a.at - b.at)
+  return merged
+}
+
 export interface NeedleHit {
   sessionId: string
   sessionFile: string

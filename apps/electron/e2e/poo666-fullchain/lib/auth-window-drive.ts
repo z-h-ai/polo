@@ -17,7 +17,11 @@ import {
 } from '../../live-admin/cdp.ts'
 
 /** 授权窗页面的 URL 白名单域（host 全等或子域）。 */
-export const AUTH_WINDOW_URL_HOSTS = ['open.feishu.cn', 'larksuite.com'] as const
+export const AUTH_WINDOW_URL_HOSTS = ['open.feishu.cn', 'accounts.feishu.cn', 'larksuite.com'] as const
+// U8 校准（run3 选已有实证 2027-01-01）：固定机器人走选已有时，重授权面落
+// accounts.feishu.cn/oauth/v3/authorize?flow_id=…（「此前已授予，重新授权后可继续
+// 使用」+拒绝/授权两钮）——白名单不含它则 attach/eval 永远够不着该面，pick 后循环
+// 在旧 target 上打空直至超时（产品侧停在 connecting 等授权完成）。
 
 /** 纯函数：URL 是否落在授权窗白名单域（单测钉）。 */
 export function isAuthWindowUrl(url: string): boolean {
@@ -284,6 +288,22 @@ const APP_ID_FROM_LOCATION_SRC = `(function(args){
   return { ok:true, url:url, appId: m ? m[2] : null };
 })`
 
+/** 诊断探针（POO-666 U8 校准，run3 选已有实证）：授权窗当前可见状态快照——
+ * URL＋可见按钮文案清单＋窗文本截段。只读不点；用于「行已选中但授权点击不成」
+ * 的取证（页转场/按钮文案漂移定位），不作为任何判据。 */
+const PROBE_VISIBLE_STATE_SRC = `(function(args){
+  var buttons = [];
+  var nodes = document.querySelectorAll('button, [role="button"], .ud__btn');
+  for (var i = 0; i < nodes.length && buttons.length < 12; i++) {
+    var n = nodes[i];
+    var r = n.getBoundingClientRect();
+    var t = (n.textContent || '').trim();
+    if (r.width > 0 && r.height > 0 && t) buttons.push(t.slice(0, 24));
+  }
+  return { ok:true, url:String(location.href).slice(0,160), buttons:buttons,
+    bodyText:(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,400) };
+})`
+
 const AUTH_PAGE_FNS: Record<string, string> = {
   detectAuthPage: DETECT_AUTH_PAGE_SRC,
   readCreateName: READ_CREATE_NAME_SRC,
@@ -294,6 +314,7 @@ const AUTH_PAGE_FNS: Record<string, string> = {
   clickSelectExisting: CLICK_SELECT_EXISTING_SRC,
   pickExistingApp: PICK_EXISTING_APP_SRC,
   appIdFromLocation: APP_ID_FROM_LOCATION_SRC,
+  probeVisibleState: PROBE_VISIBLE_STATE_SRC,
 }
 
 export const AUTH_PAGE_FN_NAMES = Object.keys(AUTH_PAGE_FNS).sort()
