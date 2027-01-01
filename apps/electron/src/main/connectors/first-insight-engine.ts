@@ -71,6 +71,13 @@ export interface FirstInsightEngineHost {
    * every source:'user' entry (SETUP-08: the user's own notes survive).
    */
   writeInsightNotes: (insightEntries: UserNoteEntry[]) => void
+  /**
+   * POO-260 U-C9：记忆通道接通时的写入改道。提供时引擎把条目交给记忆链路
+   * （批量应用、sourceKind='insight'、指纹抑制命中不入库——sink 内做）而
+   * 不写 notesByContext；未提供（未登录/运营未配/开关缓存未知）→ 走原
+   * notesByContext 路径（未登录窗口行为不变，MEM-41）。
+   */
+  writeToMemory?: (insightEntries: UserNoteEntry[]) => Promise<FirstInsightMemoryWriteOutcome>
   writeSuggestions: (suggestions: FirstRunSuggestion[]) => void
   progress: (p: FirstInsightProgress) => void
   now?: () => number
@@ -79,6 +86,19 @@ export interface FirstInsightEngineHost {
 export interface FirstInsightRunHandle {
   cancel(): void
   done: Promise<'done' | 'capped' | 'empty' | 'failed' | 'cancelled'>
+}
+
+/**
+ * POO-260 U-C9 — 记忆通道接通时的写入改道（D10/D9：首识引擎转为记忆沉淀的
+ * 一个来源）。装配处（first-run.ts）在「已登录＋运营开＋该空间开关缓存为开」
+ * 时提供此接缝；引擎只管把条目交出去，写入细节（抑制过滤＋批量应用）在
+ * server-core 的 insight-reroute（逻辑不在装配处）。
+ */
+export interface FirstInsightMemoryWriteOutcome {
+  /** 经批量应用入库的条数（含服务端 unchanged 幂等命中）。 */
+  applied: number
+  /** 指纹/文本抑制命中未入库的条数。 */
+  suppressed: number
 }
 
 /** The entry/suggestion fingerprint (canonical text → stable hex id). */
@@ -306,7 +326,23 @@ export function startFirstInsightRun(host: FirstInsightEngineHost): FirstInsight
       const dismissed = new Set(host.getDismissedIds())
       const filtered = insightEntries.filter(entry => !dismissed.has(entry.id))
       if (filtered.length > 0) {
-        host.writeInsightNotes(filtered)
+        if (host.writeToMemory) {
+          // POO-260 U-C9：记忆通道接通 → 改道记忆沉淀链路（批量应用，指纹
+          // 抑制命中不入库）；不再写 notesByContext（迁移后本机该存储清空/
+          // 冻结，回写只会制造孤儿）。写入失败与综合失败同语义＝'failed'
+          // （本轮产出未落任何存储，如实报失败；每空间限额照常被消费）。
+          try {
+            await host.writeToMemory(filtered)
+          } catch {
+            if (!cancelled) {
+              host.progress({ state: 'failed' })
+              settle('failed')
+            }
+            return
+          }
+        } else {
+          host.writeInsightNotes(filtered)
+        }
       }
       if (suggestions.length > 0) host.writeSuggestions(suggestions)
       host.markInsightDone()

@@ -453,6 +453,7 @@ const configState: {
   thinkingPolicy?: unknown
   delegatePolicy?: unknown
   compactionAutomation?: boolean
+  personalMemory?: boolean
 } = {
   adminUrl: 'https://admin.example.com',
   adminConfigVersion: undefined,
@@ -464,7 +465,12 @@ const configState: {
   delegatePolicy: undefined,
   thinkingPolicy: undefined,
   compactionAutomation: undefined,
+  personalMemory: undefined,
 }
+
+// POO-260 U-C13: backing map for the mocked per-space memory switch cache
+// (see the '@polo-ai/shared/config' mock below).
+const memorySwitchCacheState: Record<string, { enabled: boolean; fetchedAt: number }> = {}
 
 // POO-435: exposed so tests can observe the thinking-policy re-resolution
 // hook the sync fires on the session manager.
@@ -667,6 +673,22 @@ mock.module('@polo-ai/shared/config', () => ({
   // parser is exercised by the compaction-automation suite).
   setAdminCompactionAutomation: (enabled: unknown) => {
     configState.compactionAutomation = enabled === true
+  },
+  // POO-260 U-C1 personal memory: same barrel-import shape; captured for the
+  // sync-wiring test (the parser is exercised by the personal-memory suite).
+  // U-C13's switch-cache module also reads the operational flag through this
+  // barrel — backing it with configState keeps the post-sync refresh hook
+  // deterministic (skips unless a test opts in).
+  getAdminPersonalMemory: () => configState.personalMemory === true,
+  setAdminPersonalMemory: (enabled: unknown) => {
+    configState.personalMemory = enabled === true
+  },
+  // U-C13 per-space switch cache: switch-cache writes through the barrel.
+  // Backed by a plain map; real-file round-trip is covered by the
+  // personal-memory suite (real storage).
+  getMemorySpaceSwitch: (contextKey: string) => memorySwitchCacheState[contextKey],
+  setMemorySpaceSwitch: (contextKey: string, entry: { enabled: boolean; fetchedAt: number }) => {
+    memorySwitchCacheState[contextKey] = entry
   },
 }))
 
@@ -2312,6 +2334,52 @@ describe('registerAdminHandlers', () => {
     await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
 
     expect(configState.compactionAutomation).toBe(false)
+  })
+
+  it('persists a literal-true personalMemory from the sync response and clears on anything else (POO-260 U-C1)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      personalMemory: true,
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true })
+    // The setter runs — the literal true lands in stored config (运营开).
+    expect(configState.personalMemory).toBe(true)
+
+    // Lenient parse: anything but the literal true clears the switch
+    // (fail closed, 运营不配即关). An older admin that never sends the field
+    // parses as absent → off, backward compatible.
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      personalMemory: 'yes',
+    })
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(configState.personalMemory).toBe(false)
+
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v3',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+    })
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(configState.personalMemory).toBe(false)
   })
 
   // ============================================================

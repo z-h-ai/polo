@@ -138,6 +138,19 @@ export interface StoredConfig {
   // absent/invalid field means envelope + microcompact stay off (fail
   // closed, 运营不配即关).
   adminCompactionAutomation?: boolean;
+  // POO-260 U-C1: personal-memory switch synced from Admin (the
+  // /api/llm-connections `personalMemory` field). Only the literal `true` is
+  // ever stored here (parsePersonalMemory output); an absent/invalid field
+  // means the memory app card and every memory entry point stay hidden
+  // (fail closed, 运营不配即关).
+  adminPersonalMemory?: boolean;
+  // POO-260 U-C13: per-space memory user-switch cache, keyed by
+  // createProductSpaceContextKey(accountId, productSpaceId). DISPLAY +
+  // call-saving ONLY — the server (memory_space_settings, 无行＝开) is the
+  // sole authority; this cache never overrides a server verdict. Written
+  // back on `pm_disabled` and on every successful memory API response;
+  // infrastructure failures leave it untouched.
+  memorySpaceSwitches?: Record<string, MemorySpaceSwitchCacheEntry>;
 
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
@@ -3662,6 +3675,83 @@ export function setAdminCompactionAutomation(enabled: boolean): void {
  */
 export function isCompactionAutomationActive(): boolean {
   return TURN_RUNTIME_FLAGS.compactionAutomation && getAdminCompactionAutomation();
+}
+
+// ============================================
+// POO-260 personal memory: operational switch + per-space user-switch cache
+// ============================================
+
+/** POO-260 U-C13: per-space memory switch cache entry (display + call-saving only). */
+export interface MemorySpaceSwitchCacheEntry {
+  enabled: boolean
+  /** Epoch ms of the response the cache was written from. */
+  fetchedAt: number
+}
+
+/** Per-space switch cache cap — one user rarely spans more spaces; hard cap defends the file. */
+const MEMORY_SPACE_SWITCH_CACHE_MAX_ENTRIES = 256;
+
+/**
+ * POO-260 U-C1: the personal-memory operational switch (memory app card and
+ * every memory entry point). Written by the admin connection sync; only the
+ * literal `true` is ever stored, so an absent/invalid field reads as off
+ * (fail closed, 运营不配即关).
+ */
+export function getAdminPersonalMemory(): boolean {
+  // Read-only: this getter runs on session paths and must never trigger the
+  // startup repair behavior of loadStoredConfig().
+  const config = loadStoredConfigReadonly();
+  return config?.adminPersonalMemory === true;
+}
+
+/** Alias used by the entry-point matrix: 未配置＝应用卡与一切入口不显示. */
+export function isPersonalMemoryConfigured(): boolean {
+  return getAdminPersonalMemory();
+}
+
+export function setAdminPersonalMemory(enabled: boolean): void {
+  updateStoredConfig(config => {
+    if (enabled === true) {
+      config.adminPersonalMemory = true;
+    } else {
+      delete config.adminPersonalMemory;
+    }
+  });
+}
+
+/**
+ * POO-260 U-C13: read the cached per-space user switch. `undefined` = never
+ * fetched for this space (NOT "off" — 无行＝开 is the SERVER's rule; callers
+ * treat unknown as unknown and let the server decide).
+ */
+export function getMemorySpaceSwitch(contextKey: string): MemorySpaceSwitchCacheEntry | undefined {
+  const config = loadStoredConfigReadonly();
+  return config?.memorySpaceSwitches?.[contextKey];
+}
+
+/**
+ * POO-260 U-C13: write back the per-space user switch. Called on `pm_disabled`
+ * (enabled=false) and on every successful memory API response (D8: 回写缓存).
+ * A write failure must never break the caller — config write errors surface
+ * through updateStoredConfig returning undefined and are ignored here.
+ */
+export function setMemorySpaceSwitch(contextKey: string, entry: MemorySpaceSwitchCacheEntry): void {
+  updateStoredConfig(config => {
+    const map = config.memorySpaceSwitches ?? {};
+    map[contextKey] = entry;
+    // Hard cap: drop the OLDEST entries (by fetchedAt) when over budget so a
+    // long account history can never grow config.json without bound.
+    const keys = Object.keys(map);
+    if (keys.length > MEMORY_SPACE_SWITCH_CACHE_MAX_ENTRIES) {
+      const sorted = keys
+        .map(key => ({ key, fetchedAt: map[key]?.fetchedAt ?? 0 }))
+        .sort((a, b) => a.fetchedAt - b.fetchedAt);
+      for (const { key } of sorted.slice(0, keys.length - MEMORY_SPACE_SWITCH_CACHE_MAX_ENTRIES)) {
+        delete map[key];
+      }
+    }
+    config.memorySpaceSwitches = map;
+  });
 }
 
 /**

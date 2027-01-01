@@ -292,6 +292,8 @@ export interface SessionScopedToolsCacheKeyParts {
   allowPlanModeRequest: boolean;
   /** POO-667 C0: the 13 capability tools' per-turn gate (a flip must rebuild). */
   allowPoloCapabilities: boolean;
+  /** POO-260 U-C6: the memory_search per-turn gate (a flip must rebuild). */
+  allowMemoryTools: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
   /**
@@ -304,7 +306,7 @@ export interface SessionScopedToolsCacheKeyParts {
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cap-${parts.allowPoloCapabilities ? '1' : '0'}::cat-${parts.renderUiCatalogKey}::sa-${parts.officialSubAgentsKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cap-${parts.allowPoloCapabilities ? '1' : '0'}::mem-${parts.allowMemoryTools ? '1' : '0'}::cat-${parts.renderUiCatalogKey}::sa-${parts.officialSubAgentsKey}`;
 }
 
 // ============================================================
@@ -539,6 +541,13 @@ export interface SessionScopedToolsOptions {
    */
   allowPoloCapabilities?: boolean;
   /**
+   * POO-260 U-C6: register memory_search (the read-only personal-memory
+   * search). Fail-closed — the session layer arms it ONLY where the channel
+   * is effective (logged in x operations on x user switch not off x space
+   * fence); 未登录窗口 keeps the tool invisible. Participates in the cache key.
+   */
+  allowMemoryTools?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -604,6 +613,9 @@ export function getSessionScopedTools(
   // POO-667 C0: the 13 capability tools' per-turn gate (cache key part;
   // fail closed — the stamping arrives with C1, C0 passes the flag only).
   const allowPoloCapabilities = options?.allowPoloCapabilities ?? false;
+  // POO-260 U-C6: the memory_search per-turn gate (cache key part; fail
+  // closed — the personal-memory channel effective only).
+  const allowMemoryTools = options?.allowMemoryTools ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -639,6 +651,7 @@ export function getSessionScopedTools(
     allowChatFileSend,
     allowPlanModeRequest,
     allowPoloCapabilities,
+    allowMemoryTools,
     renderUiCatalogKey,
     officialSubAgentsKey,
   });
@@ -713,6 +726,9 @@ export function getSessionScopedTools(
       // POO-667 C0: the 13 capability tools ride their own per-turn gate —
       // fail closed, and the cache-key part makes a flip rebuild the toolset.
       allowPoloCapabilities,
+      // POO-260 U-C6: memory_search rides the personal-memory channel fact —
+      // fail closed, cache-key part makes a flip rebuild the toolset.
+      allowMemoryTools,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));

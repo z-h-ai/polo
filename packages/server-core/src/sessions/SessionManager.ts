@@ -13,8 +13,23 @@ import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate
 import type { DelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
 import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback, summarizeForLog, type DelegateLogEntry } from '../../../shared/src/agent/delegate/log'
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
-import { delegatePolicyMatches, getAdminDelegatePolicy } from '@polo-ai/shared/config'
+import { delegatePolicyMatches, getAdminDelegatePolicy, getAdminPersonalMemory, getMemorySpaceSwitch } from '@polo-ai/shared/config'
+import { MemoryAdminClient, MemoryUnavailable, type MemorySearchHit } from '@polo-ai/shared/admin/memory-admin-client'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
+// POO-260 U-C4/C5/C7: 记忆接缝——SessionManager 只留漏斗/注入/事件，
+// 记忆逻辑全部在 ../memory/*（防体量冲突，见锁定 Plan §8 风险表）。
+import { computeMemoryEligibility, memoryEligibilityReason, type MemoryEligibilityInput } from '../memory/eligibility'
+import { appendMemoryLog, readMemoryLogForFeedback, type MemoryLogEntry } from '../memory/internal-log'
+import { appendPendingRecord, type MemoryTurnExit } from '../memory/pending-queue'
+import { MemoryExtractor, type MemoryExtractionClient, type MemoryExtractorHost } from '../memory/extractor'
+import { MemoryOrganizer, type MemoryOrganizerHost } from '../memory/organizer'
+import { runMigrationIfNeeded, buildMemoryMigrationSources, type MemoryMigrationHost } from '../memory/migration'
+import { isFinalMainlineMessage } from '../memory/references'
+import { PreRecallEngine, type PreRecallResult } from '../memory/recall'
+import type { MemoryCaptureState, MemoryRound, NoteTurnBoundaryInput } from '../memory/turn-boundary'
+import { noteTurnBoundary, nextBoundarySeq, excludeInterruptionProducts } from '../memory/turn-boundary'
+import { getMemoryAdminSessionFactory } from '../memory/session-funnel'
+import { createPersonalMemoryChannelFacade } from '../memory/tool-facade'
 import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 每回合目录）。
 // POO-610（C3）：结算观察不再接线（一期整个关掉自动攒——不再喂引擎），
@@ -1494,6 +1509,13 @@ interface ManagedSession {
   lastFinalMessageId?: string
   // Turn baseline: last final assistant message ID at turn start (runtime-only, not persisted)
   turnStartFinalMessageId?: string
+  // POO-260 U-C4（D3 r2 机制 1～2）——记忆漏斗运行时字段，不持久化：
+  // 回合起点登记（提交段写入），中断轮的排除范围与首轮快照起点由此定位。
+  memoryRound?: MemoryRound
+  // 每会话采集水位（settled＋excluded）；undefined＝会话尚无合格边界。
+  memoryCapture?: MemoryCaptureState
+  // 边界序号（同代自增、换代归 1——先交接后硬停的竞态下 seq=2）。
+  memoryBoundarySeq?: { generation: number; seq: number }
   // POO-479 unit 4 — no-motion watchdog (plan Q6). Armed from the turn's
   // `prompt_dispatched` (pi-agent.ts enqueues it right after writing the
   // prompt); ANY later event cancels it; at NO_MOTION_RESEND_TIMEOUT_MS an
@@ -3107,6 +3129,14 @@ export class SessionManager implements ISessionManager {
         : this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
           return this.buildProjectAutomationsFacade(managed)
         }),
+      // POO-260 U-C6 (D11): the personal-memory channel effectiveness for
+      // THIS session — drives the system-prompt guide section swap AND the
+      // memory_search tool-visibility arm (未登录窗口/关闭态 both keep the
+      // legacy guide and no tool). Fresh read per call (registration is
+      // per-session; the switch cache may change mid-session).
+      memoryChannelActive: this.guardManagedCallback(managed, 'self.memoryChannelActive', () => {
+        return this.isMemoryChannelEffective(managed)
+      }),
       // POO-552 (U6/D2): the send_chat_file execution entry — guard-wrapped
       // so a scope/owner change invalidates it mid-turn (附录 C 回调守卫).
       // Bound to THIS managed session (no session parameter exists on the
@@ -7204,6 +7234,16 @@ export class SessionManager implements ISessionManager {
             sessionLog.warn(`[TaskEvents] failed to initialize chains for ${workspace.id}:`, error)
           }
         }
+      }
+
+      // POO-260 U-C4 机制 6（P0-5）：启动恢复排水挂在 initialize()——不挂在
+      // 懒建 getter（首个排水触发才建 extractor 会让「重启后队列里的旧记录」
+      // 一直躺着）。ensureMemoryExtractor 创建即注册 host；recover 读队列并
+      // 逐会话排空。失败静默（记忆模块抛错不影响启动）。
+      try {
+        this.ensureMemoryExtractor().recover()
+      } catch (error) {
+        sessionLog.warn('[memory] startup recovery drain failed:', error)
       }
 
       // Signal that initialization is complete — IPC handlers waiting on initGate will proceed
@@ -11656,6 +11696,19 @@ export class SessionManager implements ISessionManager {
         // the HandlerDeps live; the shared backends only see the factory (the
         // dependency direction stays server-core → shared). Absent deps = no
         // factory = the tools fail closed.
+        getPersonalMemoryChannel: (): import('@polo-ai/session-tools-core').PersonalMemoryChannelFacade | null => {
+          const spaceKey = this.memoryChannelScopeFor(managed)
+          if (!spaceKey) return null
+          return createPersonalMemoryChannelFacade({
+            spaceKey,
+            resolveClient: async () => {
+              const factory = getMemoryAdminSessionFactory()
+              if (!factory) return null
+              return factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+            },
+            appendLog: entry => appendMemoryLog(entry),
+          })
+        },
         ...(this.projectContextFacadeDeps
           ? {
             getProjectContext: (): import('@polo-ai/session-tools-core').ProjectContextFacade | null =>
@@ -12470,6 +12523,9 @@ export class SessionManager implements ISessionManager {
           // the turn without onProcessingStopped — consume the pending title
           // here (exactly once; no-op when the turn already streamed text).
           this.consumePendingTitleGeneration(managed)
+          // POO-260 U-C4: 授权交接也是轮终点（不走 onProcessingStopped）——
+          // 边界漏斗在此登记（快照到暂停点，用户答复后续跑续采）。
+          this.noteMemoryTurnBoundary(managed, 'handoff:auth')
 
           // POO-134 F2: a pending permission handoff pauses the Goal RIGHT
           // NOW (clock folds immediately — never charges the time the user
@@ -16524,6 +16580,16 @@ export class SessionManager implements ISessionManager {
         this.setProcessing(managed, true)
         managed.streamingText = ''
         managed.processingGeneration++
+        // POO-260 U-C4 机制 1（回合起点登记，提交段内一行）：首次启用的快照
+        // 起点、中断轮的排除范围都按本轮起点定位。续跑重入（resumePendingAgent
+        // Turn 以 existingMessageId 复用已持久化答复）也走这里——startMsgId
+        // 落在复用的答复消息上。运行时字段，不持久化。
+        managed.memoryRound = {
+          generation: managed.processingGeneration,
+          startMsgId: turnUserMessageId ?? existingMessageId ?? null,
+          startedAt: managed.lastMessageAt,
+        }
+        managed.memoryBoundarySeq = undefined
         // A new turn starts a NEW question lifecycle — a prior stop/archive
         // tombstone no longer applies to this generation.
         managed.questionLifecycleTombstone = undefined
@@ -16628,6 +16694,10 @@ export class SessionManager implements ISessionManager {
       // The turn has claimed its processing generation — the reservation is
       // consumed; isProcessing now gates subsequent callers.
       turnStarted = true
+      // POO-260 U-C7（D6 预召回）：与后续发送前工作并行发起（fire-and-forget
+      // promise，装配点 await 截止）。资格门在 begin 内（mini/hidden/来源/
+      // 围栏/开关）；此处之后到装配点之间的既有异步工作与检索重叠。
+      this.beginMemoryPreRecall(managed, message, invocationSource)
     } finally {
       if (holdsReservation) {
         this.releaseTurnStartReservation(managed, sessionId, turnStarted)
@@ -17226,6 +17296,18 @@ export class SessionManager implements ISessionManager {
         managed.pendingProjectModelContext = undefined
         effectiveMessage = `${effectiveMessage}\n\n${buildProjectModelContextReminder(pendingProject.block)}`
         sessionLog.info(`PC_INJECT_MODEL_CONTEXT docs=${pendingProject.docs} bytes=${pendingProject.bytes}`)
+      }
+
+      // POO-260 U-C7（D6 预召回注入）：项目块之后追加记忆块——一次性
+      // system-reminder（引擎内已围栏），当轮有效、不落盘、compact 后不补
+      // （「落盘/补注」由不触碰持久化保证：本块只进 effectiveMessage）。
+      // pm_disabled/pm_feature_disabled/超时/熔断 → 引擎回 null，无块无告知行
+      // （用户主动关与故障静默语义见 D6）；不可达 → 引擎回告知行。
+      // P0-1：按会话取回（managed 进出）——并发会话不串块。
+      const memoryRecallBlock = await this.awaitMemoryPreRecall(managed)
+      if (memoryRecallBlock) {
+        effectiveMessage = `${effectiveMessage}\n\n${memoryRecallBlock}`
+        sessionLog.info('MEMORY_RECALL_INJECT block attached (per-session)')
       }
 
       // POO-358 (rule 17): a RESTRICTED turn tells the model ONCE — one line
@@ -19192,6 +19274,11 @@ export class SessionManager implements ISessionManager {
     // (fire-and-forget — never blocks the turn settlement; the throttle and
     // the failure-keeps-old-value rule live in refreshTopicSummaryThrottled).
     this.scheduleTopicSummaryRefresh(managed)
+    // POO-260 U-C4（D3 r2 机制 3）：回合边界漏斗主挂点——complete/interrupted/
+    // error/timeout 四出口同点分类（合格建采集记录并调度 15s 排水；不合格写
+    // skip；中断排除本轮 assistant 产物）。同步、整体 try/catch，失败只留内部
+    // 记录与日志。
+    this.noteMemoryTurnBoundary(managed, reason)
     // POO-424: a turn that did not complete normally leaves its in-flight
     // billing runs interrupted — close them so they stop occupying the
     // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
@@ -20277,6 +20364,8 @@ export class SessionManager implements ISessionManager {
       // the turn without onProcessingStopped — consume the pending title here
       // (exactly once; no-op when the turn already streamed text).
       this.consumePendingTitleGeneration(managed)
+      // POO-260 U-C4: 提问交接的边界登记（P-D3-1/2 的交接侧出口）。
+      this.noteMemoryTurnBoundary(managed, 'handoff:question')
 
       // POO-134 F2: a structured-question handoff pauses the Goal RIGHT NOW
       // (clock folds immediately). The structured answer below resumes it.
@@ -23318,6 +23407,9 @@ export class SessionManager implements ISessionManager {
         managed.agent.interruptForHandoff(AbortReason.PlanModeRequested)
         this.setProcessing(managed, false)
         this.consumePendingTitleGeneration(managed)
+        // POO-260 U-C4: 计划确认超时的中断交接同样是不走 onProcessingStopped
+        // 的轮终点——边界漏斗在此登记（交接续跑由计划续跑重入承接）。
+        this.noteMemoryTurnBoundary(managed, 'handoff:plan_timeout')
         this.sendEvent({ type: 'complete', sessionId: managed.id, tokenUsage: managed.tokenUsage }, managed.workspace.id)
       }
       this.sendEvent({
@@ -23762,6 +23854,667 @@ export class SessionManager implements ISessionManager {
     void this.generateTitle(managed, pending.userMessage, pending.initialTitle)
   }
 
+  // =========================================================================
+  // POO-260 U-C4/C5/C7 — personal-memory funnel（D3 r2 机制 1～6 ＋ D6 预召回）。
+  // SessionManager 只留接缝：资格输入装配、四处出口的边界登记、提取/预召回
+  // host、memory_notice info 行；记忆逻辑全部在 ../memory/*（Plan §8 风险表：
+  // 接缝纯函数化，防本文件体量冲突）。
+  // =========================================================================
+
+  /**
+   * 记忆资格输入（D12 全与门）。P2 审查：switch 缓存无行（unknown）**如实
+   * 透传**——skip 行写 `switch:unknown`，不折成 `switch:off`（eligibility
+   * 的 `!userSwitchEnabled` 把 undefined 视为不合格，语义不变）。
+   * P2 审查（scope 同源）：accountId 取 managedTrustedScope（与工具通道/
+   * 排水客户端同一权威——账户过渡期 fail closed）。
+   */
+  private memoryEligibilityInput(managed: ManagedSession, source: InvocationSource | undefined): MemoryEligibilityInput {
+    const trusted = this.memoryTrustedScopeOrNull(managed)
+    const accountId = trusted?.accountId ?? null
+    let userSwitchEnabled: boolean | undefined
+    if (accountId && managed.productSpaceId) {
+      userSwitchEnabled = getMemorySpaceSwitch(
+        createProductSpaceContextKey(accountId as never, managed.productSpaceId as never),
+      )?.enabled
+    }
+    return {
+      operationsEnabled: getAdminPersonalMemory(),
+      userSwitchEnabled,
+      accountId,
+      sessionProductSpaceId: managed.productSpaceId,
+      activeProductSpaceId: getRuntimeActiveProductSpace(),
+      activeTurnSource: source,
+      hidden: managed.hidden,
+      isMini: managed.systemPromptPreset === 'mini',
+      automationRun: Boolean(managed.triggeredBy?.automationRunId) && Boolean(managed.projectId),
+    }
+  }
+
+  /** trusted scope 的可空读（记忆面统一入口；try/catch 包裹防过渡期抛错）。 */
+  private memoryTrustedScopeOrNull(managed: ManagedSession): { accountId: string; productSpaceId: string; workspaceId: string; projectId?: string } | null {
+    try {
+      return this.managedTrustedScope(managed)
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 记忆空间三元组（P2 审查：与工具通道/预召回/排水**同一来源**——
+   * managedTrustedScope；null＝不可信 scope，边界按 space-fence skip）。
+   */
+  private memorySpaceKeyFor(managed: ManagedSession): { accountId: string; productSpaceId: string; projectId?: string } | null {
+    const scope = this.memoryTrustedScopeOrNull(managed)
+    if (!scope || !scope.productSpaceId) return null
+    return {
+      accountId: scope.accountId,
+      productSpaceId: scope.productSpaceId,
+      ...(scope.projectId ? { projectId: scope.projectId } : {}),
+    }
+  }
+
+  /**
+   * 记忆通道（工具面）的 scope 与生效裁决（U-C6）：trusted scope 权威（账户
+   * 过渡期 fail closed）×运营开×用户开关缓存非关×空间存在。未登录窗口/
+   * 关闭态 → null —— update_user_preferences 旧行为、memory_search 不注册、
+   * 引导段保留旧段（三面同一事实，sessionMemoryChannelActive/isMemoryChannel
+   * Effective/getPersonalMemoryChannel 同源）。
+   */
+  private memoryChannelScopeFor(managed: ManagedSession): { accountId: string; productSpaceId: string; projectId?: string } | null {
+    const scope = this.memorySpaceKeyFor(managed)
+    if (!scope) return null
+    if (!getAdminPersonalMemory()) return null
+    const cachedSwitch = getMemorySpaceSwitch(
+      createProductSpaceContextKey(scope.accountId as never, scope.productSpaceId as never),
+    )?.enabled
+    // 缓存无行＝未知：通道按「未生效」保守处理（省调用且不伪造开）；
+    // 服务端仍是唯一权威（真正裁决在每个记忆 API 调用内）。
+    if (cachedSwitch !== true) return null
+    return scope
+  }
+
+  /** sessionMemoryChannelActive 读的事实（引导段＋工具可见性同一裁决）。 */
+  private isMemoryChannelEffective(managed: ManagedSession): boolean {
+    return this.memoryChannelScopeFor(managed) !== null
+  }
+
+  /**
+   * 边界漏斗（机制 3）：主挂点 onProcessingStopped 与三交接出口都走这里。
+   * 同步、整体 try/catch——记忆模块抛错绝不影响回合收尾（U-C3 Proof 纪律）。
+   * 记录落盘（同步 append）成功才调度 15s 排水；写盘失败写 skip 记录，内容
+   * 由下一个合格边界带走。
+   */
+  noteMemoryTurnBoundary(managed: ManagedSession, exit: MemoryTurnExit, sourceOverride?: InvocationSource): void {
+    try {
+      const source = sourceOverride ?? managed.activeTurnSource
+      const eligibility = this.memoryEligibilityInput(managed, source)
+      const spaceKey = this.memorySpaceKeyFor(managed)
+      // P2 审查（scope 同源）：不可信 scope（含账户过渡）→ skip(space-fence)
+      // 一条如实记录，不拼假 spaceKey、不建水位。顺带②：中断出口例外——
+      // 排除本轮 assistant/工具产物与 space 无关，必须照常执行（否则未登录
+      // 过渡期的中断轮产物会在重新登录后被下一合格边界错误带走）。
+      if (!spaceKey) {
+        const interruptionExit = exit === 'interrupted' || exit === 'error' || exit === 'timeout'
+        if (!interruptionExit) {
+          appendMemoryLog({
+            v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
+            outcome: 'space-fence',
+          })
+          return
+        }
+        const capture = managed.memoryCapture
+          ? { initialized: managed.memoryCapture.initialized, settled: { ...managed.memoryCapture.settled }, excluded: [...managed.memoryCapture.excluded] }
+          : { initialized: false, settled: { msgId: null, ts: 0 }, excluded: [] }
+        // 中断排除段与 turn-boundary 的中断分支同源共用（excludeInterruption
+        // Products：本轮起始后的 assistant/工具产物，去重追加＋
+        // MEMORY_EXCLUDED_CAP 先入先出上限）——两处永不各自演化。
+        excludeInterruptionProducts(capture, managed.memoryRound, managed.messages)
+        managed.memoryCapture = capture
+        appendMemoryLog({
+          v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
+          outcome: exit,
+        })
+        return
+      }
+      const messages = managed.messages.map(message => ({
+        id: message.id,
+        role: message.role,
+        timestamp: message.timestamp,
+        ...(message.content !== undefined ? { content: message.content } : {}),
+        ...(message.isIntermediate !== undefined ? { isIntermediate: message.isIntermediate } : {}),
+        ...(message.isQueued !== undefined ? { isQueued: message.isQueued } : {}),
+        ...(message.toolName !== undefined ? { toolName: message.toolName } : {}),
+        ...(message.toolStatus !== undefined ? { toolStatus: message.toolStatus } : {}),
+      }))
+      const seq = nextBoundarySeq(managed.memoryBoundarySeq, managed.processingGeneration)
+      const input: NoteTurnBoundaryInput = {
+        sessionId: managed.id,
+        generation: managed.processingGeneration,
+        seq,
+        exit,
+        source,
+        eligible: computeMemoryEligibility(eligibility),
+        eligibilityReason: memoryEligibilityReason(eligibility),
+        spaceKey,
+        messages,
+        round: managed.memoryRound ?? null,
+        capture: managed.memoryCapture,
+        now: Date.now(),
+      }
+      const result = noteTurnBoundary(input)
+      managed.memoryCapture = result.capture
+      managed.memoryBoundarySeq = { generation: managed.processingGeneration, seq }
+      for (const entry of result.logEntries) appendMemoryLog(entry)
+      if (result.record) {
+        if (appendPendingRecord(result.record)) {
+          this.ensureMemoryExtractor().noteBoundaryRecorded(managed.id)
+          // U-C8：合格边界顺带触发自动整理（fire-and-forget；节流/两闸/未登录
+          // 判定都在 organizer 内，静默失败不反噬回合收尾）。
+          this.ensureMemoryOrganizer().noteTurn(spaceKey)
+        } else {
+          appendMemoryLog({
+            v: 1, ts: Date.now(), kind: 'skip', sessionId: managed.id,
+            spaceKey, outcome: 'queue_write_failed', ids: [result.record.id],
+          })
+        }
+      }
+    } catch (error) {
+      sessionLog.warn(`[memory] boundary note failed for session ${managed.id} (exit=${exit}):`, error)
+    }
+  }
+
+  private memoryExtractorHostOnce: MemoryExtractorHost | null = null
+  private memoryExtractorOnce: MemoryExtractor | null = null
+
+  /** 懒建提取器（host 装配）；P0-5：启动恢复在 initialize() 显式触发。 */
+  private ensureMemoryExtractor(): MemoryExtractor {
+    if (!this.memoryExtractorOnce) {
+      const manager = this
+      const host: MemoryExtractorHost = {
+        now: () => Date.now(),
+        setTimer: (fn, ms) => {
+          const timer = setTimeout(fn, ms)
+          timer.unref?.()
+          return timer
+        },
+        clearTimer: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        /**
+         * P0-5：存活复核内存优先、磁盘兜底——重启后未打开的会话不再被误判
+         * session_gone（读存储层的消息 id 集合）；读不出（损坏）→
+         * adjudicable:false，记录保持挂起。
+         */
+        getSessionView: async sessionId => {
+          const managed = manager.sessions.get(sessionId)
+          if (managed) {
+            try {
+              await manager.ensureMessagesLoaded(managed)
+            } catch {
+              return { exists: true, messageIds: new Set<string>(), adjudicable: false }
+            }
+            return {
+              exists: true,
+              adjudicable: true,
+              messageIds: new Set(managed.messages.map(message => message.id)),
+            }
+          }
+          return manager.memorySessionDiskView(sessionId)
+        },
+        runCompletion: async input => {
+          return await manager.runMemoryMiniCompletion(input.prompt, input.billingScope, 'memory-extract')
+        },
+        getClient: spaceKey => manager.runMemoryMigrationThenExtractClient(spaceKey),
+        appendLog: entry => appendMemoryLog(entry),
+        emitNotice: (sessionId, appliedTitles, unchangedCount, digestWritten) => {
+          manager.emitMemoryNoticeLine(sessionId, appliedTitles, unchangedCount, digestWritten)
+        },
+      }
+      this.memoryExtractorHostOnce = host
+      this.memoryExtractorOnce = new MemoryExtractor(host)
+    }
+    return this.memoryExtractorOnce
+  }
+
+  /**
+   * U-C10（D10 时机）：升级后该账号在本设备「首次记事流程」的起始步——
+   * 先跑旧偏好迁移三步（幂等；已完成的步骤由状态文件跳过），再建提取客户
+   * 端。迁移失败不阻塞提取（记 skip 日志，内容照常沉淀；迁移等下一触发）。
+   */
+  private async runMemoryMigrationThenExtractClient(spaceKey: { accountId: string; productSpaceId: string; projectId?: string }): Promise<MemoryExtractionClient> {
+    try {
+      const contextKey = createProductSpaceContextKey(spaceKey.accountId as never, spaceKey.productSpaceId as never)
+      await runMigrationIfNeeded({
+        host: this.ensureMemoryMigrationHost(),
+        sources: buildMemoryMigrationSources(contextKey),
+        spaceKey,
+      })
+    } catch (error) {
+      sessionLog.warn(`[memory] migration before extract failed for session space ${spaceKey.productSpaceId}:`, error)
+      appendMemoryLog({
+        v: 1, ts: Date.now(), kind: 'migration',
+        spaceKey, outcome: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    return this.buildMemoryExtractionClient(spaceKey)
+  }
+
+  private memoryMigrationHostOnce: MemoryMigrationHost | null = null
+
+  /** 懒建迁移 host（U-C10；未登录由 resolveClient 返回 null → 整体等待）。 */
+  private ensureMemoryMigrationHost(): MemoryMigrationHost {
+    if (!this.memoryMigrationHostOnce) {
+      const manager = this
+      const host: MemoryMigrationHost = {
+        now: () => Date.now(),
+        resolveClient: async scope => {
+          const factory = getMemoryAdminSessionFactory()
+          if (!factory) return null
+          return await factory({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
+        },
+        resolvePersonalSpaceId: accountId => {
+          try {
+            // verified 快照是 Main 侧受信离线快照（product-space RPC 同源）。
+            return getProductSpaceContextStorage(accountId)?.verifiedContext?.list.personalProductSpaceId ?? null
+          } catch {
+            return null
+          }
+        },
+        appendLog: entry => appendMemoryLog(entry),
+      }
+      this.memoryMigrationHostOnce = host
+    }
+    return this.memoryMigrationHostOnce
+  }
+
+  /**
+   * 单次 mini 补全（提取/整理共用；U-C8 抽出共用体）。P1-3（裁决④）：
+   * onUsage 必须接线——runHeadlessCompletion 透传到后端 runMiniCompletion；
+   * 取不到用量时调用方仍按 D13 兜底（cost:null/costSource:'unavailable'）。
+   */
+  private async runMemoryMiniCompletion(
+    prompt: string,
+    billingScope: { accountId: string; productSpaceId: string } | undefined,
+    purpose: 'memory-extract' | 'memory-organize',
+  ): Promise<{ text: string; cost?: number; usage?: Record<string, number>; model?: string; pricingEstimated?: boolean }> {
+    const workspaceRootPath = this.runtimeWorkspace?.rootPath ?? ''
+    let captured: { model?: string; usage?: Record<string, number>; cost?: number; pricingEstimated?: boolean } = {}
+    const text = await this.runHeadlessCompletion({
+      workspaceRootPath,
+      prompt,
+      mini: true,
+      purpose,
+      ...(billingScope ? { billingScope } : {}),
+      onUsage: usage => {
+        if (usage && usage.cost !== null && Number.isFinite(usage.cost)) {
+          captured = {
+            ...(usage.model ? { model: usage.model } : {}),
+            ...(usage.usage ? { usage: usage.usage } : {}),
+            cost: usage.cost,
+            // 顺带⑦：按后端回报落（claude 实价 → false）。
+            ...(usage.pricingEstimated !== undefined ? { pricingEstimated: usage.pricingEstimated } : {}),
+          }
+        }
+      },
+    })
+    return { text, ...captured }
+  }
+
+  private memoryOrganizerOnce: MemoryOrganizer | null = null
+
+  /** 懒建自动整理器（D4 客户端例程；U-C8）。 */
+  private ensureMemoryOrganizer(): MemoryOrganizer {
+    if (!this.memoryOrganizerOnce) {
+      const manager = this
+      const host: MemoryOrganizerHost = {
+        now: () => Date.now(),
+        resolveClient: async spaceKey => {
+          const factory = getMemoryAdminSessionFactory()
+          if (!factory) return null
+          return await factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+        },
+        runCompletion: async input => {
+          return await manager.runMemoryMiniCompletion(input.prompt, input.billingScope, 'memory-organize')
+        },
+        appendLog: entry => appendMemoryLog(entry),
+      }
+      this.memoryOrganizerOnce = new MemoryOrganizer(host)
+    }
+    return this.memoryOrganizerOnce
+  }
+
+  /**
+   * P0-5：磁盘存活视图（会话不在内存时）——按 workspace 根＋已知项目 store
+   * roots 逐个试存储层；读到 stored 记录即存在并取消息 id 集合；都读不到
+   * ＝会话在本机已不存在（session_gone 判定才有依据）。
+   */
+  private async memorySessionDiskView(sessionId: string): Promise<{ exists: boolean; messageIds: ReadonlySet<string>; adjudicable: boolean } | undefined> {
+    // 顺带③：runtimeWorkspace 在桌面端可为空——用与 loadSessionsFromDisk
+    // 相同的多 workspace 根集合（每个 workspace 根＋其项目 store roots）。
+    const roots: string[] = []
+    for (const workspace of this.getRuntimeWorkspaces()) {
+      roots.push(workspace.rootPath)
+      try {
+        roots.push(...listProjectSessionStoreRoots(workspace.rootPath))
+      } catch {
+        // 列举失败跳过该 workspace 的项目根。
+      }
+    }
+    let readableStoreSeen = false
+    for (const candidate of roots) {
+      try {
+        const stored = this.sessionStorage.load(candidate, sessionId)
+        readableStoreSeen = true
+        if (stored) {
+          return {
+            exists: true,
+            adjudicable: true,
+            messageIds: new Set((stored.messages ?? []).map(message => message.id)),
+          }
+        }
+      } catch {
+        // 损坏/不可读：换下一个根；全部读不出 → adjudicable:false（无法裁决，
+        // 记录保持挂起，绝不误判 session_gone）。
+      }
+    }
+    if (!readableStoreSeen) {
+      return { exists: true, messageIds: new Set<string>(), adjudicable: false }
+    }
+    return { exists: false, messageIds: new Set<string>(), adjudicable: true }
+  }
+
+  /** 记忆 API 客户端（真实传输接 admin 鉴权链路；未装配/未登录 → 抛 MemoryUnavailable）。 */
+  private buildMemoryExtractionClient(spaceKey: { accountId: string; productSpaceId: string; projectId?: string }): MemoryExtractionClient {
+    const factory = getMemoryAdminSessionFactory()
+    if (!factory) throw new MemoryUnavailable('memory admin session factory unavailable')
+    const clientPromise = factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+    const resolve = async (): Promise<MemoryAdminClient> => {
+      const resolved = await clientPromise
+      if (!resolved) throw new MemoryUnavailable('not signed in')
+      return resolved
+    }
+    return {
+      // P0-4：admin search `{items[]}` 条目命中（matchScore/finalScore）。
+      searchCandidates: async keywords => {
+        const resolved = await resolve()
+        const response = await resolved.searchMemory(spaceKey.productSpaceId, {
+          keywords,
+          limit: 20,
+        })
+        return response.items
+          // 修-C：admin keywords 分支命中项当前不带 kind（该分支按构造只有
+          // 条目）——缺省补 'entry'（admin 侧补 kind 已转派 POL-430）。
+          .filter(hit => (hit.kind ?? 'entry') === 'entry')
+          .map(hit => ({
+            id: hit.id,
+            ...(hit.title ? { title: hit.title } : {}),
+            body: hit.body,
+            ...(hit.category !== undefined ? { category: hit.category } : {}),
+          }))
+      },
+      // P0-4：`{total, items[], nextCursor}`；DTO 带 revision（updateEntryId 配 expectedRevision 用）。
+      listOngoing: async () => {
+        const resolved = await resolve()
+        const list = await resolved.listEntries(spaceKey.productSpaceId, {
+          category: 'ongoing',
+          status: 'active',
+          limit: 30,
+          ...(spaceKey.projectId ? { projectId: spaceKey.projectId } : {}),
+        })
+        return list.items.map(entry => ({
+          id: entry.id,
+          ...(entry.title ? { title: entry.title } : {}),
+          body: entry.body,
+          revision: entry.revision,
+        }))
+      },
+      // P0-4：`{items[]}`；只取仍生效账本（released=false）。
+      listSuppressions: async () => {
+        const resolved = await resolve()
+        const items = await resolved.listSuppressions(spaceKey.productSpaceId, false)
+        return items
+          .filter(suppression => suppression.released !== true)
+          .map(suppression => ({
+            matchKind: suppression.matchKind,
+            fingerprint: suppression.fingerprint,
+            displayText: suppression.displayText,
+          }))
+      },
+      // P0-4：契约 §1.1 信封＋cost 信封（costSource 必填）。
+      batchApply: async input => {
+        const resolved = await resolve()
+        return await resolved.batchApplyEntries(spaceKey.productSpaceId, {
+          items: input.items,
+          ...(input.digest ? { digest: input.digest } : {}),
+          sourceKeyPrefix: input.sourceKeyPrefix,
+          ...(input.cost ? { cost: input.cost } : {}),
+        })
+      },
+    }
+  }
+
+  /**
+   * U-C12 生产盖章（批 3 复查 P1-1 抽出可测）：仅主链终稿（isIntermediate≠true
+   * 且无 parentToolUseId——isFinalMainlineMessage 单一来源）读走注入槽。
+   */
+  private stampMemoryReferencesOnFinalMessage(managed: ManagedSession, assistantMessage: Message): void {
+    if (!isFinalMainlineMessage(assistantMessage)) return
+    const memoryReferences = this.takeMemoryReferencesForTurn(managed)
+    if (memoryReferences.length > 0) {
+      assistantMessage.memoryReferences = memoryReferences
+    }
+  }
+
+  /**
+   * memory_notice info 行（「已记住：……」；不进模型上下文，纯用户面提示）。
+   * 批 3 复查 P3：真 ride info 消息入 managed.messages（pushTurnStopNote
+   * 同款）＋显式 persistSession——此前只 sendEvent，重载即消失，与「已记住」
+   * 行的持久化语义不符。
+   */
+  private emitMemoryNoticeLine(sessionId: string, appliedTitles: string[], unchangedCount: number, digestWritten: boolean): void {
+    try {
+      const managed = this.sessions.get(sessionId)
+      if (!managed) return
+      const parts: string[] = []
+      if (appliedTitles.length > 0) parts.push(i18n.t('memory.notice.saved', { count: appliedTitles.length, titles: appliedTitles.join('、') }))
+      if (unchangedCount > 0) parts.push(i18n.t('memory.notice.unchanged', { count: unchangedCount }))
+      if (digestWritten) parts.push(i18n.t('memory.notice.digest'))
+      const message = parts.filter(part => part.length > 0).join(' ')
+      if (!message) return
+      const note: Message = {
+        id: generateMessageId(),
+        role: 'info',
+        content: message,
+        timestamp: this.monotonic(),
+        statusType: 'memory_notice',
+        infoLevel: 'info',
+      }
+      managed.messages.push(note)
+      this.sendEvent({
+        type: 'info',
+        sessionId,
+        message,
+        statusType: 'memory_notice',
+        level: 'info',
+        timestamp: note.timestamp,
+      }, managed.workspace.id)
+      this.persistSession(managed)
+    } catch (error) {
+      sessionLog.warn(`[memory] notice emit failed for session ${sessionId}:`, error)
+    }
+  }
+
+  /** 预召回引擎（进程级一个；只持有熔断/自适应状态——P0-1 不持会话语境）。 */
+  private preRecallEngineOnce: PreRecallEngine | null = null
+  private get preRecallEngine(): PreRecallEngine {
+    if (!this.preRecallEngineOnce) {
+      this.preRecallEngineOnce = new PreRecallEngine(
+        // 兜底客户端（无 scope 时不可达——run 恒带按会话绑定的 client）。
+        {
+          async searchByKeywords() {
+            throw new MemoryUnavailable('RECALL_CLIENT_NOT_BOUND')
+          },
+          async listPreferenceFloor() {
+            throw new MemoryUnavailable('RECALL_CLIENT_NOT_BOUND')
+          },
+        },
+        { log: entry => appendMemoryLog(entry) },
+      )
+    }
+    return this.preRecallEngineOnce
+  }
+
+  /**
+   * P0-1/P0-2：按会话绑定的预召回客户端——每次调用自取鉴权（factory 每次
+   * 新 token），scope 来自参数；检索带 timeoutMs（P1-2：截止压进传输层），
+   * 首轮偏好地板走 listEntries 真方法。
+   */
+  private buildRecallClient(spaceKey: { accountId: string; productSpaceId: string; projectId?: string }): import('../memory/recall').RecallSearchClient {
+    const resolve = async (): Promise<MemoryAdminClient> => {
+      const factory = getMemoryAdminSessionFactory()
+      if (!factory) throw new MemoryUnavailable('memory admin session factory unavailable')
+      const client = await factory({ accountId: spaceKey.accountId, productSpaceId: spaceKey.productSpaceId })
+      if (!client) throw new MemoryUnavailable('not signed in')
+      return client
+    }
+    return {
+      searchByKeywords: async input => {
+        const client = await resolve()
+        const response = await client.searchMemory(spaceKey.productSpaceId, {
+          keywords: input.keywords,
+          ...(spaceKey.projectId ? { projectId: spaceKey.projectId } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          limit: 24,
+        })
+        // P0-4：admin 命中项 → RecallHit（matchScore 准入线；ISO 时间由
+        // composeSegments 的 recency 解析）。修-C：keywords 分支命中缺 kind
+        // → 缺省 'entry'（admin 侧补 kind 已转派 POL-430）。
+        return response.items.map(hit => ({
+          id: hit.id,
+          kind: hit.kind ?? 'entry',
+          ...(hit.category !== undefined ? { category: hit.category } : {}),
+          ...(hit.title ? { title: hit.title } : {}),
+          body: hit.body,
+          ...(hit.updatedAt !== undefined ? { updatedAt: hit.updatedAt } : {}),
+          ...(hit.occurredAt !== undefined ? { occurredAt: hit.occurredAt } : {}),
+          ...(hit.matchScore !== undefined ? { matchScore: hit.matchScore } : {}),
+          ...(hit.layer !== undefined ? { layer: hit.layer } : {}),
+        }))
+      },
+      listPreferenceFloor: async limit => {
+        const client = await resolve()
+        const list = await client.listEntries(spaceKey.productSpaceId, {
+          layer: 'global',
+          category: 'preference',
+          status: 'active',
+          limit,
+        })
+        return list.items.map(entry => ({
+          id: entry.id,
+          kind: 'entry' as const,
+          category: entry.category,
+          ...(entry.title ? { title: entry.title } : {}),
+          body: entry.body,
+          updatedAt: entry.updatedAt,
+          layer: entry.layer,
+        }))
+      },
+    }
+  }
+
+  /** P0-1：预召回轮按会话存取——并发会话绝不串块。 */
+  private memoryRecallBySession = new Map<string, {
+    promise: Promise<string | null>
+  }>()
+
+  /**
+   * 顺带①：装配点消费完 promise 即删条目——result 另存独立槽位供
+   * takeMemoryReferencesForTurn 消费（下轮 begin 清理上一轮残留）。
+   */
+  private memoryRecallResultBySession = new Map<string, PreRecallResult>()
+
+  /**
+   * sendMessage 的预召回接缝：资格合格时并行发起（fire-and-forget promise），
+   * 装配点 await 截止。返回 null＝本轮无块（超时/熔断/disabled/无命中）。
+   */
+  private beginMemoryPreRecall(managed: ManagedSession, message: string, invocationSource: InvocationSource): void {
+    try {
+      // 批 3 复查 A1：begin 语义＝每轮开始即清上一轮结果——delete 必须在资格
+      // 判断之前。放在资格判断之后时，提前返回分支（spaceKey null/不合格）与
+      // 外层 catch 分支都不清槽位，上一轮未消费的 injectedIds 会跨轮泄漏
+      // （复查实跑复现：残留 [old] 后下一轮 spaceKey=null，take 仍返回 [old]）。
+      this.memoryRecallResultBySession.delete(managed.id)
+      const eligibility = this.memoryEligibilityInput(managed, invocationSource)
+      const spaceKey = this.memorySpaceKeyFor(managed)
+      // 子智能体/mini 回合不召回（D6）；资格门同沉淀（desktop/messaging×围栏）。
+      if (!spaceKey || !computeMemoryEligibility(eligibility)) {
+        this.memoryRecallBySession.set(managed.id, { promise: Promise.resolve(null) })
+        return
+      }
+      // P0-2：首轮判定＝本轮起始用户消息是会话第一条可计入消息（计数法；
+      // :16238 先例——此刻当前用户消息已入列，every-非user 恒 false）。
+      const isFirstUserMessage = managed.messages.filter(candidate =>
+        (candidate.role === 'user' || candidate.role === 'assistant')
+        && candidate.isIntermediate !== true
+        && candidate.isQueued !== true,
+      ).length === 1
+      const promise = this.preRecallEngine
+        .run(
+          {
+            sessionId: managed.id,
+            turnId: `g${managed.processingGeneration}`,
+            spaceKey,
+            userMessage: message,
+            isFirstUserMessage,
+          },
+          { client: this.buildRecallClient(spaceKey) },
+        )
+        .then((result: PreRecallResult) => {
+          this.memoryRecallResultBySession.set(managed.id, result)
+          return result.block ?? null
+        })
+        .catch((error: unknown) => {
+          sessionLog.warn(`[memory] pre-recall failed for session ${managed.id}:`, error)
+          this.memoryRecallResultBySession.delete(managed.id)
+          return null
+        })
+      this.memoryRecallBySession.set(managed.id, { promise })
+    } catch (error) {
+      sessionLog.warn(`[memory] pre-recall start failed for session ${managed.id}:`, error)
+      this.memoryRecallBySession.set(managed.id, { promise: Promise.resolve(null) })
+    }
+  }
+
+  /** 装配点取回预召回块（带兜底截止——引擎自身有 deadline，这里再兜一层）。 */
+  private async awaitMemoryPreRecall(managed: ManagedSession): Promise<string | null> {
+    const entry = this.memoryRecallBySession.get(managed.id)
+    if (!entry) return null
+    try {
+      return await Promise.race([
+        entry.promise,
+        new Promise<null>(resolve => {
+          const timer = setTimeout(() => resolve(null), SessionManager.MEMORY_RECALL_AWAIT_CAP_MS)
+          timer.unref?.()
+        }),
+      ])
+    } catch {
+      return null
+    } finally {
+      // 用完即清：常驻 Map 只可能短暂持有本轮条目，不积跨轮状态。
+      this.memoryRecallBySession.delete(managed.id)
+    }
+  }
+
+  /** 装配点兜底截止（引擎 deadline 800/400ms＋调度余量）。 */
+  private static readonly MEMORY_RECALL_AWAIT_CAP_MS = 1_500
+
+  /** 本轮「参考了」行的数据（注入清单）；从独立结果槽位读取，读后清。 */
+  takeMemoryReferencesForTurn(managed: ManagedSession): Array<{ id: string; title?: string }> {
+    const result = this.memoryRecallResultBySession.get(managed.id)
+    this.memoryRecallResultBySession.delete(managed.id)
+    if (!result || result.outcome !== 'injected') return []
+    return result.injectedIds.map(id => ({ id }))
+  }
+
   // -------------------------------------------------------------------------
   // POO-514 V5 — throttled topic summary (front desk 「接着聊」 copy)
   // -------------------------------------------------------------------------
@@ -23941,6 +24694,12 @@ export class SessionManager implements ISessionManager {
      * connections ARE billed). Unavailable scope → unbilled (never throws).
      */
     billingScope?: { accountId: string; productSpaceId: string }
+    /**
+     * P1-3（裁决④）：单次补全的用量回报钩子（D13 花费落盘）——透传到后端
+     * runMiniCompletion；取不到用量时后端回 null，调用方按
+     * `costSource:'unavailable'` 落账，禁止字段缺失。
+     */
+    onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
   }): Promise<string> {
     const purpose = input.purpose ?? 'completion'
     const connection = input.connection ?? resolveSessionConnection(input.llmConnection, undefined)
@@ -24000,7 +24759,12 @@ export class SessionManager implements ISessionManager {
       // reviewer's repro). Quick keeps the legacy shape byte-identical.
       const completion = await agent.runMiniCompletion(
         input.prompt,
-        input.mini ? undefined : { thinkingLevel: thinkingLevel ?? DEFAULT_THINKING_LEVEL },
+        input.mini
+          ? (input.onUsage ? { onUsage: input.onUsage } : undefined)
+          : {
+            thinkingLevel: thinkingLevel ?? DEFAULT_THINKING_LEVEL,
+            ...(input.onUsage ? { onUsage: input.onUsage } : {}),
+          },
       )
       const trimmed = completion?.trim()
       if (!trimmed) {
@@ -24476,6 +25240,12 @@ export class SessionManager implements ISessionManager {
           turnId: event.turnId,
           parentToolUseId: event.parentToolUseId,
         }
+        // POO-260 U-C12：takeMemoryReferencesForTurn 的生产调用——最终答复
+        // 消息盖上本轮预召回注入集（读后清；工具命中由渲染层从 memory_search
+        // 工具消息并集）。空集不盖（fail closed，行不渲染）。批 3 复查 P1-1：
+        // 盖章条件加 !parentToolUseId——子智能体旁链终稿（isIntermediate:false
+        // ＋parentToolUseId）不读槽，否则旁链先到会把注入集清空、主终稿拿不到。
+        this.stampMemoryReferencesOnFinalMessage(managed, assistantMessage)
         managed.messages.push(assistantMessage)
         managed.streamingText = ''
 
@@ -24541,7 +25311,9 @@ export class SessionManager implements ISessionManager {
           }
         }
 
-        emit({ type: 'text_complete', sessionId, text: event.text, isIntermediate: event.isIntermediate, turnId: event.turnId, parentToolUseId: event.parentToolUseId, timestamp: assistantMessage.timestamp, messageId: assistantMessage.id }, workspaceId)
+        // 批 3 复查 P1-2：事件透传注入集（先例 message_annotations_updated 载荷随事件走）——
+        // 实时会话的注入行不再等重载。
+        emit({ type: 'text_complete', sessionId, text: event.text, isIntermediate: event.isIntermediate, turnId: event.turnId, parentToolUseId: event.parentToolUseId, timestamp: assistantMessage.timestamp, messageId: assistantMessage.id, ...(assistantMessage.memoryReferences ? { memoryReferences: assistantMessage.memoryReferences } : {}) }, workspaceId)
 
         // Persist session after complete message to prevent data loss on quit
         this.persistSession(managed)

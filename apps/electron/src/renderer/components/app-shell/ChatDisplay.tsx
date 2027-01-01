@@ -41,6 +41,9 @@ import {
   type DiffViewerSettings,
 } from "@polo-ai/ui"
 import { clearGenUiToolInputDeltasForSession } from "@polo-ai/ui/chat/genuiToolInputDeltas"
+import { MemoryNoticeLine } from "@polo-ai/ui"
+import { buildStampedMemoryReferenceMap } from "@/lib/memory-reference-map"
+import type { MemoryReferenceItem } from "@polo-ai/ui"
 // POO-332 T5 (D7 #5): the live transfer progress snapshots (transient atom
 // store) + the row actions type the TurnCard mounts pass through.
 import { useAtomValue } from "jotai"
@@ -400,6 +403,22 @@ interface ChatDisplayProps {
   /** POO-261 C7/D12: host open for a referenced fact ENTRY — POO-304 U3
    * (D12): the read-only sidebar entry tab (same loose ride). */
   onOpenProjectEntry?: (entryId: string, item?: { version?: number | null; name?: string }) => void
+  /** Host open: jump to the memory entry in the manage page (U-C12 batch 3). */
+  onOpenMemoryEntry?: (entryId: string, item: MemoryReferenceItem) => void
+  /**
+   * POO-260 U-C12: host open for ONE history digest's source session — the
+   * host resolves the LOCAL session (memory atom first, then getSessionMessages),
+   * finds the user message nearest the digest's occurredAt (原则 22 顶对齐) and
+   * navigates with the existing focusMessage deep link. Return false (or
+   * absent) → the references row shows the notOnDevice hint instead. May be
+   * async (批 3 复查 P1-5).
+   */
+  onOpenHistorySession?: (item: MemoryReferenceItem) => boolean | Promise<boolean>
+  /**
+   * POO-260 U-C12: host open for the manage page (the 「已记住」 notice
+   * line's disclosure-layer entry → the memory manage tab).
+   */
+  onOpenMemoryManage?: () => void
   /**
    * POO-332 T5 (丙卡 P9): the transfer result rows' jump — the file PAGE with
    * the row highlighted (NOT the sidebar preview; that is onOpenProjectAsset).
@@ -745,6 +764,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectAsset,
   onOpenProjectEntry,
   onOpenProjectFile,
+  onOpenMemoryEntry,
+  onOpenHistorySession,
+  onOpenMemoryManage,
   onOpenProjectFilesView,
   projectComposer,
   projectSkillDraftCards,
@@ -2207,6 +2229,16 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // historical card during streaming instead of re-rendering the whole
   // conversation per text delta.
   const previousTurnsRef = React.useRef<Turn[]>([])
+  // POO-260 U-C12: the injected-set map for the 「参考了 N 条记忆」 row —
+  // read from the server-stamped final assistant messages
+  // (takeMemoryReferencesForTurn 生产调用). 批 3 复查 P1-3：键＝message.id
+  // （查＝turn.response.messageId）——纯实现抽在 lib/memory-reference-map
+  // （P1-3 读面契约有直测）。
+  const stampedMemoryReferencesByMessageId = React.useMemo(
+    () => buildStampedMemoryReferenceMap(session?.messages),
+    [session?.messages],
+  )
+
   const allTurns = React.useMemo(() => {
     const nextTurns = session
       ? groupMessagesByTurn(session.messages, { isSessionProcessing: session.isProcessing }, previousTurnsRef.current)
@@ -2992,6 +3024,30 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
                     // System turns (error, status, info, warning) - render with MemoizedMessageBubble
                     if (turn.type === 'system') {
+                      // POO-260 U-C12: the 「已记住：……」 notice line rides ITS
+                      // OWN info message (statusType 'memory_notice') — it lands
+                      // after the turn it belongs to (沉淀在回合后 15s+ 排水),
+                      // renders as the quiet one-line face with the disclosure
+                      // layer; persisted (reload-safe), never a chat bubble.
+                      if (turn.message.statusType === 'memory_notice') {
+                        return (
+                          <div
+                            key={turnKey}
+                            ref={el => { if (el) turnRefs.current.set(turnKey, el); else turnRefs.current.delete(turnKey) }}
+                            tabIndex={-1}
+                            data-latest-highlight={isLatestHighlighted || undefined}
+                            className={cn(
+                              "rounded-lg transition-all duration-200",
+                              isLatestHighlighted && "outline outline-2 outline-info outline-offset-2",
+                            )}
+                          >
+                            <MemoryNoticeLine
+                              message={turn.message.content}
+                              onOpenManage={onOpenMemoryManage}
+                            />
+                          </div>
+                        )
+                      }
                       // POO-567 (Q8-A 更轻量留痕 → review P1-3): the server
                       // records the 「直接执行」 choice as an info message
                       // carrying statusType plan_mode_declined — classified
@@ -3159,6 +3215,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         // adapted onto the loose chip callback shape.
                         onOpenProjectAsset={handleOpenProjectAssetForTurn}
                         onOpenProjectEntry={handleOpenProjectEntryForTurn}
+                        // POO-260 U-C12: the memory reference row（注入 ∪
+                        // 工具命中）。批 3 终轮 P1：回链 handler 补挂——此前
+                        // 只挂 onOpenMemoryEntry，历史提炼项点击时 handler
+                        // undefined、恒走 notOnDevice（P1-4/P1-5 生产不可达）。
+                        memoryReferences={turn.response?.messageId ? stampedMemoryReferencesByMessageId[turn.response.messageId] : undefined}
+                        onOpenMemoryEntry={onOpenMemoryEntry}
+                        onOpenHistorySession={onOpenHistorySession}
                         // POO-332 T5: the transfer rows' live progress + retry/
                         // cancel/jump actions.
                         chatTransferProgressByToolUseId={chatTransferProgressByToolUseId}

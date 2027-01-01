@@ -31,7 +31,7 @@ import {
   startInvocationCredentialProxy,
   type InvocationCredentialProxy,
 } from '../credentials/index.ts';
-import { loadPreferences, formatPreferencesForPrompt, resolveNotesScopeKey, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
+import { loadPreferences, formatPreferencesForPrompt, resolveLegacyNotesFrozen, resolveNotesScopeKey, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
 import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import type { LLMQueryRequest, LLMQueryOptions, LLMQueryResult } from './llm-tool.ts';
@@ -75,7 +75,7 @@ import {
   cleanupSessionScopedTools,
   type AuthRequest,
 } from './session-scoped-tools.ts';
-import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
+import { sessionAllowsProjectAutomations, sessionMemoryChannelActive } from './session-scoped-tool-callback-registry.ts';
 import type { SessionScopedToolCallbackLease } from './session-scoped-tool-callback-registry.ts';
 import { type AutomationSystem, type SdkAutomationCallbackMatcher } from '../automations/index.ts';
 import {
@@ -1626,6 +1626,9 @@ export class ClaudeAgent extends BaseAgent {
         // POO-516 V15: the CURRENT space's 了解 entries ride the pinned
         // prompt (拿不到 space → undefined → byte-identical output).
         notesScopeKey: resolveNotesScopeKey(this.config.session),
+        // POO-260 U-C10：已登录且运营开 → 旧 Notes 常驻段冻结（未登录窗口
+        // false → 旧段保留，MEM-41）。
+        legacyNotesFrozen: resolveLegacyNotesFrozen(this.config.session),
       });
       const currentCoAuthorPref = getCoAuthorPreference();
 
@@ -1719,7 +1722,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, allowChatFileSend: this.allowChatFileSend, allowPlanModeRequest: this.allowPlanModeRequest, allowPoloCapabilities: this.allowPoloCapabilities, sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, allowChatFileSend: this.allowChatFileSend, allowPlanModeRequest: this.allowPlanModeRequest, allowPoloCapabilities: this.allowPoloCapabilities, allowMemoryTools: sessionMemoryChannelActive(sessionId), sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed
@@ -3699,7 +3702,9 @@ This is a branched conversation. All prior messages in this conversation are par
       this.pinnedIncludeCoAuthoredBy ?? undefined,
       // POO-503: the 项目自动任务 section rides the SAME delegation-facade
       // fact as the automations_* tool visibility — no facade, no guidance.
-      { projectAutomations: sessionAllowsProjectAutomations(this.modeSessionId) }
+      // POO-260 U-C6: the memory guide section rides the SAME session-scoped
+      // channel fact — 未登录窗口/关闭态 keeps the legacy guide section.
+      { projectAutomations: sessionAllowsProjectAutomations(this.modeSessionId), memoryGuide: sessionMemoryChannelActive(this.modeSessionId) }
     );
     // POO-526: the stable project id rides the same block as its own line.
     const { context: projectContext, projectId } = this.effectiveProjectContext();
@@ -3887,7 +3892,13 @@ This is a branched conversation. All prior messages in this conversation are par
    * byte-identical (mini model, thinking disabled) for every existing caller
    * (title generation, summaries, queryLlm).
    */
-  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
+  async runMiniCompletion(
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel
+      onUsage?: (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null) => void
+    },
+  ): Promise<string | null> {
     if (!this.config.miniModel) {
       throw new Error('ClaudeAgent.runMiniCompletion: config.miniModel is required');
     }
@@ -3925,6 +3936,18 @@ This is a branched conversation. All prior messages in this conversation are par
     };
 
     let result = '';
+    // P1-3（裁决④）：SDK result 事件带用量——尽力回报一次；取不到显式回
+    // null（D13：调用方落 costSource:'unavailable'，禁止字段缺失）。
+    let usageReported = false;
+    const reportUsage = (usage: { model?: string; usage?: Record<string, number>; cost?: number | null; pricingEstimated?: boolean } | null): void => {
+      if (usageReported) return;
+      usageReported = true;
+      try {
+        opts?.onUsage?.(usage);
+      } catch {
+        // 用量回调失败不影响补全结果。
+      }
+    };
     for await (const msg of query({ prompt, options })) {
       if (msg.type === 'assistant') {
         for (const block of msg.message.content) {
@@ -3933,8 +3956,23 @@ This is a branched conversation. All prior messages in this conversation are par
           }
         }
       }
+      const candidate = msg as { type?: string; usage?: unknown; total_cost_usd?: unknown; model?: unknown };
+      if (candidate.type === 'result' && candidate.usage && typeof candidate.usage === 'object') {
+        const usage = candidate.usage as Record<string, unknown>;
+        const numericUsage: Record<string, number> = {};
+        for (const [key, value] of Object.entries(usage)) {
+          if (typeof value === 'number' && Number.isFinite(value)) numericUsage[key] = value;
+        }
+        reportUsage({
+          ...(typeof candidate.model === 'string' ? { model: candidate.model } : {}),
+          usage: numericUsage,
+          cost: typeof candidate.total_cost_usd === 'number' && Number.isFinite(candidate.total_cost_usd) ? candidate.total_cost_usd : null,
+          pricingEstimated: false,
+        });
+      }
     }
 
+    reportUsage(null);
     return result.trim() || null;
   }
 

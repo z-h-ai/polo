@@ -488,7 +488,11 @@ export function parseDistillSuggestions(content: string | undefined): DistillSug
   if (markerIndex < 0) return null
   // The envelope is the whole (single-line) tool result; find the JSON object
   // bounds defensively in case a backend prepends or appends plain text.
-  const start = content.indexOf('{')
+  // POO-260 review 修-B: the envelope may carry a PREFIX that itself contains
+  // braces (update_user_preferences 的 remember 指引 `remember:[{"text":…}]`、
+  // 或记忆文本含花括号)——从 `"marker"` 之前最近的 `{` 起解析，而不是全文
+  // 第一个 `{`（那会截到前缀的花括号→null 或错对象）。
+  const start = content.lastIndexOf('{', markerIndex)
   const end = content.lastIndexOf('}')
   if (start < 0 || end <= start) return null
   try {
@@ -515,4 +519,20 @@ export function parseDistillSuggestions(content: string | undefined): DistillSug
  * both the bare name and the session MCP prefix. */
 export function isDistillSuggestToolName(name: string | undefined): boolean {
   return name === 'project_context_suggest' || name === 'mcp__session__project_context_suggest'
+}
+
+/**
+ * POO-260 U-C6 review P0-6: the share:true 转发 rides update_user_preferences —
+ * its result carries the SAME PC_DISTILL_SUGGESTIONS_V1 envelope (prefixed by
+ * the remember summary, which the parser tolerates). The确认卡片 must be
+ * REACHABLE from that call too: this predicate opens the distill-group
+ * rendering to it (the confirm action is data-driven — onDistillConfirm takes
+ * only the entries — so no other wiring changes).
+ */
+export function isDistillCapableActivity(toolName: string | undefined, content: string | undefined): boolean {
+  if (isDistillSuggestToolName(toolName)) return true
+  if (toolName === 'update_user_preferences' || toolName === 'mcp__session__update_user_preferences') {
+    return typeof content === 'string' && content.includes('"marker"') && content.includes('PC_DISTILL_SUGGESTIONS_V1')
+  }
+  return false
 }

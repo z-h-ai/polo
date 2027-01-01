@@ -8,6 +8,9 @@ export * from './follow-up-helpers'
 
 // Components
 export { TurnCard, ResponseCard, SIZE_CONFIG, ActivityStatusIcon, type TurnCardProps, type ResponseCardProps, type ActivityItem, type ActivityStatus, type ResponseContent, type TodoItem } from './TurnCard'
+// POO-260 U-C6/U-C12 先位: the memory notice + references rows.
+export { MemoryNoticeLine, type MemoryNoticeLineProps } from './MemoryNoticeLine'
+export { MemoryReferencesLine, type MemoryReferenceItem, type MemoryReferencesLineProps } from './MemoryReferencesLine'
 export { InlineExecution, mapToolEventToActivity, type InlineExecutionProps, type InlineExecutionStatus, type InlineActivityItem } from './InlineExecution'
 export { TurnCardActionsMenu, type TurnCardActionsMenuProps } from './TurnCardActionsMenu'
 export { SessionViewer, type SessionViewerProps, type SessionViewerMode } from './SessionViewer'

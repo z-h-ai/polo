@@ -176,6 +176,8 @@ export function handleTextComplete(
       isIntermediate: event.isIntermediate,
       turnId: event.turnId,
       parentToolUseId: event.parentToolUseId,
+      // POO-260 U-C12（批 3 复查 P1-2）：注入集落消息——实时会话与重载同面。
+      ...(event.memoryReferences ? { memoryReferences: event.memoryReferences } : {}),
       // Overwrite text_delta's Date.now() with main process monotonic timestamp
       // This ensures reload order matches live order
       ...(event.timestamp ? { timestamp: event.timestamp } : {}),
@@ -207,6 +209,8 @@ export function handleTextComplete(
     isIntermediate: event.isIntermediate,
     turnId: event.turnId,
     parentToolUseId: event.parentToolUseId,
+    // POO-260 U-C12（批 3 复查 P1-2）：race 分支同样落注入集。
+    ...(event.memoryReferences ? { memoryReferences: event.memoryReferences } : {}),
   }
 
   // Only update lastMessageAt for final (non-intermediate) messages

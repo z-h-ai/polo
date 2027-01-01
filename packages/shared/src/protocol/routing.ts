@@ -724,6 +724,26 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.insight.START,
   RPC_CHANNELS.insight.CANCEL,
   RPC_CHANNELS.insight.PROGRESS,
+  // POO-260 U-C11: the personal-memory manage page family — the trusted Admin
+  // session is derived Main-side on every call (never from renderer args) and
+  // the visibility gate reads Main-owned storage, so the whole family is
+  // LOCAL_ONLY like the insight block above it.
+  RPC_CHANNELS.memory.VISIBILITY,
+  RPC_CHANNELS.memory.CAPABILITIES,
+  RPC_CHANNELS.memory.GET_SETTINGS,
+  RPC_CHANNELS.memory.UPDATE_SETTINGS,
+  RPC_CHANNELS.memory.LIST_ENTRIES,
+  RPC_CHANNELS.memory.ENTRY_DETAIL,
+  RPC_CHANNELS.memory.UPDATE_ENTRY,
+  RPC_CHANNELS.memory.TRASH_ENTRY,
+  RPC_CHANNELS.memory.RESTORE_ENTRY,
+  RPC_CHANNELS.memory.RESTORE_ENTRY_VERSION,
+  RPC_CHANNELS.memory.LIST_HISTORY,
+  RPC_CHANNELS.memory.TRASH_HISTORY,
+  RPC_CHANNELS.memory.RESTORE_HISTORY,
+  RPC_CHANNELS.memory.LIST_SUPPRESSIONS,
+  RPC_CHANNELS.memory.RELEASE_SUPPRESSION,
+  RPC_CHANNELS.memory.LIST_ORGANIZE_RUNS,
 
   // productSpace — device-local space selection state and the local runtime
   // execution gate (active executions live on the local session runtime)

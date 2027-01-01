@@ -82,6 +82,9 @@ export {
   type InlineExecutionProps,
   type InlineExecutionStatus,
   type InlineActivityItem,
+  type MemoryNoticeLineProps,
+  type MemoryReferenceItem,
+  type MemoryReferencesLineProps,
 } from './components/chat'
 
 // Markdown
@@ -390,6 +393,7 @@ export {
 
 // Turn utilities (pure functions)
 export * from './components/chat/turn-utils'
+export { MemoryNoticeLine, MemoryReferencesLine } from './components/chat'
 
 // Icons
 export {

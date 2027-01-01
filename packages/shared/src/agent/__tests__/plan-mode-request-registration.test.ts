@@ -32,6 +32,7 @@ describe('request_plan_mode backend registration (POO-566 D4)', () => {
     const armed = registeredTools(
       getSessionScopedTools(PMR_SESSION, '/tmp/pmr-workspace', undefined, undefined, undefined, {
         allowPlanModeRequest: true,
+        allowMemoryTools: false,
       }),
     );
     expect(armed[REQUEST_PLAN_MODE_TOOL_NAME]).toBeDefined();
@@ -68,6 +69,7 @@ describe('request_plan_mode backend registration (POO-566 D4)', () => {
       allowChatFileSend: false,
       allowPlanModeRequest: false,
       allowPoloCapabilities: false,
+      allowMemoryTools: false,
       renderUiCatalogKey: '',
       // POO-614: the roster key part (delegate unarmed in this fixture → '').
       officialSubAgentsKey: '',

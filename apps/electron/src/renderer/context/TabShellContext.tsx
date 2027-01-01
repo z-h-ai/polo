@@ -22,6 +22,7 @@ import { settingsLeaveGuardAtom } from '@/atoms/settings-navigation'
 import {
   BUILTIN_APP_IDS,
   CONNECTOR_TAB_ID,
+  MEMORY_TAB_ID,
   HOME_TAB_ID,
   PAYMENT_CENTER_TAB_ID,
   POLO_TAB,
@@ -164,7 +165,7 @@ interface TabShellProviderProps {
  * ephemeral webapp fields are stripped on both boundaries too.
  */
 function stripEmbeddedTabEphemeralState(tab: TabInstance): TabInstance {
-  if (tab.id !== PAYMENT_CENTER_TAB_ID && tab.id !== CONNECTOR_TAB_ID && !tab.adminConsole) return tab
+  if (tab.id !== PAYMENT_CENTER_TAB_ID && tab.id !== CONNECTOR_TAB_ID && tab.id !== MEMORY_TAB_ID && !tab.adminConsole) return tab
   const { url: _url, isLoading: _isLoading, ...rest } = tab
   return rest
 }
@@ -212,6 +213,9 @@ export function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabI
     // POO-486 U0: the connector market tab is the same shape of built-in
     // singleton (constant id, marker URL) — it keeps across restarts too.
     if (tab.id === CONNECTOR_TAB_ID) return true
+    // POO-260 U-C11: the memory manage page tab rides the same built-in
+    // singleton shape (constant id, marker URL) — keeps across restarts.
+    if (tab.id === MEMORY_TAB_ID) return true
     // POO-582 (HB-02): the brain library UI retired — a brain-library tab
     // persisted by a pre-POO-582 snapshot is dropped SILENTLY on restore
     // (upgrade cleanup; no error, no empty view). Every other tab keeps.
