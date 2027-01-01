@@ -481,7 +481,12 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
 
     // Clean up the live channel for the next test.
     await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
-  }, 30_000)
+    // POO-678 run5b 实录：用例级 30s 超时会结构性卡死本用例的两道 30s 观察窗
+    // （欢迎语 await＋messaging ready 轮询——均为裁决许可口径）——冷容器 spawn
+    // 停滞实测 >30s（run5b：welcome 桩已调用但透传 Promise 30s 未决、CLI 零输出；
+    // run4 同一调用 <1s resolve＝负载方差）。用例超时放宽 60s 纯机械适配观察窗，
+    // 断言面零变化。
+  }, 60_000)
 
   test('无主人不欢迎：outcome.owner 缺省 → 无 im-send；行保持无 owner', async () => {
     configure()
