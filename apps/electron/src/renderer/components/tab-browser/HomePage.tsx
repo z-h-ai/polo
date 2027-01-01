@@ -3129,9 +3129,10 @@ export function HomePage({ onEnterProject }: {
             ProjectMemberAvatarStack (22px faces + the SAME-SIZE circular +N
             badge, 2px surface rings). One member = one avatar, no badge (the
             +0 derivation clamps to 0 — the 拍板 assumption retires the old
-            文字门 for rows that carry members). NO fadeOnGroupHover: this
-            card's primary button is always visible and never swaps with the
-            stack. */}
+            文字门 for rows that carry members). The stack is RESIDENT here
+            too (POO-679 — it never hides on hover), and this card's primary
+            button is always visible beside it, so the two never swap places
+            or fight for the same spot. */}
             {spaceKind !== 'personal' && continueEntry.members?.length ? (
               <ProjectMemberAvatarStack
                 testId="home-continue-members"

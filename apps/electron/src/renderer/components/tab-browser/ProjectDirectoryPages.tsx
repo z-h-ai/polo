@@ -264,17 +264,23 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           {formatHomeLastSessionLine(facts.lastSession, continueNow, t, i18n.language)}
         </p>
       )}
-      <div className="mt-auto flex items-center justify-between gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
+      <div className="relative mt-auto flex items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
         {/* POO-679 (2026-12-31 用户拍板，取代 POO-430 Q7-A 悬停换位 — 权威
-        取代声明在 design-demos/polo-home-redesign/confirmation.md Q7 条目):
-        the LEFT cluster keeps the chats count with the member faces RESIDENT
-        beside it — the stack never hides on hover or keyboard focus (the
-        avatar context must survive the hover that decides entry). The 文字门
-        fallback (old backends, no preview) follows the stack to the same
-        left spot. min-w-0 lets the chats text truncate before it can push
-        the faces or the button out of the row. */}
+        取代声明在 design-demos/polo-home-redesign/confirmation.md Q7 条目;
+        review-fix r1: 按钮回 footer 级 absolute，静止零占位 — 全 locale
+        都不换行不推挤). The LEFT cluster keeps the chats count with the
+        member faces RESIDENT beside it — the stack never hides on hover or
+        keyboard focus (the avatar context must survive the hover that
+        decides entry). The 文字门 fallback (old backends, no preview)
+        follows the stack to the same left spot. chats span and the 文字门
+        span carry truncate as a safety net so a very long count line can
+        never wrap or push the faces out of the row. zh fits at every grid
+        breakpoint unobstructed; en/de at the narrowest 3-col breakpoint may
+        have the hover-revealed button brush the +N badge edge (residual is
+        smaller than pre-card behaviour, which covered the chats text there)
+        — verify on real device at 1280×800 during acceptance. */}
         <div className="flex min-w-0 items-center gap-[6px]">
-          <span data-testid="home-project-chats">
+          <span data-testid="home-project-chats" className="min-w-0 truncate">
             {t('home.card.chatsCount', { count: facts.chatsCount })}
           </span>
           {spaceKind !== 'personal' && entry.members?.length ? (
@@ -286,19 +292,21 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
               badgeClassName="size-[22px]"
             />
           ) : spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
-            <span className="whitespace-nowrap">
+            <span className="min-w-0 truncate">
               {t('home.projects.memberCount', { count: entry.memberCount })}
             </span>
           )}
         </div>
-        {/* The right cluster is the resume button ALONE, ordinary in flow —
-        no absolute overlay, no pointer-events gating. It still only fades in
-        on card hover / keyboard focus (opacity-0 → group-hover:opacity-100),
-        occupying the free right corner without fighting the faces for space. */}
+        {/* The resume button floats at the footer's right edge as an
+        absolute overlay: zero footprint at rest (no row height, no squeezing
+        the left cluster in any locale), fading in only on card hover /
+        keyboard focus (opacity-0 → group-hover:opacity-100). The
+        pointer-events gate keeps the hidden button from intercepting clicks
+        meant for the faces/count until hover or focus makes it interactive. */}
         <button
           type="button"
           data-testid="home-project-resume"
-          className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+          className="absolute right-0 top-1/2 -translate-y-1/2 pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto inline-flex min-h-[24px] items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
           onClick={() => {
             handlers.onEnter(entry, facts.lastSession
               ? { targetSessionId: facts.lastSession.sessionId }

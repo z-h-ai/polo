@@ -471,18 +471,23 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(plainCard.textContent).toContain('2 位成员')
     // POO-679: the 文字门 fallback follows the stack to the LEFT cluster —
     // the same wrapper as the chats count, no longer beside the resume
-    // button in the old right swap container.
+    // button in the old right swap container. The 文字门 span carries
+    // truncate (review-fix r1) so a long count line can never wrap or push
+    // the rest of the row around.
     const plainGate = Array.from(plainCard.querySelectorAll('span'))
       .find(span => span.textContent?.includes('2 位成员'))
     const plainChats = plainCard.querySelector('[data-testid="home-project-chats"]')
     expect(plainGate).toBeTruthy()
     expect(plainChats).toBeTruthy()
     expect(plainGate!.parentElement).toBe(plainChats!.parentElement)
-    // 复验 P2 (POO-679 形态): the resume button is ordinary in flow on EVERY
-    // card — none of the retired same-spot overlay machinery exists anywhere.
+    expect(plainGate!.className).toContain('truncate')
+    // 复验 P2 (review-fix r1 形态): the resume button floats footer-level
+    // absolute on EVERY card — zero footprint at rest, pointer-events gated
+    // until hover/focus.
     const plainResume = plainCard.querySelector('[data-testid="home-project-resume"]')
-    expect(plainResume?.className).not.toContain('absolute')
-    expect(plainResume?.className).not.toContain('pointer-events-none')
+    expect(plainResume?.className).toContain('absolute')
+    expect(plainResume?.className).toContain('pointer-events-none')
+    expect(plainResume?.className).toContain('group-hover:pointer-events-auto')
   })
 
   it('POO-624 a·补) an EMPTY members array is not a preview — the 文字门 keeps counting (2 位成员), no stack', async () => {
@@ -496,7 +501,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(card('pj-empty').textContent).toContain('2 位成员')
   })
 
-  it('POO-679) 工作卡头像组常驻左簇：堆叠与「N 个对话」同侧、不随 hover/键盘聚焦隐藏（无 group-hover:opacity-0），resume 按钮独占右簇普通 in-flow（无 absolute/pointer-events 门、无 relative 同位容器），悬停浮现类保留、往返节点不换', async () => {
+  it('POO-679) 工作卡头像组常驻左簇：堆叠与「N 个对话」同侧同簇、DOM 顺序 chats→堆叠、不随 hover/键盘聚焦隐藏（无 group-hover:opacity-0），resume 按钮悬浮右缘（footer 级 absolute + pointer-events 门、静止零占位、footer 无 justify-between），悬停浮现类保留、往返节点不换', async () => {
     installProjectDirectory([
       projectSummary('pj-hover', '悬停项目', { memberCount: 5, members: r5MembersFixture() }),
     ], 'poo205-contract-r5')
@@ -514,22 +519,40 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // swap container (which the chats span was never inside).
     const chats = screen.getByTestId('home-project-chats')
     expect(stack.parentElement).toBe(chats.parentElement)
+    // DOM order inside the left cluster (review-fix r1 — order was never
+    // pinned before): the chats count first, the faces immediately after.
+    expect(chats.nextElementSibling).toBe(stack)
+    // The chats span carries truncate — the long-line safety net that keeps
+    // the count from wrapping or squeezing the faces.
+    expect(chats.className).toContain('truncate')
     // RESIDENT: the stack never hides on card hover or keyboard focus —
     // both swap classes are gone from the stack root. The avatar context
     // must survive the very hover that decides whether to enter.
     expect(stack.className).not.toContain('group-hover:opacity-0')
     expect(stack.className).not.toContain('group-focus-within:opacity-0')
-    // The resume button owns the right cluster ALONE, ordinary in flow —
-    // none of the old same-spot overlay machinery (absolute positioning,
-    // pointer-events gating) rides on it, and its container is the footer
-    // itself, not the retired relative swap zone.
-    expect(resume.className).not.toContain('absolute')
-    expect(resume.className).not.toContain('pointer-events-none')
-    expect(resume.className).not.toContain('pointer-events-auto')
+    // The resume button floats at the footer's RIGHT EDGE as a footer-level
+    // absolute overlay (review-fix r1 — the in-flow button squeezed the
+    // left cluster out in long-label locales): zero footprint at rest, and
+    // pointer-events gated so the hidden button cannot intercept clicks
+    // meant for the faces/count until card hover / keyboard focus.
+    expect(resume.className).toContain('absolute')
+    expect(resume.className).toContain('right-0')
+    expect(resume.className).toContain('pointer-events-none')
+    expect(resume.className).toContain('group-hover:pointer-events-auto')
+    expect(resume.className).toContain('group-focus-within:pointer-events-auto')
     expect(resume.parentElement).toBe(chats.parentElement!.parentElement)
-    expect(resume.parentElement?.className).not.toContain('relative')
+    // The footer is the button's relative positioning context — and it no
+    // longer runs justify-between: the left cluster owns the whole row,
+    // the absolute button takes no flex slot in it.
+    expect(resume.parentElement?.className).toContain('relative')
+    expect(resume.parentElement?.className).not.toContain('justify-between')
+    // Footer DOM order: the left cluster (the chats count's wrapper) is the
+    // FIRST child; the absolute button trails as the last child, occupying
+    // no flex slot beside the cluster.
+    expect(resume.parentElement!.firstElementChild).toBe(chats.parentElement)
+    expect(resume.parentElement!.lastElementChild).toBe(resume)
     // The hover float itself stays: opacity-0 → group-hover/group-focus-within
-    // fade-in, and min-h keeps the in-flow row from collapsing.
+    // fade-in; min-h keeps the floating button's hit area from collapsing.
     expect(resume.className).toContain('opacity-0')
     expect(resume.className).toContain('group-hover:opacity-100')
     expect(resume.className).toContain('group-focus-within:opacity-100')
