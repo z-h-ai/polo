@@ -206,6 +206,16 @@ const OUTBOUND_TEXT_PREFIX_CHARS = 16
  */
 const DELIVERY_ROUTE_TTL_MS = 24 * 60 * 60 * 1000
 
+/**
+ * POO-666 U8 立证修复（2027-01-01 真机实证）：新会话首条消息的 complete 扇出与
+ * front-desk landing 的路由注册存在竞态——landing 判定（judge 回调可秒级超时后
+ * 回落）慢于回合完成时，complete 以零投递目标扇出、回复静默蒸发，而 ①A 引导句
+ * 因 lastChatOrigins 由同一次迟到注册写入也静默不发。真机观测路由在 complete
+ * 之后 ~9ms 注册。本值是重派发前的等待：覆盖观测延迟，又不拖慢真正无目标的
+ * 引导路径多少。
+ */
+const UNBOUND_COMPLETE_RETRY_MS = 1_500
+
 /** One in-flight reply-delivery route (R2 B2). */
 interface DeliveryRoute {
   sessionId: string
@@ -238,6 +248,11 @@ export class MessagingGateway {
   private readonly lastChatOrigins = new Map<string, { platform: PlatformType; channelId: string; threadId?: number; at: number }>()
   /** Sessions already told how placement works — once each, never a nag. */
   private readonly guidedUnboundSessions = new Set<string>()
+  /**
+   * POO-666 U8 立证修复：complete 以零目标扇出且聊天标记在手时，等待 landing
+   * 路由注册的**在途重派发**（每会话至多一次；防 landing 永不注册时无限重试）。
+   */
+  private readonly unboundCompleteRetries = new Set<string>()
   /**
    * R3 P1: sessions whose last settlement was a PAUSE (计划送审/授权请求/
    * 结构化提问 — SessionManager emits `complete` for these too). The next
@@ -1681,6 +1696,27 @@ export class MessagingGateway {
     // R2 B2: user bindings + ephemeral delivery routes (parallel tasks).
     const targets = this.fanOutTargets(event)
     if (targets.length === 0) {
+      // POO-666 U8 立证修复：complete 以零目标扇出且该会话尚未重派发过 → 延迟
+      // UNBOUND_COMPLETE_RETRY_MS 原样重派发。真机实证（run1b）：front-desk
+      // landing 的路由注册与回合完成竞态（landing 判定秒级超时回落时晚 ~9ms），
+      // 回复静默蒸发且 ①A 引导句因 lastChatOrigins 同样未注册而静默——注意
+      // 不能拿 sessionsInChatTurn 当门槛：它与路由**同时**注册，竞态窗口里恰恰
+      // 是未武装的。桌面会话的零目标 complete 也会多走一次 1.5s 后的空扇出，
+      // 终态与原路径一致（无害）；真竞态则路由已就位、回复正常投递。
+      if (event.type === 'complete' && !this.unboundCompleteRetries.has(event.sessionId)) {
+        this.unboundCompleteRetries.add(event.sessionId)
+        this.log.info('zero-target complete — deferring re-dispatch for landing route', {
+          event: 'unbound_complete_retry',
+          sessionId: event.sessionId,
+        })
+        setTimeout(() => {
+          // 旗标在重派发**之后**才清：派发体里零目标分支要看到它已用过，
+          // 才会走引导/清理而不是再次推迟（否则无限循环）。
+          this.onSessionEvent(RPC_CHANNELS.sessions.EVENT, {} as Parameters<MessagingGateway['onSessionEvent']>[1], event)
+          this.unboundCompleteRetries.delete(event.sessionId)
+        }, UNBOUND_COMPLETE_RETRY_MS)
+        return
+      }
       this.maybeSendUnboundGuidance(event)
       // P3-d (复审修复): the early return below SKIPS the complete-branch
       // cleanup — the in-chat-turn marker must still die WITH the turn's own

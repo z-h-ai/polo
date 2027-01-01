@@ -549,6 +549,9 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
 
   const UNBOUND_GUIDANCE = '这条回复还没落到具体会话。请先回复上面的数字选择放哪儿，再继续对话。'
   const settle = () => new Promise(resolve => setTimeout(resolve, 30))
+  // POO-666 U8: 零目标 complete 现在先走一次 UNBOUND_COMPLETE_RETRY_MS（1.5s）的
+  // 重派发，引导句在重派发仍未命中时才发——需要跨过重试窗口的 settle。
+  const settleAfterRetry = () => new Promise(resolve => setTimeout(resolve, 1800))
 
   test('①A 兜底: 落会话登记过标记的零目标 complete → 引导句恰一次（路由重新登记即重新武装）', async () => {
     const deps = makeManagedDeps({
@@ -563,14 +566,16 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
     // the ONE fixed guidance line goes to the chat origin instead.
     pokeDeliveryRoutesAway(gateway, 'sess-lost')
     gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-lost' } as never)
-    await settle()
+    // 首个零目标 complete 先重派发（1.5s）；重派发仍未命中 → 引导句恰一次。
+    await settleAfterRetry()
     const guidance = adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)
     expect(guidance).toHaveLength(1)
     expect(guidance[0]!.channelId).toBe('ENCRYPTED::owner')
 
-    // 每条丢失的回复提示一次 — a repeat stays silent (marker consumed).
+    // 每条丢失的回复提示一次 — a repeat stays silent (marker consumed；第二次
+    // complete 也先走一轮重派发，跨过窗口后仍静默).
     gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-lost' } as never)
-    await settle()
+    await settleAfterRetry()
     expect(adapter.sends.filter(s => s.text === UNBOUND_GUIDANCE)).toHaveLength(1)
   })
 
