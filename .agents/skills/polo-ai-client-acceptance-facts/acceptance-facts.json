@@ -10,16 +10,27 @@
     "source": "local-file",
     "path": "环境变量 POLO_ACCEPTANCE_ACCOUNTS_FILE，未设时是 ~/.polo-acceptance/accounts.json",
     "available_profiles": {
-      "accounts.json": ["enterprise", "personal"],
-      "accounts.obs358-local.json": ["obs358 本机专用"],
-      "accounts.obs358-staging.json": ["obs358 预发专用"],
-      "accounts.production.json": ["生产档案（生产登录属红单前置，非必要不用）"]
+      "accounts.json": [
+        "enterprise",
+        "personal"
+      ],
+      "accounts.obs358-local.json": [
+        "obs358 本机专用"
+      ],
+      "accounts.obs358-staging.json": [
+        "obs358 预发专用"
+      ],
+      "accounts.production.json": [
+        "生产档案（生产登录属红单前置，非必要不用）"
+      ]
     },
     "format": "JSON：schema_version 恒为 1；accounts 下各档案含 identifier 与 password；文件权限 0600"
   },
   "required_processes": [],
   "login": {
-    "client_modes": ["browser"],
+    "client_modes": [
+      "browser"
+    ],
     "automated_command": "apps/electron/e2e/live-admin/login.ts --account <档案> --instance <N> --instance-root <根> --evidence-dir <目录>",
     "real_admin_default": "全自动：内部走 browser-login-real 的 approve 场景（验收浏览器里密码预登录 + consent 批准），不需要人",
     "manual_flag": "--manual（真实地址实例才等真人确认；验收不用）",
@@ -31,30 +42,74 @@
   "journeys": {
     "login": {
       "tier": "core",
-      "entrypoints": ["admin:desktopLoginInit", "admin:desktopLoginPoll"],
+      "entrypoints": [
+        "admin:desktopLoginInit",
+        "admin:desktopLoginPoll"
+      ],
       "note": "客户端自 v0.73.0（POO-401）只有浏览器授权登录；admin:login 仅为旧服务端兼容保留，登录界面不再调用"
     },
-    "skill-import": { "tier": "core", "entrypoints": ["pskill:importFromLocal"] },
-    "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] },
-    "apps-refactor": { "tier": "core", "entrypoints": ["genui:generate_app", "genui:render_ui"] },
-    "feishu-fullchain": { "tier": "core", "entrypoints": ["connectors.CONNECT", "connectors.DISCONNECT", "connectors.CLAIM_CODE"], "note": "POO-666 飞书全链旅程（2026-12-31）：新建机器人/选已有两路＋网页版聊天闭环＋自动清理；入口 apps/electron/e2e/poo666-fullchain/run.mjs，说明与红线见 SKILL.md §18、配方 client-driving.md §9/§10" },
+    "skill-import": {
+      "tier": "core",
+      "entrypoints": [
+        "pskill:importFromLocal"
+      ]
+    },
+    "project-files": {
+      "tier": "core",
+      "entrypoints": [
+        "pc:uploadFile"
+      ]
+    },
+    "apps-refactor": {
+      "tier": "core",
+      "entrypoints": [
+        "genui:generate_app",
+        "genui:render_ui"
+      ]
+    },
+    "feishu-fullchain": {
+      "tier": "core",
+      "entrypoints": [
+        "connectors.CONNECT",
+        "connectors.DISCONNECT",
+        "connectors.CLAIM_CODE"
+      ],
+      "note": "POO-666 飞书全链旅程（2026-12-31）：新建机器人/选已有两路＋网页版聊天闭环＋自动清理；入口 apps/electron/e2e/poo666-fullchain/run.mjs，说明与红线见 SKILL.md §18、配方 client-driving.md §9/§10"
+    },
     "note": "可执行用例在 apps/electron/e2e/live-admin/journeys/（2026-12-24 已有 26 个文件）；已发布内容 48 条用例册见 SKILL.md 第 7 节，跨卡台账落点由验收基线线定"
   },
   "change_kinds": [
     {
       "kind": "client-config",
-      "include": ["packages/shared/src/config/**", "apps/electron/resources/config-defaults.json"],
-      "requires_dimensions": ["升级与兼容", "部署形态"]
+      "include": [
+        "packages/shared/src/config/**",
+        "apps/electron/resources/config-defaults.json"
+      ],
+      "requires_dimensions": [
+        "升级与兼容",
+        "部署形态"
+      ]
     },
     {
       "kind": "ipc-channel",
-      "include": ["packages/shared/src/protocol/channels.ts", "apps/electron/src/transport/channel-map.ts", "apps/electron/src/preload/**"],
-      "requires_dimensions": ["权限与隔离"]
+      "include": [
+        "packages/shared/src/protocol/channels.ts",
+        "apps/electron/src/transport/channel-map.ts",
+        "apps/electron/src/preload/**"
+      ],
+      "requires_dimensions": [
+        "权限与隔离"
+      ]
     },
     {
       "kind": "main-process",
-      "include": ["apps/electron/src/main/index.ts", "packages/server-core/src/handlers/**"],
-      "requires_dimensions": ["部署形态"]
+      "include": [
+        "apps/electron/src/main/index.ts",
+        "packages/server-core/src/handlers/**"
+      ],
+      "requires_dimensions": [
+        "部署形态"
+      ]
     },
     {
       "kind": "home-path",
@@ -66,18 +121,25 @@
         "packages/shared/src/interceptor-common.ts",
         "packages/server-core/src/services/privileged-execution-broker.ts"
       ],
-      "requires_dimensions": ["权限与隔离", "部署形态"]
+      "requires_dimensions": [
+        "权限与隔离",
+        "部署形态"
+      ]
     }
   ],
   "known_gaps": [
     {
       "item": "预发项目文件那组配置是否补齐未复核（12-08 记录缺失）",
-      "blocks": ["project-files"],
+      "blocks": [
+        "project-files"
+      ],
       "until": "复核预发配置后更新本条，以 polo-admin 的验收事实为准"
     },
     {
       "item": "staging 无短信通道：新用户手机注册链路（含验证码下发）无法在预发验证",
-      "blocks": ["new-user-onboarding"],
+      "blocks": [
+        "new-user-onboarding"
+      ],
       "until": "staging 接入测试短信通道或种码等价方案"
     },
     {
@@ -89,6 +151,11 @@
       "item": "钥匙串 Safe Storage 条目是否按 POLO_AI_APP_NAME 隔离——已部分实证（POO-587 run-2）：打包验收实例（POLO_AI_APP_NAME=\"Polo AI Acceptance <N>\" + 隔离 env）完成一次真实 staging 登录后 login keychain 零新增条目（dump-keychain 前后 diff 为空；四个候选名 find-generic-password 均 not found），登录态走实例目录 credentials/credentials.enc（POLO_AI_SHARED_CREDENTIALS_DIR 指向实例目录）与 config.json，完全不落真实钥匙串；真实 app 侧的 Safe Storage 条目命名隔离仍待专项核实",
       "blocks": [],
       "until": "对真实 app（日常在用那份，POLO_AI_APP_NAME 未设）专项核实 Safe Storage 条目命名后更新 SKILL.md 第 5 节"
+    },
+    {
+      "kind": "fixture-rotation",
+      "date": "2027-01-01",
+      "entry": "固定验收机器人换任：旧 cli_abbe6d2b02235cea（悟知的飞书 CLI）已在租户删除（详情页孤儿渲染/CLI 20069/清单缺席三证一致），由新固定机器人 cli_abbd993edf385be5（Polo 验收专用机器人，POO-666 U8 经新建路重建＋夹具①回采接任，bot/user 双 ready，凭据滚动至 2027-01-08）接任；--fixed-bot 参数值同步改为「Polo 验收专用机器人」"
     }
   ]
 }
