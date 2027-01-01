@@ -12,7 +12,7 @@ import { execSync } from 'node:child_process'
 import { LiveAdminError, resolveInstanceDir } from '../../live-admin/launch.ts'
 import { connectorCliPathFor, resolveConnectorIdentitiesDir } from '../../live-admin/connector-identity-paths.ts'
 import { clickAt, evaluate, listTargets, sleep, type CdpClient, type CdpSession } from '../../live-admin/cdp.ts'
-import { runPreflight } from '../../../../../scripts/e2e-preflight.ts'
+import { isWow2Self, runPreflight } from '../../../../../scripts/e2e-preflight.ts'
 import {
   attachAuthWindow,
   authPageFn,
@@ -205,11 +205,18 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       ports: [],
       requireModels: [],
       // POO-680 U1：执行位（wow2-host）由起跑位预检裁决；旅程侧注入良性 stub——
-      // 不重复 ssh 探测、永不因本项 blocked，preflight.json 如实记录 stub 口径。
-      wow2Host: async () => ({
-        host: 'local',
-        detail: 'host=local fallback=旅程侧良性 stub（执行位由起跑位预检裁决，本旅程不重复探测）',
-      }),
+      // 不重复 ssh 探测、永不因本项 blocked；但按自识别口径如实记录执行位
+      // （在 wow2 上跑旅程记录 wow2(self)，preflight.json 不出现失实的 local）。
+      wow2Host: async () =>
+        isWow2Self()
+          ? {
+              host: 'wow2',
+              detail: 'host=wow2(self) probe skipped=旅程侧自识别口径（执行位由起跑位预检裁决，本旅程不重复探测）',
+            }
+          : {
+              host: 'local',
+              detail: 'host=local fallback=旅程侧良性 stub（执行位由起跑位预检裁决，本旅程不重复探测）',
+            },
     })
     writeFileSync(paths.preflightFile, `${JSON.stringify(report.items, null, 2)}\n`, { mode: 0o600 })
     const blocked = report.items.filter((i) => i.status === 'blocked')
