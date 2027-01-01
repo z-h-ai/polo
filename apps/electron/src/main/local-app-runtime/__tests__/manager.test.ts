@@ -10,6 +10,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rm,
   stat,
   symlink,
@@ -67,7 +68,14 @@ async function waitForProcessExit(pid: number, timeoutMs = 5_000): Promise<boole
 }
 
 beforeEach(async () => {
-  testRoot = await mkdtemp(join(tmpdir(), 'polo-local-app-test-'))
+  // realpath 归一（macOS /var/folders → /private/var/folders）：uv ≥0.14 激活
+  // venv 时会对 UV_PROJECT_ENVIRONMENT 做 canonicalize（run 53165286452 macos
+  // 腿实钉：子进程 PATH 头是 /private/var 形态，而产品按 mkdtemp 原样传
+  // /var/folders，「Host PATH must remain intact」字节断言在两种形态间劈叉）；
+  // 旧版 uv 原样透传。fixture 先把 testRoot 归一成 canonical 形态，产品交给
+  // uv 的值两种 uv 行为下字节一致，PATH 断言无需放宽。Linux 上 realpath 恒等，
+  // 行为零变化。
+  testRoot = await realpath(await mkdtemp(join(tmpdir(), 'polo-local-app-test-')))
 })
 
 afterEach(async () => {

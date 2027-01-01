@@ -111,9 +111,15 @@ describe('sandbox-env', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'sandbox-env-node-'));
     createdDirs.push(dataDir);
 
+    // 前置补全：baseEnv 显式受控（release-gate runner 的 setup-uv 会全局导出
+    // UV_CACHE_DIR，run 53165286452 portable 腿实钉）。缺省回落 process.env 时
+    // 「不添加」断言会被宿主环境击穿——node 分支本就不该动这三个变量，宿主值
+    // 属透传而非添加，与被测语义无关，故夹具自己给定基线。
     const env = createScriptRuntimeEnv({
       language: 'node',
       dataDir,
+    }, {
+      PATH: '/bin',
     });
 
     expect(env.TMPDIR).toBe(join(dataDir, '.tmp'));

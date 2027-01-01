@@ -50,6 +50,19 @@ const LOCAL_CALLBACKS = new Set([
   // POO-565 U8: the plan-mode confirmation state machine is host-owned and
   // desktop-eligibility-gated (unattended entries decline without a record).
   'agent.onPlanModeRequested', 'onPlanModeRequested',
+  // POO-260 U-C13: the personal-memory channel's per-space switch is a local
+  // registry fact (fail-closed read, no cross-session/business surface) that
+  // every CLI turn evaluates via the memory funnel eligibility — same class
+  // as backend.canonicalSkills.allowLocalSkills.
+  // POO-679 hotfix: the probe surfaces under TWO guard names — the SessionManager
+  // callback inventory layer asserts its literal `self.memoryChannelActive` and
+  // the registry wrapper asserts `${sessionId}.memoryChannelActive` (normalized
+  // to the bare name). Whitelisting only the bare name still let the packaged
+  // POO-14 headless run die at startup with CLI_CALLBACK_UNSUPPORTED
+  // (self.memoryChannelActive). The body itself stays fail-closed: a CLI session
+  // has no trusted scope, so isMemoryChannelEffective answers false and the
+  // memory tools simply stay unrendered.
+  'memoryChannelActive', 'self.memoryChannelActive',
 ])
 
 function freezeTree<T>(value: T): T {
