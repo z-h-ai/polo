@@ -652,6 +652,12 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(chats.parentElement?.className).toContain('min-h-[22px]')
     // Real session present → the SHORTENED resume label (POO-679 r2).
     expect(resume.textContent).toBe('继续')
+    // review-fix r5: the placeholder mirrors the button's t() ternary —
+    // this fixture's REAL session pins the resume branch («继续»). The
+    // structural case above covers only the start branch, so a placeholder
+    // stuck on the start label would still pass it (mutation m13 blind
+    // spot).
+    expect(resume.previousElementSibling?.textContent).toBe('继续')
   })
 
   it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {
