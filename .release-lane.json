@@ -1,7 +1,7 @@
 {
   "version": 1,
   "enabled": true,
-  "cloud_gate": "shadow",
+  "cloud_gate": "enforce",
   "cloud_gate_backend": "cnb",
   "auto_deploy": false,
   "online_version": [
