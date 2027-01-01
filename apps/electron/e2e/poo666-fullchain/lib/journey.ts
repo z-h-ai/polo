@@ -446,7 +446,7 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
         // U8 活页实证：scope-authorization 页吃合成冒泡点击不生效（06 记「已点」而
         // 页面不动）——取按钮中心走真实 Input 鼠标点击。
         const rect = await evalOn(auth, authPageFn('authorizeButtonRect'))
-        if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number') {
+        if (rect.ok === true && typeof rect.x === 'number' && typeof rect.y === 'number' && rect.covered !== true) {
           await clickAt(auth, rect.x, rect.y)
           clicked = true
           clickedLabel = String(rect.label ?? '')

@@ -206,8 +206,15 @@ const AUTHORIZE_BUTTON_RECT_SRC = `(function(args){
 ${AUTH_HELPERS_SRC}
   var btn = __buttonByText(${JSON.stringify([...AUTH_CONSENT_WORDS])});
   if (!btn) return __fail('authorize_button_not_found', document.body);
+  // U8 活页实证第二轮：权限列表很长，按钮常在视口外——先滚到按钮再取中心；
+  // 落点被遮挡（elementFromPoint 不在按钮内）时如实回报，调用方不盲点。
+  try { btn.scrollIntoView({ block: 'center' }); } catch (e) {}
   var r = btn.getBoundingClientRect();
-  return { ok:true, selectorVersion:__VER, x:r.x+r.width/2, y:r.y+r.height/2, label:__text(btn).trim().slice(0,24) };
+  var x = r.x + r.width / 2, y = r.y + r.height / 2;
+  var hit = null;
+  try { hit = document.elementFromPoint(x, y); } catch (e) {}
+  var covered = !(hit === btn || btn.contains(hit) || (hit && hit.contains(btn)));
+  return { ok: true, selectorVersion: __VER, x: x, y: y, covered: covered, label: __text(btn).trim().slice(0, 24) };
 })`
 
 /** 创建页上的「选择已有应用」入口（ACC-02 固定验收机器人路）。 */
