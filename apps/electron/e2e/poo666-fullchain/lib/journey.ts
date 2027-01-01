@@ -660,6 +660,12 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
 
   const stepDisconnectBot = async (): Promise<ScriptStepOutcome> => {
     const { main } = await runtime()
+    // 续跑容忍（run1b 实证）：重做 chat-verify 后卡片可能已经 idle（上一轮断开
+    // 已成功）——idle 即断开目标已达成，如实记录而非再 hover 失败。
+    const card = await readCardStatus(main)
+    if (card.status === 'idle') {
+      return { checks: [makeCheck('13', 'test_bot_disconnected', true, '卡片已 idle（断开在先前轮次完成，续跑容忍）')] }
+    }
     const r = await disconnectInProduct(main)
     return { checks: [makeCheck('13', 'test_bot_disconnected', r.ok, r.detail)] }
   }

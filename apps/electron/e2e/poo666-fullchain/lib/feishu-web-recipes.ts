@@ -378,6 +378,24 @@ export function parseChatSnapshot(raw: unknown): ChatSnapshot | null {
   }
 }
 
+function normalizeMessages(rawMessages: unknown[]): ChatSnapshot | null {
+  const messages: SnapshotMessage[] = []
+  for (const m of rawMessages) {
+    if (!m || typeof m !== 'object') return null
+    const mm = m as Record<string, unknown>
+    if (mm.sender !== 'me' && mm.sender !== 'bot') return null
+    messages.push({
+      idx: typeof mm.idx === 'number' ? mm.idx : messages.length,
+      sender: mm.sender,
+      text: typeof mm.text === 'string' ? mm.text : '',
+      hasImage: mm.hasImage === true,
+      quoteText: typeof mm.quoteText === 'string' ? mm.quoteText : '',
+      reactions: Array.isArray(mm.reactions) ? mm.reactions.map(String) : [],
+    })
+  }
+  return { messages }
+}
+
 /** 回复首行是否带来源行（` › ` 分隔符；「回复带来源行」在飞书侧 DOM 快照上验）。 */
 export function firstLineHasSourceLine(text: string): boolean {
   const firstLine = text.split('\n', 1)[0] ?? ''
