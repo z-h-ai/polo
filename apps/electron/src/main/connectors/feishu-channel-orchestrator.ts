@@ -1111,11 +1111,12 @@ export class FeishuChannelOrchestrator {
         // platform + messageId 两个都带）。
         return { platform: 'lark' as const, messageId: sent.messageId ?? `local-${Date.now()}` }
       },
-      // POO-516 修复轮（P1-9）: the feishu bot text renders the poloai://
-      // deep link as a clickable URL — declare the capability so the 来源行
-      // ships its linkUrl (the renderer gates the markdown form on it; a
-      // link-less adapter would silently drop the V9 deep link forever).
-      outboundLinks: true,
+      // POO-666 U8 立证修复（run3 A/B 实证）：不再声明 outboundLinks——
+      // rich/--markdown POST 消息在飞书网页端渲染为空气泡（服务端收帖成功、
+      // msg_type=post，网页端零正文；纯文本 --text 全部正常渲染）。来源行
+      // 回退纯文本形态（poloai:// 链接以文本呈现）。rich POST 的网页渲染
+      // 修复后可再单独恢复该声明（ROUTE-17 的可点击深链接特性）。
+      // outboundLinks: true,
       // POO-664 U3: the processing-feedback surface (Typing 表情 on the
       // user's message, CrossMark on failure). Lazy ctx — the channel's own
       // ctx with ensureEnv (a rebuilt temp entry never dangles mid-flight).
