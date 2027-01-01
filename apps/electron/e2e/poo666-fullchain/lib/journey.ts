@@ -153,6 +153,18 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
     return ctx
   }
 
+  /**
+   * U8 校准（run1b 实证）：渲染进程 reload 会替换页面 target——进程内旧 main 会话
+   * 死亡（eval 恒 false/抛错），必须按 session.json 重连。长脚本步（select-existing）
+   * 在 reload 自愈后调用。
+   */
+  const reattachMain = async (): Promise<void> => {
+    const instanceDir = resolveInstanceDir(opts.repoRoot, opts.instance, opts.instanceRoot)
+    const session = readSessionInfo(instanceDir)
+    const connected = await connectMain(session)
+    ctx = { ...connected, instanceDir, configDir: join(instanceDir, 'config') }
+  }
+
   const evalOn = async (session: CdpSession, source: string): Promise<Record<string, unknown>> =>
     await evaluate<Record<string, unknown>>(session, source).catch((error: unknown) => ({
       ok: false,
@@ -758,10 +770,19 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   }
 
   const stepSelectExisting = async (): Promise<ScriptStepOutcome> => {
-    const { cdp, main } = await runtime()
+    const { cdp } = await runtime()
     if (!opts.fixedBot) return fail(2, '选已有路需要 --fixed-bot <固定验收机器人显示名>')
     const checks: CheckRecord[] = []
-    await clickConnectPlus(main)
+    // clickConnectPlus 的可见性自愈会 reload 渲染进程——reload 替换页面 target，
+    // 进程内旧 main 会话死亡。先试旧会话；失败则按 session.json 重连后重试一次。
+    try {
+      await clickConnectPlus(main)
+    } catch {
+      await reattachMain()
+      const fresh = (await runtime()).main
+      await clickConnectPlus(fresh)
+    }
+    const main = (await runtime()).main
     const exclude = await mainTargetId()
     const auth = await attachAuthWindow(cdp, { excludeTargetIds: exclude ? [exclude] : [], timeoutMs: 60_000 })
     const deadline = Date.now() + 60_000
