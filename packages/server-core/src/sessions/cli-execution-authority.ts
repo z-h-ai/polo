@@ -50,6 +50,11 @@ const LOCAL_CALLBACKS = new Set([
   // POO-565 U8: the plan-mode confirmation state machine is host-owned and
   // desktop-eligibility-gated (unattended entries decline without a record).
   'agent.onPlanModeRequested', 'onPlanModeRequested',
+  // POO-260 U-C13: the personal-memory channel's per-space switch is a local
+  // registry fact (fail-closed read, no cross-session/business surface) that
+  // every CLI turn evaluates via the memory funnel eligibility — same class
+  // as backend.canonicalSkills.allowLocalSkills.
+  'memoryChannelActive',
 ])
 
 function freezeTree<T>(value: T): T {
