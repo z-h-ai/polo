@@ -40,6 +40,34 @@ mock.module('electron', () => ({
   app: { getPath: (name: string) => join(TEMP_CONFIG_DIR, `mock-${name}`) },
 }))
 
+// POO-678 B方案（裁决 2027-01-02）：sendBotText 桩装——透传真实实现＋记录调用与
+// 返回 Promise。欢迎语发送是产品侧 fire-and-forget（feishu-channel-orchestrator
+// ③ 段 `void sendBotText(...)`，失败仅 warn 非致命，测试 logger 又是静默 stub），
+// CNB 容器三轮实录日志轮询无法归因（im-send 行 10s 从未落盘，本地四连绿含负载）。
+// 桩记录把「发出了一次」变成可直接 await 的断言面：先等记录到位（30s 上限），
+// 再 await 透传的真实发送 Promise——发送若真失败，这里以真实错误（spawn 原因）
+// 红出来，不掩盖；若 30s 内从未被调（欢迎语守卫在容器环境分歧），用例显式报
+// 「never invoked」＝真产品问题升级（转 A 方案重试裁决）。
+const feishuMessageChannelActual = await import('../connectors/feishu-message-channel')
+// bun 的 mock.module 原地改写已导入的命名空间对象——真函数必须在注册 mock 之前
+// 解引用捕获，否则桩调用时会经由被换掉的命名空间属性自递归（RangeError: Maximum
+// call stack size exceeded，首改实录）。
+const realSendBotText = feishuMessageChannelActual.sendBotText
+const welcomeSends: Array<{ openId: string; text: string; promise: Promise<unknown> }> = []
+mock.module('../connectors/feishu-message-channel', () => ({
+  ...feishuMessageChannelActual,
+  sendBotText: (
+    ctx: Parameters<typeof realSendBotText>[0],
+    openId: string,
+    text: string,
+    opts?: Parameters<typeof realSendBotText>[3],
+  ) => {
+    const promise = realSendBotText(ctx, openId, text, opts)
+    welcomeSends.push({ openId, text, promise })
+    return promise
+  },
+}))
+
 const {
   configureFeishuChannelOrchestrator,
   getFeishuChannelOrchestrator,
@@ -52,7 +80,7 @@ const {
   upsertConnectorInstance,
   removeConnectorInstance,
 } = await import('@polo-ai/shared/connectors/storage')
-const { connectorInstanceKey } = await import('@polo-ai/shared/connectors')
+const { connectorInstanceKey, CONNECTOR_PACKAGES } = await import('@polo-ai/shared/connectors')
 const { feishuHomeDirName, feishuHomeRootForTests } = await import('../connectors/feishu-driver')
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount, resetProductSpaceExecutionRegistryForTests } = await import('@polo-ai/server-core/runtime/product-space-executions')
 const { setTrustedProductSpaceAccountProvider } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
@@ -70,6 +98,11 @@ const bootResetReasons = (): string[] =>
 const ACCOUNT = 'acc-u7'
 const SPACE = 'space-u7'
 const WORKSPACE_ID = 'ws-u7'
+
+// POO-678 B方案：欢迎语内容断言面＝产品实际发送值的产品内唯一来源（connector
+// 目录的静态字面量，与 orchestrator 的 FEISHU_WELCOME 同源同值）。
+const FEISHU_WELCOME_EXPECTED =
+  CONNECTOR_PACKAGES.find((pkg) => pkg.id === 'feishu')?.components.messaging?.welcome ?? ''
 
 // ---------------------------------------------------------------------------
 // Doubles
@@ -372,6 +405,7 @@ beforeEach(() => {
   delete process.env.U7_CONSUME_EOF_DELAY
   delete process.env.FAKE_CONSUME_MODE
   diagRecords.length = 0
+  welcomeSends.length = 0
   currentPushes = []
 })
 
@@ -398,9 +432,23 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
     // start the channel the way the driver transfer would, via a REAL
     // FeishuMessageConsumer built by the orchestrator's startChannel.
     await orchestrator.handleFeishuConnected(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE }, CONNECTED_OUTCOME)
-    // The welcome's im spawn (and the channel consumer's own spawn) may lag
-    // under load — poll for the im-send line instead of a fixed sleep.
-    await eventuallyU7(() => readLog().split('\n').some(l => l.startsWith('im-send:')))
+    // POO-678 B方案（裁决 2027-01-02）：欢迎语改为直接 await 桩记录（30s 上限），
+    // 取代对 CLI 日志 `im-send:` 行的盲轮询——产品侧发送是 fire-and-forget，失败
+    // 仅静默 warn，轮询在 CNB 容器上无法归因。await 透传的真实发送 Promise：发送
+    // 失败＝以真实 spawn 错误红出来；30s 内从未被调＝「never invoked」显性升级。
+    try {
+      await eventuallyU7(() => welcomeSends.length >= 1, 30_000)
+    } catch {
+      throw new Error(
+        `POO-678 B: sendBotText never invoked within 30s — the welcome guard ` +
+        `(!hadOwnerBefore && channel && ownerIds && FEISHU_WELCOME) diverged in this environment; ` +
+        `welcomeSends=${JSON.stringify(welcomeSends.map(s => ({ openId: s.openId })))}`,
+      )
+    }
+    expect(welcomeSends).toHaveLength(1)
+    await welcomeSends[0]!.promise
+    expect(welcomeSends[0]!.openId).toBe('ou_owner')
+    expect(welcomeSends[0]!.text).toBe(FEISHU_WELCOME_EXPECTED)
 
     // Row merged: owner + messaging (POO-664 U5 行为变更: the consumer's
     // readiness now ALSO stamps the row honestly — the orchestrator wires
