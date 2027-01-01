@@ -71,7 +71,7 @@ export async function waitAuthWindowGone(cdp: CdpClient, opts: { timeoutMs?: num
 // 授权窗 page functions（自包含源码串；失败返回结构化 {ok:false, failedAt, sample}）
 // ---------------------------------------------------------------------------
 
-export const AUTH_SELECTOR_VERSION = '2026-12-31'
+export const AUTH_SELECTOR_VERSION = '2027-01-01'
 
 const AUTH_HELPERS_SRC = [
   'var __VER=' + JSON.stringify(AUTH_SELECTOR_VERSION) + ';',
@@ -248,15 +248,30 @@ const PICK_EXISTING_APP_SRC = `(function(args){
 ${AUTH_HELPERS_SRC}
   var want = String(args && args.name || '');
   if (!want) return __fail('missing_name', document.body);
-  var nodes = document.querySelectorAll('[class*="app-item"], li, [role="option"], [role="listitem"], tr');
-  for (var i = 0; i < nodes.length; i++) {
-    var el = nodes[i];
-    if (!__visible(el)) continue;
-    var label = __text(el).trim();
-    // 逐字相等或整行以名字开头（行内可能带 appId 副文本），子串误命中不要。
-    if (label === want || label.indexOf(want + ' ') === 0 || label.indexOf(want + '\\n') === 0) {
-      __clickSeq(el);
-      return { ok:true, selectorVersion:__VER, picked:label.slice(0,60) };
+  // U8 活页校准（run2 实证）：选择应用列表的行是 DIV（cursor-pointer 68px 行，
+  // 无 li/option/tr 形状）——叶子文本逐字定位后向上找 cursor:pointer 祖先点击。
+  function ownText(el) {
+    var parts = [];
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3) { var t = String(n.textContent||'').trim(); if (t) parts.push(t); }
+    }
+    return parts.join('');
+  }
+  var leaves = document.querySelectorAll('div, span, p');
+  for (var i = 0; i < leaves.length; i++) {
+    var leaf = leaves[i];
+    if (!__visible(leaf)) continue;
+    if (ownText(leaf) !== want) continue;
+    var e = leaf;
+    for (var d = 0; d < 8 && e; d++) {
+      var cur = 'normal';
+      try { cur = getComputedStyle(e).cursor; } catch (err) {}
+      if (cur === 'pointer') {
+        var r = e.getBoundingClientRect();
+        __clickSeq(e);
+        return { ok:true, selectorVersion:__VER, picked:want, rowW:Math.round(r.width) };
+      }
+      e = e.parentElement;
     }
   }
   return __fail('existing_app_not_found:' + want, document.body);
