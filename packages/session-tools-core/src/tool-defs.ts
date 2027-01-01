@@ -2558,6 +2558,7 @@ export const NON_CAPABILITY_SESSION_TOOLS: readonly string[] = [
   'generate_app',
   'update_app_data',
   'update_user_preferences',
+  'memory_search',
   'transform_data',
   'script_sandbox',
   'render_template',
