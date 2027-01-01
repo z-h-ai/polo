@@ -742,6 +742,10 @@ export class FeishuMessageConsumer {
       event: 'feishu_inbound',
       channelId: event.channelId,
       messageId: event.messageId,
+      // POO-666 U8 引用链观测：reply_to 映射与原始消费行尾部落盘——网页版回复
+      // 的 reply 字段形状两次实测不一致（第一次带、重做不带），留痕定位映射缺口。
+      replyToMessageId: event.replyToMessageId ?? null,
+      rawLineTail: line.slice(-400),
     })
     // POO-664 U5: a delivered event proves the channel is serving even when
     // the stderr readiness line was missed (restart edge) — same once-per-
