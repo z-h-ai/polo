@@ -434,6 +434,13 @@ export class FeishuMessageConsumer {
    * which stays untouched).
    */
   private readyReported = false
+  /**
+   * POO-678: a ready line that landed before `opts.onState` existed — the
+   * state seam is wired late (post-await in the orchestrator's adoptChannel),
+   * and the one-shot signal must be HELD, not dropped, until
+   * {@link flushPendingReady} replays it.
+   */
+  private pendingReadyFlush = false
 
   constructor(options: FeishuMessageConsumerOptions) {
     this.opts = options
@@ -495,10 +502,38 @@ export class FeishuMessageConsumer {
   private markReady(): void {
     if (this.readyReported) return
     this.readyReported = true
+    // POO-678 (CNB 门禁实钉): the ready line can land BEFORE the orchestrator
+    // wires `opts.onState` — the connect path's adoptChannel wires the state
+    // seam only AFTER an await (registerExternalAdapter), and on Linux the
+    // first spawn's immediate `[event] ready` stderr chunk is delivered inside
+    // that window (gate cnb-skb-1kb8d3hri trace: `markReady fired
+    // onState=undefined`). Dropping the one-shot signal left the row on
+    // 'starting' forever — hold it; wireConsumerExitHandler flushes once the
+    // seam exists.
+    if (this.opts.onState) {
+      try {
+        this.opts.onState('ready')
+      } catch {
+        // A broken state callback must not kill the consumer.
+      }
+      return
+    }
+    this.pendingReadyFlush = true
+  }
+
+  /**
+   * POO-678: flush a ready that fired before the state seam was wired
+   * (see markReady). Idempotent — a second call is a no-op; when nothing
+   * was held this is a no-op too. Callers: the orchestrator's
+   * wireConsumerExitHandler, right after it assigns `opts.onState`.
+   */
+  flushPendingReady(): void {
+    if (!this.pendingReadyFlush) return
+    this.pendingReadyFlush = false
     try {
       this.opts.onState?.('ready')
     } catch {
-      // A broken state callback must not kill the consumer.
+      // Same tolerance as markReady.
     }
   }
 
@@ -539,6 +574,9 @@ export class FeishuMessageConsumer {
     // POO-664 U5: a fresh PROCESS may report ready again (the restart after
     // a transient exit is what flips 'reconnecting' back to 'ready').
     this.readyReported = false
+    // POO-678: a pre-wiring hold belongs to the DEAD process — the restarted
+    // child reports its own ready (never replay a stale hold).
+    this.pendingReadyFlush = false
     this.log.info('feishu message consumer started', { event: 'feishu_consumer_started' })
 
     const admitTail = (chunk: Buffer | string): void => {
