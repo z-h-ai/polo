@@ -77,14 +77,26 @@ describe('POO-260 批 3 真机修复 P1-② — 统一记忆客户端解析器',
     expect(c).toBe(fakeClient)
   })
 
-  it('null 绝不缓存：瞬态「未登录」下一调用立即重试（真机 turn6 失败 turn7 自愈的反面）', async () => {
-    // 第一次工厂解析失败（会话快照过渡）→ null；紧接着第二次成功。
+  it('null 立即重试一次且不缓存：同一次解析内先 null 后成功（真机 remember 先撞过渡态、forget 紧随成功的症状顺序收窄）', async () => {
+    // 工厂脚本：第一次解析 null（会话快照过渡）、第二次成功——
+    // 解析器在同一次 resolve 调用内立即重试，调用方拿到成功客户端。
     factoryScript = async () => (factoryCalls === 1 ? null : fakeClient)
+    const result = await resolveMemoryAdminClient(SCOPE)
+    expect(result).toBe(fakeClient)
+    expect(factoryCalls).toBe(2)
+    // 成功后进缓存：TTL 内再调不再进工厂。
+    await resolveMemoryAdminClient(SCOPE)
+    expect(factoryCalls).toBe(2)
+  })
+
+  it('null 重试后仍 null（真实未登录/过渡期未落定）→ 返回 null 且绝不缓存（下一次调用立即可重试）', async () => {
+    factoryScript = async () => null
     const first = await resolveMemoryAdminClient(SCOPE)
     expect(first).toBeNull()
+    expect(factoryCalls).toBe(2) // 单次 resolve 内已重试一次
     const second = await resolveMemoryAdminClient(SCOPE)
-    expect(second).toBe(fakeClient)
-    expect(factoryCalls).toBe(2)
+    expect(second).toBeNull()
+    expect(factoryCalls).toBe(4) // 不缓存——每次调用 fresh 解析
   })
 
   it('TTL 内成功解析不重复进工厂（同轮时间邻域判定一致）', async () => {
@@ -127,5 +139,28 @@ describe('POO-260 批 3 真机修复 P1-② — 统一记忆客户端解析器',
     setMemoryAdminSessionFactory(null)
     const result = await resolveMemoryAdminClient(SCOPE)
     expect(result).toBeNull()
+  })
+
+  it('换装时在飞：旧工厂的客户端不写回新工厂的缓存面（代际号守卫）', async () => {
+    // 慢工厂 A 挂起在飞；换装工厂 B；A 落定的客户端不得进 B 的缓存面。
+    const clientA = { marker: 'A' } as unknown as MemoryAdminClient
+    const clientB = { marker: 'B' } as unknown as MemoryAdminClient
+    let releaseA: (client: MemoryAdminClient) => void = () => {}
+    setMemoryAdminSessionFactory(async () => {
+      factoryCalls += 1
+      return await new Promise<MemoryAdminClient>(resolve => { releaseA = resolve })
+    })
+    const inflight = resolveMemoryAdminClient(SCOPE)
+    // 在飞期间换装工厂 B（立即返回 clientB）。
+    setMemoryAdminSessionFactory(async () => {
+      factoryCalls += 1
+      return clientB
+    })
+    releaseA(clientA)
+    const fromA = await inflight
+    expect(fromA).toBe(clientA) // 在飞调用仍按其发起时的工厂语义结算
+    // 新缓存面读到的必须是新工厂的客户端（A 未写回）。
+    const cached = await resolveMemoryAdminClient(SCOPE)
+    expect(cached).toBe(clientB)
   })
 })

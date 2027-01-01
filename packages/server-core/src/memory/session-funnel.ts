@@ -21,11 +21,17 @@ export type MemoryAdminSessionFactory = (scope: {
 }) => Promise<MemoryAdminClient | null>;
 
 let factory: MemoryAdminSessionFactory | null = null;
+// 终轮 P2-b：代际号——换装递增，旧工厂的在飞 promise 落定时按代际号拒绝
+// 写回（不换装清两表不够：清表后旧 promise 才落定仍会把旧工厂的客户端
+// 写进新工厂的缓存面）。
+let factoryGeneration = 0;
 
 /** admin.ts 装配处安装生产实现（每进程一次；后装覆盖）。 */
 export function setMemoryAdminSessionFactory(next: MemoryAdminSessionFactory | null): void {
+  factoryGeneration += 1;
   factory = next;
-  // 工厂换装（重装配/测试）→ 丢掉旧的单飞与缓存面，绝不跨工厂串。
+  // 工厂换装（重装配/测试）→ 丢掉旧的单飞与缓存面；在飞 promise 由代际号
+  // 守卫拒绝写回。
   inflightByScope.clear();
   resolvedByScope.clear();
 }
@@ -99,11 +105,23 @@ export async function resolveMemoryAdminClient(scope: {
   const inflight = inflightByScope.get(key);
   if (inflight) return inflight;
 
+  const generation = factoryGeneration;
   const promise = (async () => {
     try {
-      const client = await factory!(scope);
+      // 终轮 P2-a：null 立即重试一次（仍不缓存）——真机症状顺序正是
+      // 「先 null 后成功」：update-preferences 先 remember 撞会话快照过渡态
+      // 拿 null（报未登录），forget 紧接着重新解析成功。同一次解析内的
+      // 立即重试把过渡窗口收窄到毫秒级，remember/forget 同轮判定一致。
+      let client = await factory!(scope);
+      if (!client) {
+        client = await factory!(scope);
+      }
+      // 终轮 P2-b：代际守卫——解析期间工厂换装 → 本 promise 的客户端来自
+      // 旧工厂，绝不写回新工厂的缓存面（旧客户端的 bearer 可能已失效）。
+      if (generation !== factoryGeneration) return client;
       if (client) {
-        // 只缓存成功解析（null＝未登录/过渡期——下一次调用立即重试）。
+        // 只缓存成功解析（重试后仍 null＝真实未登录/过渡期——下一次调用
+        // 立即可重试，绝不缓存）。
         resolvedByScope.set(key, { client, resolvedAt: Date.now() });
       }
       return client;
