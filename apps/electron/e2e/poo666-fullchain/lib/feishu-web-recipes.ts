@@ -393,7 +393,7 @@ function normalizeMessages(rawMessages: unknown[]): ChatSnapshot | null {
       reactions: Array.isArray(mm.reactions) ? mm.reactions.map(String) : [],
     })
   }
-  return { messages }
+  return { messages, url: typeof r.url === 'string' ? r.url : '', header: '' }
 }
 
 /** 回复首行是否带来源行（` › ` 分隔符；「回复带来源行」在飞书侧 DOM 快照上验）。 */
