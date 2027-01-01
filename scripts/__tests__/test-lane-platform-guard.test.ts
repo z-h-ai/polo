@@ -96,7 +96,7 @@ describe('test-lane-platform-guard.sh filter（纯函数面，平台＝参数注
     // 验证解析路径（blob 在 darwin 注入下不产生，故只钉条目解析）。
     const entries = spawnSync('bash', [guard, 'entries', realManifest], { encoding: 'utf8', cwd: repoRoot })
     expect(entries.status).toBe(0)
-    expect(entries.stdout.split('\n').filter((l) => l !== '').length).toBe(16)
+    expect(entries.stdout.split('\n').filter((l) => l !== '').length).toBe(18)
   })
 })
 
@@ -106,8 +106,8 @@ describe('清单定稿钉（scripts/test-lane-darwin-only.txt）', () => {
     .split('\n')
     .filter((line) => line !== '' && !line.startsWith('#'))
 
-  it('清单行数钉：确凿 mac 语义 7 条＋CNB 实跑归因新增 9 条，一条不多（dmg 撤出＝用例级 skipIf；shell-env.cache 入清单＝产品 darwin 门，POO-628 fix4）', () => {
-    expect(entryLines.length).toBe(16)
+  it('清单行数钉：确凿 mac 语义 7 条＋CNB 实跑归因新增 9 条＋spawn/stdio 时序敏感族 2 条（v0.132.0 班，非 mac 语义如实口径，本机泳道保留全量覆盖），一条不多（dmg 撤出＝用例级 skipIf；shell-env.cache 入清单＝产品 darwin 门，POO-628 fix4）', () => {
+    expect(entryLines.length).toBe(18)
   })
 
   it('逐行格式钉：每行＝「仓库相对路径 # 归因注释」，路径存在、含 run 出处', () => {

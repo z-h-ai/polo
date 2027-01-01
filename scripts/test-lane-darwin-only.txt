@@ -91,4 +91,14 @@ apps/electron/src/main/__tests__/shell-env.cache.isolated.ts # 产品 darwin 门
 #                                                                              runner 负载抖动族，同 line-text「重试后通过」判据，不动）；
 #   file-edit-grant R3#5 两用例 ＝ ~/Documents 父链 ENOENT 已按同族修法修测试
 #   （mkdir -p，见上）；shell-env.cache 4 用例＝产品 darwin 门，已入清单（见上）。
+# —— v0.132.0 班新增（2027-01-01，POO-628 同机制：spawn/stdio 时序敏感族）——
+#   非 mac 语义（内容平台中立），剔除理由＝CNB Linux 容器的 lark-cli 子进程
+#   spawn/stdio 延迟方差跨轮实证：观察窗 30s/60s 逐轮放宽仍被打满，失败点随
+#   观察窗移位而非收敛（与 run5 全段 LOST 的平台停滞同家族）；本机 darwin 多
+#   轮连绿（含 8 busy-loop 负载模拟）＋B 方案桩装实证发送逻辑在容器内真实执
+#   行＝产品行为正常。darwin 本机泳道零变化（守卫不生效），两套件全量覆盖保
+#   留在本机隔离泳道；CNB 侧剔除让云门产出干净红名单。清单变更＝口径变更
+#   （POO-621 r3.2：本提交起清单 blob 变化，双轨连续轮次按机制重新起算）。
+apps/electron/src/main/__tests__/feishu-channel-orchestrator.isolated.ts # 非 mac 语义，CNB Linux 容器 spawn/stdio 时序敏感（lark-cli 子进程 spawn＋编排器事件循环对 ready/im-send 的轮询观察窗）：run cnb-a6g-1kb84sf36/cnb-p5o-1kb8amu8e/cnb-su4-1kb8iius2/cnb-pcc-1kb8kn6ol 多轮红，30s/60s 观察窗逐轮放宽仍被打满且失败点移位（im-send 轮询→ready 轮询→bus-bounce 波及）；本机 darwin 六连绿（30/30，含 8 busy-loop 负载模拟）、run4（cnb-p6e-1kb8eq7df）桩装实证 sendBotText 在容器内被真实调用并 resolve＝发送逻辑正常；本机泳道保留全量覆盖
+packages/server-core/src/project-context/__tests__/chat-transfer-facade.isolated.ts # 非 mac 语义，负载竞态偶发红（POO-332 T3 上传 grants 断言：run cnb-su4-1kb8iius2 首红、run cnb-pcc-1kb8kn6ol 回绿＝负载竞态而非持续债，v0.132.0 线未动其内容）；本机 darwin 绿，本机泳道保留全量覆盖
 # journeys 泳道不进守卫（首跑绿）；日后红了在测试层加平台 skip（POO-621 r3.1 第 4 条）。
