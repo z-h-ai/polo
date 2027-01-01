@@ -346,7 +346,12 @@ describe('纯解析器的坏形状防御与引用前缀', () => {
 
   it('parseRecording：坏形状返回 null', () => {
     expect(parseRecording(null)).toBeNull()
-    expect(parseRecording({ ok: true, recording: [{ t: 'x', msgs: [] }] })).toBeNull()
+    // U8 校准后：recording 非数组 → null（帧缺 t 被按帧序合成，不再整体拒绝）
+    expect(parseRecording({ ok: true, recording: 'nope' })).toBeNull()
+    expect(parseRecording({ ok: true, recording: [null] })).toBeNull()
+    // 帧缺 t：按帧序合成 3000ms 步进（合成轴上 ≥3s 判据仍成立）
+    const lenient = parseRecording({ ok: true, recording: [{ msgs: [] }] })
+    expect(lenient && lenient[0].t).toBe(0)
   })
 
   it('quoteIsPrefixOf：引用预览是回复前缀（可带省略号）', () => {
