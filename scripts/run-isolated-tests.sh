@@ -72,6 +72,8 @@ trap 'on_signal 129' HUP
 total=0
 failed_files=()
 timeout_files=()
+failed_logs=()
+timeout_logs=()
 
 # Watchdog body: runs as its own process-group leader (see run_one) so the
 # normal-path cleanup can take the sleeper down together with the monitor.
@@ -87,7 +89,12 @@ run_one() {
   # bun 1.3.10 把不含 .test/.spec 的裸相对路径当「过滤器」（.isolated.ts 零匹配
 # → exit 1 "filters did not match any test files"，CNB run cnb-0vb 实录 561/561；
 # bun 自身提示：加 ./ 前缀按路径处理）。守卫剥掉的 ./ 在 spawn 点补回。
-perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "./$test_file" &
+# POO-678 triage：输出先落临时文件、wait 后原样 cat（逐文件输出与此前一致）；
+# 失败文件的全文留存，段末汇总后再打印首尾（CI 平台把长日志中部截断——
+# cnb-a6g/cnb-pf7 两轮实录失败文件详情恰好落在被截掉的中部，只能看到 FAILED
+# 清单看不到报错本体），保证失败详情总能出现在日志尾部。
+  local out_file="$MARK_DIR/out.$total.log"
+  perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "./$test_file" > "$out_file" 2>&1 &
   local pid=$!
   # Publish the pids to the signal handlers immediately: assigning them only
   # after the barrier below leaves a ~ms window in which INT/TERM/HUP takes
@@ -115,6 +122,7 @@ perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "./$test_file" &
   # monitor, so no orphaned `sleep $TIMEOUT_SECS` per completed file.
   kill -TERM -"$wpid" 2>/dev/null
   wait "$wpid" 2>/dev/null
+  cat "$out_file"
   if [ "$rc" -eq 0 ]; then
     return 0
   fi
@@ -128,9 +136,11 @@ perl -e 'setpgrp(0, 0); exec @ARGV' -- bun test --isolate "./$test_file" &
     kill -KILL -"$pid" 2>/dev/null
     echo "── TIMEOUT after ${TIMEOUT_SECS}s (exit $rc): $test_file"
     timeout_files+=("$test_file")
+    timeout_logs+=("$out_file")
   else
     echo "── FAILED (exit $rc): $test_file"
     failed_files+=("$test_file")
+    failed_logs+=("$out_file")
   fi
   return 1
 }
@@ -209,4 +219,37 @@ if [ "${#timeout_files[@]}" -eq 0 ] && [ "${#failed_files[@]}" -eq 0 ] && [ "$ps
   exit 0
 fi
 echo "$failed_line"
+# POO-678 triage：失败文件详情在段内是逐文件内联打印的，长日志平台（CNB content
+# 102400 截断保头尾弃中部）恰好把它截掉——两轮实录只能看到 FAILED 清单看不到
+# 报错本体。这里把每个失败/超时文件的输出首尾再打印一遍：落在日志尾部，截断
+# 保得住。首 120 行（import 绑定崩溃类报错在头部）＋尾 200 行（断言报错/汇总在
+# 尾部），中部省略（全文仍在上文内联段）。
+if [ "${#failed_files[@]}" -gt 0 ] || [ "${#timeout_files[@]}" -gt 0 ]; then
+  echo
+  echo "════ failed-file output tails (triage; full text in the inline sections above) ════"
+  local_i=0
+  for f in "${failed_files[@]:-}"; do
+    [ -n "$f" ] || continue
+    echo "── head+tail of FAILED $f"
+    head -n 120 "${failed_logs[$local_i]}"
+    line_count=$(wc -l < "${failed_logs[$local_i]}")
+    if [ "$line_count" -gt 320 ]; then
+      echo "……(middle elided; $line_count lines total, full text above)……"
+    fi
+    tail -n 200 "${failed_logs[$local_i]}"
+    local_i=$((local_i + 1))
+  done
+  local_i=0
+  for f in "${timeout_files[@]:-}"; do
+    [ -n "$f" ] || continue
+    echo "── head+tail of TIMEOUT $f"
+    head -n 120 "${timeout_logs[$local_i]}"
+    line_count=$(wc -l < "${timeout_logs[$local_i]}")
+    if [ "$line_count" -gt 320 ]; then
+      echo "……(middle elided; $line_count lines total, full text above)……"
+    fi
+    tail -n 200 "${timeout_logs[$local_i]}"
+    local_i=$((local_i + 1))
+  done
+fi
 exit 1
