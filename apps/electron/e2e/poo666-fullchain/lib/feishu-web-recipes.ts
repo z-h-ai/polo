@@ -17,7 +17,7 @@
  */
 
 /** 选择器版本号：选择器集合的整体版本，页内失败结构与快照都带它。 */
-export const SELECTOR_VERSION = '2026-12-31'
+export const SELECTOR_VERSION = '2027-01-01'
 
 // ---------------------------------------------------------------------------
 // 候选选择器（版本化；活页校准的唯一修改点）
@@ -32,8 +32,9 @@ const S = {
   loginMarkers: '[class*="qrcode" i], [class*="qr-code" i], img[src*="qrcode"], [class*="login-form" i]',
   loggedInMarkers:
     'img[aria-label="Avatar"], [class*="avatar" i]:not(img[class*="avatar" i]), [class*="userName" i], [class*="user-name" i], [class*="session_item" i], [class*="session-item" i], [class*="feed-item" i]',
-  // feed 卡（左侧消息列表项）。
-  feedItem: '.feed-item, [class*="feed-item"], [class*="session-item"], [class*="chat-item"]',
+  // feed 卡（左侧消息列表项）。U8 活页校准（run1b）：真实类名 div.feedCard / 点击根
+  // .feedCardMain（feed-item 家族不存在）；旧候选保留兜底。
+  feedItem: 'div.feedCard, .feedCardMain, .feed-item, [class*="feed-item"], [class*="session-item"], [class*="chat-item"]',
   // 输入框：contenteditable（走 cua 点击 + 键入，禁直接 set 值）。
   composer: '[contenteditable="true"][role="textbox"], [contenteditable="true"]',
   // 消息节点与内部结构。
@@ -389,16 +390,17 @@ export function snapshotFindMessage(snapshot: ChatSnapshot, needle: string): Sna
 }
 
 /**
- * 飞书侧回复判定：needle 消息（sender=me）之后出现 sender=bot 且文本含期望值的消息。
+ * 飞书侧回复判定（U8 校准：不信任 sender 标注——活页实证发送者标注反转）：
+ * 锚点＝含 needle 的消息（用户消息，由文案锚定），其后第一条文本含期望值的消息即回复。
  */
 export function botReplyAfter(
   snapshot: ChatSnapshot,
   needle: string,
   expectedContains: string,
 ): { found: boolean; reply: SnapshotMessage | null; me: SnapshotMessage | null } {
-  const meIdx = snapshot.messages.findIndex((m) => m.sender === 'me' && m.text.includes(needle))
+  const meIdx = snapshot.messages.findIndex((m) => m.text.includes(needle))
   if (meIdx < 0) return { found: false, reply: null, me: null }
-  const reply = snapshot.messages.slice(meIdx + 1).find((m) => m.sender === 'bot' && m.text.includes(expectedContains)) ?? null
+  const reply = snapshot.messages.slice(meIdx + 1).find((m) => m.text.includes(expectedContains)) ?? null
   return { found: reply !== null, reply, me: snapshot.messages[meIdx] ?? null }
 }
 
@@ -476,12 +478,14 @@ export function analyzeReactionTimeline(
   // needle 消息的帧序列（按帧序，取该消息在每帧中的 reactions）。
   // U8 校准（run1b）：同一 needle 在一次旅程里可能重发（首条回复投递失败后重试），
   // 锚点取**最近一条**命中消息——表情观测对象是正在处理的这条，不是更早的同文案。
+  // U8 校准：needle 由文案锚定（不信任 sender 标注，活页实证反转）；同 needle 多条
+  // 时取最近一条。
   const needleFrames: Array<{ t: number; reactions: number; msgIdx: number }> = []
   for (const f of frames) {
     let idx = -1
     for (let i = 0; i < f.msgs.length; i++) {
       const m = f.msgs[i]!
-      if (m.sender === 'me' && m.needle === needle) idx = i
+      if (m.needle === needle) idx = i
     }
     if (idx >= 0) needleFrames.push({ t: f.t, reactions: f.msgs[idx]!.reactions.length, msgIdx: idx })
   }
@@ -497,11 +501,12 @@ export function analyzeReactionTimeline(
     let meIdx = -1
     for (let i = 0; i < f.msgs.length; i++) {
       const m = f.msgs[i]!
-      if (m.sender === 'me' && m.needle === needle) meIdx = i
+      if (m.needle === needle) meIdx = i
     }
     if (meIdx < 0) continue
+    // 活页实证 sender 标注反转：锚点之后的新增文本量即回复增长（不按 sender 过滤——
+    // 锚点是最后一条用户消息，其后全是 bot 侧新消息）。
     const botLenAfter = f.msgs.slice(meIdx + 1)
-      .filter((m) => m.sender === 'bot')
       .reduce((sum, m) => sum + m.textLen, 0)
     if (baseline === null) baseline = botLenAfter
     else if (replyT === null && botLenAfter > baseline) { replyT = f.t; break }

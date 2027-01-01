@@ -59,8 +59,9 @@ describe('page function 可解析性', () => {
   it('源码内嵌选择器版本号（失败结构可溯源）', () => {
     const src = pageFn('chatSnapshot')
     expect(src).toContain(SELECTOR_VERSION)
-    // 2026-12-31：U8 活页校准升版（detectLoginState logged_in 判据扩到 Avatar/用户名/消息列表）。
-    expect(SELECTOR_VERSION).toBe('2026-12-31')
+    // 2027-01-01：U8 活页校准升版（feed 卡 div.feedCard/.feedCardMain＋判定函数
+    // 锚定式改造——活页实证发送者标注反转，判定不再信任 sender 标注）。
+    expect(SELECTOR_VERSION).toBe('2027-01-01')
   })
 
   it('未知 page function 名在生成期抛错', () => {
