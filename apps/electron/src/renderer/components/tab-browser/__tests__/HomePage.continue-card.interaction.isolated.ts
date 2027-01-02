@@ -160,6 +160,11 @@ beforeEach(async () => {
       spaces: { contractVersion: '1', personalProductSpaceId: PERSONAL_ID, productSpaces: [] },
       enterpriseSummaries: [],
     }),
+    // POO-260 批 3 wired the memory visibility gate into HomePage's mount —
+    // without this stub every test crashed in the effect (dev 既有破损,
+    // 2026-12-31). Fail closed (no memory tile) keeps these suites exactly
+    // the pre-POO-260 face they were written against.
+    memoryVisibility: async () => ({ visible: false }),
   }
   appCatalogHook = {
     productSpace: null,
@@ -459,7 +464,8 @@ describe('POO-430 U2 — 继续上次横卡', () => {
     // Every face carries the inset 2px surface separator ring (4 shown).
     expect(stack.querySelectorAll('span.border-2.border-surface')).toHaveLength(4)
     // NO hover fade on the horizontal card: its primary button is always
-    // visible and never swaps with the stack (fadeOnGroupHover not passed).
+    // visible — POO-679 retired the fadeOnGroupHover prop entirely, so the
+    // old Q7-A swap classes cannot appear on ANY stack root.
     expect(stack.className).not.toContain('group-hover:opacity-0')
     // The stack names the size for screen readers; the frozen 文字门 text is
     // gone from the card face (the stack replaces it).

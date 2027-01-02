@@ -188,9 +188,6 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
 }) {
   const { t, i18n } = useTranslation()
   const facts = handlers.factsFor(entry.id)
-  // POO-430 Q7-A: when the members preview renders, the resume button
-  // swaps places WITH it on hover (crossfade) instead of sitting beside it.
-  const membersPreview = spaceKind !== 'personal' && Boolean(entry.members?.length)
   return (
     <article
       data-testid="home-project-card"
@@ -267,18 +264,47 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
           {formatHomeLastSessionLine(facts.lastSession, continueNow, t, i18n.language)}
         </p>
       )}
-      <div className="mt-auto flex items-center justify-between gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
-        <span data-testid="home-project-chats">
-          {t('home.card.chatsCount', { count: facts.chatsCount })}
-        </span>
-        {/* POO-430 Q7-A 定案: the right cluster is ONE relative container —
-        the members stack is always in flow and fades OUT on card hover
-        (fadeOnGroupHover), while the resume button is absolutely positioned
-        over the same spot (opacity-0 → group-hover:opacity-100 kept). The
-        min-h keeps the footer from collapsing when neither the stack nor
-        the 文字门 renders; the 文字门 fallback (old backends, no preview)
-        stays in flow beside the button, byte-identical. */}
-        <div className="relative flex min-h-[22px] min-w-0 items-center gap-[6px]">
+      <div className="relative mt-auto flex items-center pt-[4px] text-[11px] text-muted-foreground">
+        {/* POO-679 (2026-12-31 用户拍板，取代 POO-430 Q7-A 悬停换位 — 权威
+        取代声明在 design-demos/polo-home-redesign/confirmation.md Q7 条目;
+        review-fix r1: 按钮回 footer 级 absolute，静止零占位 — 全 locale
+        都不换行不推挤; review-fix r4: 悬停让位改为「精确占位」span —
+        每 locale 让位量＝该语言按钮实宽，静止零占位；r3 的固定 92px pr
+        让位已废（它把代价低报约 5 倍）— 机制与实测口径见按钮前一段注释;
+        review-fix r5: 占位只承担宽度（去 min-h），6px 间距移入悬停
+        margin — 静止零空气; review-fix r6 (2027-01-01 用户拍板，缩短版
+        被否): 按钮文案七语言回退基线 50fc1b3b6 原值（zh「继续对话 /
+        开始对话」主语言全程舒适；kicker 不动、零新增键）— 让位机制
+        不依赖文案长度，任何语言×任何断点按钮都不叠头像，悬停代价
+        （chats 截断）随文案变长在长文案语言窄 3 列加深，具体 px 只以
+        真机 E2E 实测矩形为准).
+        The LEFT cluster keeps the chats count with the member faces
+        RESIDENT beside it — the stack never hides on hover or keyboard
+        focus (the avatar context must survive the hover that decides
+        entry; the review-fix r4 placeholder narrows the row around it,
+        it never hides it). The 文字门 fallback (old backends, no preview)
+        follows the stack to the same left spot. chats span and the 文字门
+        span carry truncate as an AT-REST safety net only: at rest the row
+        is chats + stack with zero air (review-fix r5 moved the 6px gap
+        into the hover margin — this also removed the es/de 4-digit-count
+        at-rest truncation edge at 1081–1090px), which fits every locale
+        at every grid breakpoint (r5 review: the tightest at-rest case,
+        es/de with 4-digit chats @1081, keeps ~5px), so truncate never
+        fires at rest — it just keeps an extremely wide sidebar layout
+        from wrapping the count line or pushing the faces out of the row;
+        under the r4 precise yield chats only gives way on hover/focus
+        where the row's free space is actually exhausted, and never by
+        more than the button itself needs (see the next note). The left
+        cluster carries min-h-[22px]: with the button absolute and the
+        placeholder width-only (no min-h — review-fix r5; the footer's
+        rest height stays at the 26px baseline = 22px floor + 4px
+        padding), this floor still guards the footer on personal-space /
+        文字门 cards — same floor the pre-card right container carried
+        (baseline 50fc1b3b6). */}
+        <div className="flex min-h-[22px] min-w-0 items-center gap-[6px]">
+          <span data-testid="home-project-chats" className="min-w-0 truncate">
+            {t('home.card.chatsCount', { count: facts.chatsCount })}
+          </span>
           {spaceKind !== 'personal' && entry.members?.length ? (
             <ProjectMemberAvatarStack
               testId="home-project-members"
@@ -286,26 +312,83 @@ export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned,
               memberCount={entry.memberCount}
               sizeClass="size-[22px]"
               badgeClassName="size-[22px]"
-              fadeOnGroupHover
             />
           ) : spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
-            <span className="whitespace-nowrap">
+            <span className="min-w-0 truncate">
               {t('home.projects.memberCount', { count: entry.memberCount })}
             </span>
           )}
-          <button
-            type="button"
-            data-testid="home-project-resume"
-            className={`inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100${membersPreview ? ' absolute right-0 top-1/2 -translate-y-1/2 pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto' : ''}`}
-            onClick={() => {
-              handlers.onEnter(entry, facts.lastSession
-                ? { targetSessionId: facts.lastSession.sessionId }
-                : undefined)
-            }}
-          >
-            {facts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
-          </button>
         </div>
+        {/* The resume button floats at the footer's right edge as an
+        absolute overlay anchored to the padding box's right edge: zero
+        footprint at rest (no row height, no squeezing the left cluster in
+        any locale), fading in only on card hover / keyboard focus
+        (opacity-0 → group-hover:opacity-100). The pointer-events gate
+        keeps the hidden button from intercepting clicks meant for the
+        faces/count until hover or focus makes it interactive. review-fix
+        r4 — the hover yield is a PRECISE placeholder span (the aria-hidden
+        span just below, between the left cluster and this button); it
+        replaces r3's fixed 92px pr, whose cost was under-reported ~5×
+        (chats could collapse to「128…」and the stack slide up to 80px,
+        already at the 1100×800 acceptance width for zh). review-fix r6
+        (2027-01-01 用户拍板，缩短版被否): the button labels are back to
+        the baseline 50fc1b3b6 originals in all 7 locales — zh
+        「继续对话 / 开始对话」 reads comfortably at every breakpoint;
+        kicker untouched, zero new keys. The span mirrors
+        the button's exact label (same t() expression and lastSession
+        ternary) and shape classes, so once grown its width equals THAT
+        locale's real button width — the reserved strip (span + its 6px
+        hover margin) is the button width plus that one gap, never more.
+        The yield does not depend on label length: whatever the locale
+        and whatever the breakpoint, the button lands inside the strip
+        it reserved and never overlaps the faces.
+        At rest the span carries no width AND no margin (max-w-0
+        overflow-hidden, the ml-[6px] rides group-hover/focus-within only
+        — review-fix r5 moved the 6px gap out of the flex row, so the row
+        has zero air at rest; the constant gap had es/de 4-digit chat
+        counts truncating ~1px at rest at 1081–1090px). Color is
+        neutralized with text-transparent rather than opacity-0: opacity
+        is an animatable property and would couple with the span's
+        transition-all, while text-transparent statically mutes the glyphs
+        and cannot join the width transition. On hover/focus the span
+        grows to max-w-[180px] — covering the longest original-value
+        button with margin — over the same 200ms the button fades in,
+        so strip and button land together. Yield per locale = button real
+        width, and chats' hover truncation IS that yield: the cost
+        deepens in long-label languages inside the narrow 3-col band
+        (chats truncates on hover). No px numbers are estimated here —
+        concrete rectangles for any locale × breakpoint are read off
+        real-device E2E measurement only. Steady state: zero
+        overlap for every locale × every breakpoint. During the 200ms
+        transition the placeholder grows and the button fades in in sync,
+        so any residual transient overlap is bounded and settles at rest;
+        motion-reduce:transition-none makes both instant (no animation,
+        no transient) for reduced-motion users. For history: before ANY
+        yield the hover-revealed button overlapped the +N badge and 1–3
+        faces inside the narrow 3-col band; the px magnitudes cited in
+        earlier review rounds were measured under the since-reverted
+        shortened labels and no longer apply. Real-device spot checks:
+        1280×800 × 7 locales and 1100×800 × zh/en/de — real-device E2E
+        measured rectangles are the authority. */}
+        <span
+          aria-hidden="true"
+          tabIndex={-1}
+          className="shrink-0 pointer-events-none inline-flex items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-transparent max-w-0 overflow-hidden transition-all duration-200 group-hover:ml-[6px] group-focus-within:ml-[6px] group-hover:max-w-[180px] group-focus-within:max-w-[180px] motion-reduce:transition-none"
+        >
+          {facts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
+        </span>
+        <button
+          type="button"
+          data-testid="home-project-resume"
+          className="absolute right-0 top-1/2 -translate-y-1/2 pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto inline-flex min-h-[24px] items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+          onClick={() => {
+            handlers.onEnter(entry, facts.lastSession
+              ? { targetSessionId: facts.lastSession.sessionId }
+              : undefined)
+          }}
+        >
+          {facts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
+        </button>
       </div>
     </article>
   )

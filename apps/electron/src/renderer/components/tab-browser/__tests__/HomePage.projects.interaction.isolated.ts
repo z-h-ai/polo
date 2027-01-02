@@ -127,6 +127,9 @@ const { HomePage, __setProjectEnterRefreshWaitMsForTests } = await import('../Ho
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 const { useDefaultProjectEntry } = await import('@/hooks/useDefaultProjectEntry')
 const { defaultProjectEntryStateAtom } = await import('@/atoms/default-project-entry')
+// POO-679 review-fix r2: the resume-label assertions need a real session in
+// the map — the same seam the continue-card suite drives.
+const { sessionMetaMapAtom } = await import('@/atoms/sessions')
 const jotaiStore = getDefaultStore()
 
 const R3_VERSION = 'poo196-client-enterprise-r3'
@@ -142,6 +145,14 @@ function installProjectDirectory(projects: Array<Record<string, unknown>>, contr
   }))
 }
 
+/** POO-679 review-fix r2: seed the jotai session-meta map (the sync snapshot
+ * the home reads) — the SAME seam the continue-card suite drives. Only the
+ * resume-label cases need it: facts.lastSession flips the button to「继续对话」. */
+const HOUR_MS = 3_600_000
+function installSessions(metas: Array<Record<string, unknown>>): void {
+  jotaiStore.set(sessionMetaMapAtom, new Map(metas.map(meta => [meta.id as string, meta as never])))
+}
+
 beforeEach(async () => {
   localStorage.clear()
   toastErrorSpy.mockClear()
@@ -153,6 +164,7 @@ beforeEach(async () => {
   setActiveProject(null)
   enterKnownProjectEmptyState.mockClear()
   jotaiStore.set(defaultProjectEntryStateAtom, {})
+  jotaiStore.set(sessionMetaMapAtom, new Map())
   pmListProjects = jest.fn(async () => ({
     contractVersion: 'poo205-contract-r1',
     organizationEnterpriseId: ORG_ENTERPRISE_ID,
@@ -172,6 +184,11 @@ beforeEach(async () => {
       enterpriseSummaries: [],
     }),
     pmEnsureDefaultProject: (...args: unknown[]) => pmEnsureDefaultProject(...(args as [])),
+    // POO-260 批 3 wired the memory visibility gate into HomePage's mount —
+    // without this stub every test crashed in the effect (dev 既有破损,
+    // 2026-12-31). Fail closed (no memory tile) keeps these suites exactly
+    // the pre-POO-260 face they were written against.
+    memoryVisibility: async () => ({ visible: false }),
   }
   appCatalogHook = {
     productSpace: null,
@@ -451,17 +468,38 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     // proved nothing about the fallback); it rides INSIDE the max=4 slice.
     expect(stack.textContent).toContain('未')
 
+    // POO-679: the stack mounts in the footer's LEFT cluster — the SAME
+    // wrapper as the chats count (structural proof it left the retired
+    // Q7-A same-spot swap container on the right).
+    const workChats = card('pj-r5').querySelector('[data-testid="home-project-chats"]')
+    expect(workChats).toBeTruthy()
+    expect(stack.parentElement).toBe(workChats!.parentElement)
+
     // The r1 row (no members key) keeps the frozen fallback: the 「N 位成员」
     // text gate, no avatar stack at all — the 回落证明 for old backends
     // (审查修复 e: assert the DIGIT — 「2 位成员」, not just the suffix).
     const plainCard = card('pj-b')
     expect(plainCard.querySelector('[data-testid="home-project-members"]')).toBeNull()
     expect(plainCard.textContent).toContain('2 位成员')
-    // 复验 P2: with NO stack to swap with, the resume button stays in flow —
-    // none of the same-spot overlay machinery is applied to it.
+    // POO-679: the 文字门 fallback follows the stack to the LEFT cluster —
+    // the same wrapper as the chats count, no longer beside the resume
+    // button in the old right swap container. The 文字门 span carries
+    // truncate (review-fix r1) so a long count line can never wrap or push
+    // the rest of the row around.
+    const plainGate = Array.from(plainCard.querySelectorAll('span'))
+      .find(span => span.textContent?.includes('2 位成员'))
+    const plainChats = plainCard.querySelector('[data-testid="home-project-chats"]')
+    expect(plainGate).toBeTruthy()
+    expect(plainChats).toBeTruthy()
+    expect(plainGate!.parentElement).toBe(plainChats!.parentElement)
+    expect(plainGate!.className).toContain('truncate')
+    // 复验 P2 (review-fix r1 形态): the resume button floats footer-level
+    // absolute on EVERY card — zero footprint at rest, pointer-events gated
+    // until hover/focus.
     const plainResume = plainCard.querySelector('[data-testid="home-project-resume"]')
-    expect(plainResume?.className).not.toContain('absolute')
-    expect(plainResume?.className).not.toContain('pointer-events-none')
+    expect(plainResume?.className).toContain('absolute')
+    expect(plainResume?.className).toContain('pointer-events-none')
+    expect(plainResume?.className).toContain('group-hover:pointer-events-auto')
   })
 
   it('POO-624 a·补) an EMPTY members array is not a preview — the 文字门 keeps counting (2 位成员), no stack', async () => {
@@ -475,7 +513,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(card('pj-empty').textContent).toContain('2 位成员')
   })
 
-  it('POO-624 c·Q7A) 工作卡悬停同位换位：堆叠挂 group-hover:opacity-0 淡出、resume 按钮绝对定位同位浮现（pointer-events 同步门），移出类不丢', async () => {
+  it('POO-679) 工作卡头像组常驻左簇：堆叠与「N 个对话」同侧同簇、DOM 顺序 chats→堆叠、不随 hover/键盘聚焦隐藏（无 group-hover:opacity-0），resume 按钮悬浮右缘（footer 级 absolute + pointer-events 门、静止零占位、footer 无 justify-between），悬停浮现类保留、往返节点不换', async () => {
     installProjectDirectory([
       projectSummary('pj-hover', '悬停项目', { memberCount: 5, members: r5MembersFixture() }),
     ], 'poo205-contract-r5')
@@ -485,39 +523,142 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const cardEl = card('pj-hover')
     const stack = screen.getByTestId('home-project-members')
     const resume = screen.getByTestId('home-project-resume')
-    // The Q7-A swap CONTRACT (CSS :hover is not simulated in the harness —
-    // the class pair is what the same-spot swap rides on, the
-    // ConnectCard.states precedent):
-    // the stack sits in flow and hides INSTANTLY on card hover — 复验 P3:
-    // the design's `.ph-members` fade has NO transition (only the button
-    // fades in), so none is pinned here;
-    expect(stack.className).toContain('group-hover:opacity-0')
-    expect(stack.className).not.toContain('transition-opacity')
-    expect(stack.className).not.toContain('duration-')
-    // 复验 P2: keyboard focus alone must ALSO clear the stack — the card is
-    // a Tab stop, so focusing it (focus-within) floats the resume button
-    // over a still-visible stack otherwise.
-    expect(stack.className).toContain('group-focus-within:opacity-0')
-    // the resume button overlays the SAME spot (absolute, right-aligned,
-    // vertically centered on the 22px row) and only takes pointers while
-    // shown — an invisible button must not swallow the card's clicks.
-    expect(resume.className).toContain('group-hover:opacity-100')
-    expect(resume.className).toContain('absolute right-0 top-1/2 -translate-y-1/2')
+    // POO-679 (2026-12-31 用户拍板，取代 POO-430 Q7-A 悬停换位；CSS :hover
+    // is not simulated in the harness — the class presence/absence IS the
+    // contract, the ConnectCard.states precedent):
+    // the stack mounts in the footer's LEFT cluster, the SAME wrapper as the
+    // chats count — structural proof it left the retired right same-spot
+    // swap container (which the chats span was never inside).
+    const chats = screen.getByTestId('home-project-chats')
+    expect(stack.parentElement).toBe(chats.parentElement)
+    // DOM order inside the left cluster (review-fix r1 — order was never
+    // pinned before): the chats count first, the faces immediately after.
+    expect(chats.nextElementSibling).toBe(stack)
+    // The chats span carries truncate — the long-line safety net that keeps
+    // the count from wrapping or squeezing the faces.
+    expect(chats.className).toContain('truncate')
+    // review-fix r2: the left cluster carries the 22px floor — with the
+    // button absolute (zero footprint) it is the only in-flow child, so
+    // this floor is what keeps the footer from collapsing (the pre-card
+    // right container carried the same floor).
+    expect(chats.parentElement?.className).toContain('min-h-[22px]')
+    // RESIDENT: the stack never hides on card hover or keyboard focus —
+    // both swap classes are gone from the stack root. The avatar context
+    // must survive the very hover that decides whether to enter.
+    expect(stack.className).not.toContain('group-hover:opacity-0')
+    expect(stack.className).not.toContain('group-focus-within:opacity-0')
+    // The resume button floats at the footer's RIGHT EDGE as a footer-level
+    // absolute overlay (review-fix r1 — the in-flow button squeezed the
+    // left cluster out in long-label locales): zero footprint at rest, and
+    // pointer-events gated so the hidden button cannot intercept clicks
+    // meant for the faces/count until card hover / keyboard focus.
+    expect(resume.className).toContain('absolute')
+    expect(resume.className).toContain('right-0')
     expect(resume.className).toContain('pointer-events-none')
     expect(resume.className).toContain('group-hover:pointer-events-auto')
-    // The swap zone keeps its height (the min-h guard on the relative
-    // container) so the footer never collapses.
+    expect(resume.className).toContain('group-focus-within:pointer-events-auto')
+    expect(resume.parentElement).toBe(chats.parentElement!.parentElement)
+    // The footer is the button's relative positioning context — and it no
+    // longer runs justify-between: the left cluster owns the whole row,
+    // the absolute button takes no flex slot in it.
     expect(resume.parentElement?.className).toContain('relative')
-    expect(resume.parentElement?.className).toContain('min-h-[22px]')
+    expect(resume.parentElement?.className).not.toContain('justify-between')
+    // review-fix r4: the hover yield is a PRECISE placeholder — an
+    // aria-hidden in-flow span between the left cluster and the button,
+    // mirroring the button's exact label and shape: hidden at rest
+    // (max-w-0 overflow-hidden, text-transparent), grown on hover /
+    // keyboard focus to max-w-[180px] — above THAT locale's real button
+    // width (the cap covers the longest original-value label), not r3's
+    // fixed 92px pad. Pre-r4 code (the pr case)
+    // mounts no such span, so these pins fail on it.
+    const yieldSpan = resume.previousElementSibling
+    // DOM order: cluster → placeholder → button (the strip must sit where
+    // the button will land, in flow, before it).
+    expect(yieldSpan?.tagName).toBe('SPAN')
+    expect(yieldSpan).toBe(chats.parentElement!.nextElementSibling)
+    expect(yieldSpan?.getAttribute('aria-hidden')).toBe('true')
+    expect(yieldSpan?.getAttribute('tabindex')).toBe('-1')
+    expect(yieldSpan?.className).toContain('max-w-0')
+    expect(yieldSpan?.className).toContain('overflow-hidden')
+    expect(yieldSpan?.className).toContain('group-hover:max-w-[180px]')
+    expect(yieldSpan?.className).toContain('group-focus-within:max-w-[180px]')
+    expect(yieldSpan?.className).toContain('text-transparent')
+    // Same label as the button (same t() expression + ternary) — the
+    // placeholder's grown width must equal the button's real width.
+    expect(yieldSpan?.textContent).toBe(resume.textContent)
+    // Reduced-motion gate: the yield swap is instant with no animation
+    // (r4 P3 follow-up — this class was never asserted before).
+    expect(yieldSpan?.className).toContain('motion-reduce:transition-none')
+    expect(yieldSpan?.className).toContain('duration-200')
+    // And the footer itself no longer carries the retired r3 pr classes.
+    expect(resume.parentElement?.className).not.toContain('pr-[92px]')
+    // Footer DOM order: the left cluster (the chats count's wrapper) is the
+    // FIRST child; the absolute button trails as the last child, occupying
+    // no flex slot beside the cluster.
+    expect(resume.parentElement!.firstElementChild).toBe(chats.parentElement)
+    expect(resume.parentElement!.lastElementChild).toBe(resume)
+    // The hover float itself stays: opacity-0 → group-hover/group-focus-within
+    // fade-in; min-h keeps the floating button's hit area from collapsing.
+    expect(resume.className).toContain('opacity-0')
+    expect(resume.className).toContain('group-hover:opacity-100')
+    expect(resume.className).toContain('group-focus-within:opacity-100')
+    expect(resume.className).toContain('min-h-[24px]')
+    // review-fix r6: pin the label too (POO-679 — reverted to the baseline
+    // original, the shortened labels were rejected by the user). No real
+    // session in this fixture → the「开始对话」label.
+    expect(resume.textContent).toBe('开始对话')
 
-    // mouseEnter / mouseLeave round-trip: the visual flip is owned entirely
-    // by CSS (the classes above are static and cannot change), so there is
-    // nothing stateful to assert across the round trip — these events just
-    // prove both nodes stay mounted through it.
+    // mouseEnter / mouseLeave round-trip: nothing is stateful across the
+    // round trip (the stack is resident, the button's fade is pure CSS) —
+    // these events just prove both nodes stay mounted through it.
     fireEvent.mouseEnter(cardEl)
     expect(screen.getByTestId('home-project-members')).toBe(stack)
+    expect(screen.getByTestId('home-project-resume')).toBe(resume)
     fireEvent.mouseLeave(cardEl)
     expect(screen.getByTestId('home-project-members')).toBe(stack)
+    expect(screen.getByTestId('home-project-resume')).toBe(resume)
+  })
+
+  it('POO-679 review-fix r2) 个人空间卡（无堆叠无文字门）：footer 仍在、高度下限由左簇 min-h-[22px] 撑住，有真实会话时 resume 文案为回退后的「继续对话」', async () => {
+    // Personal directory scope: entries carry NO organizationEnterpriseId
+    // (POO-269 U7a shape) and the card renders neither the stack nor the
+    // 文字门 — exactly the shape whose footer would collapse to the bare
+    // chats line-height without a floor.
+    pmListProjects.mockImplementation(async () => ({
+      contractVersion: 'poo205-contract-r1',
+      projects: [
+        { id: 'pj-personal-floor', organizationProductSpaceId: PERSONAL_ID, name: '个人下限项目', myRole: 'owner', memberCount: 1, purpose: '', createdAt: '2026-11-08T00:00:00.000Z', updatedAt: '2026-11-08T00:00:00.000Z' },
+      ],
+    }))
+    installSessions([
+      { workspaceId: 'ws-projects', id: 's-personal-floor', projectId: 'pj-personal-floor', name: '个人会话', preview: '个人会话', lastFinalMessageId: 'm1', lastMessageAt: Date.now() - HOUR_MS, createdAt: Date.now() - 2 * HOUR_MS },
+    ])
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+    await waitFor(() => expect(card('pj-personal-floor')).toBeTruthy())
+
+    // Neither faces NOR the 文字门 render in a personal space — the left
+    // cluster's only in-flow content is the chats count.
+    expect(screen.queryByTestId('home-project-members')).toBeNull()
+    expect(card('pj-personal-floor').textContent).not.toContain('位成员')
+    const chats = screen.getByTestId('home-project-chats')
+    const resume = screen.getByTestId('home-project-resume')
+    // The footer still mounts, the left cluster is its first child, and the
+    // cluster carries min-h-[22px] — the floor that keeps the footer from
+    // collapsing now the button is absolute (same floor the pre-card right
+    // container carried). happy-dom does no layout, so the class pin IS the
+    // discriminable height assertion here.
+    const footer = resume.parentElement!
+    expect(footer).toBeTruthy()
+    expect(footer.firstElementChild).toBe(chats.parentElement)
+    expect(chats.parentElement?.className).toContain('min-h-[22px]')
+    // Real session present → the REVERTED resume label (POO-679 r6).
+    expect(resume.textContent).toBe('继续对话')
+    // review-fix r5: the placeholder mirrors the button's t() ternary —
+    // this fixture's REAL session pins the resume branch («继续对话»). The
+    // structural case above covers only the start branch, so a placeholder
+    // stuck on the start label would still pass it (mutation m13 blind
+    // spot).
+    expect(resume.previousElementSibling?.textContent).toBe('继续对话')
   })
 
   it('POO-624 b·补) memberCount ABSENT + 5 preview rows → the badge counts from the preview itself (+1) and the accessible name says 5', async () => {
