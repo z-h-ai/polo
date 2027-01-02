@@ -86,6 +86,8 @@ const uiExportNames = Array.from(new Set(
     .filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
 ))
 mock.module('@polo-ai/ui', () => ({
+  // POO-678 fixture addendum: POO-260 U-C6 mounts MemoryNoticeLine (named barrel import) in ChatDisplay — inert here, not this suite's subject.
+  MemoryNoticeLine: () => null,
   ...turnUtils,
   ...layout,
   ...icons,

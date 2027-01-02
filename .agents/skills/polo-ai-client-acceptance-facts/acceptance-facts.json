@@ -1,10 +1,22 @@
 {
   "schema_version": 1,
   "repo": "polo",
-  "updated": "2026-12-30",
+  "updated": "2027-01-01",
   "environments": {
     "note": "客户端不直连固定地址：服务端地址来自隔离配置目录里 config.json 的 adminUrl，由启动命令的 --admin-url 写入",
     "staging_admin_url": "https://staging.admin.z-h-ai.com/"
+  },
+  "wow2": {
+    "role": "验收主力宿主；本机只在 wow2 不可用时兜底（POO-680，2027-01-01 用户拍板，取代 POO-626「可选闲置用」）",
+    "host": "ssh wow2（WowdeMac-mini，arm64 10 核 16GB，macOS 26.6）",
+    "judgement": "scripts/e2e-preflight.ts 首项 wow2-host 机器判定：四条探针（可达/load1≤4.0/无重活/活跃实例<3），任一不过即本机兜底（仍 pass、detail=host=local fallback=原因）；FORCE_HOST=wow2 强制而任一探针不过或探针异常即 blocked；自识别（hostname 或 ~/polo-acceptance/.wow2-host-marker）=host=wow2(self) 跳过探测",
+    "instance_root": "~/polo-acceptance（显式 --instance-root 必传：wow2 ssh 会话 TMPDIR 空→tmpdir 落 /tmp 形态被 validateInstanceRoot 拒）",
+    "accounts_copies": "accounts.json 三档（enterprise/personal/third）过滤复制上机，0600；生产/obs358 档案、运营与部署凭据永不上机",
+    "connector_fixtures": "不上 wow2（QB-A：刷新凭据滚动互废）——连接器旅程一期只在执行位=本机时跑，--seed-connectors 在 wow2 不可用",
+    "chrome_cache": "~/Library/Caches/polo-acceptance/chrome-for-testing/（已同步 159.0.8154.112）",
+    "destructive_items": "整机重启/电源睡眠类验收项不在 wow2 跑（本机兜底或约窗口）",
+    "concurrency": "上限 3 活跃实例，第 4 路自动本机兜底；2027-01-01 三路实测全绿",
+    "recipe": "references/client-driving.md「远端实例（wow2）操作」节"
   },
   "accounts": {
     "source": "local-file",
@@ -12,7 +24,8 @@
     "available_profiles": {
       "accounts.json": [
         "enterprise",
-        "personal"
+        "personal",
+        "third"
       ],
       "accounts.obs358-local.json": [
         "obs358 本机专用"

@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import { getProcessBirthIdentity } from '@polo-ai/shared/utils'
 import { CliExecutionAuthority } from './cli-execution-authority'
 import { SessionManager } from './SessionManager'
-import { getSessionScopedToolCallbackGuard } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
+import {
+  getSessionScopedToolCallbackGuard,
+  getSessionScopedToolCallbacks,
+  mergeSessionScopedToolCallbacks,
+} from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'polo-policy-'))
@@ -22,6 +26,41 @@ function fixture() {
   const authority = CliExecutionAuthority.fromParent(bootstrap, owner)
   return { root, ownerFile, owner, bootstrap, authority, close: () => rmSync(root, { recursive: true, force: true }) }
 }
+
+// POO-679: the packaged POO-14 headless run boots a cli-one-shot SessionManager
+// whose agent turn reads the POO-260 memory-channel probe through the shared
+// registry (pi-agent/claude-agent sessionMemoryChannelActive). The stored
+// entry is wrapped TWICE — the SessionManager callback inventory layer asserts
+// its literal name `self.memoryChannelActive` and the registry wrapper asserts
+// `${sessionId}.memoryChannelActive` — so the CLI authority must accept BOTH
+// names or the very first startup read throws CLI_CALLBACK_UNSUPPORTED and
+// kills `polo run` before a single token is generated.
+test('packaged CLI startup reads the memory-channel probe fail-closed under both guard names, never CLI_CALLBACK_UNSUPPORTED', () => {
+  const f = fixture()
+  try {
+    f.authority.assertClient('global', 'client')
+    const manager = new SessionManager({ profile: 'cli-one-shot', workspace: f.bootstrap.workspace, sessionStorage: f.authority.storage, cliAuthority: f.authority }) as any
+    const managed = { id: 'root-session', workspace: f.bootstrap.workspace, runtimeOwnerToken: 'generation-1' }
+    manager.sessions.set(managed.id, managed)
+    // Exact production composition (SessionManager merges
+    // buildManagedSessionToolCallbacks through mergeSessionScopedToolCallbacks):
+    // the inventory guard wraps the body, the registry wraps the wrapped fn.
+    manager.installManagedSessionCallbackGuard(managed)
+    mergeSessionScopedToolCallbacks(managed.id, {
+      memoryChannelActive: manager.guardManagedCallback(managed, 'self.memoryChannelActive', () => false),
+    }, manager.runtimeOwnerTokenOf(managed))
+    const stored = getSessionScopedToolCallbacks(managed.id)?.memoryChannelActive
+    expect(typeof stored).toBe('function')
+    // pi-agent tool registration + system-prompt build read this at startup:
+    // a CLI-context read must answer the fail-closed fact, never throw.
+    expect(() => stored!()).not.toThrow('CLI_CALLBACK_UNSUPPORTED')
+    expect(stored!()).toBe(false)
+    // The registry-level guard face stays exact: the probe's bare key is
+    // allowed, unrelated operations still refuse.
+    expect(() => getSessionScopedToolCallbackGuard(managed.id)!(`${managed.id}.memoryChannelActive`)).not.toThrow()
+    expect(() => getSessionScopedToolCallbackGuard(managed.id)!(`${managed.id}.spawnSessionFn`)).toThrow('CLI_CALLBACK_UNSUPPORTED')
+  } finally { f.close() }
+})
 
 test('CLI callback and registry guards share owner, generation and exact operation policy; events revoke with it', () => {
   const f = fixture()

@@ -78,6 +78,14 @@ mock.module('react-i18next', () => ({
 mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: 'data:application/pdf' }))
 
 const React = await import('react')
+// POO-678: the narrowing cases below feed state updates through fireResize —
+// they MUST run inside act(). An outside-act update only renders when React's
+// Scheduler macrotask dispatch fires, and under CNB Linux load that dispatch
+// has been observed to stall for seconds (the narrowing waitFor then races
+// bun's 5000ms per-test cap and loses — the isolated lane's one red file).
+// act() flushes the re-render synchronously, so the following waitFor sees
+// the converged DOM on its first check regardless of machine load.
+const { act } = React
 
 // --- docx-preview: synchronous paint of a wrapper + one page section. -----
 let docxRenderCount = 0
@@ -204,11 +212,13 @@ describe('OfficePreview', () => {
     // the unzoomed scroll container through OfficePreview's getOuterSizing —
     // stub THAT scroller's width (the content root's own clientWidth is no
     // longer read while the hook is present).
-    Object.defineProperty(getByTestId('office-preview-scroll'), 'clientWidth', {
-      configurable: true,
-      get: () => 646,
+    act(() => {
+      Object.defineProperty(getByTestId('office-preview-scroll'), 'clientWidth', {
+        configurable: true,
+        get: () => 646,
+      })
+      fireResize()
     })
-    fireResize()
     // The FIRST slide painted at the real width; the mock renderer's element carries the testid.
     const slide = await waitFor(() => {
       const element = container.querySelector('[data-testid="pptx-slide-stub"]')
@@ -306,11 +316,13 @@ describe('OfficePreview 窄栏头部 (review P1-2)', () => {
     const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'pptx', embedded: true })))
     await waitFor(() => expect(rendered.getByTestId('office-pptx-content')).toBeTruthy())
     // Feed the root observer a 240px pane (the sidebar floor).
-    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
-      configurable: true,
-      get: () => 240,
+    act(() => {
+      Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+        configurable: true,
+        get: () => 240,
+      })
+      fireResize()
     })
-    fireResize()
 
     // Collapse tier: the thumbs/search toggles are GONE (page nav + zoom +
     // close remain), and the zoom middle really narrows (bare N%, ≈56px).
@@ -341,11 +353,13 @@ describe('OfficePreview 窄栏头部 (review P1-2)', () => {
   it('240px docx: embedded header fits with room to spare; the close button stays mounted', async () => {
     const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'docx', embedded: true })))
     await waitFor(() => expect(rendered.getByTestId('office-docx-content')).toBeTruthy())
-    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
-      configurable: true,
-      get: () => 240,
+    act(() => {
+      Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+        configurable: true,
+        get: () => 240,
+      })
+      fireResize()
     })
-    fireResize()
     await waitFor(() => {
       const middle = rendered.getByTestId('viewer-zoom-menu-toggle')
       expect(middle.className).toContain('min-w-[56px]')
@@ -376,11 +390,13 @@ describe('OfficePreview 窄栏头部 (review P1-2)', () => {
   it('above the narrow threshold the toggles stay and the zoom middle keeps its width', async () => {
     const rendered = render(React.createElement(OfficePreview, baseProps({ kind: 'pptx', embedded: true })))
     await waitFor(() => expect(rendered.getByTestId('office-pptx-content')).toBeTruthy())
-    Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
-      configurable: true,
-      get: () => 420,
+    act(() => {
+      Object.defineProperty(rendered.getByTestId('office-preview'), 'clientWidth', {
+        configurable: true,
+        get: () => 420,
+      })
+      fireResize()
     })
-    fireResize()
     await waitFor(() => expect(rendered.getByTestId('office-thumbs-toggle')).toBeTruthy())
     expect(rendered.getByTestId('office-search-toggle')).toBeTruthy()
     expect(rendered.getByTestId('viewer-zoom-menu-toggle').className).toContain('min-w-[84px]')

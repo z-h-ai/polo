@@ -54,11 +54,11 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 - **伪造面**：本机直推 `refs/release/gate-green/*` 被 `.husky/pre-push` 拦截（CI 推送不经 husky）；`gate-override` 前缀放行。删除（带外清理）同理：本机 `git push --delete` 会被拦，走 `gh api -X DELETE repos/z-h-ai/polo/git/refs/release/gate-green/<sha>`；删前先核对现存 v* tag 的树是否仍被该标记覆盖（对比 tag 提交树与标记指向提交树），被需要的永不删（命令见 `.release-lane.json.keys.md`）。
 - **CNB 面（测试主力，POO-628）**：测试段主力执行位＝CNB Linux（平台守卫清单剔除 darwin-only 文件后跑同三段）；触发脚本＝`scripts/release-gate-cnb.ts`（直推＋认领＋轮询＋四字段＋树哈希）。启用清单（网页建仓→只读 PAT `repo-cnb-history:r`→GitHub secret `CNB_TOKEN`→首跑取证）、残余伪造面声明与守卫路线见 [references/cnb-fallback.md](references/cnb-fallback.md)；`cloud_gate_backend=cnb` 的判据核对体（enforce 查 CNB 构建历史元数据，event=push 承重件）已落地：查询契约与三态指引见 [references/cnb-fallback.md](references/cnb-fallback.md) 判据查询契约节。
 
-### 可选测试宿主 wow2（同事 Mac mini，闲置时用；POO-626）
+### 测试宿主 wow2（同事 Mac mini；验收主力、本机兜底——POO-680 取代 POO-626「可选、闲置时用」定位，2027-01-01 用户拍板）
 
-- **定位＝可选，不是依赖**：没有 wow2 时发布流程照常；wow2 只承接「本机不方便跑的重活」——双轨本地对照、验收 E2E、门禁补跑。只跑测试与验收：不进部署链（不碰 deploy 契约）、不发号不收尾、机密凭据不上机。
-- **起跑前三看**：uptime 负载、`who` 活跃会话、有无重活在跑——同事在用就回本机或改期；一次只跑一个重活；不占机过夜空跑；同事要用随时让。
-- **环境**（2026-12-30 就绪并全链实证）：`ssh wow2`（WowdeMac-mini，arm64 10 核 16GB）。检出在 `~/project/z-h-ai/polo`（全量 clone、跟 dev，勿改浅克隆——updates-static-deploy 测试要 origin/dev）；`~/.polo-ai` 是哨兵目录（门禁沙箱金丝雀的目标，留 README 说明），勿删。
+- **定位（POO-680 起）**：**验收执行位主力**——真机验收由预检首项 `wow2-host` 机器判定（wow2 主力、本机兜底、并发上限 3、凭据与破坏性项边界），规则与配方在验收技能 §1「第 0 项」与 `references/client-driving.md` §11；本节只保留发车侧关心的部分。**门禁面 wow2 仍是可选补跑位**：一次只跑一个重活（门禁重负载，与验收 3 路并发分开口径）；wow2 只跑测试与验收：不进部署链（不碰 deploy 契约）、不发号不收尾。
+- **起跑前看**：uptime 负载、有无重活在跑（验收执行位由预检探针机器判定，见上）；不占机过夜空跑。
+- **环境**（2026-12-30 门禁就绪；2027-01-01 POO-680 验收环境就绪并全链实证）：`ssh wow2`（WowdeMac-mini，arm64 10 核 16GB）。检出在 `~/project/z-h-ai/polo`（全量 clone、跟 dev，勿改浅克隆——updates-static-deploy 测试要 origin/dev）；`~/.polo-ai` 是哨兵目录（门禁沙箱金丝雀的目标，留 README 说明），勿删；验收面＝账号三档过滤复制＋Chrome 缓存＋实例根 `~/polo-acceptance`（清单见 client-driving.md §11）。
 - **门禁起跑配方**（每项都有实证理由，缺一会红）：
   ```bash
   ssh wow2

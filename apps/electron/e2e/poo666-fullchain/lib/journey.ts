@@ -12,7 +12,7 @@ import { execSync } from 'node:child_process'
 import { LiveAdminError, resolveInstanceDir } from '../../live-admin/launch.ts'
 import { connectorCliPathFor, resolveConnectorIdentitiesDir } from '../../live-admin/connector-identity-paths.ts'
 import { clickAt, evaluate, listTargets, sleep, type CdpClient, type CdpSession } from '../../live-admin/cdp.ts'
-import { runPreflight } from '../../../../../scripts/e2e-preflight.ts'
+import { isWow2Self, runPreflight } from '../../../../../scripts/e2e-preflight.ts'
 import {
   attachAuthWindow,
   authPageFn,
@@ -192,7 +192,8 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
   }
 
   // ------------------------------------------------------------------
-  // 步骤 01 preflight：八项（--require-feishu-fullchain）＋夹具①备份（防覆盖三步①）
+  // 步骤 01 preflight：预检全部项（POO-680 起含首项 wow2-host；--require-feishu-fullchain）
+  // ＋夹具①备份（防覆盖三步①）
   // ------------------------------------------------------------------
 
   const stepPreflight = async (state: JourneyState): Promise<ScriptStepOutcome> => {
@@ -203,6 +204,19 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       requireFeishuFullchain: true,
       ports: [],
       requireModels: [],
+      // POO-680 U1：执行位（wow2-host）由起跑位预检裁决；旅程侧注入良性 stub——
+      // 注入探针自身不产生 blocked（FORCE/旋钮口径仍按整体判定）；但按自识别口径
+      // 如实记录执行位（在 wow2 上跑旅程记录 wow2(self)，preflight.json 不出现失实的 local）。
+      wow2Host: async () =>
+        isWow2Self()
+          ? {
+              host: 'wow2',
+              detail: 'host=wow2(self) probe skipped=旅程侧自识别口径（执行位由起跑位预检裁决，本旅程不重复探测）',
+            }
+          : {
+              host: 'local',
+              detail: 'host=local fallback=旅程侧良性 stub（执行位由起跑位预检裁决，本旅程不重复探测）',
+            },
     })
     writeFileSync(paths.preflightFile, `${JSON.stringify(report.items, null, 2)}\n`, { mode: 0o600 })
     const blocked = report.items.filter((i) => i.status === 'blocked')
@@ -228,8 +242,8 @@ export function makeJourneyDeps(opts: JourneyOptions): JourneyDeps {
       } catch { backupOk = false }
     }
     const checks: CheckRecord[] = [
-      makeCheck('01', 'preflight_eight_items', blocked.length === 0,
-        blocked.length === 0 ? '预检八项全过（含 --require-feishu-fullchain 追加判定）' : `预检 blocked：${blocked.map((b) => `${b.id}（${b.detail.slice(0, 80)}）`).join('；')}`,
+      makeCheck('01', 'preflight_items', blocked.length === 0,
+        blocked.length === 0 ? '预检全部通过（含首项 wow2-host 与 --require-feishu-fullchain 追加判定）' : `预检 blocked：${blocked.map((b) => `${b.id}（${b.detail.slice(0, 80)}）`).join('；')}`,
         ['preflight.json']),
       makeCheck('01', 'fixture_backup_made', backupOk,
         backupOk ? `夹具①已备份（${fixtureConnectors}）；夹具 appId=${fixtureAppId ?? '读不出'}` : '夹具①备份失败或夹具不存在（新建路前置）',
